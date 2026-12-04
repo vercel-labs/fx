@@ -17,7 +17,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
@@ -116,7 +116,10 @@ pub const StartupState = struct {
     /// stays ~1 KiB instead of embedding a 38 KiB map. Owned by `StartupState`
     /// and freed in `deinit`.
     personal_shortcuts: ?*shortcut_rules.Map = null,
-    theme_source: shared_theme.PinnedSource = .{},
+    theme_source: themes.Source = .{},
+    /// Why fx shows its own colors in place of the configured theme, for the
+    /// first frame's notices. Null when the theme shows.
+    theme_notice: ?[]u8 = null,
 
     pub fn deinit(self: *StartupState, alloc: Allocator) void {
         self.theme_source.deinit(alloc);
@@ -139,6 +142,7 @@ pub const StartupState = struct {
             alloc.free(self.config_diagnostics);
         }
         if (self.theme) |value| alloc.free(value);
+        if (self.theme_notice) |text| alloc.free(text);
         if (self.personal_shortcuts) |map| alloc.destroy(map);
         self.* = .{ .agent_step_limit = self.agent_step_limit };
     }
@@ -256,8 +260,16 @@ pub const StartupState = struct {
         return value;
     }
 
+    /// Moves the owned gateway provider order out; caller owns the slice and
+    /// each slug.
+    pub fn takeProviderOrder(self: *StartupState) [][]const u8 {
+        const value = self.provider_order;
+        self.provider_order = &.{};
+        return value;
+    }
+
     /// Moves the held custom-theme source (and any mod pin) out.
-    pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
+    pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
         return value;

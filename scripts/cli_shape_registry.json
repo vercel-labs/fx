@@ -177,6 +177,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_CLOSER_FINISH_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CLOSER_FINISH_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT": {
       "job": "test",
       "stability": "internal"
@@ -250,6 +258,10 @@
       "stability": "internal"
     },
     "FX_TEST_GROK_USERINFO_URL": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_HISTORY_SLICE_BYTES": {
       "job": "test",
       "stability": "internal"
     },
@@ -649,9 +661,7 @@
   "hand_parsed_files": {
     "src/builtins/skills.zig": "Reads a pasted npx skills add command line, another program's flags.",
     "src/core/flight_recorder/lab.zig": "Reads the flags of flight-recorder-lab, a test-only program for tests/tla/drivers/flight_recorder/ that is not part of fx.",
-    "src/core/shell_command/command_classification.zig": "Classifies shell commands the agent runs, another program's flags.",
     "src/core/shell_command/command_effect.zig": "Reads the flags of git and other commands the agent runs.",
-    "src/core/shell_command/command_lex.zig": "Reads the flags of timeout, env, and other wrapper commands the agent runs.",
     "src/core/terminal/shell_resolver.zig": "Checks the -i fx passes to the user's shell.",
     "src/core/tooling/command_policy.zig": "Reads the flags of git and other commands the agent runs, for permission decisions.",
     "src/ui/transcript/tool_group_projection.zig": "Reads git's -C and -c in commands the agent runs, to show them in short form."

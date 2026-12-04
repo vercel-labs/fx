@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -386,11 +387,21 @@ async function waitForMenu(
   marker: string,
   scope: "Current workspace" | "All workspaces",
 ): Promise<string> {
-  const visibleMarker = marker.slice(-7);
+  const visibleMarker = marker.slice(0, 15);
   return session.waitForPane((pane) => {
     const plain = stripAnsi(pane);
     return plain.includes(visibleMarker) && plain.includes(`[${scope}]`) && menuCount(plain) > 0;
   }, TIMEOUT * 4);
+}
+
+/// Waits until `text` is in the pane's scrollback. A resumed history fills
+/// scrollback behind the live view a slice a frame, after the live view shows.
+async function waitForScrollback(session: TmuxSession, text: string, timeout: number): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!(await session.captureFullScrollback()).includes(text)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${text} in scrollback`);
+    await Bun.sleep(50);
+  }
 }
 
 async function time(
@@ -515,8 +526,7 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session,
-    // and fx lists them without writing it back.
+    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
@@ -530,7 +540,14 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    expect(existsSync(cachePath)).toBe(false);
+    // The listing writes the rows it verified, so this cold one builds the
+    // cache the next listing answers from. It lands while the menu is open.
+    const cacheDeadline = performance.now() + TIMEOUT * 4;
+    while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(cachePath)).toBe(true);
+    expect(statSync(cachePath).size).toBeGreaterThan(0);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
@@ -588,6 +605,8 @@ async function runStress(config: Config): Promise<Paths> {
       () => session!.sendKeys("Enter"),
       () => session!.waitForText(FINAL_MARKER, TIMEOUT * 20),
     );
+    // The live view shows first; the history then fills scrollback behind it.
+    await waitForScrollback(session, "RESUME_CHAT_000000", TIMEOUT * 4);
     expect(await session.captureFullScrollback()).toContain("RESUME_CHAT_000000");
     expect(await session.captureFullScrollback()).toContain(
       `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`,

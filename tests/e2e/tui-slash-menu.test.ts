@@ -29,10 +29,13 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  tmuxRawPasteFlags,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
+import { stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -118,7 +121,7 @@ async function waitForSkillsMenu(session: TmuxSession, count: number): Promise<s
   let latest: string[] = [];
   while (Date.now() < deadline) {
     latest = await session.capturePaneGrid();
-    if (latest.join("\n").includes(`Skills ${count}`)) return latest;
+    if (catalogMenuItemCount(latest, "skills") === count) return latest;
     await Bun.sleep(100);
   }
   throw new Error(`Timed out waiting for skills menu.\nPane:\n${latest.join("\n")}`);
@@ -129,7 +132,7 @@ async function waitForModelsMenu(session: TmuxSession, count: number): Promise<s
   let latest: string[] = [];
   while (Date.now() < deadline) {
     latest = await session.capturePaneGrid();
-    if (latest.join("\n").includes(`Models ${count}`)) return latest;
+    if (catalogMenuItemCount(latest, "models") === count) return latest;
     await Bun.sleep(100);
   }
   throw new Error(`Timed out waiting for models menu.\nPane:\n${latest.join("\n")}`);
@@ -617,16 +620,29 @@ function savedTokenPassAnswer(home: string, apiKey: string): string | undefined 
   return JSON.parse(readFileSync(path, "utf8")).teams?.[tokenPassIdentity(apiKey)];
 }
 
-/// Waits until fx has taken the Token Pass check's answer, which its trace
-/// records.
-async function waitForTokenPassAnswer(tracePath: string, answer: "has_pass" | "no_pass") {
-  const line = `check answered answer=${answer}`;
+/// Waits until the trace records `line`.
+async function waitForTraceLine(tracePath: string, line: string) {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(line)) return;
     await Bun.sleep(25);
   }
   throw new Error(`Timed out waiting for "${line}" in ${tracePath}`);
+}
+
+/// Waits until fx has taken the Token Pass check's answer, which its trace
+/// records.
+function waitForTokenPassAnswer(tracePath: string, answer: "has_pass" | "no_pass") {
+  return waitForTraceLine(tracePath, `check answered answer=${answer}`);
+}
+
+/// Opens the instance list with Ctrl+X and switches to the first instance.
+async function switchToFirstInstance(session: TmuxSession) {
+  await session.sendKeys("C-x");
+  await session.waitForText("enter switch", 10_000);
+  await session.sendKeys("Up");
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes("fx 1/2"), 10_000);
 }
 
 function tokenPassEnv(fixture: { home: string }, gateway: { baseUrl: string; chatUrl: string }, apiKey: string, tracePath: string) {
@@ -732,6 +748,19 @@ function createManySkillsMenuFixture(count: number) {
   }
   mkdirSync(workspace, { recursive: true });
   return { home, workspace, stderrPath };
+}
+
+// Waits until the skills menu shows `rows` skills. A scrolled list hides
+// some above its window, so its whole count isn't on screen.
+async function waitForVisibleFxSkills(session: TmuxSession, rows: number): Promise<string[]> {
+  const deadline = Date.now() + 5_000;
+  let latest: string[] = [];
+  while (Date.now() < deadline) {
+    latest = await session.capturePaneGrid();
+    if (/^skills\s/m.test(latest.join("\n")) && visibleFxSkillNames(latest).length === rows) return latest;
+    await Bun.sleep(100);
+  }
+  throw new Error(`Timed out waiting for ${rows} skill rows.\nPane:\n${latest.join("\n")}`);
 }
 
 function visibleFxSkillNames(grid: string[]): string[] {
@@ -945,6 +974,528 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "/theme lists the named themes fx ships and applies and saves the chosen one",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-command-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-command-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      await s.sendLiteralText("/theme ");
+      const menu = await s.waitForText("olive greens, like a handheld game screen", 5_000);
+      for (const name of ["geist", "breadbin", "dotmatrix", "beige"]) expect(menu).toContain(name);
+
+      await clearRenameComposer(s);
+      await s.sendText("/theme dotmatrix");
+      await s.waitForText("theme: dotmatrix", 5_000);
+      // The dotmatrix hint color, so the new theme painted the screen.
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;214;218;204m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("dotmatrix");
+
+      // Every named theme has a dark variant, so beige applies here too.
+      await s.sendText("/theme beige");
+      await s.waitForText("theme: beige", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;221;215;201m");
+      expect(await s.capturePane()).not.toContain("not a dark theme");
+
+      await s.sendText("/theme nope");
+      await s.waitForText("no theme named nope; choose off, fx, light, dark, geist, breadbin, dotmatrix, or beige", 5_000);
+
+      // off redraws everything, earlier text included, in the terminal's own
+      // colors: no 256-color or truecolor escape is left.
+      await s.sendText("/theme OFF");
+      await s.waitForText("theme: off", 5_000);
+      await s.waitForPane((current) => current.includes("theme: off"), 5_000);
+      const offEscapes = await s.capturePaneEscapes();
+      expect(offEscapes).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+      expect(offEscapes).toContain("\x1b[90m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("off");
+
+      await s.sendText("/theme fx");
+      await s.waitForText("theme: fx", 5_000);
+      // fx's own dark hint color is back.
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;5;255m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("fx");
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a notice cut at a run of spaces ends at its last word",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-notice-space-run-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const tapePath = join(root, "notice.fxtape");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-notice-space-run-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_RECORD: tapePath,
+        },
+        width: 22,
+        height: 30,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      // At 22 columns "× no theme named aaaa" fills 21 columns, so the cut
+      // falls in the run of 2 spaces after it. At 24 columns "× no theme
+      // named zz" fills 19, and the run after it is the last break that fits
+      // before "qqqqqqqqqq". Either way the row ends at its last word.
+      await s.sendText("/theme aaaa  bbbb");
+      await s.waitForPane((pane) => pane.includes("bbbb;"), 5_000);
+      await s.resizeWindow(24, 30);
+      await s.sendText("/theme zz  qqqqqqqqqq");
+      await s.waitForPane((pane) => pane.includes("qqqqqqqqqq;"), 5_000);
+      // The tape is complete once fx has ended.
+      await s.sendText("/quit");
+      await s.waitForSessionEnd(10_000);
+      const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      expect(drawn.match(/no theme named aaaa *\x1b\[0m/)?.[0]).toBe("no theme named aaaa\x1b[0m");
+      expect(drawn.match(/no theme named zz *\x1b\[0m/)?.[0]).toBe("no theme named zz\x1b[0m");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/theme lists the person's theme files next to the ones fx ships, finds a file added while fx runs, and says why a broken one can't be used",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-catalog-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      writeFileSync(join(themesDir, "cursor-dark.json"), JSON.stringify({ type: "dark", colors: { hint: "#E0A040" } }));
+      writeFileSync(join(themesDir, "cursor-light.json"), JSON.stringify({ type: "light", colors: { hint: "#204060" } }));
+      writeFileSync(join(themesDir, "half.json"), '{ "type": "dark", "colors": ');
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-catalog-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      // Nine themes in a six-row list: five show, and the last row says how
+      // many follow, so the person's files are never hidden without a word.
+      await s.sendLiteralText("/theme ");
+      await s.waitForText("↓ 4 more", 5_000);
+      await clearRenameComposer(s);
+
+      await s.sendLiteralText("/theme cur");
+      let menu = await s.waitForText("your file, light", 5_000);
+      expect(menu).toContain("cursor-dark");
+      expect(menu).toContain("your file, dark");
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/theme ha");
+      menu = await s.waitForText("your file is not valid JSON", 5_000);
+      expect(menu).toContain("half");
+      await clearRenameComposer(s);
+
+      // A file added while fx runs shows the next time /theme is typed.
+      writeFileSync(join(themesDir, "added-later.json"), JSON.stringify({ type: "dark", colors: { hint: "#40E0A0" } }));
+      await s.sendLiteralText("/theme add");
+      await s.waitForText("added-later", 5_000);
+      await clearRenameComposer(s);
+
+      // A broken file says why, and the theme and the setting stay.
+      await s.sendText("/theme half");
+      const flat = (pane: string) => pane.replace(/\s+/g, " ");
+      await s.waitForPane((pane) => flat(pane).includes("~/.fx/themes/half.json is not valid JSON, so fx keeps fx · fix the file, or pick another with /theme"), 5_000);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBeUndefined();
+
+      await s.sendText("/theme cursor-dark");
+      await s.waitForText("theme: cursor-dark", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;224;160;64m");
+      await s.sendLiteralText("/theme cursor-d");
+      await s.waitForText("your file, dark · current", 5_000);
+      await clearRenameComposer(s);
+
+      await s.sendText("/theme");
+      await s.waitForPane((pane) => flat(pane).includes("theme: cursor-dark · choose off, fx, light, dark, geist, breadbin, dotmatrix, beige, added-later, cursor-dark, or cursor-light"), 5_000);
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme applies a file added for the theme in use, and the shipped theme once its file is gone",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-rebind-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, theme: "late" }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-rebind-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      const flat = (pane: string) => pane.replace(/\s+/g, " ");
+      await s.waitForPane((pane) => flat(pane).includes("settings.json names late, which this fx doesn't have"), 10_000);
+
+      // The file for the theme settings.json names, added after the start.
+      writeFileSync(join(themesDir, "late.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      await s.sendText("/theme late");
+      await s.waitForText("theme: late", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;0;255;0m");
+      expect(flat(await s.capturePane())).not.toContain("not a dark theme");
+
+      // A file of a shipped theme's name, then that file removed: the
+      // shipped theme applies again.
+      writeFileSync(join(themesDir, "geist.json"), JSON.stringify({ type: "dark", colors: { hint: "#FF00FF" } }));
+      await s.sendText("/theme geist");
+      await s.waitForText("theme: geist", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;255;0;255m");
+      rmSync(join(themesDir, "geist.json"));
+      await s.sendText("/theme geist");
+      await s.waitForPane((pane) => flat(pane).split("theme: geist").length - 1 >= 2, 5_000);
+      expect(flat(await s.capturePane())).not.toContain("not a dark theme");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "an edit to a theme's file right after /theme picks it applies",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-early-edit-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      writeFileSync(join(themesDir, "mine.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("/theme mine");
+      await s.waitForText("theme: mine", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;0;255;0m");
+
+      // fx looks at the theme's files every 2 s; this edit comes before its
+      // first look after the pick, and still applies.
+      writeFileSync(join(themesDir, "mine.json"), JSON.stringify({ type: "dark", colors: { hint: "#0000FF" } }));
+      const deadline = Date.now() + 8_000;
+      let escapes = await s.capturePaneEscapes();
+      while (!escapes.includes("\x1b[38;2;0;0;255m") && Date.now() < deadline) {
+        await Bun.sleep(100);
+        escapes = await s.capturePaneEscapes();
+      }
+      expect(escapes).toContain("\x1b[38;2;0;0;255m");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme marks the theme in use current only while it shows in the terminal's mode",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-shown-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(themesDir, "pair-dark.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      writeFileSync(join(themesDir, "pair-light.json"), '{"type": "light", "colors": ');
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, theme: "pair-dark" }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-shown-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "0;15",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      const pairDarkRow = (pane: string) => pane.split("\n").find((line) => /^\s*pair-dark\s/.test(line)) ?? "";
+      const reportMode = (light: boolean) => {
+        execFileSync("tmux", ["set-option", "-p", "-t", s.name, "window-style", light ? "bg=#ffffff" : "bg=#000000"]);
+        const buffer = `${s.name}-mode`;
+        execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+          input: Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"),
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        execFileSync("tmux", ["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", s.name]);
+      };
+      await s.waitForComposer(10_000);
+
+      // On a light terminal fx shows its own colors: pair-dark's light file
+      // is broken, so its row is not current.
+      await s.sendLiteralText("/theme pair");
+      const pane = await s.waitForText("your file, dark", 5_000);
+      expect(pairDarkRow(pane)).not.toContain("· current");
+
+      // Dark, pair-dark itself shows, and its row says so.
+      reportMode(false);
+      await s.waitForPane((current) => pairDarkRow(current).includes("your file, dark · current"), 10_000);
+
+      // Light again: fx's own colors are back, and the mark goes.
+      reportMode(true);
+      await s.waitForPane((current) => pairDarkRow(current).includes("your file, dark") && !pairDarkRow(current).includes("· current"), 10_000);
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme marks the theme fx started with current when it loads",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-started-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(themesDir, "pair-dark.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, theme: "pair-dark" }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-started-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendLiteralText("/theme pair");
+      await s.waitForText("your file, dark · current", 5_000);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme with 200 theme files echoes typing at once and lists them all once the scan lands",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-many-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const themesDir = join(home, ".fx", "themes");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      // VS Code themes of about 40 KB each, so the scan has real parsing to do.
+      const tokenColors = Array.from({ length: 300 }, (_, i) => ({
+        scope: [`source.example.scope-${i}`, `meta.example.part-${i}`],
+        settings: { foreground: "#A0B0C0", fontStyle: i % 2 ? "bold" : "" },
+      }));
+      for (let i = 0; i < 200; i++) {
+        const name = `theme-${String(i).padStart(3, "0")}`;
+        writeFileSync(join(themesDir, `${name}.json`), JSON.stringify({ name, type: "dark", colors: { "editor.foreground": "#C0C0C0" }, tokenColors }));
+      }
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-many-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      const typed = Date.now();
+      await s.sendLiteralText("/theme theme-199");
+      await s.waitForPane((pane) => composerContains(pane, "/theme theme-199"), 2_000);
+      expect(Date.now() - typed).toBeLessThan(2_000);
+      // The one match is the last file the scan finds.
+      await s.waitForPane((pane) => pane.includes("your file, dark"), 10_000);
+      const scanned = Date.now() - typed;
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/theme theme-000");
+      await s.waitForText("your file, dark", 5_000);
+      console.log(`theme scan of 200 files listed in ${scanned} ms`);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme says NO_COLOR hides every theme's colors, and saves the choice for later",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-no-color-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-no-color-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("/theme geist");
+      await s.waitForText("NO_COLOR is set, so fx shows no colors until it is unset", 5_000);
+      expect(await s.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
+      await s.sendText("/theme");
+      await s.waitForPane((pane) => pane.replace(/\s+/g, "").includes("·NO_COLORisset,sofxshowsnocolors"), 5_000);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a /rename title that matches a skill stays a title",
     async () => {
       const { tracePath, stderrPath } = await startRenameMenuSession();
@@ -1062,6 +1613,60 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     const request = JSON.parse(body) as { prompt: Array<{ content: unknown }> };
     return request.prompt.map((message) => nestedText(message.content)).find((text) => text.includes("<fx-turn-context>")) ?? "";
   }
+
+  test(
+    "the /model highlights skip mini, nano, oss, and safeguard variants only when the word stands alone",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // Test names hold each variant inside a longer word; the openai ids
+      // are real variants, newer than openai/gpt-5.4.
+      const catalog = [
+        ["openai/gpt-5.4-mini", 600], ["openai/gpt-5-nano", 590], ["openai/gpt-oss-120b", 580], ["openai/gpt-oss-safeguard-20b", 570],
+        ["openai/gpt-5.4", 500], ["acme/test-minimal", 500], ["acme/test-ossified", 490], ["acme/test-plain-1", 100], ["acme/test-plain-2", 90],
+        ["zeta/test-safeguard", 600], ["zeta/test-nanoid", 500], ["zeta/test-safeguarded", 490], ["zeta/test-plain-1", 100], ["zeta/test-plain-2", 90],
+      ].map(([id, released]) => ({ id, type: "language", released, tags: ["tool-use"] }));
+      gateway = startFakeGateway([], { models: catalog });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-picker-variants-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 45,
+        stderrPath: fixture.stderrPath,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/model");
+      // Each model is a row of its own; a row's index is its place in the list.
+      const rows = (value: string) => value.split("\n").map((line) => line.trim());
+      const pane = await session.waitForPane((value) => ["acme/test-minimal", "zeta/test-plain-2", "zeta/test-safeguard", "openai/gpt-5.4"].every((id) => rows(value).includes(id)), 15_000);
+      const at = (id: string) => {
+        const index = rows(pane).indexOf(id);
+        expect(index, `${id} in:\n${pane}`).toBeGreaterThanOrEqual(0);
+        return index;
+      };
+      // The highlights come first: openai/gpt-5.4 before the standalone variants.
+      for (const variant of ["openai/gpt-5.4-mini", "openai/gpt-5-nano", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b"]) {
+        expect(at("openai/gpt-5.4"), variant).toBeLessThan(at(variant));
+      }
+      // safeguard alone, without oss, also skips the highlights, though it is zeta's newest.
+      expect(at("zeta/test-nanoid")).toBeLessThan(at("zeta/test-safeguard"));
+      expect(at("zeta/test-safeguarded")).toBeLessThan(at("zeta/test-safeguard"));
+      // A variant inside a longer word takes a highlight ahead of the older plain model.
+      expect(at("acme/test-minimal")).toBeLessThan(at("acme/test-plain-1"));
+      expect(at("acme/test-ossified")).toBeLessThan(at("acme/test-plain-1"));
+      expect(at("zeta/test-nanoid")).toBeLessThan(at("zeta/test-plain-1"));
+      expect(at("zeta/test-safeguarded")).toBeLessThan(at("zeta/test-plain-1"));
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
 
   test(
     "the turn context names the turn's provider, effort, and speed in every request of the turn",
@@ -1464,7 +2069,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // word, and no item holds it as typed.
       await session.sendLiteralText("/mdl");
       await session.waitForPane(
-        (pane) => /Commands 1\b/.test(pane) && /^\s*\/model\s{2,}/m.test(pane),
+        (pane) => /^commands\s*$/m.test(pane) && /^\s*\/model\s{2,}/m.test(pane),
         5_000,
       );
       await session.sendKeys("C-u");
@@ -1487,7 +2092,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         10_000,
       );
       await session.sendLiteralText("ctx7");
-      const filtered = await session.waitForText(/MCP servers\s+1 of 2/, 5_000);
+      const filtered = await session.waitForPane(
+        (pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1,
+        5_000,
+      );
       expect(filtered).toMatch(serverRow("context7"));
       expect(filtered).not.toMatch(serverRow("linear"));
       await session.sendKeys("Escape");
@@ -1724,7 +2332,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       ).toBe(69);
       expect(closedComposerRow).toBe(73);
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForPane((pane) => /^commands\s*$/m.test(pane), 5_000);
       const afterSlash = await capture("after-slash");
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
@@ -1899,7 +2507,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("-l '/m'");
       await session.waitForPane(
-        (pane) => pane.includes("Commands ") && pane.includes("/model"),
+        (pane) => /^commands\s*$/m.test(pane) && pane.includes("/model"),
         5_000,
       );
 
@@ -1922,8 +2530,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         line.includes("manage MCP servers and their logins")
       );
       expect(mcpRow).toBeDefined();
+      // Columns fit the longest entry of the whole list, so the category
+      // column stays put as the list scrolls.
       expect(mcpRow!.indexOf("Extensions")).toBe(metadataColumn);
-      expect(mcpRow!.indexOf("Extensions") + "Extensions".length).toBe(99);
       expect(modelRow).toContain("Model");
       expect(scrolledGrid.join("\n")).toContain("↑↓ navigate     enter use     esc close");
       expect(session.isAlive()).toBe(true);
@@ -1932,6 +2541,204 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the /settings Model row draws escape bytes in the model id as text",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-model-safe-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      // A catalog id with a color and a window title in it, newest, so it is
+      // the first choice.
+      let catalogServed = 0;
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("UNUSED"), {
+        models: () => {
+          catalogServed += 1;
+          return [
+            { id: "acme/\x1b[31mred\x1b]0;owned\x07", type: "language", released: 300, tags: ["tool-use"], context_window: 128_000 },
+            { id: "openai/gpt-safe", type: "language", released: 100, tags: ["tool-use"], context_window: 128_000 },
+          ];
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-settings-model-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_MODEL: "openai/gpt-safe",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 110,
+        height: 40,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.waitForPane(() => catalogServed > 0, 10_000);
+      await s.sendText("/settings");
+      await waitForSettingsMenu(s);
+      await s.sendLiteralText("model");
+      await s.waitForPane((pane) => /^\s*Model\s+openai\/gpt-safe/m.test(pane), 5_000);
+      await s.sendKeys("Enter");
+      await s.waitForText("acme/\\x1b[31mred", 5_000);
+      // Choosing it makes it the active model, which the Model row then
+      // draws. The escapes show as text; drawn raw, the terminal would color
+      // the row's "red" and read "acme/red".
+      await s.sendKeys("Enter");
+      const pane = await s.waitForPane((current) => /^\s*Model\s+acme\//m.test(current), 5_000);
+      const modelRow = pane.split("\n").find((line) => /^\s*Model\s+acme\//.test(line)) ?? "";
+      expect(modelRow).toContain("acme/\\x1b[31mred");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "after the terminal shrinks, Up moves the /settings highlight within the rows it draws",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-shrink-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: { HOME: home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0" },
+        width: 100,
+        height: 40,
+      });
+      const s = session;
+      // The setting rows between the menu's title and its hint, each with
+      // whether it is the highlighted one, which draws its label bold. A
+      // row's current value is bold too, so only the label's own style counts.
+      const settingRows = (escapes: string) => {
+        const lines = escapes.split("\n");
+        const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+        const top = plain.findIndex((line) => line.startsWith("Settings "));
+        const bottom = plain.findIndex((line, index) => index > top && line.includes("←→ change"));
+        const rows: Array<{ label: string; selected: boolean }> = [];
+        for (let index = top + 1; top >= 0 && index < (bottom < 0 ? lines.length : bottom); index += 1) {
+          const row = /^ {2}(\S(?:.*?\S)?) {2,}\S/.exec(plain[index]!);
+          if (!row) continue;
+          const raw = lines[index]!;
+          const beforeLabel = raw.slice(0, raw.indexOf(row[1]!.split(" ")[0]!));
+          rows.push({ label: row[1]!, selected: /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(beforeLabel) });
+        }
+        return rows;
+      };
+      const waitForRows = async (check: (rows: Array<{ label: string; selected: boolean }>) => boolean) => {
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const rows = settingRows(await s.capturePaneEscapes());
+          if (check(rows)) return rows;
+          if (Date.now() > deadline) throw new Error(`/settings never drew the rows wanted: ${JSON.stringify(rows)}`);
+          await Bun.sleep(25);
+        }
+      };
+
+      await s.waitForComposer(10_000);
+      await s.sendText("/settings");
+      await waitForSettingsMenu(s);
+      const tall = await waitForRows((rows) => rows.length >= 6 && rows[0]!.selected);
+      const labels = tall.map((row) => row.label);
+      for (let step = 1; step <= 4; step += 1) {
+        await s.sendKeys("Down");
+        await waitForRows((rows) => rows.find((row) => row.selected)?.label === labels[step]);
+      }
+
+      // A short terminal draws only the rows up to the highlighted one.
+      await s.resizeWindow(100, 15);
+      const short = await waitForRows((rows) => rows.length >= 2 && rows.length < 5 && rows.at(-1)?.label === labels[4] && rows.at(-1)!.selected);
+      expect(short.map((row) => row.label)).not.toContain(labels[0]);
+
+      // Up highlights the row above among the same rows: the list does not scroll.
+      await s.sendKeys("Up");
+      const after = await waitForRows((rows) => rows.find((row) => row.selected)?.label === labels[3]);
+      expect(after.map((row) => row.label)).toEqual(short.map((row) => row.label));
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the /settings status draws escape bytes in the model id and the workspace path as text",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-safe-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      // A workspace folder and a model id with a C1 CSI and a BiDi override.
+      const workspace = join(root, "ws\u009b31m\u202ex");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      const settingsPath = join(home, ".fx", "settings.json");
+      writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: "acme/y\u009b31m\u202ez",
+        },
+        width: 140,
+        height: 30,
+      });
+      await session.waitForComposer(10_000);
+      // fx does not start on a settings file that does not load, so it breaks
+      // while fx runs; /settings then shows the text status, not the menu.
+      writeFileSync(settingsPath, "{\"theme\":", { mode: 0o600 });
+      await session.sendText("/settings");
+      await session.waitForText("model: acme/y\\u{009b}31m\\u{202e}z", 10_000);
+      await session.waitForText("/ws\\u{009b}31m\\u{202e}x", 5_000);
+      const pane = await session.capturePane();
+      const status = pane.slice(pane.indexOf("model: acme/"));
+      expect(status).not.toContain("\u202e");
+      expect(status).not.toContain("\u009b");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/allowlist notices draw escape bytes in rule names and patterns as text",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-allowlist-safe-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      // Rules from settings.json with a C1 CSI and a BiDi override.
+      writeFileSync(
+        join(home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { bash: { "make \u009b31m\u202ex": "allow" }, "mcp_\u202etool": { "*": "allow" } } }) + "\n",
+        { mode: 0o600 },
+      );
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: { HOME: home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0" },
+        width: 140,
+        height: 30,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/allowlist view global");
+      await session.waitForText("make \\u{009b}31m\\u{202e}x", 10_000);
+      await session.waitForText("mcp_\\u{202e}tool: *", 5_000);
+      // A change names the pattern it saved the same way.
+      await session.sendText("/allowlist global add command \"deploy \u202e*\"");
+      await session.waitForText("command: \"deploy \\u{202e}*\" (scope=global)", 10_000);
+      const notices = (await session.capturePane()).split("\n").filter((line) => line.includes("allowlist:") || line.includes("mcp_") || line.includes("make "));
+      for (const line of notices) expect(line).not.toContain("\u202e");
     },
     TEST_TIMEOUT,
   );
@@ -1976,7 +2783,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText("/m");
       await session.waitForPane(
-        (pane) => pane.includes("Results ") && pane.includes("/model"),
+        (pane) => /^results\s*$/m.test(pane) && pane.includes("/model"),
         5_000,
       );
       grid = await session.capturePaneGrid();
@@ -2006,7 +2813,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       await session.sendLiteralText("/m");
       await session.waitForPane(
-        (pane) => pane.includes("Results ") && pane.includes("/model"),
+        (pane) => /^results\s*$/m.test(pane) && pane.includes("/model"),
         5_000,
       );
       grid = await session.capturePaneGrid();
@@ -2645,7 +3452,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText("browse and manage skills", 5_000);
       let grid = await session.capturePaneGrid();
       expect(grid.join("\n")).toContain("𝒇x");
-      expect(grid.join("\n")).not.toContain("Skills 4");
+      expect(grid.join("\n")).not.toMatch(/^skills\s/m);
       await session.sendKeys("Enter");
       grid = await waitForSkillsMenu(session, 4);
       const pane = grid.join("\n");
@@ -2653,13 +3460,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
-      expect(pane).toContain("[All]");
-      expect(pane).toContain("fx");
-      expect(pane).not.toContain("[Fx]");
-      expect(pane).toContain("Workspace");
-      expect(pane).toContain("Claude");
-      expect(pane).toContain("Codex");
-      expect(pane).toContain("Agents");
+      // The title shows only the active source; Tab moves through the rest.
+      expect(pane).toContain("skills   < All >");
+      expect(pane).not.toContain("Claude");
       expect(pane).toContain("managed-menu");
       expect(pane).toContain("fx · Global");
       expect(pane).toContain("workspace-menu");
@@ -2718,7 +3521,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(composerContains(grid.join("\n"), " $")).toBe(true);
       await session.sendKeys("C-[");
       await session.waitForPane(
-        (current) => composerContains(current, " $") && !current.includes("Skills 4"),
+        (current) => composerContains(current, " $") && !/^skills\s/m.test(current),
         5_000,
       );
       await session.sendKeys("C-u");
@@ -2731,7 +3534,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) =>
           composerContains(current, "hello $") &&
           current.includes("𝒇x") &&
-          !current.includes("Skills 4"),
+          !/^skills\s/m.test(current),
         5_000,
       );
       await session.sendKeys("C-u");
@@ -2743,7 +3546,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane(
         (current) =>
           composerContains(current, "price$") &&
-          !current.includes("Skills 4"),
+          !/^skills\s/m.test(current),
         5_000,
       );
       await session.sendKeys("C-u");
@@ -2757,8 +3560,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane(
         (current) =>
           composerContains(current, "explain $manzzzzzz") &&
-          !current.includes("Skills ") &&
-          !current.includes("No skills found.") &&
+          !/^skills\s/m.test(current) &&
+          !current.includes("no matching skills.") &&
           !current.includes("enter use"),
         5_000,
       );
@@ -2771,14 +3574,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane(
         (current) =>
           composerContains(current, "explain $man") &&
-          !current.includes("Skills "),
+          !/^skills\s/m.test(current),
         5_000,
       );
       await session.sendLiteralText("x");
       await session.waitForPane(
         (current) =>
           composerContains(current, "explain $manx") &&
-          !current.includes("Skills ") &&
+          !/^skills\s/m.test(current) &&
           !current.includes("aged-menu"),
         5_000,
       );
@@ -2791,7 +3594,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane(
         (current) =>
           composerContains(current, "prefixmanaged-menu") &&
-          !current.includes("Skills "),
+          !/^skills\s/m.test(current),
         5_000,
       );
       await session.sendKeys("C-u");
@@ -2801,7 +3604,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) =>
           composerContains(current, "explain /skills") &&
           !current.includes("browse and manage skills") &&
-          !current.includes("Skills 4"),
+          !/^skills\s/m.test(current),
         5_000,
       );
       let inlineEscapes = await session.capturePaneEscapes();
@@ -2826,7 +3629,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) =>
           composerContains(current, "explain /skills") &&
           !current.includes("browse and manage skills") &&
-          !current.includes("Skills 4"),
+          !/^skills\s/m.test(current),
         5_000,
       );
       inlineEscapes = await session.capturePaneEscapes();
@@ -2852,9 +3655,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       await waitForSkillsMenu(session, 4);
       await session.sendKeys("Tab");
-      await session.waitForText("[fx]", 5_000);
+      await session.waitForText("< fx >", 5_000);
       await session.sendKeys("BTab");
-      await session.waitForText("[All]", 5_000);
+      await session.waitForText("< All >", 5_000);
       await session.sendLiteralText("workspace");
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
@@ -2868,13 +3671,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/skills");
       await waitForSkillsMenu(session, 4);
+      // Tab skips Claude, which has no skills here: fx, Workspace, Codex.
       await session.sendKeys("Tab");
       await session.sendKeys("Tab");
       await session.sendKeys("Tab");
-      await session.sendKeys("Tab");
+      await session.waitForText("< Codex >", 5_000);
       grid = await session.capturePaneGrid();
       const codexPane = grid.join("\n");
-      expect(codexPane).toContain("[Codex]");
+      expect(codexPane).toContain("< Codex >");
       expect(codexPane).toContain("codex-menu");
       expect(codexPane).toContain("Codex · Global");
 
@@ -2946,8 +3750,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendLiteralText("$");
       let grid = await waitForSkillsMenu(session, 220);
+      // Five skills show above the "↓ N more" row.
       const initialNames = visibleFxSkillNames(grid);
-      expect(initialNames).toHaveLength(6);
+      expect(initialNames).toHaveLength(5);
 
       for (let i = 0; i < initialNames.length - 1; i += 1) {
         await session.sendKeys("Down");
@@ -2960,15 +3765,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
 
       await session.resizeWindow(72, 16);
-      grid = await waitForSkillsMenu(session, 220);
-      expect(visibleFxSkillNames(grid)).toHaveLength(4);
+      grid = await waitForVisibleFxSkills(session, 3);
+      expect(visibleFxSkillNames(grid)).toHaveLength(3);
       expect(selectedSkillName(await session.capturePaneEscapes())).toBe(
         initialNames[initialNames.length - 1],
       );
 
       await session.resizeWindow(120, 28);
-      grid = await waitForSkillsMenu(session, 220);
-      expect(visibleFxSkillNames(grid)).toHaveLength(6);
+      grid = await waitForVisibleFxSkills(session, 5);
+      expect(visibleFxSkillNames(grid)).toHaveLength(5);
       expect(selectedSkillName(await session.capturePaneEscapes())).toBe(
         initialNames[initialNames.length - 1],
       );
@@ -3024,7 +3829,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             max_tokens: 64_000,
           },
           {
-            id: "google/gemini-3-pro",
+            id: "google/gemini-3-flash",
             type: "language",
             released: 200,
             tags: ["tool-use", "vision"],
@@ -3070,7 +3875,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await session.captureFullScrollback()).not.toContain(`* model: ${currentModel}`);
       await session.sendKeys("Escape");
       await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("tab provider"),
+        (current) => hasEmptyComposer(current) && !/^models\s/m.test(current),
         5_000,
       );
 
@@ -3080,10 +3885,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) =>
           composerContains(current, "/model") &&
           current.includes(currentModel) &&
-          !current.includes("tab provider"),
+          !/^models\s/m.test(current),
         5_000,
       );
-      expect(stagedPane).not.toContain("Models 4");
+      expect(stagedPane).not.toMatch(/^models\s/m);
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       await session.sendKeys("Escape");
@@ -3097,16 +3902,16 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
-      expect(pane).toContain("[All]");
-      expect(pane).toContain("Anthropic");
-      expect(pane).toContain("OpenAI");
-      expect(pane).toContain("Others");
+      // The title shows only the active provider; Tab cycles the rest.
+      expect(pane).toContain("models   < All >");
+      expect(pane).not.toContain("OpenAI");
+      expect(pane).not.toContain("Others");
       expect(pane).not.toContain("xAI");
       expect(pane).not.toContain("Z.AI");
       expect(pane).toContain(currentModel);
       expect(pane).toContain("1M context   32K output   Fast mode");
       expect(pane).toContain("Note: Gateway catalog is authenticated with an API key");
-      const headerRow = grid.findIndex((line) => line.includes("Models 4"));
+      const headerRow = grid.findIndex((line) => /^models\s/.test(line));
       const firstModelRow = grid.findIndex((line) => line.includes("openai/gpt-5.4"));
       const lastModelRow = grid.findIndex((line) => line.includes(selectedModel));
       const statusRow = grid.findIndex((line) =>
@@ -3131,24 +3936,24 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("Tab");
       grid = await waitForModelsMenu(session, 1);
-      expect(grid.join("\n")).toContain("[Anthropic]");
+      expect(grid.join("\n")).toContain("< Anthropic >");
 
       await session.sendKeys("BTab");
       await waitForModelsMenu(session, 4);
       await session.sendLiteralText("no-such-model");
-      await session.waitForText("No models found.", 5_000);
+      await session.waitForText("no matching models.", 5_000);
       await session.sendKeys("C-u");
       await waitForModelsMenu(session, 4);
       await session.sendLiteralText("gemini");
       grid = await waitForModelsMenu(session, 1);
       pane = grid.join("\n");
       expect(composerContains(pane, "gemini")).toBe(true);
-      expect(pane).toContain("google/gemini-3-pro");
+      expect(pane).toContain("google/gemini-3-flash");
       expect(pane).not.toContain("openai/gpt-5.4");
 
       await session.sendKeys("C-[");
       await session.waitForPane(
-        (current) => hasEmptyComposer(current) && current.includes("𝒇x") && !current.includes("tab provider"),
+        (current) => hasEmptyComposer(current) && current.includes("𝒇x") && !/^models\s/m.test(current),
         5_000,
       );
 
@@ -3242,14 +4047,16 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-p");
       let grid = await waitForModelsMenu(session, 2);
       let pane = grid.join("\n");
-      expect(pane).toContain("[All]");
-      expect(pane).toContain("tab provider");
+      expect(pane).toContain("< All >");
+      // Both models come from one provider, so Tab has nothing to switch to
+      // and the hint leaves it out.
+      expect(pane).not.toContain("tab provider");
       expect(pane).not.toContain("hello draft");
       expect(hasEmptyComposer(pane)).toBe(true);
 
       await session.sendKeys("Escape");
       await session.waitForPane(
-        (current) => composerContains(current, "hello draft") && !current.includes("tab provider"),
+        (current) => composerContains(current, "hello draft") && !/^models\s/m.test(current),
         5_000,
       );
       // The cursor is restored with the text: typing lands mid-draft.
@@ -3361,7 +4168,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       const closePicker = async () => {
         await session!.sendKeys("Escape");
-        await session!.waitForPane((current) => !current.includes("tab provider"), 5_000);
+        await session!.waitForPane((current) => !/^models\s/m.test(current), 5_000);
       };
 
       await session.sendKeys("C-p");
@@ -3595,6 +4402,61 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "escape bytes in a catalog model id show as text in the /model picker, the switch notice, and the status line",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // A color and a window title in the id. Drawn raw, the terminal would
+      // color "red", show "acme/red", and retitle the window "owned".
+      const hostile = "acme/\x1b[31mred\x1b]0;owned\x07";
+      const shown = "acme/\\x1b[31mred\\x1b]0;owned\\x07";
+      gateway = startFakeGateway([], {
+        models: [
+          { id: hostile, type: "language", released: 300, tags: ["tool-use"], context_window: 128_000 },
+          { id: "openai/gpt-safe", type: "language", released: 100, tags: ["tool-use"], context_window: 128_000 },
+        ],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-model-picker-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: "openai/gpt-safe",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendLiteralText("/model acme");
+      await session.waitForText(shown, 10_000);
+      await session.sendKeys("Enter");
+      await session.waitForText(`* Switched to ${shown}`, 5_000);
+
+      const pane = (await session.capturePaneGrid()).join("\n");
+      expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);
+      expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · \\x1b[31mred\\x1b]0;owned\\x07");
+
+      // /effort says the model has no levels, with the id as text.
+      await session.sendText("/effort");
+      await session.waitForText(`${shown} has no levels to choose from`, 5_000);
+      expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "model completion lists newer model versions first",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -3802,7 +4664,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(row("zai/glm-5.3")).toContain("200K context   Fast mode");
       expect(row("deepseek/deepseek-v4.1-flash")).toContain("128K context   Fast mode");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
       // A Token Pass model starts its speed stage on Fast, as any model
       // that offers Fast mode does, with no warning.
@@ -3880,15 +4742,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-p");
       const menu = await waitForModelsMenu(session, 4);
       const row = (model: string) => menu.find((line) => !isComposerLine(line) && line.includes(model)) ?? "";
-      expect(menu.some((line) => /^\s*Token Pass\s+2\s*$/.test(line))).toBe(true);
-      expect(menu.some((line) => /^\s*All Models\s+2\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*Token Pass\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       expect(row("zai/glm-5.3")).toContain("200K context");
       expect(row("zai/glm-5.3")).not.toContain("Fast");
       expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("Fast");
       expect(row("provider/fast-model")).toContain("128K context   Fast mode");
       expect(row("zai/glm-5.3").indexOf(" context")).toBe(row("provider/plain-model").indexOf(" context"));
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
       // A Token Pass model has no speed stage: the pick sets normal speed.
       await session.sendKeys("C-p");
@@ -3923,13 +4785,120 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // the picker's row.
       expect(plain.find((line) => !isComposerLine(line) && !line.includes("Token Pass is active") && line.includes("deepseek/deepseek-v4.1-flash"))).toContain("Fast mode");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const fastMode of [false, true]) {
+    test(
+      `a hidden first instance takes its Token Pass start model while a second instance is on show, with fast_mode ${fastMode}`,
+      async () => {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-hidden-start-model-${fastMode}`;
+        const tracePath = join(fixture.home, "trace.log");
+        writeFileSync(join(fixture.home, ".fx", "settings.json"), `${JSON.stringify({ fast_mode: fastMode })}\n`);
+        const creditsHeld = creditsGate();
+        let markRequested!: () => void;
+        const requested = new Promise<void>((resolve) => {
+          markRequested = resolve;
+        });
+        gateway = startFakeGateway([], {
+          models: tokenPassPickerModels,
+          usage: tokenPassCredits(() => true, creditsHeld.wait, markRequested),
+        });
+        session = await TmuxSession.create({
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+          width: 160,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+        await requested;
+
+        // The first instance's check is still out when the second one comes on show.
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await session.waitForComposer(10_000);
+        creditsHeld.open();
+        await waitForTokenPassAnswer(tracePath, "has_pass");
+        await waitForTraceLine(tracePath, "start model noted model=deepseek/deepseek-v4.1-flash");
+
+        // The shown instance keeps its model, and the notice goes to the first instance.
+        const shown = await session.capturePane();
+        expect(shown).toContain("fx 2/2");
+        expect(shown).not.toContain("deepseek-v4.1-flash");
+        expect(shown).not.toContain("Token Pass is active");
+
+        await switchToFirstInstance(session);
+        const first = await session.waitForPane(
+          (pane) => pane.includes("deepseek-v4.1-flash") && pane.includes("Token Pass is active"),
+          10_000,
+        );
+        expect(first).toContain("Token Pass is active");
+        if (fastMode) {
+          // Token Pass pays only for standard speed, so the first instance turns Fast mode off.
+          await session.sendText("/fast");
+          const toggled = await session.waitForPane((pane) => /\* fast: (on|off)/.test(pane), 10_000);
+          expect(toggled.match(/\* fast: (on|off)/)?.[1]).toBe("on");
+        }
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "a /model on the launched instance does not settle the first instance's Token Pass start model",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-model-choice-start-model-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const creditsHeld = creditsGate();
+      let markRequested!: () => void;
+      const requested = new Promise<void>((resolve) => {
+        markRequested = resolve;
+      });
+      gateway = startFakeGateway([], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => true, creditsHeld.wait, markRequested),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await requested;
+
+      await session.sendText("/launch");
+      await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await session.waitForComposer(10_000);
+      await session.sendText("/model provider/plain-model");
+      await session.waitForText("Switched to provider/plain-model", 10_000);
+      creditsHeld.open();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await waitForTraceLine(tracePath, "start model=deepseek/deepseek-v4.1-flash");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("start model settled reason=model_choice");
+
+      await switchToFirstInstance(session);
+      const first = await session.waitForPane(
+        (pane) => pane.includes("deepseek-v4.1-flash") && pane.includes("Token Pass is active"),
+        10_000,
+      );
+      expect(first).toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
   );
@@ -3979,7 +4948,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const menu = await waitForModelsMenu(session, 4);
       expect(menu.join("\n")).not.toContain("All Models");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       await session.sendText("Keep going.");
       await session.waitForReplyAndTurnEnd("AFTER_CHECK_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"]);
@@ -4127,7 +5096,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const menu = await waitForModelsMenu(session, 4);
       expect(menu.join("\n")).not.toContain("All Models");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4367,8 +5336,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-p");
       const menu = await waitForModelsMenu(session, 4);
       const index = (model: string) => menu.findIndex((line) => !isComposerLine(line) && line.split(/\s+/).includes(model));
-      const tokenPassHeading = menu.findIndex((line) => /^\s*Token Pass\s+2\s*$/.test(line));
-      const allModelsHeading = menu.findIndex((line) => /^\s*All Models\s+2\s*$/.test(line));
+      const tokenPassHeading = menu.findIndex((line) => /^\s*Token Pass\s*$/.test(line));
+      const allModelsHeading = menu.findIndex((line) => /^\s*All Models\s*$/.test(line));
       expect(tokenPassHeading).toBeGreaterThanOrEqual(0);
       expect(allModelsHeading).toBeGreaterThan(tokenPassHeading);
       for (const model of paid) {
@@ -4381,7 +5350,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("Fast mode");
       expect(menu[index("zai/glm-5.3")]).not.toContain("Fast");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4424,9 +5393,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(readFileSync(tracePath, "utf8")).not.toContain("first prompt sent before the check answered");
       await session.sendKeys("C-p");
       const menu = await waitForModelsMenu(session, 4);
-      expect(menu.some((line) => /^\s*Token Pass\s+2\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*Token Pass\s*$/.test(line))).toBe(true);
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4477,7 +5446,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(rows[0]).toContain(tokenPassModel);
       expect(rows[1]).toContain("provider/plain-model");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
       // `token_pass: null` means the team has no active Token Pass, so fx
       // forgets it: no headings and no tags.
@@ -4489,7 +5458,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(plain.join("\n")).not.toContain("Token Pass");
       expect(plain.join("\n")).not.toContain("All Models");
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(gateway.requests).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
@@ -4717,8 +5686,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // label in one column whatever the number before it.
       await session.sendKeys("C-p");
       let menu = await waitForModelsMenu(session, 5);
-      expect(menu.some((line) => /^\s*Token Pass\s+2\s*$/.test(line))).toBe(true);
-      expect(menu.some((line) => /^\s*All Models\s+3\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*Token Pass\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       // A Token Pass model leaves Fast mode out for a team with Token Pass.
       expect(row(menu, "kimi-k3")).toContain("   1M context   128K output");
       expect(row(menu, "kimi-k3")).not.toContain("Fast");
@@ -4733,14 +5702,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // Narrow: the speed column goes first, then the output column, and the
       // columns that stay still line up.
       await session.resizeWindow(56, 32);
-      await session.waitForPane((pane) => pane.includes("Models 5") && pane.includes(" output") && !pane.includes("Fast mode"), 5_000);
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 5 && pane.includes(" output") && !pane.includes("Fast mode"), 5_000);
       menu = await session.capturePaneGrid();
       expectOneColumn(menu, " context");
       expectOneColumn(menu, " output");
       expect(menu.every((line) => line.length <= 56)).toBe(true);
 
       await session.resizeWindow(44, 32);
-      await session.waitForPane((pane) => pane.includes("Models 5") && pane.includes(" context") && !pane.includes(" output"), 5_000);
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 5 && pane.includes(" context") && !pane.includes(" output"), 5_000);
       menu = await session.capturePaneGrid();
       expectOneColumn(menu, " context");
 
@@ -4748,14 +5717,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // the first one the catalog marks in the picker's order, and marks it
       // as Token Pass, by heading or by tag.
       await session.resizeWindow(56, 12);
-      await session.waitForPane((pane) => pane.includes("Models 5") && pane.includes("glm-5.3-flash"), 5_000);
+      await session.waitForPane((pane) => /^models\s/m.test(pane) && pane.includes("glm-5.3-flash"), 5_000);
       menu = await session.capturePaneGrid();
       expect(menu.length).toBeLessThanOrEqual(12);
       expect(menu.some((line) => line.includes("Token Pass"))).toBe(true);
       expect(row(menu, "glm-5.3-flash")).not.toBe("");
 
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(gateway.requests).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
@@ -5060,7 +6029,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           (pane) =>
             composerContains(pane, "Explain echo $HOME") &&
             pane.includes("𝒇x") &&
-            !pane.includes("No skills found."),
+            !pane.includes("no matching skills."),
           5_000,
         );
         await session.sendKeys("-l ' please'");
@@ -5113,6 +6082,126 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         await session.waitForReplyAndTurnEnd("mention space prompt complete", 10_000);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("$man now");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "Up on a finished dollar mention moves the cursor when only a skill description matches it",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx", "skills", "alpha-tool"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      // `$alpha.` ends the mention, so no menu is drawn, but this
+      // description still matches it.
+      writeFileSync(
+        join(home, ".fx", "skills", "alpha-tool", "SKILL.md"),
+        "---\nname: alpha-tool\ndescription: runs alpha. workflow\n---\n\nAlpha body\n",
+      );
+      const gateway = startFakeGateway([fakeGatewayFinalText("hidden mention prompt complete")]);
+      try {
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-hidden-mention-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 120,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("-l '$alpha.'");
+        await session.waitForPane((pane) => composerContains(pane, "$alpha.") && !pane.includes("alpha-tool"), 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("-l 'Z'");
+        await session.waitForPane((pane) => composerContains(pane, "Z$alpha."), 5_000);
+
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("hidden mention prompt complete", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("Z$alpha.");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  // The paste holds the finished mention, or finishes the one typed before.
+  for (const [label, typed, pasted] of [
+    ["after a finished dollar mention", "", "$alpha. $beta"],
+    ["that finishes the typed dollar mention", "$alpha", ". $beta"],
+  ] as const) test(
+    `a pasted skill ${label} opens its menu and is used`,
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const workspace = join(root, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      // `$alpha.` ends the mention, so it opens no menu, but this
+      // description still matches it.
+      for (const [name, description] of [["alpha-tool", "runs alpha. workflow"], ["beta-tool", "beta steps"]]) {
+        mkdirSync(join(home, ".fx", "skills", name), { recursive: true });
+        writeFileSync(
+          join(home, ".fx", "skills", name, "SKILL.md"),
+          `---\nname: ${name}\ndescription: ${description}\n---\n\n${name} body\n`,
+        );
+      }
+      const gateway = startFakeGateway([fakeGatewayFinalText("pasted mention prompt complete")]);
+      try {
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-pasted-mention-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 120,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+
+        if (typed) {
+          await session.sendKeys(`-l '${typed}'`);
+          await session.waitForPane((pane) => composerContains(pane, typed) && pane.includes("skills   < All >"), 5_000);
+        }
+        await session.pasteText(pasted);
+        // The menu draws its header and the pasted skill's row.
+        await session.waitForPane(
+          (pane) => composerContains(pane, "$alpha. $beta") && pane.includes("skills   < All >") && pane.includes("beta-tool"),
+          5_000,
+        );
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !pane.includes("skills   < All >"), 5_000);
+
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("pasted mention prompt complete", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("$alpha. $beta-tool");
+        expect(gateway.requests[0]!.body).toContain(join(home, ".fx", "skills", "beta-tool"));
 
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -5250,20 +6339,23 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForPane((pane) => /^commands\s*$/m.test(pane), 5_000);
 
-      for (let i = 0; i < 5; i += 1) {
+      // Five commands show above the "↓ N more" row: the highlight walks to
+      // the last of them before the list scrolls, then stays there.
+      for (let i = 0; i < 4; i += 1) {
         await session.sendKeys("Down");
       }
 
       const selectedRow = selectedSlashRowIndex(await session.capturePaneEscapes());
-      expect(selectedRow).toBeGreaterThanOrEqual(5);
+      expect(selectedRow).toBe(4);
 
       await session.sendKeys("Down");
+      expect(selectedSlashRowIndex(await session.capturePaneEscapes())).toBe(4);
       await session.sendKeys("Up");
 
       const reversedRow = selectedSlashRowIndex(await session.capturePaneEscapes());
-      expect(reversedRow).toBe(4);
+      expect(reversedRow).toBe(3);
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-u");
@@ -5322,10 +6414,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       const grid = await session.capturePaneGrid();
       const pane = grid.join("\n");
-      expect(pane).toContain("Commands 2");
+      expect(pane).toMatch(/^commands\s*$/m);
       expect(pane).toContain("/model");
       expect(pane).toContain("…");
-      expect(pane).not.toMatch(/\sModel\s*$/m);
+      // The description gives up width so the category stays.
+      expect(pane).toMatch(/\sModel\s*$/m);
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-u");
@@ -5563,12 +6656,12 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       await session.waitForPane((pane) => composerContains(pane, "borrador"), 5_000);
       await session.sendHexBytes(ALT_M);
       const pane = (await waitForModelsMenu(session, 2)).join("\n");
-      expect(pane).toContain("[All]");
+      expect(pane).toContain("models   < All >");
       expect(hasEmptyComposer(pane)).toBe(true);
 
       await session.sendKeys("Escape");
       await session.waitForPane(
-        (current) => composerContains(current, "borrador") && !current.includes("tab provider"),
+        (current) => composerContains(current, "borrador") && !current.includes("< All >"),
         5_000,
       );
       expect(fake.requests).toHaveLength(0);

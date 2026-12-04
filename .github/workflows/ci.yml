@@ -162,6 +162,12 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check team readiness boundary
+        run: ./scripts/check-team-readiness-boundary.sh
+
+      - name: Check toolbox name boundary
+        run: ./scripts/check-toolbox-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -203,7 +209,7 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
       - name: Model-check web_fetch DNS cancellation
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
       - name: Model-check terminal hang-up
@@ -241,14 +247,14 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_e2e_apt_install
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
 
       # The PGSO workflows run this file too, but only nightly and in releases.
       - name: Test the PGSO workflow and setup contracts
-        run: python3 -m unittest scripts.pgso.tests.test_distributed
+        run: python3 -m unittest scripts.pgso.tests.test_distributed scripts.pgso.tests.test_addon
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -337,7 +343,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -346,7 +352,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 15 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 16 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -514,9 +520,9 @@ jobs:
           version: "0.17.1"
           cache-key: ci-sdk-napi-${{ matrix.platform }}
 
-      - name: Build N-API addon (ReleaseSafe)
+      - name: Build N-API addon
         run: |
-          zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe ${{ matrix.target_flags }}
+          zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }}
           mkdir -p native-addons
           cp zig-out/lib/libfx.node native-addons/libfx.${{ matrix.platform }}.node
 
@@ -532,7 +538,7 @@ jobs:
       # build, which keeps the function names the shipped module leaves out.
       - name: Build the addon with function names
         if: matrix.platform == 'linux-x64'
-        run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
+        run: zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
 
       - name: Share it with SDK package guards
         if: matrix.platform == 'linux-x64'
@@ -542,6 +548,89 @@ jobs:
           path: zig-out/size-report/lib/libfx.node
           if-no-files-found: error
           retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # The Linux addons publish-libfx.yml ships: ReleaseSafe, then made smaller
+  # with a profile trained on the runner (scripts/pgso/addon.py). Training runs
+  # the instrumented addon, so each one builds on a runner of its architecture.
+  # The macOS addons ship the ReleaseSafe build that sdk-napi builds.
+  sdk-napi-pgso:
+    name: SDK build (N-API PGSO, ${{ matrix.platform }})
+    if: ${{ !inputs.dev_gate }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The pinned LLVM's linker needs Ubuntu 24.04's libxml2, as in the PGSO workflows.
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-napi-pgso-${{ matrix.platform }}
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Train and build the addon
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --target-flags "${{ matrix.target_flags }}"
+
+      - name: Test the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
+          npm run --prefix sdk test:node-napi
+
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
+      - name: Name the addon for package discovery
+        run: |
+          mkdir -p native-addons
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" native-addons/libfx.${{ matrix.platform }}.node
+
+      - name: Share the addon with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-addon-pgso-${{ matrix.platform }}
+          path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep the build and speed evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -874,7 +963,7 @@ jobs:
   sdk-package-guards:
     name: SDK package guards
     if: ${{ !inputs.dev_gate }}
-    needs: [sdk-wasm, sdk-napi]
+    needs: [sdk-wasm, sdk-napi, sdk-napi-pgso]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The size check downloads the base commit's sizes (actions) and reads a
@@ -914,10 +1003,18 @@ jobs:
           name: sdk-wasm
           path: zig-out/bin
 
-      - name: Download native addons
+      - name: Download the macOS addons
         uses: actions/download-artifact@v4
         with:
-          pattern: sdk-napi-*
+          pattern: sdk-napi-darwin-*
+          path: native-addons
+          merge-multiple: true
+
+      # The profile-guided builds publish-libfx.yml ships for Linux.
+      - name: Download the Linux addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-addon-pgso-*
           path: native-addons
           merge-multiple: true
 
@@ -1415,7 +1512,6 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
       FX_REQUIRE_TMUX: "1"
       SHARD_INDEX: ${{ matrix.shard.index }}
-      SHARD_COUNT: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1522,14 +1618,14 @@ jobs:
           selected=()
           selection_file="$RUNNER_TEMP/fx-e2e-shard-${SHARD_INDEX}.txt"
           bun ci-shards.ts \
-            --shard-count "$SHARD_COUNT" \
+            --shard-count "${{ strategy.job-total }}" \
             --shard-index "$SHARD_INDEX" > "$selection_file"
           while IFS= read -r test_file; do
             selected+=("$test_file")
           done < "$selection_file"
 
           test "${#selected[@]}" -gt 0
-          printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "$SHARD_COUNT" "${#selected[@]}"
+          printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "${{ strategy.job-total }}" "${#selected[@]}"
           printf '  %s\n' "${selected[@]}"
           ./ci-run-files.sh "${selected[@]}"
 
@@ -1646,6 +1742,8 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-team-readiness-boundary.sh
+            scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
@@ -1674,6 +1772,7 @@ jobs:
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
             tests/tla/subagent/check.sh
+            tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
             tests/tla/terminal_hangup/check.sh
             tests/tla/transcript_window/check.sh

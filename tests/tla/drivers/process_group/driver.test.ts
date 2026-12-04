@@ -115,6 +115,8 @@ async function drive(c: Case): Promise<Observation> {
     Object.assign(connection, { auth: { type: "command", command: [helper.path] } });
     // The terminal UI runs the helper after its first frame to list models.
     if (c.mode === "tui") Object.assign(connection, { fetch_models: true });
+    // Mods ship dark; `fx mod add` needs them on (`src/core/config/experiments.zig`).
+    if (c.mode === "mod-add") Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     const env = Object.fromEntries(
       Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),

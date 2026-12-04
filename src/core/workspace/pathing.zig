@@ -906,7 +906,7 @@ pub fn resolveWorkspacePathEntryExisting(
     input_path: []const u8,
 ) ![]const u8 {
     const target = try resolveWorkspacePathEntry(arena, workspace_root, input_path);
-    _ = try std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{ .follow_symlinks = false });
+    _ = try io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
     return target;
 }
 
@@ -1065,7 +1065,7 @@ fn ensureCreateTargetSymlinksInsideWorkspace(
 }
 
 fn symlinkTargetAbsolute(arena: std.mem.Allocator, path: []const u8) !?[]const u8 {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -2411,4 +2411,43 @@ test "FXC-2428: device helpers read /dev and /dev/zero without panicking on a ne
     const zero_device = try descriptorDevice(zero.handle);
     try std.testing.expectEqual(zero_device, try directoryEntryDevice(dev, "zero"));
     try std.testing.expectEqual(dev_device, zero_device);
+}
+
+test "symlinkTargetAbsolute and resolveWorkspacePathEntryExisting return NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/dir/plain.txt", .data = "ok" });
+    try tmp.dir.symLink(io, "plain.txt", "ws/dir/link.txt", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/blocker", .data = "x" });
+
+    const ws = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws");
+
+    const missing = try std.Io.Dir.path.join(arena, &.{ ws, "missing", "child" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try symlinkTargetAbsolute(arena, missing));
+    try std.testing.expectError(error.FileNotFound, resolveWorkspacePathEntryExisting(arena, ws, "dir/missing.txt"));
+
+    const plain = try std.Io.Dir.path.join(arena, &.{ ws, "dir", "plain.txt" });
+    const link = try std.Io.Dir.path.join(arena, &.{ ws, "dir", "link.txt" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try symlinkTargetAbsolute(arena, plain));
+    try std.testing.expectEqualStrings(plain, (try symlinkTargetAbsolute(arena, link)).?);
+    try std.testing.expectEqualStrings(plain, try resolveWorkspacePathEntryExisting(arena, ws, "dir/plain.txt"));
+
+    const parent_blocked = try std.Io.Dir.path.join(arena, &.{ ws, "blocker", "child" });
+    try std.testing.expectError(error.NotDir, symlinkTargetAbsolute(arena, parent_blocked));
+    try std.testing.expectError(error.NotDir, resolveWorkspacePathEntryExisting(arena, ws, "blocker/child"));
+    try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, parent_blocked));
+    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, parent_blocked, 0));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(arena, &.{ ws, "blocker", "sub", "child" });
+    try std.testing.expectError(error.NotDir, symlinkTargetAbsolute(arena, ancestor_blocked));
+    try std.testing.expectError(error.NotDir, resolveWorkspacePathEntryExisting(arena, ws, "blocker/sub/child"));
+    try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, ancestor_blocked));
+    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, ancestor_blocked, 0));
 }

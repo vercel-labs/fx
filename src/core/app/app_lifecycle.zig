@@ -12,6 +12,7 @@ const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -35,12 +36,13 @@ pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes, clears fx's program status, and ends with a newline
-/// before the next shell prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ program_status.clear_sequence;
+/// Resets terminal modes and the default text color a theme may have set,
+/// clears fx's program status, and ends with a newline before the next shell
+/// prompt.
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ program_status.clear_sequence;
+const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
@@ -120,6 +122,9 @@ pub fn closeOnHangup(turn_running: bool) void {
         process_group.stopAll();
         return;
     }
+    // The window's SIGHUP often comes with the hang-up. Only one of the two
+    // closes: when the signal came first, its closer ends fx.
+    closer.claimClose(std.posix.SIG.HUP);
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     if (io_mod.getenv("TMUX") != null) {
@@ -169,6 +174,10 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
 /// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
+    if (old_sigterm_action == null and old_sighup_action == null) return;
+    // fx ends next. A close signal that came first ends it instead, after its
+    // save, and this waits for that (`closer.claimExit`).
+    closer.claimExit();
 
     if (old_sigterm_action) |old| {
         std.posix.sigaction(std.posix.SIG.TERM, &old, null);
@@ -259,38 +268,49 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     );
     ui_render.setTruecolorSupport(truecolor);
     // Theme selection: FX_THEME wins over the settings "theme" key; an empty
-    // FX_THEME counts as unset per the codebase convention. light/dark pin the
-    // builtin variant and skip the OSC 11 probe; any other value names a theme
-    // file under ~/.fx/themes.
+    // FX_THEME counts as unset per the codebase convention. light, dark, and
+    // off pin their theme and skip the OSC 11 probe; fx follows the terminal;
+    // any other value names a theme.
     var configured_theme: ?[]const u8 = state.theme;
-    if (startup_state.themeEnvOverride()) |value| configured_theme = value;
-    if (if (configured_theme) |value| shared_theme.classifyValue(value) else null) |choice| {
-        switch (choice) {
-            .pin_light, .pin_dark => {
-                const light = choice == .pin_light;
-                // The flag marks "pinned", not the direction: any configured
-                // pin locks live theme updates out.
-                shared_theme.setSource(null, true);
-                ui_render.initTheme(light, null);
-            },
-            .custom => |name| {
-                shared_theme.setSource(name, false);
-                const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-                const custom_theme = state.theme_source.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
-                    debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
-                    break :blk null;
-                };
-                if (custom_theme) |resolved| {
-                    ui_render.applyTheme(resolved, detected.rgb);
-                } else {
-                    ui_render.initTheme(detected.light, detected.rgb);
-                }
-            },
-        }
-    } else {
-        shared_theme.setSource(null, false);
-        const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-        ui_render.initTheme(detected.light, detected.rgb);
+    var theme_origin: themes.Origin = .settings;
+    if (startup_state.themeEnvOverride()) |value| {
+        configured_theme = value;
+        theme_origin = .env;
+    }
+    const theme_value: themes.Value = if (configured_theme) |text| themes.parseValue(text) orelse .fx else .fx;
+    switch (theme_value) {
+        .light, .dark => {
+            // Any configured pin locks live theme updates out.
+            shared_theme.setSource(null, if (theme_value == .light) .light else .dark);
+            ui_render.initTheme(theme_value == .light, null);
+        },
+        .off => {
+            // The terminal's own colors look the same in either mode.
+            shared_theme.setSource(null, .off);
+            ui_render.applyTheme(shared_theme.off(false), null);
+        },
+        .named => |name| {
+            shared_theme.setSource(name, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
+            ui_render.noteTerminalMode(detected.light);
+            const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
+                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                break :blk null;
+            };
+            if (if (resolved) |result| result.loaded() else null) |theme| {
+                ui_render.applyTheme(theme, detected.rgb);
+                shared_theme.noteSourceShown(true);
+            } else {
+                ui_render.initTheme(detected.light, detected.rgb);
+            }
+            if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result, null);
+        },
+        .fx => {
+            shared_theme.setSource(null, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
+            ui_render.noteTerminalMode(detected.light);
+            ui_render.initTheme(detected.light, detected.rgb);
+        },
     }
     // Custom themes keep live monitoring: terminal mode flips re-resolve the
     // theme pair. Only a configured light/dark pin locks updates out.
@@ -1544,6 +1564,38 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
     try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
 }
 
+test "uninstalling the close handlers waits for the closer once fx took a close signal, even before its save" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    var saved_int: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
+    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    closer.resetForTest();
+    defer closer.resetForTest();
+    // The handler takes SIGTERM before any closer thread can wake, so the
+    // save has not begun: the moment between the handler and the closer.
+    closer.handler(.TERM);
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    const Uninstaller = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            uninstallAbnormalExitHandlers();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var uninstaller = Uninstaller{};
+    const thread = try std.Thread.spawn(.{}, Uninstaller.run, .{&uninstaller});
+    while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the uninstall ends.
+    closer.resetForTest();
+    thread.join();
+    // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
+    try std.testing.expect(held);
+}
+
 test "the close path puts back the tty mode fx found at startup" {
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = try test_pty.TestPty.open();
@@ -1731,6 +1783,17 @@ test "terminal keyboard stack restore stays paired with enable policy" {
     try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[?5522l") == null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?2004l") != null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[>4;0m") != null);
+}
+
+test "every exit returns the default text color a theme set" {
+    for ([_][]const u8{
+        normalExitRestoreSequence(null),
+        normalExitRestoreSequence(""),
+        abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_terminal.foreground_reset_sequence) != null);
+    }
 }
 
 test "launch scrollback push creates top-of-viewport space" {

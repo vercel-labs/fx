@@ -3,6 +3,7 @@ const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
@@ -17,7 +18,17 @@ pub const theme_color_scheme_query = "\x1b[?996n";
 pub const theme_background_query = "\x1b]11;?\x1b\\";
 pub const theme_response_fence_query = "\x1b[c";
 pub const theme_background_query_with_fence = theme_background_query ++ theme_response_fence_query;
+/// Returns the terminal's default text color to its own, after a theme set
+/// one with `writeForeground`.
+pub const foreground_reset_sequence = "\x1b]110\x1b\\";
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
+
+/// Sets the terminal's default text color with OSC 10, or returns it to the
+/// terminal's own with OSC 110 when `rgb` is null.
+pub fn writeForeground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Writer.Error!void {
+    const color = rgb orelse return writer.writeAll(foreground_reset_sequence);
+    try writer.print("\x1b]10;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
+}
 pub const alternate_mouse_tracking_leave_sequence = "\x1b[?1000l\x1b[?1006l";
 
 pub fn alternateScreenLeaveSequence(mouse_tracking_active: bool) []const u8 {
@@ -118,6 +129,16 @@ test "alternate screen leave sequence includes active mouse modes exactly once" 
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence,
         alternateScreenLeaveSequence(true),
     );
+}
+
+test "foreground sets the terminal's default text color or returns it" {
+    var buf: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeForeground(&writer, .{ .r = 0xC8, .g = 0x0D, .b = 0xF5 });
+    try std.testing.expectEqualStrings("\x1b]10;#c80df5\x1b\\", writer.buffered());
+    writer = .fixed(&buf);
+    try writeForeground(&writer, null);
+    try std.testing.expectEqualStrings(foreground_reset_sequence, writer.buffered());
 }
 
 test "alternate screen frame restore leaves the cursor hidden for repaint" {

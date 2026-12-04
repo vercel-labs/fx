@@ -40,7 +40,7 @@ const max_refusal_parse_bytes: usize = 8 * 1024;
 const refused_api_key_cli_message = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.";
 const refused_api_key_tui_message = "Google refused this Gemini API key. Paste a valid key: /provider google api-key";
 
-pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false, .declares_effort_levels = true };
+pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
 
 pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
@@ -49,11 +49,12 @@ pub const agent_stream_provider = stream_provider.Provider{
     // Gemini's own replies bind nothing, but a session can keep Claude's or
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+    .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
 
 test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
     // A session can hold replies other routes wrote before a switch to Gemini.
-    for ([_][]const u8{ "gemini-4-hydrogen", "gemini-3.5-flash-lite", "google/gemini-3-pro", "grok-4.20", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+    for ([_][]const u8{ "gemini-4-hydrogen", "gemini-3.5-flash-lite", "google/gemini-3-flash", "grok-4.20", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
@@ -75,9 +76,9 @@ pub fn resolveThinkingLevel(
     reasoning: ?types.ReasoningEffort,
 ) error{UnsupportedGoogleThinkingLevel}!?gemini_interactions_protocol.ThinkingLevel {
     const effort = reasoning orelse return null;
-    // fx knows no levels for a model only the live list names, so auto sends
-    // none and Google uses that model's own default.
-    if (effort == .auto and !google_gemini_models.knowsLevels(model_id)) return null;
+    // Auto names no level, on every model, so Google uses the model's own
+    // default; fx keeps no default level of its own.
+    if (effort == .auto) return null;
     return google_gemini_models.thinkingLevel(model_id, effort) orelse error.UnsupportedGoogleThinkingLevel;
 }
 
@@ -113,6 +114,7 @@ fn writeUnsupportedThinkingLevelMessage(
 }
 
 fn traceUnsupportedThinkingLevel(alloc: Allocator, model_id: []const u8, effort: types.ReasoningEffort) void {
+    if (!debug_trace.isScopeEnabled("gateway")) return;
     const detail = unsupportedThinkingLevelMessage(alloc, model_id, effort) catch return;
     defer alloc.free(detail);
     debug_trace.logf("gateway", "google_gemini_preflight_rejected detail={s}", .{detail});
@@ -136,8 +138,8 @@ pub fn buildRequest(
 ) ![]u8 {
     const thinking_level = try resolveThinkingLevelOrTrace(alloc, request.model, request.provider_options.reasoning);
     var outbound = request;
-    // Only auto on a model with no known levels resolves to no level: the
-    // request leaves the level to Google, so it asks for no reasoning option.
+    // Only auto resolves to no level: the request leaves the level to Google,
+    // so it asks for no reasoning option.
     if (thinking_level == null) outbound.provider_options.reasoning = null;
     if (outbound.max_output_tokens) |limit| {
         if (limit != 0) outbound.max_output_tokens = null;
@@ -1111,15 +1113,16 @@ test "each Google model sends the exact thinking level for every fx effort or re
         .auto,             literal("none"), literal("minimal"), literal("low"),
         literal("medium"), literal("high"), literal("xhigh"),   literal("max"),
     };
-    // One expected level for each effort above; null means fx refuses the
-    // effort before it builds a body.
+    // One expected level for each effort above; "" means the body names no
+    // level, so Google uses the model's own default, and null means fx
+    // refuses the effort before it builds a body.
     const Row = struct { model: []const u8, levels: []const ?[]const u8 };
     const rows = [_]Row{
-        .{ .model = "gemini-4-hydrogen", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
-        .{ .model = "gemini-4-neon", .levels = &.{ "high", null, null, "low", "medium", "high", "xhigh", null } },
-        .{ .model = "gemini-4-carbon", .levels = &.{ "medium", null, null, "low", "medium", "high", null, null } },
-        .{ .model = "gemini-3.5-flash-lite", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
-        .{ .model = "gemini-flash-lite-latest", .levels = &.{ "low", null, "minimal", "low", "medium", "high", null, null } },
+        .{ .model = "gemini-4-hydrogen", .levels = &.{ "", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-neon", .levels = &.{ "", null, null, "low", "medium", "high", "xhigh", null } },
+        .{ .model = "gemini-4-carbon", .levels = &.{ "", null, null, "low", "medium", "high", null, null } },
+        .{ .model = "gemini-3.5-flash-lite", .levels = &.{ "", null, "minimal", "low", "medium", "high", null, null } },
+        .{ .model = "gemini-flash-lite-latest", .levels = &.{ "", null, "minimal", "low", "medium", "high", null, null } },
     };
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
     for (rows) |row| {
@@ -1140,6 +1143,10 @@ test "each Google model sends the exact thinking level for every fx effort or re
             };
             const body = try buildRequest(alloc, request);
             defer alloc.free(body);
+            if (expected.len == 0) {
+                try std.testing.expect(std.mem.find(u8, body, "thinking_level") == null);
+                continue;
+            }
             const field = try alloc.print("\"thinking_level\":\"{s}\"", .{expected});
             defer alloc.free(field);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"thinking_level\""));
@@ -1191,7 +1198,8 @@ test "Google Gemini buildRequest uses .google provider and validates thinking le
     try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"stream\":true") != null);
-    try std.testing.expect(std.mem.find(u8, body, "\"thinking_level\":\"high\"") != null);
+    // Auto names no level: Google uses the model's own default.
+    try std.testing.expect(std.mem.find(u8, body, "thinking_level") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
 
     try std.testing.expectError(
@@ -1688,4 +1696,38 @@ test "a project permission 403 on the plan route says Google is still setting up
     defer if (plan.interactive_message) |msg| alloc.free(msg);
     try std.testing.expectEqualStrings("Google is still setting up your plan for fx. Try again in a few minutes.", plan.message);
     try std.testing.expect(std.mem.find(u8, plan.message, "Ultra") == null);
+}
+
+test "traceUnsupportedThinkingLevel skips allocation when gateway scope is disabled or filtered out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var off_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceUnsupportedThinkingLevel(off_fa.allocator(), "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
+    try std.testing.expect(!off_fa.has_induced_failure);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    var filtered_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceUnsupportedThinkingLevel(filtered_fa.allocator(), "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
+    try std.testing.expect(!filtered_fa.has_induced_failure);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway");
+    traceUnsupportedThinkingLevel(alloc, "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[gateway] google_gemini_preflight_rejected detail=") != null);
 }

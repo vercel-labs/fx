@@ -205,6 +205,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         // Asked only when a folder is left, so a scan with nothing to read
         // is complete however late it starts.
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=roots", .{id});
             alloc.free(id);
             complete.* = false;
             break;
@@ -267,6 +268,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
         const id = (try candidates.nextId(alloc, null)) orelse break;
         defer alloc.free(id);
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=strays", .{id});
             complete.* = false;
             break;
         }
@@ -310,7 +312,7 @@ fn parentOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !?[]u
     for ([_][]const u8{ "owner.json", "control.json" }) |name| {
         const bytes = (try readFileIfPresent(a, &subagent, name, child_state.max_state_bytes + 1)) orelse continue;
         const Named = struct { parent_id: ?[]const u8 = null };
-        const named = json_decode.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const named = json_decode.text_only.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -344,19 +346,22 @@ pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8, problem: *
     return try store.loadReadOnlyDetail(alloc, id, .{ .allow_large_legacy = true });
 }
 
-/// Every v1 root as v1's own listing shows it, but `active_id`, without
-/// refreshing v1's listing cache. A root v1 cannot read is listed too
-/// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
-/// else, so opening it can say why it is refused; so is a folder whose
-/// kind cannot be told. Caller owns the result.
-pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !session_catalog_cache.ActionableSessionCatalog {
-    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
-    defer store.deinit(alloc);
-    const sessions = &(store.canonical_root.sessions orelse return .{});
-    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id);
-    errdefer catalog.deinit(alloc);
+/// Lists a root v1 could not read, with its folder's time and nothing else,
+/// so opening it can say why it is refused. `cancel` ends the walk between
+/// sessions, since reading each one costs I/O.
+fn appendUnreadableRoots(
+    store: *session_store.Store,
+    alloc: Allocator,
+    catalog: *session_catalog_cache.ActionableSessionCatalog,
+    cancel: ?*const std.atomic.Value(bool),
+) !void {
+    const sessions = &(store.canonical_root.sessions orelse return);
     for (catalog.invalid_ids.items) |id| {
-        const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+        if (cancel) |stop| if (stop.load(.acquire)) {
+            debug_trace.logf("convert", "action=ListUnreadableCancelled session={s}", .{id});
+            return error.Cancelled;
+        };
+        const kind = kindOf(store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
                 debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
@@ -382,13 +387,34 @@ pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !se
             return err;
         };
     }
+}
+
+/// Every v1 root as v1's own listing shows it, but `active_id`, refreshing
+/// v1's listing cache with the rows it verified so the next listing need not
+/// read them again, unless `cancel` ends the scan first. A root v1 cannot read
+/// is listed too
+/// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
+/// else, so opening it can say why it is refused; so is a folder whose
+/// kind cannot be told. Caller owns the result.
+pub fn listRoots(
+    alloc: Allocator,
+    home: []const u8,
+    active_id: ?[]const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !session_catalog_cache.ActionableSessionCatalog {
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    if (store.canonical_root.sessions == null) return .{};
+    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
+    errdefer catalog.deinit(alloc);
+    try appendUnreadableRoots(&store, alloc, &catalog, cancel);
     return catalog;
 }
 
 /// Whether v1's folder holds a session its listing could not read, which a
 /// latest resume reports as unreadable rather than absent, as v1 did (D76).
 pub fn hasUnreadable(alloc: Allocator, home: []const u8) !bool {
-    var catalog = try listRoots(alloc, home, null);
+    var catalog = try listRoots(alloc, home, null, null);
     defer catalog.deinit(alloc);
     return catalog.invalid_ids.items.len > 0;
 }
@@ -481,11 +507,11 @@ fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, p
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
-    _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+    _ = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
     };
-    return true;
+    return id.len > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,6 +1560,42 @@ test "an older turn the current event format cannot keep names its file, turn an
     try requireKeepable(arena.allocator(), fine, "events.jsonl", 1, &problem);
 }
 
+test "a v1 child's parent is read only from a JSON string" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { id: []const u8, owner: []const u8, parent: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .id = "v1textchild1", .owner = "{\"parent_id\":\"v1parent1\"}", .parent = "v1parent1" },
+        // The same id as an array of numbers, which no fx writes.
+        .{ .id = "v1textchild2", .owner = "{\"parent_id\":[118,49,112,97,114,101,110,116,49]}", .parent = null },
+    };
+    for (cases) |case| {
+        const folder = try alloc.print(".fx/sessions/{s}", .{case.id});
+        defer alloc.free(folder);
+        const subagent = try alloc.print("{s}/subagent", .{folder});
+        defer alloc.free(subagent);
+        try tmp.dir.createDirPath(io, subagent);
+        inline for (.{ .{ "session.json", "{\"subagent_child\":true}" }, .{ "subagent/owner.json", "" } }) |file| {
+            const path = try alloc.print("{s}/{s}", .{ folder, file[0] });
+            defer alloc.free(path);
+            var handle = try tmp.dir.createFile(io, path, .{});
+            defer handle.close(io);
+            try handle.writeStreamingAll(io, if (file[1].len > 0) file[1] else case.owner);
+        }
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    for (cases) |case| {
+        const parent = try parentOf(&store, alloc, case.id);
+        defer if (parent) |value| alloc.free(value);
+        if (case.parent) |want| try std.testing.expectEqualStrings(want, parent.?) else try std.testing.expect(parent == null);
+    }
+}
+
 test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
@@ -1939,4 +2001,183 @@ test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with 
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "hasFolder distinguishes absent v1 folders from non-directory profile paths" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    // Missing `.fx` directory -> false.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx` itself replaced by a regular file -> error.NotDir.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(io, ".fx", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx/sessions` replaced by a regular file -> error.NotDir.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx");
+        var file = try tmp.dir.createFile(io, ".fx/sessions", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx/sessions` present without id -> false; with id -> true.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx/sessions");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+
+        try tmp.dir.createDirPath(io, ".fx/sessions/v1-session-id");
+        try std.testing.expectEqual(true, try hasFolder(home, "v1-session-id"));
+    }
+}
+
+test "listRoots ends as cancelled when the caller has already stopped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "roots-cancel.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, listRoots(alloc, home, null, &cancel));
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    // The stop is said out loud, so a closed menu leaves a record.
+    try std.testing.expect(std.mem.find(u8, trace, "session catalog cache cancelled read=0") != null);
+}
+
+const StopProbe = struct {
+    hit: bool = true,
+    fn requested(context: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.hit;
+    }
+};
+
+const StopHandle = struct {
+    context: *anyopaque,
+    requested: *const fn (*anyopaque) bool,
+};
+
+fn tracedHome(alloc: Allocator, tmp: *std.testing.TmpDir) !struct { home: []u8, path: []u8 } {
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    errdefer alloc.free(home);
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, "stop.log" });
+    errdefer alloc.free(path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+    return .{ .home = home, .path = path };
+}
+
+fn tracedLog(alloc: Allocator, path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}
+
+test "a root walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const roots = try rootIdsUntil(alloc, traced.home, stop, &complete);
+    defer {
+        for (roots) |root| root.deinit(alloc);
+        alloc.free(roots);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=roots") != null);
+}
+
+test "a stray walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const strays = try strayChildren(alloc, traced.home, stop, &complete);
+    defer {
+        for (strays) |stray| stray.deinit(alloc);
+        alloc.free(strays);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=strays") != null);
+}
+
+test "listing an unreadable session stops when the caller says so, and says why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, traced.home, "/");
+    defer store.deinit(alloc);
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    defer catalog.deinit(alloc);
+    try catalog.invalid_ids.append(alloc, try alloc.dupe(u8, "one"));
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, appendUnreadableRoots(&store, alloc, &catalog, &cancel));
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ListUnreadableCancelled session=one") != null);
 }

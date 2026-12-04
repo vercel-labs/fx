@@ -129,9 +129,104 @@ pub fn appendAbsoluteColumn(alloc: Allocator, out: *std.ArrayList(u8), col: u16)
 /// Appends untrusted text as one line: control bytes escaped, whitespace
 /// flattened, and the end ellipsized to `width` columns.
 pub fn appendTerminalSafeSingleLine(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, 4096);
+    var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, safe_single_line_bytes);
     defer encoded.deinit(alloc);
     try appendSingleLineEllipsized(alloc, row, encoded.bytes, width);
+}
+
+/// `appendClipped` for untrusted text: control bytes escaped and whitespace
+/// flattened, as `appendTerminalSafeSingleLine` draws it, and the end cut at
+/// `width` columns with no ellipsis.
+pub fn appendTerminalSafeClipped(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16) !void {
+    var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, safe_single_line_bytes);
+    defer encoded.deinit(alloc);
+    try appendClipped(alloc, row, encoded.bytes, width);
+}
+
+/// `appendTerminalSafeSingleLine` that cuts the middle, for ids whose start
+/// and end both matter.
+pub fn appendTerminalSafeSingleLineMiddleEllipsized(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: usize) !void {
+    var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, safe_single_line_bytes);
+    defer encoded.deinit(alloc);
+    try appendSingleLineMiddleEllipsized(alloc, row, encoded.bytes, width);
+}
+
+const safe_single_line_bytes = 4096;
+/// Text longer than this is wider than any row, so only its start is measured.
+const max_measured_bytes = 1024;
+/// Room to flatten and escape `max_measured_bytes`, which can grow four times.
+const measure_buffer_bytes = 12 * 1024;
+
+/// Cells `appendTerminalSafeSingleLine` takes for `text` when it has room, so
+/// a column sized with it fits what is drawn: line breaks and tabs become one
+/// space, and control bytes become visible escapes.
+pub fn terminalSafeSingleLineWidth(text: []const u8) usize {
+    var buffer: [measure_buffer_bytes]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const measured = measuredPrefix(text);
+    // The buffer holds every measured prefix, so this never runs; a wide
+    // guess only makes the column give up its room to the others.
+    const encoded = text_utils.encodeTerminalSafeInline(fixed.allocator(), measured, safe_single_line_bytes) catch
+        return max_measured_bytes;
+    return display_width.visibleWidth(encoded.bytes);
+}
+
+/// The start of `text` that flattens to about `max_measured_bytes`. A run of
+/// whitespace flattens to one space, and leading whitespace to none, so a
+/// long run cannot hide the text after it.
+fn measuredPrefix(text: []const u8) []const u8 {
+    var kept: usize = 0;
+    var after_space = true;
+    for (text, 0..) |byte, index| {
+        if (std.ascii.isWhitespace(byte)) {
+            if (!after_space) kept += 1;
+            after_space = true;
+            continue;
+        }
+        after_space = false;
+        kept += 1;
+        if (kept >= max_measured_bytes) return text[0 .. index + 1];
+    }
+    return text;
+}
+
+test "a long whitespace run does not hide the text after it from the measure" {
+    const alloc = std.testing.allocator;
+    const run = try alloc.alloc(u8, max_measured_bytes + 100);
+    defer alloc.free(run);
+    @memset(run, ' ');
+    const leading = try std.mem.concat(alloc, u8, &.{ run, "after-spaces" });
+    defer alloc.free(leading);
+    const inner = try std.mem.concat(alloc, u8, &.{ "a", run, "b" });
+    defer alloc.free(inner);
+    @memset(run, '\n');
+    const lines = try std.mem.concat(alloc, u8, &.{ run, "x" });
+    defer alloc.free(lines);
+    for ([_][]const u8{ leading, inner, lines }) |text| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendTerminalSafeSingleLine(alloc, &row, text, std.math.maxInt(usize));
+        try std.testing.expectEqual(display_width.visibleWidth(row.items), terminalSafeSingleLineWidth(text));
+    }
+}
+
+test "a single line's measured width matches the drawn text" {
+    const alloc = std.testing.allocator;
+    const long = try alloc.alloc(u8, 2 * max_measured_bytes);
+    defer alloc.free(long);
+    @memset(long, 'w');
+    for ([_][]const u8{ "", "plain", "line one\nline two", "  a\t\tb  ", "red \x1b[31mtext", "caf\xc3\xa9 \xff", "日本語", long }) |text| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendTerminalSafeSingleLine(alloc, &row, text, std.math.maxInt(usize));
+        const drawn = display_width.visibleWidth(row.items);
+        if (text.len <= max_measured_bytes) {
+            try std.testing.expectEqual(drawn, terminalSafeSingleLineWidth(text));
+        } else {
+            try std.testing.expect(terminalSafeSingleLineWidth(text) <= drawn);
+            try std.testing.expect(terminalSafeSingleLineWidth(text) > 200);
+        }
+    }
 }
 
 /// A dim label, then its value from `value_col`; both untrusted text.

@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import platform
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
@@ -26,7 +27,7 @@ from scripts.pgso.pipeline import (
     validate_archive_unchanged,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable
+from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable, llvm_profile_runtime
 
 TARGET = "aarch64-macos"
 DISPLAY_NAME = "macOS arm64"
@@ -73,7 +74,9 @@ def check_host() -> str:
 
 def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     output = _capture((str(zig), "env"), "Zig environment")
-    matches = re.findall(r'^\s*\.lib_dir = ("(?:[^"\\]|\\.)*"),\s*$', output, re.MULTILINE)
+    # Every part stays on its line: an indent or a path that may cross lines
+    # retries the later lines from each line start, which is quadratic.
+    matches = re.findall(r'^[ \t]*\.lib_dir = ("(?:[^"\\\n]|\\.)*"),[ \t]*$', output, re.MULTILINE)
     if len(matches) != 1:
         raise PgsoError("Zig environment must contain one lib_dir")
     try:
@@ -96,6 +99,9 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     if not isinstance(version, str) or re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version) is None:
         raise PgsoError("invalid Zig Darwin SDK version")
     return sdk, version
+
+
+PROFILE_RUNTIME = "darwin/libclang_rt.profile_osx.a"
 
 
 def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, pathlib.Path]:
@@ -134,18 +140,7 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
     if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", sdk_version) is None:
         raise PgsoError(f"invalid macOS SDK version: {sdk_version}")
 
-    resource_output = _capture(
-        (str(clang), "--print-resource-dir"),
-        "clang resource directory",
-    )
-    resource_dir = pathlib.Path(resource_output).expanduser().resolve()
-    profile_runtime = (
-        resource_dir / "lib" / "darwin" / "libclang_rt.profile_osx.a"
-    )
-    if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
-        raise PgsoError(
-            f"missing LLVM profile runtime: {profile_runtime}"
-        )
+    profile_runtime = llvm_profile_runtime(clang, PROFILE_RUNTIME)
 
     return (
         Tools(
@@ -467,13 +462,13 @@ def validate_temporal_link_map(
     except (IndexError, ValueError) as error:
         raise PgsoError("incomplete candidate linker map") from error
     text_sections = re.findall(
-        r"(?m)^0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+__TEXT\s+__text\s*$",
+        r"(?m)^0x([0-9a-fA-F]+)[ \t]+0x([0-9a-fA-F]+)[ \t]+__TEXT[ \t]+__text[ \t]*$",
         sections,
     )
     if len(text_sections) != 1:
         raise PgsoError("linker map must identify one text section")
     text_start, text_size = (int(value, 16) for value in text_sections[0])
-    objects = re.findall(r"(?m)^\[\s*(\d+)\] (.+)$", object_table)
+    objects = re.findall(r"(?m)^\[[ \t]*(\d+)\] (.+)$", object_table)
     indexes = [
         int(index) for index, path in objects
         if pathlib.Path(path).resolve() == object_path.resolve()
@@ -533,10 +528,12 @@ def validate_temporal_link_map(
 
 def validate_profile_section_alignment(load_commands: str) -> None:
     for section in PROFILE_SECTIONS:
+        # The section's own block runs to the next sectname. Its name and its
+        # align field each sit on one line, as otool prints them.
         pattern = re.compile(
-            rf"sectname\s+{re.escape(section)}"
-            rf"(?:(?!sectname).)*?align\s+2\^14\s+\(16384\)",
-            re.DOTALL,
+            rf"^[ \t]*sectname[ \t]+{re.escape(section)}[ \t]*$"
+            rf"(?:(?!sectname).)*?^[ \t]*align[ \t]+2\^14[ \t]+\(16384\)[ \t]*$",
+            re.DOTALL | re.MULTILINE,
         )
         if pattern.search(load_commands) is None:
             raise PgsoError(
@@ -674,16 +671,21 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
 
 
+_ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
+
+
 def _parse_architecture(header: str) -> str:
-    if re.search(r"\bARM64\b", header, re.IGNORECASE):
-        return "arm64"
-    if re.search(r"\bX86_64\b", header, re.IGNORECASE):
-        return "x86_64"
-    raise PgsoError("could not parse candidate architecture")
+    # `otool -hv` prints the binary's path, then one `MH_MAGIC_64 <cputype>`
+    # row for each architecture; a thin 64-bit binary has exactly one.
+    cputypes = re.findall(r"^[ \t]*MH_MAGIC_64[ \t]+(\S+)", header, re.MULTILINE)
+    if len(cputypes) != 1 or cputypes[0] not in _ARCHITECTURES:
+        raise PgsoError("could not parse candidate architecture")
+    return _ARCHITECTURES[cputypes[0]]
 
 
 def _parse_minos(load_commands: str) -> str:
-    match = re.search(r"\bminos\s+(\d+(?:\.\d+)+)", load_commands)
+    # minos and its version fill one whole line, as otool prints them.
+    match = re.search(r"^[ \t]*minos[ \t]+(\d+(?:\.\d+)+)[ \t]*$", load_commands, re.MULTILINE)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
     return match.group(1)
@@ -699,7 +701,7 @@ def _version_tuple(value: str) -> tuple[int, int, int]:
 def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
     commands: dict[str, list[str]] = {}
     for block in re.split(r"(?m)^Load command \d+\n", load_commands):
-        command = re.findall(r"(?m)^\s*cmd (LC_[A-Z0-9_]+)\s*$", block)
+        command = re.findall(r"(?m)^[ \t]*cmd (LC_[A-Z0-9_]+)[ \t]*$", block)
         if len(command) == 1:
             commands.setdefault(command[0], []).append(block)
 
@@ -709,8 +711,9 @@ def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
             raise PgsoError(f"Mach-O requires exactly one {kind}")
         return blocks[0]
 
+    # A field and its value stay on one line, as otool prints them.
     def field(block: str, key: str, pattern: str) -> str:
-        values = re.findall(rf"(?m)^\s*{re.escape(key)}\s+({pattern})\s*$", block)
+        values = re.findall(rf"(?m)^[ \t]*{re.escape(key)}[ \t]+({pattern})[ \t]*$", block)
         if len(values) != 1:
             raise PgsoError(f"invalid Mach-O {key}")
         return values[0]
@@ -802,9 +805,12 @@ def validate_candidate_metadata(
             "candidate minimum macOS version mismatch: "
             f"expected {expected_minos}, got {metadata.min_macos}"
         )
-    if "libclang_rt.profile" in metadata.dependencies:
+    # `otool -L` prints the binary's path, then one `<path> (compatibility
+    # version ...)` row for each library it loads.
+    loaded = re.findall(r"^[ \t]*(\S.*?) \(compatibility version ", metadata.dependencies, re.MULTILINE)
+    if any(posixpath.basename(path).startswith("libclang_rt.profile") for path in loaded):
         raise PgsoError("candidate has an LLVM profile runtime dependency")
-    if "__llvm_prf_" in metadata.load_commands:
+    if re.search(r"^[ \t]*sectname[ \t]+__llvm_prf_\S*[ \t]*$", metadata.load_commands, re.MULTILINE):
         raise PgsoError("candidate retains an LLVM profile section")
     validate_macos_link_contract(parse_macos_link_contract(metadata.load_commands), expected_contract)
 

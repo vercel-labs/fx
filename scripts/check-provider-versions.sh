@@ -6,7 +6,7 @@
 # scripts/tests/test_check_provider_versions.py pins its behavior.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+CDPATH='' cd -- "$(dirname -- "$0")/.."
 pins_file="src/core/gateway/provider_versions.zig"
 version_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
 max_shown_bytes=40

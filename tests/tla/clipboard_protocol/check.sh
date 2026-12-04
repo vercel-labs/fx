@@ -11,7 +11,7 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 

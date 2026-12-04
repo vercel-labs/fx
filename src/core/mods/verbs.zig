@@ -15,7 +15,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const mods = @import("mods.zig");
 const mcp_config = mods.mcp_config;
 
@@ -1369,7 +1369,7 @@ fn scanModThemes(arena: Allocator, io: std.Io, mod_dir: std.Io.Dir) ScannedAsset
         if (st.kind != .file) continue;
         if (!std.mem.endsWith(u8, item.name, ".json")) continue;
         const stem = item.name[0 .. item.name.len - ".json".len];
-        if (!shared_theme.validThemeName(stem)) continue;
+        if (!themes.validThemeName(stem)) continue;
         if (list.items.len >= max_scanned_assets) {
             more += 1;
             continue;

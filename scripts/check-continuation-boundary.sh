@@ -7,54 +7,17 @@
 # production code, everything above each file's first test, performs no I/O,
 # reads no clock, starts no thread, allocates nothing, and keeps no mutable
 # global state.
+# scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
-# shellcheck source=scripts/zig-imports.sh
-source scripts/zig-imports.sh
+# The repository root is the folder above this script's, found from the
+# script's own path with no command substitution, so a line break at the
+# end of a folder's name stays in it.
+case "${BASH_SOURCE[0]}" in
+  */*) scripts_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) scripts_dir=. ;;
+esac
+CDPATH='' cd -- "$scripts_dir/.."
 
-folder="src/core/continuation"
-
-outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder")"
-reaching_in="$({
-  saved_imports "$outside_imports" | grep -E '@import\("[^"]*continuation/[a-z_]+\.zig"\)' || true
-} | grep -v 'continuation/continuation\.zig")' || true)"
-if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/continuation.zig may be imported from outside the continuation module:\n%s\n' "$folder" "$reaching_in" >&2
-  exit 1
-fi
-
-allowed='^(std|[a-z_]+\.zig)$'
-reaching_out=""
-inside_imports="$(zig_imports --untracked -- "$folder")"
-while IFS= read -r line; do
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  if [[ ! "$target" =~ $allowed ]]; then
-    reaching_out+="$line"$'\n'
-  fi
-done < <(saved_imports "$inside_imports")
-if [[ -n "$reaching_out" ]]; then
-  printf 'The continuation module may import only std and its own files:\n%s' "$reaching_out" >&2
-  exit 1
-fi
-
-acting=""
-while IFS= read -r file; do
-  found="$(awk '
-    /^test "/ { exit }
-    /^[[:space:]]*\/\// { next }
-    /std\.(Io|fs|posix|os|process|Thread|time|heap|crypto\.random)([^A-Za-z_]|$)|std\.debug\.print|Allocator|^(pub )?var / {
-      print FILENAME ":" FNR ": " $0
-    }
-  ' "$file")"
-  if [[ -n "$found" ]]; then
-    acting+="$found"$'\n'
-  fi
-done < <(git ls-files --cached --others --exclude-standard -- "$folder/*.zig")
-if [[ -n "$acting" ]]; then
-  printf 'The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:\n%s' "$acting" >&2
-  exit 1
-fi
+exec python3 -B -m scripts.check_boundaries continuation

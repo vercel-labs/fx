@@ -1221,7 +1221,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           ...gatewayEnv(paths.home, resumedGateway),
           FX_TRACE_LOG: paths.resumedTracePath,
           FX_TRACE_SCOPES:
-            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize",
+            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize,session",
         },
         stderrPath: paths.resumedStderrPath,
         width: 96,
@@ -1229,8 +1229,10 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
         minimumHistoryLines: config.minimumHistoryLines ?? 50_000,
         startupWaitMs: 0,
       });
+      // The resumed flow's first frame shows the live view and owes the
+      // history, which the next frames write a slice at a time.
       await waitForTraceAfter(paths.resumedTracePath, 0, [
-        "transcript_transition_commit state=recovering",
+        "resumed history owed rows=",
       ]);
       const resumeTraceStart = traceSize(paths.resumedTracePath);
       const resumeInputStarted = performance.now();
@@ -1242,9 +1244,11 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           "depth_transition from=inline to=full route=root trigger=ctrl_o",
         ],
       );
-      expect(resumeInputTrace).not.toContain(
-        "transcript_transition_commit state=stable",
-      );
+      // fx reads keys between frames, so at most one fill frame commits
+      // before Ctrl+O is handled.
+      expect(
+        resumeInputTrace.split("transcript_transition_commit state=stable").length - 1,
+      ).toBeLessThanOrEqual(1);
       await waitForMode(session, "full", RESUME_DRAFT);
       expect(performance.now() - resumeInputStarted).toBeLessThan(
         INPUT_SANITY_BUDGET_MS,

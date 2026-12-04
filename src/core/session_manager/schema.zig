@@ -45,7 +45,7 @@ pub const Header = struct {
     len: usize,
 };
 
-pub const HeaderError = error{BadHeader};
+const HeaderError = error{BadHeader};
 
 const max_kind_name_bytes = 32;
 
@@ -160,7 +160,7 @@ pub const Body = union(Kind) {
         parent: ?[]const u8 = null,
         forked_from: ?ForkOrigin = null,
     };
-    pub const Turn = struct { turn: u64 };
+    const Turn = struct { turn: u64 };
     pub const Piece = struct {
         turn: u64,
         /// fx's name for the piece (`steering`, `tool_call`, ...); checked
@@ -170,7 +170,7 @@ pub const Body = union(Kind) {
         /// Hashes of the blobs this piece refers to; each exists before the line.
         blobs: []const []const u8 = &.{},
     };
-    pub const Compacted = struct { turn: ?u64, data: []const u8 };
+    const Compacted = struct { turn: ?u64, data: []const u8 };
     pub const Interrupted = struct { turn: u64, reason: Reason };
     pub const Setting = struct {
         key: SetKey,
@@ -192,7 +192,7 @@ pub const Body = union(Kind) {
     /// `data` is fx's raw JSON about the child or the work (D22).
     pub const WorkItem = struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null };
     pub const Finished = struct { child: []const u8, work_id: []const u8, outcome: Outcome, data: ?[]const u8 = null };
-    pub const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
+    const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
 };
 
 /// Appends the fields of `body`. Strings must be valid UTF-8 and raw values
@@ -363,7 +363,7 @@ pub const Fields = struct {
     values: []const []const u8,
 
     /// `fields` is empty or `,"a":1,"b":...` as written by `appendBody`.
-    pub fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
+    fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
         if (fields.len == 0) return .{ .arena = arena, .names = &.{}, .values = &.{} };
         if (fields[0] != ',') return error.BadBody;
         const object = try arena.alloc(u8, fields.len + 1);
@@ -756,7 +756,7 @@ pub fn validItemType(name: []const u8) bool {
     return true;
 }
 
-pub const max_item_type_len = 32;
+const max_item_type_len = 32;
 
 pub fn validBlobHash(hash: []const u8) bool {
     if (hash.len != blob_hash_len) return false;
@@ -1048,12 +1048,15 @@ test "header parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzHeader, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_schema_header.*) });
 }
 
-test "every saved input of the session_schema_header fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_schema_header);
+test "every saved input of the session_schema_header fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_schema_header, schema_header_buffer_bytes);
 }
 
+/// The most bytes of a header `fuzzHeader` reads. A longer one reads as empty.
+const schema_header_buffer_bytes = 256;
+
 fn fuzzHeader(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [256]u8 = undefined;
+    var buffer: [schema_header_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const bytes = buffer[0..len];
     if (parseHeader(bytes)) |h| {

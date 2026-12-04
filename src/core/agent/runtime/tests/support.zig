@@ -695,9 +695,9 @@ pub const FakeAgentRuntimeDeps = struct {
     observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
     /// the person sends while it retries does: `runFakePrompt` points
-    /// `pending_compaction` at the running agent's `compaction_requested`.
+    /// `pending_compaction` at the running agent.
     compact_on_retrying: bool = false,
-    pending_compaction: ?*bool = null,
+    pending_compaction: ?*runtime_agent.Agent = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -749,6 +749,8 @@ pub const FakeAgentRuntimeDeps = struct {
     available_capability_overrides: []const ModelCapabilityOverride = &.{},
     capability_queries: std.ArrayList([]u8) = .empty,
     cancel_on_capability_resolution: ?*std.atomic.Value(bool) = null,
+    /// Set, and the question cancelled, at the first capability question only.
+    cancel_first_capability_resolution: ?*std.atomic.Value(bool) = null,
     cancel_after_capability_resolution: ?*std.atomic.Value(bool) = null,
     credential_refresh_tokens: []const []const u8 = &.{},
     /// The team each refreshed token comes with, by index; past its end, or
@@ -818,7 +820,7 @@ pub const FakeAgentRuntimeDeps = struct {
     /// How many times a turn held for a restart.
     restart_holds: usize = 0,
     /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
-    /// restart does (`WorkerRuntime.cancelYield`). A prompt sent while the
+    /// restart does (`RestartPhase.takeBack`). A prompt sent while the
     /// restart waits cancels it and then the turn, so a turn can see either.
     restart_yield_flag: ?*std.atomic.Value(bool) = null,
     /// `recovery_record_writes` when the turn held, so a test can see the
@@ -1119,6 +1121,11 @@ pub const FakeAgentRuntimeDeps = struct {
     fn resolveModelCapabilities(raw: *anyopaque, _: Allocator, model: []const u8) !model_capabilities.Capabilities {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.capability_queries.append(self.alloc, try self.alloc.dupe(u8, model));
+        if (self.cancel_first_capability_resolution) |cancel_flag| {
+            self.cancel_first_capability_resolution = null;
+            cancel_flag.store(true, .seq_cst);
+            return error.Cancelled;
+        }
         if (self.cancel_on_capability_resolution) |cancel_flag| {
             cancel_flag.store(true, .seq_cst);
             return error.Cancelled;
@@ -2221,7 +2228,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         try self.route_recovery_statuses.append(self.alloc, status);
         if (status.kind == .retrying and self.compact_on_retrying) {
-            if (self.pending_compaction) |pending| pending.* = true;
+            if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
         }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2476,7 +2483,7 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
-    hooks.pending_compaction = &agent.compaction_requested;
+    hooks.pending_compaction = &agent;
     defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,

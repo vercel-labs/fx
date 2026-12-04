@@ -4,8 +4,6 @@
 //! go into the top level of the body. fx keeps the fields it writes itself,
 //! so a fragment that names one fails when settings load
 //! (`tests/tla/configured_provider/ConfiguredRequest.tla` OwnedKeysKeepFxValue).
-//!
-//! Imports only the standard library.
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 

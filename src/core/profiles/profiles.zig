@@ -10,14 +10,17 @@
 //! resolve outside its own folder or repository.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
@@ -133,6 +136,8 @@ pub const Roots = struct {
         return .{
             .home = if (home) |path| try profile_paths.agentsDir(arena, path) else null,
             .mods_dir = if (comptime build_options.libfx)
+                null
+            else if (!experiments.on(.mods))
                 null
             else if (home) |path|
                 try profile_paths.modsDir(arena, path)
@@ -256,7 +261,10 @@ pub fn parse(
         if (std.mem.eql(u8, key, "description")) {
             profile.description = try stringField(arena, failure, name, key, value);
         } else if (std.mem.eql(u8, key, "model")) {
-            profile.model = try stringField(arena, failure, name, key, value);
+            const raw = try stringField(arena, failure, name, key, value);
+            durable_model.validate(raw) catch
+                return fail(arena, failure, "profile '{s}': model must be 1 to {d} bytes of valid text with no control character and no space at either end", .{ name, durable_model.max_bytes });
+            profile.model = raw;
         } else if (std.mem.eql(u8, key, "effort")) {
             const raw = try stringField(arena, failure, name, key, value);
             profile.effort = types.ReasoningEffort.parse(raw) orelse
@@ -301,7 +309,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     // toolbox reaches its skills and MCP tools now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) {
+    if (toolbox.isCall(tool)) {
         // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
@@ -519,6 +527,15 @@ const ListBounds = struct {
     visited: usize = 0,
     budget: usize = max_completion_settings_bytes,
     limited: bool = false,
+
+    fn consumeEntry(self: *ListBounds) bool {
+        self.visited += 1;
+        if (self.visited > max_completion_dir_entries) {
+            self.limited = true;
+            return false;
+        }
+        return true;
+    }
 };
 
 const ListScanner = struct {
@@ -542,13 +559,7 @@ const ListScanner = struct {
             if (self.bounds) |b| b.limited = true;
             return;
         }) |item| {
-            if (self.bounds) |b| {
-                b.visited += 1;
-                if (b.visited > max_completion_dir_entries) {
-                    b.limited = true;
-                    return;
-                }
-            }
+            if (self.bounds) |b| if (!b.consumeEntry()) return;
             if (item.kind != .directory or !validName(item.name)) continue;
             if (std.mem.eql(u8, item.name, main_name)) continue;
             if (hasEntry(self.entries.items, item.name) or hasName(self.clashed_mod_names.items, item.name)) continue;
@@ -619,13 +630,7 @@ const ListScanner = struct {
                 }
                 continue :scan;
             }) |item| {
-                if (self.bounds) |b| {
-                    b.visited += 1;
-                    if (b.visited > max_completion_dir_entries) {
-                        b.limited = true;
-                        break :scan;
-                    }
-                }
+                if (self.bounds) |b| if (!b.consumeEntry()) break :scan;
                 if (item.kind != .directory or !validName(item.name)) continue;
                 if (std.mem.eql(u8, item.name, main_name)) continue;
                 if (hasEntry(self.entries.items, item.name)) continue;
@@ -654,9 +659,11 @@ const ListScanner = struct {
                     .skip => try seen.append(self.scan_arena, .{ .name = owned_name, .entry_index = null }),
                     .entry => |entry| {
                         errdefer if (self.bounds != null) freeEntry(self.alloc, entry);
+                        try mod_entries.ensureUnusedCapacity(self.alloc, 1);
+                        try seen.ensureUnusedCapacity(self.scan_arena, 1);
                         const entry_idx = mod_entries.items.len;
-                        try mod_entries.append(self.alloc, entry);
-                        try seen.append(self.scan_arena, .{ .name = owned_name, .entry_index = entry_idx });
+                        mod_entries.appendAssumeCapacity(entry);
+                        seen.appendAssumeCapacity(.{ .name = owned_name, .entry_index = entry_idx });
                     },
                 }
             }
@@ -949,6 +956,7 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
 /// via `ModClash.deinit` and the outer slice.
 pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
     if (comptime build_options.libfx) return &.{};
+    if (!experiments.on(.mods)) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
     defer alloc.free(root_path);
     const home_agents = if (home) |h| try profile_paths.agentsDir(alloc, h) else null;
@@ -1160,7 +1168,7 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
         if (!pathing.pathInside(root, target)) return error.OutsideRepository;
     }
     // Checked before opening: opening a pipe waits for a writer.
-    const stat = try std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false });
+    const stat = try statProfileFile(target);
     switch (stat.kind) {
         .file => {},
         .directory => return error.IsDir,
@@ -1171,6 +1179,10 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
     return io_mod.readFileToEnd(arena, &file, max_bytes);
+}
+
+fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.
@@ -1360,6 +1372,26 @@ test "a profile without a description, with bad JSON, or with a bad value is ref
     }
     var failure: ?[]const u8 = null;
     try testing.expectError(error.InvalidProfile, parse(arena, "Bad Name", .home, "{\"description\": \"x\"}", "", &failure));
+}
+
+test "a profile whose model has a control byte or only spaces is refused, and a model in the saved rule loads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"description\": \"x\", \"model\": \"x\\r\\ny\"}",
+        "{\"description\": \"x\", \"model\": \"  \"}",
+    };
+    for (refused) |json| {
+        var failure: ?[]const u8 = null;
+        try testing.expectError(error.InvalidProfile, parse(arena, "reviewer", .home, json, "", &failure));
+        try testing.expectEqualStrings(
+            "profile 'reviewer': model must be 1 to 1024 bytes of valid text with no control character and no space at either end",
+            failure.?,
+        );
+    }
+    const loaded = try testParse(arena, .home, "{\"description\": \"x\", \"model\": \"openai/gpt-5\"}", "");
+    try testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
 }
 
 test "fx's main and agent profiles decide nothing, so an agent in either copies its parent" {
@@ -1819,4 +1851,115 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
     const updated = try load(arena, roots, "mod-wins", &failure);
     try testing.expectEqualStrings("Alpha prompt v2.", updated.prompt);
+}
+
+test "listForCompletion handles allocation failures across mod roots without leaks or double free" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "home/home-one", "{\"description\":\"home\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p1", "{\"description\":\"one\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p2", "{\"description\":\"two\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p3", "{\"description\":\"three\"}");
+    try writeTestProfile(tmp.dir, "mod-a/clashed", "{\"description\":\"a clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/clashed", "{\"description\":\"b clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/p4", "{\"description\":\"four\"}");
+    try writeTestProfile(tmp.dir, "project/proj-one", "{\"description\":\"project\"}");
+
+    var path_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "home");
+    const mod_a_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-a");
+    const mod_b_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-b");
+    const proj_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "project");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = mod_a_dir, .within = mod_a_dir },
+        .{ .mod_name = "beta", .dir = mod_b_dir, .within = mod_b_dir },
+    };
+    const roots: Roots = .{
+        .home = home_dir,
+        .project = proj_dir,
+        .mod_roots = &mod_roots,
+    };
+
+    const Run = struct {
+        fn run(alloc: Allocator, r: Roots) !void {
+            const comp = try listForCompletion(alloc, r);
+            defer comp.deinit(alloc);
+            try testing.expect(findEntry(comp.entries, "p1") != null);
+            try testing.expect(findEntry(comp.entries, "p4") != null);
+            try testing.expect(findEntry(comp.entries, "clashed") == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "list handles allocation failures across mod roots without leaks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "home/home-one", "{\"description\":\"home\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p1", "{\"description\":\"one\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p2", "{\"description\":\"two\"}");
+    try writeTestProfile(tmp.dir, "mod-a/clashed", "{\"description\":\"a clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/clashed", "{\"description\":\"b clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/p3", "{\"description\":\"three\"}");
+    try writeTestProfile(tmp.dir, "project/proj-one", "{\"description\":\"project\"}");
+
+    var path_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "home");
+    const mod_a_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-a");
+    const mod_b_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-b");
+    const proj_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "project");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = mod_a_dir, .within = mod_a_dir },
+        .{ .mod_name = "beta", .dir = mod_b_dir, .within = mod_b_dir },
+    };
+    const roots: Roots = .{
+        .home = home_dir,
+        .project = proj_dir,
+        .mod_roots = &mod_roots,
+    };
+
+    const Run = struct {
+        fn run(alloc: Allocator, r: Roots) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const entries = try list(arena_state.allocator(), r);
+            try testing.expect(findEntry(entries, "p1") != null);
+            try testing.expect(findEntry(entries, "p3") != null);
+            try testing.expect(findEntry(entries, "clashed") == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "profile statProfileFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/profile.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "profile.json" });
+    defer alloc.free(missing);
+    try testing.expectError(error.FileNotFound, statProfileFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "profile.json" });
+    defer alloc.free(present);
+    try testing.expectEqual(std.Io.File.Kind.file, (try statProfileFile(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "profile.json" });
+    defer alloc.free(parent_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "profile.json" });
+    defer alloc.free(ancestor_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(ancestor_blocked));
 }

@@ -7,7 +7,8 @@
 //              the field that carries it), every configured effort, and a
 //              script of replies: tool calls, a reply cut off by the output
 //              limit, a final answer. The driver records what each request
-//              carried and how many ignored-effort notices fx printed, and TLC
+//              carried and how many effort notices fx printed (the design
+//              prints none), and TLC
 //              replays the sessions through ConfiguredRequest's own actions
 //              (ConfiguredRequestTrace.tla).
 //   catalog    One `fx models` per run, on one of two connections, with
@@ -215,7 +216,7 @@ function sentOf(body: any, afterCut: boolean): Sent {
   const field = body.max_tokens !== undefined ? "max_tokens" : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "none";
   const amount = body.max_tokens ?? body.max_completion_tokens;
   return {
-    effort: LEVELS.includes(body.reasoning_effort) ? body.reasoning_effort : "none",
+    effort: LEVELS.includes(body.reasoning_effort) ? body.reasoning_effort : "unset",
     body: { model: source("model"), temperature: source("temperature"), reasoning_effort: source("reasoning_effort") },
     limit: amount === undefined ? "none" : amount === 8192 ? "model" : amount === 32768 ? "raised" : "unknown",
     field,
@@ -338,7 +339,7 @@ async function requestPart(out: string): Promise<number> {
   const requests = sessions.reduce((sum, s) => sum + s.sent.length, 0);
   const rejected = sessions.filter((s) => s.loaded === "rejected").length;
   const noticed = sessions.filter((s) => s.notices > 0).length;
-  const efforts = sessions.filter((s) => s.sent.some((r) => r.effort !== "none")).length;
+  const efforts = sessions.filter((s) => s.sent.some((r) => r.effort !== "unset")).length;
   const notes = sessions.filter((s) => s.sent.some((r) => r.resend)).length;
   console.log(`request: ${sessions.length} sessions of ${binary} in ${seconds}s, ${requests} requests; ` +
     `${rejected} settings refused, ${efforts} sent a level, ${noticed} printed a notice, ${notes} sent a note after a cut`);
@@ -368,10 +369,20 @@ async function requestPart(out: string): Promise<number> {
     const today = await check(sessions, "today");
     console.log(`self-check, request, the model of fx before the change: ${today.verdict} (must be REJECTED)`);
     if (today.verdict !== "REJECTED") return today.verdict === "TOOL_ERROR" ? 2 : 1;
-    const tampered = sessions.map((s) => (s.notices > 0 ? { ...s, notices: s.notices + 1 } : s));
-    const twice = await check(tampered, "none");
-    console.log(`self-check, request, a notice counted twice: ${twice.verdict} (must be REJECTED)`);
-    if (twice.verdict !== "REJECTED") return twice.verdict === "TOOL_ERROR" ? 2 : 1;
+    const dropped = await check(sessions, "drop_undeclared");
+    console.log(`self-check, request, the model of fx that left out an undeclared effort: ${dropped.verdict} (must be REJECTED)`);
+    if (dropped.verdict !== "REJECTED") return dropped.verdict === "TOOL_ERROR" ? 2 : 1;
+    // One notice added to a session whose configured effort the model does
+    // not declare: the design prints none.
+    const undeclared = sessions.findIndex((s) => s.configured !== "auto" && !s.def.declared.includes(s.configured) && s.sent.length > 0);
+    if (undeclared < 0) {
+      console.log("self-check, request: no session configured an undeclared effort");
+      return 1;
+    }
+    const tampered = sessions.map((s, index) => (index === undeclared ? { ...s, notices: s.notices + 1 } : s));
+    const noticed = await check(tampered, "none");
+    console.log(`self-check, request, a notice printed for an undeclared effort: ${noticed.verdict} (must be REJECTED)`);
+    if (noticed.verdict !== "REJECTED") return noticed.verdict === "TOOL_ERROR" ? 2 : 1;
   }
   return 0;
 }

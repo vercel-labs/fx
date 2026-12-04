@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -59,7 +60,8 @@ fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) 
                 for (names) |name| stampBytes(&h, name);
             }
         } else |err| stampError(&h, err);
-        if (comptime !build_options.libfx) {
+        if (comptime !build_options.libfx) mods: {
+            if (!experiments.on(.mods)) break :mods;
             if (profile_paths.modsDir(alloc, dir)) |mods_dir| {
                 defer alloc.free(mods_dir);
                 const mods_stamp = mods_mod.mod_pins.computeStamp(io_mod.getIo(), mods_dir);
@@ -866,6 +868,11 @@ pub const State = struct {
         } else if (was != .list and self.host_menu.screen == .list) {
             try composer.setText(alloc, self.host_menu.listFilter());
         }
+    }
+
+    /// The lines the menu's server screen draws below its title.
+    pub fn fitHostMenuWindow(self: *State, window: usize) void {
+        self.host_menu.window = window;
     }
 
     /// The composer changed: on a server's screen, that's its tool filter.

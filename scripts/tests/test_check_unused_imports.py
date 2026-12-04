@@ -19,6 +19,17 @@ def unused(source: str) -> list[str]:
 
 
 class CheckUnusedImportsTests(unittest.TestCase):
+    def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
+        # The white space the import reader reads, and no other: Zig rejects
+        # a form feed, a vertical tab, or a no-break space between tokens, so
+        # each is a token of its own and never joins the names around it.
+        for gap in ("\f", "\v", "\u00a0"):
+            with self.subTest(gap=repr(gap)):
+                kinds = [token.kind for token in check_unused_imports.tokens(f"a{gap}b")]
+                self.assertEqual(["ident", "punct", "ident"], kinds)
+        kinds = [token.kind for token in check_unused_imports.tokens("a \t\r\nb")]
+        self.assertEqual(["ident", "ident"], kinds)
+
     def test_an_import_named_in_code_is_used(self) -> None:
         self.assertEqual(unused('const std = @import("std");\nconst x = std.mem;\n'), [])
 
@@ -222,6 +233,46 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const a = @import("x.zig\n);\n'), [])
         self.assertEqual(unused('const a = @import("x.zig\\"\n);\n'), [])
 
+    def test_a_quoted_name_is_read_with_its_escapes_decoded(self) -> None:
+        # Zig compares names after decoding, so these all name one import.
+        self.assertEqual(unused('const @"a b" = @import("std");\nconst t = @"a\\x20b".mem;\n'), [])
+        self.assertEqual(unused('const ab = @import("x.zig");\nconst t = @"a\\x62".f;\n'), [])
+        self.assertEqual(unused('const @"a\\u{62}" = @import("x.zig");\nconst t = ab.f;\n'), [])
+        self.assertEqual(unused('const @"a\\x20b" = @import("x.zig");\n'), ["a b"])
+        # Simple escapes decode as Zig reads them.
+        self.assertEqual(unused('const @"a\\"b" = @import("x.zig");\nconst t = @"a\\x22b".f;\n'), [])
+        self.assertEqual(unused('const @"a\\\\b" = @import("x.zig");\nconst t = @"a\\x5cb".f;\n'), [])
+        self.assertEqual(unused('const @"a\\nb" = @import("x.zig");\nconst t = @"a\\x0ab".f;\n'), [])
+        self.assertEqual(unused('const @"a\\tb" = @import("x.zig");\nconst t = @"a\\x09b".f;\n'), [])
+        self.assertEqual(unused('const @"a\\\'b" = @import("x.zig");\nconst t = @"a\\x27b".f;\n'), [])
+
+    def test_a_quoted_name_spelled_like_the_import_builtin_is_not_an_import(self) -> None:
+        # Only the builtin @import starts an import; a function named @"@import" does not.
+        for call in ('@"@import"', '@"\\x40import"'):
+            with self.subTest(call=call):
+                source = 'fn @"@import"(p: []const u8) u8 {\n    _ = p;\n    return 0;\n}\nconst x = ' + call + '("a.zig");\n'
+                self.assertEqual(unused(source), [])
+
+    def test_a_quoted_name_is_never_a_keyword_or_punctuation(self) -> None:
+        # @"break", @"while" and @"." are names, however they are spelled, so
+        # they do not make the name next to them a label or a member.
+        cases = {
+            "field named break": ('const S = struct {\n    {q}: N.mem.Allocator,\n};\n', ('@"break"', '@"\\x62reak"')),
+            "sentinel named while": ('const {q0} = 0;\nconst T = [N:{q}]u8;\n', ('@"while"', '@"\\x77hile"')),
+            "label named dot": ('fn f() u8 {\n    return {q}: {\n        break :{q} N.v;\n    };\n}\n', ('@"."', '@"\\x2e"')),
+        }
+        for label, (body, spellings) in cases.items():
+            for quoted in spellings:
+                with self.subTest(case=label, spelling=quoted):
+                    source = 'const N = @import("x.zig");\n' + body.replace("{q0}", spellings[0]).replace("{q}", quoted)
+                    self.assertEqual(unused(source), [])
+
+    def test_an_import_with_a_quoted_field_is_an_import(self) -> None:
+        for field in ('@"f"', '@"\\x66"', '@"a b"'):
+            with self.subTest(field=field):
+                self.assertEqual(unused('const a = @import("a.zig").' + field + ';\n'), ["a"])
+                self.assertEqual(unused('const a = @import("a.zig").' + field + '.g;\nconst t = a.h;\n'), [])
+
     def test_a_closed_quoted_name_is_a_name(self) -> None:
         self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
         self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])
@@ -263,6 +314,50 @@ class MainTests(unittest.TestCase):
         code, err = self.run_main({"src/a.zig": b'const io = @import("io.zig");\n'})
         self.assertEqual(code, 1)
         self.assertIn("src/a.zig:1: io", err)
+
+    def test_printed_names_and_paths_cannot_drive_the_terminal(self) -> None:
+        # A quoted name is printed decoded, so its control bytes and the bytes
+        # that are not UTF-8 are written as \xNN, as are those in a path.
+        source = (
+            b'const @"\\x1b[31mhi\\x1b[0m" = @import("std");\n'
+            b'const @"\\x1b]52;c;aGk=\\x07" = @import("std");\n'
+            b'const @"\\u{9b}2J" = @import("std");\n'
+            b'const @"\\xff" = @import("std");\n'
+            b'const @"a\\x7fb" = @import("std");\n'
+            b'const @"a\\x01b" = @import("std");\n'
+        )
+        code, err = self.run_main({"src/a.zig": source, "src/b\x1b[2J.zig": b'const io = @import("io.zig");\n'})
+        self.assertEqual(code, 1)
+        for raw in ("\x1b", "\x07", "\x9b", "\udcff", "\x7f", "\x01"):
+            self.assertNotIn(raw, err)
+        for shown in (
+            "src/a.zig:1: \\x1b[31mhi\\x1b[0m",
+            "src/a.zig:2: \\x1b]52;c;aGk=\\x07",
+            "src/a.zig:3: \\x9b2J",
+            "src/a.zig:4: \\xff",
+            "src/a.zig:5: a\\x7fb",
+            "src/a.zig:6: a\\x01b",
+            "src/b\\x1b[2J.zig:1: io",
+        ):
+            self.assertIn(shown, err)
+
+    def test_a_path_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
+        # Git lists the path's bytes; the bytes that are not UTF-8 print as \\xNN.
+        path = "src/b\udc9b\udcff.zig"
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                (pathlib.Path(tmp) / "b\udc9b\udcff.zig").write_bytes(b"")
+            except (OSError, UnicodeEncodeError):
+                self.skipTest("this file system refuses file names that are not UTF-8")
+        code, err = self.run_main({path: b'const io = @import("io.zig");\n'})
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "Unused imports; delete each line:\n  src/b\\x9b\\xff.zig:1: io\n")
+
+    def test_an_unreadable_path_is_printed_safely(self) -> None:
+        code, err = self.run_main({"src/a\x07.zig": b"\xff\n"})
+        self.assertEqual(code, 1)
+        self.assertNotIn("\x07", err)
+        self.assertIn("src/a\\x07.zig: not UTF-8", err)
 
     def test_a_file_that_cannot_be_read_fails_with_its_path_and_reason(self) -> None:
         code, err = self.run_main({"src/bad.zig": b"\xff\xfe", "src/gone.zig": b"const x = 1;\n"}, delete=("src/gone.zig",))

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
@@ -10,6 +11,8 @@ const grok_oauth = @import("grok_oauth.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const login_flow = @import("login_flow.zig");
+const sign_in_trace = @import("sign_in_trace.zig");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const mcp_kept_sign_outs = @import("../mcp_host/kept_sign_outs.zig");
 const oauth_session = @import("oauth_session.zig");
@@ -326,6 +329,8 @@ pub fn refreshCredentialForAccount(
     }
 
     var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
+        // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
+        if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
             "auth",
             "credential refresh provider failed source={t} mode={t} err={s}",
@@ -767,6 +772,11 @@ test "a cancel during an expired Codex login refresh stays a cancel through prep
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
 
     try std.testing.expectError(error.Cancelled, prepareCredential(
         alloc,
@@ -775,6 +785,45 @@ test "a cancel during an expired Codex login refresh stays a cancel through prep
         .codex,
         null,
     ));
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "credential preparation failed") == null);
+}
+
+test "a cancel during an expired login refresh logs no refresh failure" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("expired-access", "team_fixture", 1);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    try std.testing.expectError(error.Cancelled, refreshCredentialForAccount(
+        CancelledCredentialTransport.provider,
+        alloc,
+        .fx_login,
+        .if_needed,
+        null,
+        null,
+    ));
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "credential refresh provider failed") == null);
+}
+
+/// The trace log's text, or empty when nothing was written to it.
+fn traceText(alloc: Allocator, path: []const u8) ![]u8 {
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer file.close(zio);
+    return io_mod.readFileToEnd(alloc, &file, 8192);
 }
 
 test "a cancelled credential load is never a failure in prepareResolvedCredential" {
@@ -1937,12 +1986,137 @@ const InventoryRefreshTask = struct {
 /// asked for it.
 const TeamListPurpose = enum { change_team, provider_picker };
 
-/// Lists the fx login's Vercel teams off the input loop. Listing can renew
-/// the session first, and both steps talk to the network.
+/// Asks AI Gateway for one team's model list, the request that tells fx
+/// whether it can use the team (`login_flow.checkTeams`).
+pub const GatewayTeamCheck = struct {
+    catalog_provider: model_catalog.Provider,
+    models_path: []const u8,
+
+    pub fn checker(self: *const GatewayTeamCheck) login_flow.TeamChecker {
+        return .{ .context = @constCast(self), .check_fn = check };
+    }
+
+    fn check(
+        raw: ?*anyopaque,
+        alloc: Allocator,
+        credential: credentials.Credential,
+        cancel_flag: *std.atomic.Value(bool),
+    ) Allocator.Error!team_readiness.Answer {
+        const self: *const GatewayTeamCheck = @ptrCast(@alignCast(raw.?));
+        const access = credentials.catalogAccessForCredentialAndAccount(credential.source, credential.token, credential.gatewayTeam(), null);
+        var result = try self.catalog_provider.fetch(alloc, .{
+            .access = access,
+            .endpoint = self.models_path,
+            .cancel_flag = cancel_flag,
+            .view = .picker,
+        });
+        switch (result) {
+            .catalog => |*catalog| {
+                const count = catalog.items.len;
+                model_catalog.freeModelCatalog(alloc, catalog);
+                return .{ .models = count };
+            },
+            .failure => |failure| return answerOfCatalogFailure(failure),
+        }
+    }
+};
+
+/// A team sign-in in progress: the team it is for, and the old login's
+/// teams with what fx knew about them, so fx can name the teams the new
+/// login loses (`team_readiness.lostWithNewLogin`).
+pub const TeamSignInRequest = struct {
+    target: login_flow.Team,
+    old_teams: std.ArrayList(login_flow.Team) = .empty,
+
+    /// Copies `target` and `old_teams` from a loaded team list.
+    pub fn init(alloc: Allocator, target: login_flow.Team, old_teams: []const login_flow.Team) Allocator.Error!TeamSignInRequest {
+        var request: TeamSignInRequest = .{ .target = try target.clone(alloc) };
+        errdefer request.deinit(alloc);
+        try request.old_teams.ensureTotalCapacityPrecise(alloc, old_teams.len);
+        for (old_teams) |team| request.old_teams.appendAssumeCapacity(try team.clone(alloc));
+        return request;
+    }
+
+    pub fn deinit(self: *TeamSignInRequest, alloc: Allocator) void {
+        self.target.deinit(alloc);
+        for (self.old_teams.items) |*team| team.deinit(alloc);
+        self.old_teams.deinit(alloc);
+        self.* = undefined;
+    }
+};
+
+/// A `GatewayTeamCheck` on the heap with its own `models_path`, for a
+/// team sign-in's worker; `login_flow` frees it when the sign-in ends.
+fn boxTeamCheck(alloc: Allocator, check: GatewayTeamCheck) Allocator.Error!*GatewayTeamCheck {
+    const box = try alloc.create(GatewayTeamCheck);
+    errdefer alloc.destroy(box);
+    box.* = .{ .catalog_provider = check.catalog_provider, .models_path = try alloc.dupe(u8, check.models_path) };
+    return box;
+}
+
+fn freeBoxedTeamCheck(raw: ?*anyopaque, alloc: Allocator) void {
+    const box: *GatewayTeamCheck = @ptrCast(@alignCast(raw orelse return));
+    alloc.free(box.models_path);
+    alloc.destroy(box);
+}
+
+/// The answer a failed model list request gives a team check. Only a
+/// status AI Gateway sent as its answer counts: a reply cut off or not
+/// readable, even after a 200, is no answer, so it never refuses a team
+/// (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
+pub fn answerOfCatalogFailure(failure: model_catalog.Failure) team_readiness.Answer {
+    switch (failure.category) {
+        .transport, .cancellation, .malformed_response, .runtime => return .no_answer,
+        .authentication, .rate_limited, .gateway_unavailable, .resource_exhausted, .http_status => {},
+    }
+    if (failure.http_status) |status| {
+        const code: u16 = @backingInt(status);
+        if (code >= 200 and code < 300) return .no_answer;
+        return .{ .http_status = code };
+    }
+    return switch (failure.category) {
+        .authentication => .{ .http_status = 401 },
+        .rate_limited => .{ .http_status = 429 },
+        .gateway_unavailable => .{ .http_status = 503 },
+        .resource_exhausted, .http_status, .transport, .cancellation, .malformed_response, .runtime => .no_answer,
+    };
+}
+
+test "only a status AI Gateway answered with refuses a team; a reply fx could not read is no answer" {
+    const Case = struct { failure: model_catalog.Failure, want: team_readiness.Answer };
+    const cases = [_]Case{
+        // A 200 whose body is not JSON, or is cut off after the headers.
+        .{ .failure = .{ .category = .malformed_response, .http_status = @fromBackingInt(@intCast(200)) }, .want = .no_answer },
+        .{ .failure = .{ .category = .transport, .http_status = @fromBackingInt(@intCast(200)) }, .want = .no_answer },
+        .{ .failure = .{ .category = .malformed_response }, .want = .no_answer },
+        .{ .failure = .{ .category = .transport }, .want = .no_answer },
+        .{ .failure = .{ .category = .cancellation }, .want = .no_answer },
+        .{ .failure = .{ .category = .runtime, .http_status = @fromBackingInt(@intCast(500)) }, .want = .no_answer },
+        .{ .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(204)) }, .want = .no_answer },
+        // Answers AI Gateway sent keep their status.
+        .{ .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(403)) }, .want = .{ .http_status = 403 } },
+        .{ .failure = .{ .category = .authentication }, .want = .{ .http_status = 401 } },
+        .{ .failure = .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) }, .want = .{ .http_status = 429 } },
+        .{ .failure = .{ .category = .gateway_unavailable }, .want = .{ .http_status = 503 } },
+        .{ .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(402)) }, .want = .{ .http_status = 402 } },
+    };
+    for (cases) |case| try std.testing.expectEqualDeep(case.want, answerOfCatalogFailure(case.failure));
+    // The pick path refuses none of the unreadable answers.
+    for (cases[0..7]) |case| {
+        const next = team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, answerOfCatalogFailure(case.failure));
+        try std.testing.expectEqualDeep(team_readiness.Next{ .settled = .{ .busy = .{ .http_status = 0 } } }, next);
+    }
+}
+
+/// Lists the fx login's Vercel teams off the input loop, then checks each
+/// team with AI Gateway. Listing can renew the session first, and every
+/// step talks to the network.
 const TeamListTask = struct {
     alloc: Allocator,
     transport: oauth_transport.Provider,
     purpose: TeamListPurpose,
+    /// Owns `models_path`; null skips the team checks.
+    check: ?GatewayTeamCheck,
     future: std.Io.Future(void) = undefined,
     done: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -1952,20 +2126,27 @@ const TeamListTask = struct {
         alloc: Allocator,
         transport: oauth_transport.Provider,
         purpose: TeamListPurpose,
+        check: ?GatewayTeamCheck,
     ) !*TeamListTask {
         const task = try alloc.create(TeamListTask);
-        task.* = .{ .alloc = alloc, .transport = transport, .purpose = purpose };
-        task.future = io_mod.getIo().concurrent(workerMain, .{task}) catch |err| {
-            alloc.destroy(task);
-            return err;
-        };
+        errdefer alloc.destroy(task);
+        var owned_check = check;
+        if (owned_check) |*value| value.models_path = try alloc.dupe(u8, value.models_path);
+        errdefer if (owned_check) |value| alloc.free(value.models_path);
+        task.* = .{ .alloc = alloc, .transport = transport, .purpose = purpose, .check = owned_check };
+        task.future = try io_mod.getIo().concurrent(workerMain, .{task});
         return task;
     }
 
     fn workerMain(self: *TeamListTask) void {
+        defer self.done.store(true, .release);
         var transport: oauth_transport.Cancellable = .{ .inner = self.transport, .cancel_flag = &self.cancel };
         self.selection = login_flow.loadTeamSelection(self.alloc, transport.provider());
-        self.done.store(true, .release);
+        const check = if (self.check) |*value| value else return;
+        const selection = if (self.selection) |*value| value else |_| return;
+        login_flow.checkTeams(self.alloc, selection, check.checker(), &self.cancel) catch |err| {
+            debug_trace.logf("auth", "team checks stopped err={s}", .{@errorName(err)});
+        };
     }
 
     /// Cancels the requests, awaits the task, and frees a list nobody took.
@@ -1973,6 +2154,7 @@ const TeamListTask = struct {
         self.cancel.store(true, .seq_cst);
         self.future.await(io_mod.getIo());
         if (self.selection) |*selection| selection.deinit(self.alloc) else |_| {}
+        if (self.check) |value| self.alloc.free(value.models_path);
         self.alloc.destroy(self);
     }
 };
@@ -2107,7 +2289,7 @@ pub const PickerView = struct {
             else
                 4,
             .connections => connectionChoiceCount(),
-            .provider => provider_picker_catalog.visible_providers.len,
+            .provider => provider_picker_catalog.offeredProviders().len,
             .sign_in, .api_key => 0,
             .change_team => teamFilter(self.teams, self.team_query).count(),
             .switch_credential => gatewaySourceCount(self.available_sources) + 1,
@@ -2131,8 +2313,8 @@ pub const PickerView = struct {
                 else => null,
             },
             .connections => connectionChoiceAt(index),
-            .provider => if (index < provider_picker_catalog.visible_providers.len)
-                .{ .provider = provider_picker_catalog.visible_providers[index] }
+            .provider => if (index < provider_picker_catalog.offeredProviders().len)
+                .{ .provider = provider_picker_catalog.offeredProviders()[index] }
             else
                 null,
             .sign_in, .api_key => null,
@@ -2201,7 +2383,14 @@ pub const PickerView = struct {
                 else
                     "sign in first",
             },
-            .team => |index| if (self.teamIsCurrent(index)) "current" else "",
+            .team => |index| teamDetail: {
+                // Why fx cannot use a team says more than "current".
+                if (index < self.teams.len) {
+                    const mark = team_readiness.rowMark(self.teams[index].state);
+                    if (mark.len > 0) break :teamDetail mark;
+                }
+                break :teamDetail if (self.teamIsCurrent(index)) "current" else "";
+            },
         };
     }
 
@@ -2246,12 +2435,24 @@ const connection_actions: []const AcquisitionAction = blk: {
     break :blk actions ++ [_]AcquisitionAction{.setup};
 };
 
+/// `connection_actions` without Google's rows, while `experimental.google` is off.
+const connection_actions_without_google: []const AcquisitionAction = blk: {
+    var actions: []const AcquisitionAction = &.{};
+    for (provider_picker_catalog.visible_providers_without_google) |id| actions = actions ++ connectionActions(id);
+    break :blk actions ++ [_]AcquisitionAction{.setup};
+};
+
+fn offeredConnectionActions() []const AcquisitionAction {
+    return if (experiments.on(.google)) connection_actions else connection_actions_without_google;
+}
+
 fn connectionChoiceCount() usize {
-    return connection_actions.len;
+    return offeredConnectionActions().len;
 }
 
 fn connectionChoiceAt(index: usize) ?Choice {
-    return if (index < connection_actions.len) .{ .action = connection_actions[index] } else null;
+    const actions = offeredConnectionActions();
+    return if (index < actions.len) .{ .action = actions[index] } else null;
 }
 
 /// Teams match by name or slug, and keep their order, as every fx menu
@@ -2615,6 +2816,9 @@ pub const Runtime = struct {
     /// The launch's retry of kept sign-outs (`beginKeptSignOutRetry`).
     kept_sign_out_retry_task: ?*KeptSignOutRetryTask = null,
     team_list_task: ?*TeamListTask = null,
+    /// The team the running sign-in is for, when it is a team sign-in
+    /// (`openTeamSignIn`).
+    team_sign_in: ?TeamSignInRequest = null,
     provider_preparation: ?*ProviderPreparation = null,
     startup_credential_task: ?*StartupCredentialTask = null,
     /// The launch source inventory waits for the first frame.
@@ -2665,7 +2869,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 44) {
+            if (@typeInfo(Self).@"struct".field_names.len != 45) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -2707,6 +2911,7 @@ pub const Runtime = struct {
         storage.remote_revocation_tasks = .empty;
         storage.kept_sign_out_retry_task = null;
         storage.team_list_task = null;
+        storage.team_sign_in = null;
         storage.provider_preparation = null;
         storage.startup_credential_task = null;
         storage.startup_inventory_deferred = false;
@@ -2759,6 +2964,8 @@ pub const Runtime = struct {
         self.remote_revocation_tasks.deinit(std.heap.c_allocator);
         self.api_key_save.deinit(alloc);
         self.sign_in_flow.deinit(alloc);
+        if (self.team_sign_in) |*request| request.deinit(alloc);
+        self.team_sign_in = null;
         self.clearSignInCodeInput(alloc, .runtime_deinit);
         self.exitApiKeyStage(alloc, .runtime_deinit);
         self.clearTeamSelection(alloc);
@@ -3136,9 +3343,9 @@ pub const Runtime = struct {
     /// Starts listing the fx login's teams in a `std.Io` task, unless one is
     /// loading; `takeTeamList` returns the result once to the screen that
     /// asked for it.
-    pub fn beginTeamList(self: *Self, alloc: Allocator, purpose: TeamListPurpose) !void {
+    pub fn beginTeamList(self: *Self, alloc: Allocator, purpose: TeamListPurpose, check: ?GatewayTeamCheck) !void {
         if (self.team_list_task != null) return;
-        self.team_list_task = try TeamListTask.start(alloc, self.oauth_transport, purpose);
+        self.team_list_task = try TeamListTask.start(alloc, self.oauth_transport, purpose, check);
     }
 
     pub fn teamListLoading(self: *const Self) bool {
@@ -3347,7 +3554,7 @@ pub const Runtime = struct {
         self.team_selection = selection.take();
         self.picker_include_skip = false;
         self.picker_stage = .change_team;
-        self.picker_selection = self.currentTeamChoice() orelse self.pickerView().choiceAt(0);
+        self.picker_selection = self.defaultTeamChoice() orelse self.pickerView().choiceAt(0);
     }
 
     fn openConnectionPicker(self: *Self, alloc: Allocator) void {
@@ -3538,6 +3745,61 @@ pub const Runtime = struct {
         self.sign_in_returns_to_root = returns_to_root;
         self.sign_in_code_visible = false;
         return true;
+    }
+
+    /// Starts Vercel's sign-in for one team of the fx login, such as a team
+    /// with SAML single sign-on, on the sign-in screen
+    /// (`login_flow.SignInRuntime.startTeamSignIn`). Takes `request`, also
+    /// when the sign-in does not start. `check` checks the teams with the
+    /// new login.
+    pub fn openTeamSignIn(
+        self: *Self,
+        alloc: Allocator,
+        request: *TeamSignInRequest,
+        check: ?GatewayTeamCheck,
+    ) !bool {
+        var owned = request.*;
+        request.* = undefined;
+        var request_kept = false;
+        defer if (!request_kept) owned.deinit(alloc);
+
+        self.exitSignInStage(alloc);
+        const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
+        const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
+            .team_id = owned.target.id,
+            .checker = if (box) |value| value.checker() else null,
+            .checker_deinit = if (box != null) freeBoxedTeamCheck else null,
+        });
+        if (!started) return false;
+        self.exitApiKeyStage(alloc, .screen_replacement);
+        self.clearTeamSelection(alloc);
+        self.activatePicker();
+        self.picker_stage = .sign_in;
+        self.picker_selection = null;
+        self.sign_in_source = .fx_login;
+        self.sign_in_returns_to_root = false;
+        self.sign_in_code_visible = false;
+        self.team_sign_in = owned;
+        request_kept = true;
+        sign_in_trace.record(.team_sso, false, "outcome=opened", .{});
+        return true;
+    }
+
+    /// The team sign-in that just finished, once. The caller owns it.
+    pub fn takeTeamSignIn(self: *Self) ?TeamSignInRequest {
+        const request = self.team_sign_in orelse return null;
+        self.team_sign_in = null;
+        return request;
+    }
+
+    /// Ends a team sign-in that the person cancelled or another screen
+    /// replaced. `cancelled` says whether it was still waiting for the
+    /// browser.
+    fn dropTeamSignIn(self: *Self, alloc: Allocator, cancelled: bool) void {
+        var request = self.team_sign_in orelse return;
+        self.team_sign_in = null;
+        if (cancelled) sign_in_trace.record(.team_sso, false, "outcome=cancelled", .{});
+        request.deinit(alloc);
     }
 
     pub fn signInEntryActive(self: *const Self) bool {
@@ -3749,7 +4011,7 @@ pub const Runtime = struct {
 
         if (stage == .sign_in) {
             const returns_to_root = self.sign_in_returns_to_root;
-            _ = self.sign_in_flow.cancel(alloc);
+            self.dropTeamSignIn(alloc, self.sign_in_flow.cancel(alloc));
             self.clearSignInCodeInput(alloc, .cancel);
             self.sign_in_returns_to_root = false;
             if (!returns_to_root) {
@@ -3887,7 +4149,7 @@ pub const Runtime = struct {
 
     fn exitSignInStage(self: *Self, alloc: Allocator) void {
         if (self.picker_stage != .sign_in) return;
-        _ = self.sign_in_flow.cancel(alloc);
+        self.dropTeamSignIn(alloc, self.sign_in_flow.cancel(alloc));
         self.clearSignInCodeInput(alloc, .screen_replacement);
         self.sign_in_returns_to_root = false;
     }
@@ -4289,6 +4551,15 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// The row the team list offers first: the saved team when fx can use
+    /// it, else the first team it can use (`team_readiness.defaultIndex`).
+    fn defaultTeamChoice(self: *const Self) ?Choice {
+        const teams = self.pickerView().teams;
+        if (teams.len == 0) return null;
+        const saved: ?usize = if (self.currentTeamChoice()) |choice| choice.team else null;
+        return .{ .team = team_readiness.defaultIndex(teams, saved) };
+    }
+
     fn clearTeamSelection(self: *Self, alloc: Allocator) void {
         if (self.provider_preparation) |task| {
             if (task.input.intent == .team) task.requestCancel();
@@ -4300,7 +4571,7 @@ pub const Runtime = struct {
 
     fn resetTeamPickerSelection(self: *Self) void {
         self.picker_selection = if (self.team_query.items.len == 0)
-            self.currentTeamChoice() orelse self.pickerView().choiceAt(0)
+            self.defaultTeamChoice() orelse self.pickerView().choiceAt(0)
         else
             self.pickerView().choiceAt(0);
     }
@@ -7085,6 +7356,27 @@ test "reconcileAfterGoogleLogout clears active gemini_api_key credential" {
     const changed = try runtime.reconcileAfterGoogleLogout(alloc);
     try std.testing.expect(changed);
     try std.testing.expect(runtime.credentialSource() == null);
+}
+
+test "with experimental.google off, the provider stage and the connections list have no Google rows" {
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    var picker: Runtime = .{};
+    var view = picker.pickerView();
+    view.stage = .provider;
+    const expected = [_]model_provider.ProviderId{ .gateway, .codex, .grok };
+    try std.testing.expectEqual(expected.len, view.choiceCount());
+    for (expected, 0..) |id, index| {
+        try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
+    }
+    view.stage = .connections;
+    try std.testing.expect(view.choiceCount() > 0);
+    for (0..view.choiceCount()) |index| {
+        const choice = view.choiceAt(index).?;
+        try std.testing.expect(!choice.eql(.{ .action = .google_login }));
+        try std.testing.expect(!choice.eql(.{ .action = .gemini_api_key }));
+    }
+    try std.testing.expect(view.choiceAt(view.choiceCount()) == null);
 }
 
 test "auth provider stage lists Vercel, Google, Codex, then Grok" {

@@ -509,6 +509,11 @@ pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalog
     const b_provider = modelProviderRank(b.id);
     if (a_provider != b_provider) return a_provider < b_provider;
 
+    const unranked = gemini_lineup.len;
+    const a_lineup = geminiLineupRank(a.id) orelse unranked;
+    const b_lineup = geminiLineupRank(b.id) orelse unranked;
+    if (a_lineup != b_lineup) return a_lineup < b_lineup;
+
     if (a.released != b.released) return a.released > b.released;
     return std.mem.order(u8, a.id, b.id) == .lt;
 }
@@ -526,16 +531,21 @@ fn modelProviderRank(id: []const u8) u8 {
 }
 
 fn modelTierRank(id: []const u8) u8 {
-    if (text_utils.containsIgnoreCase(id, "preview") or text_utils.containsIgnoreCase(id, "beta")) return 4;
-    if (text_utils.containsIgnoreCase(id, "haiku") or text_utils.containsIgnoreCase(id, "mini") or text_utils.containsIgnoreCase(id, "lite")) return 3;
+    // The lineup leads Google's models, so no Google model's tier puts it
+    // ahead, such as a `pro`.
+    if (geminiLineupRank(id) != null) return 0;
+    // The short keywords count only as words of the id: `mini` is inside
+    // `gemini` and `minimax`, and `pro` inside `prover`.
+    if (text_utils.containsIgnoreCase(id, "preview") or text_utils.hasWordIgnoreCase(id, "beta")) return 4;
+    if (text_utils.containsIgnoreCase(id, "haiku") or text_utils.hasWordIgnoreCase(id, "mini") or text_utils.hasWordIgnoreCase(id, "lite")) return 3;
     if (text_utils.containsIgnoreCase(id, "flash")) return 2;
     if (text_utils.containsIgnoreCase(id, "opus") or
         text_utils.containsIgnoreCase(id, "sonnet") or
         text_utils.hasMajorVersionAtLeast(id, "gpt-", 5) or
-        text_utils.containsIgnoreCase(id, "o1") or
-        text_utils.containsIgnoreCase(id, "o3") or
-        text_utils.containsIgnoreCase(id, "o4") or
-        text_utils.containsIgnoreCase(id, "pro") or
+        text_utils.hasWordIgnoreCase(id, "o1") or
+        text_utils.hasWordIgnoreCase(id, "o3") or
+        text_utils.hasWordIgnoreCase(id, "o4") or
+        text_utils.hasWordIgnoreCase(id, "pro") or
         text_utils.hasMajorVersionAtLeast(id, "grok-", 4))
     {
         return 0;
@@ -562,6 +572,46 @@ const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "deepseek/deepseek", .count = 1 },
     .{ .family = "minimax/minimax", .count = 1 },
 };
+
+/// The Gemini models fx leads with, in the order every model list shows them:
+/// these ids on the Google route, and `google/<id>` on AI Gateway. The first is
+/// the Google route's default model.
+pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
+
+const gateway_google_prefix = "google/";
+
+/// Where `id`, bare or as AI Gateway's `google/<id>`, stands in
+/// `gemini_lineup`, or null for any other model.
+fn geminiLineupRank(id: []const u8) ?usize {
+    const bare = if (std.mem.startsWith(u8, id, gateway_google_prefix)) id[gateway_google_prefix.len..] else id;
+    for (gemini_lineup, 0..) |lineup_id, rank| {
+        if (std.mem.eql(u8, bare, lineup_id)) return rank;
+    }
+    return null;
+}
+
+/// Moves the lineup's models to the front of `entries`, in lineup order, and
+/// keeps every other entry where it was relative to the rest.
+pub fn leadWithGeminiLineup(entries: []ModelCatalogEntry) void {
+    sort_utils.sort(ModelCatalogEntry, entries, {}, geminiLineupFirst);
+}
+
+fn geminiLineupFirst(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
+    const unranked = gemini_lineup.len;
+    return (geminiLineupRank(a.id) orelse unranked) < (geminiLineupRank(b.id) orelse unranked);
+}
+
+/// AI Gateway's Google highlights start with the lineup, in its order, ahead
+/// of any newer Google model.
+fn appendGatewayGeminiLineup(alloc: std.mem.Allocator, selected: *std.ArrayList(ModelCatalogEntry), candidates: []const ModelCatalogEntry) !void {
+    inline for (gemini_lineup) |lineup_id| {
+        for (candidates) |candidate| {
+            if (!std.mem.eql(u8, candidate.id, gateway_google_prefix ++ lineup_id)) continue;
+            if (!isPickerCandidate(candidate) or pickerCatalogContains(selected.items, candidate.id)) continue;
+            try appendClonedModelCatalogEntry(alloc, selected, candidate);
+        }
+    }
+}
 
 pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const ModelCatalogEntry) !std.ArrayList(ModelCatalogEntry) {
     var selected: std.ArrayList(ModelCatalogEntry) = .empty;
@@ -590,6 +640,7 @@ pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const M
     // provider contributes its current models, rather than inheriting the
     // Gateway's global quality ranking.
     for (providers.items) |provider| {
+        if (std.mem.eql(u8, provider, google_picker_provider)) try appendGatewayGeminiLineup(alloc, &selected, candidates);
         while (pickerProviderSelectionCount(selected.items, provider) < pickerProviderLimit(provider)) {
             const candidate = newestUnselectedPickerProviderCandidate(candidates, provider, selected.items) orelse break;
             try appendClonedModelCatalogEntry(alloc, &selected, candidate.*);
@@ -636,9 +687,10 @@ fn isPickerCandidate(candidate: ModelCatalogEntry) bool {
     if (candidate.fast_variant_of != null) return false;
     if (isGlmFastVariant(candidate.id)) return false;
 
-    const excluded_variants = [_][]const u8{ "-mini", "-nano", "-oss", "-safeguard" };
+    // Each only as a word of the id, as the tiers read `mini`.
+    const excluded_variants = [_][]const u8{ "mini", "nano", "oss", "safeguard" };
     inline for (excluded_variants) |variant| {
-        if (text_utils.containsIgnoreCase(candidate.id, variant)) return false;
+        if (text_utils.hasWordIgnoreCase(candidate.id, variant)) return false;
     }
     return true;
 }
@@ -688,10 +740,13 @@ fn modelPickerProvider(id: []const u8) []const u8 {
     return id[0..slash];
 }
 
+const google_picker_provider = "google";
+
 fn pickerProviderLimit(provider: []const u8) usize {
     if (std.mem.eql(u8, provider, "anthropic") or std.mem.eql(u8, provider, "openai")) {
         return extended_picker_provider_limit;
     }
+    if (std.mem.eql(u8, provider, google_picker_provider)) return gemini_lineup.len;
     return picker_provider_limit;
 }
 
@@ -1045,6 +1100,53 @@ test "catalog fallback classification stays bounded across repeated cycles" {
     }
 }
 
+test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, before newer Google models" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 1_788_307_200, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 1_791_849_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
+        // A test name for a Google model newer than the lineup.
+        .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
+        "google/gemini-4-argon",
+        "google/test-newer-model",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
+}
+
+test "picker curation fills Google's slots with its newest models when the lineup is missing" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.6-flash"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.7-flash"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 25, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.7-flash",
+        "google/gemini-3.6-flash",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
+}
+
 test "picker curation skips fast variants in provider scan but keeps them selectable" {
     const candidates = [_]ModelCatalogEntry{
         .{ .id = @constCast("zai/glm-5.2"), .model_type = @constCast("language"), .released = 100, .has_tool_use = true },
@@ -1121,9 +1223,9 @@ test "projectModelIds preserves order and returns owned copies" {
 
 test "catalog order prefers tool use, tier, provider, then recency" {
     var entries = [_]ModelCatalogEntry{
-        .{ .id = @constCast("mistral/large-x"), .model_type = @constCast("language"), .released = 100 },
+        .{ .id = @constCast("mistral/mistral-large-4"), .model_type = @constCast("language"), .released = 100 },
         .{ .id = @constCast("anthropic/claude-haiku-4.5"), .model_type = @constCast("language"), .released = 99, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-flash"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-code-fast-1"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.5"), .model_type = @constCast("language"), .released = 3, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
@@ -1134,22 +1236,96 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", entries[0].id);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.5", entries[1].id);
     try std.testing.expectEqualStrings("openai/gpt-5", entries[2].id);
-    try std.testing.expectEqualStrings("xai/grok-flash", entries[3].id);
+    try std.testing.expectEqualStrings("xai/grok-code-fast-1", entries[3].id);
     try std.testing.expectEqualStrings("anthropic/claude-haiku-4.5", entries[4].id);
-    try std.testing.expectEqualStrings("mistral/large-x", entries[5].id);
+    try std.testing.expectEqualStrings("mistral/mistral-large-4", entries[5].id);
 }
 
-test "catalog order lists newer gpt and grok majors before older ones" {
+test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever their release dates" {
+    var entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-2.5-pro"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 500, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+        .{ .id = @constCast("google/gemma-4-31b-it"), .model_type = @constCast("language"), .released = 600, .has_tool_use = true },
+    };
+
+    sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
+
+    // The lineup is in the first tier, so no Google model, by tier or by
+    // release date, comes before it.
+    const expected = [_][]const u8{
+        "openai/gpt-5",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-2.5-pro",
+        "xai/grok-4.7",
+        "google/gemma-4-31b-it",
+        "google/gemini-4-argon",
+        "google/gemini-3.8-flash",
+    };
+    for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
+}
+
+test "a mini tier needs mini as a word of the id, not inside gemini or minimax" {
+    for ([_][]const u8{ "openai/gpt-5.4-mini", "openai/o4-mini", "openai/gpt-4o-mini", "codex-mini-latest", "openai/gpt-5.1-codex-mini" }) |id| {
+        try std.testing.expectEqual(@as(u8, 3), modelTierRank(id));
+    }
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("minimax/minimax-m3"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("google/gemma-4-31b-it"));
+    try std.testing.expectEqual(@as(u8, 2), modelTierRank("google/gemini-3.8-flash"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("google/gemini-2.5-flash-lite"));
+    try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/gemini-2.5-pro"));
+    // A word inside another word, then the same word on its own.
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("acme/minimal-test-mini"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("mini"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("openai/GPT-5.4-MINI"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("acme/test-5mini"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank(""));
+    inline for (gemini_lineup) |id| {
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/" ++ id));
+    }
+}
+
+test "a picker highlight leaves out mini, nano, oss, and safeguard variants only as words of the id" {
+    for ([_][]const u8{ "openai/gpt-5.4-mini", "openai/gpt-5-nano", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b" }) |id| {
+        try std.testing.expect(!isPickerCandidate(.{ .id = @constCast(id), .model_type = @constCast("language") }));
+    }
+    // Test names with each variant inside a longer word.
+    for ([_][]const u8{ "acme/test-minimal", "acme/test-nanoid", "acme/test-ossified", "acme/test-safeguarded" }) |id| {
+        try std.testing.expect(isPickerCandidate(.{ .id = @constCast(id), .model_type = @constCast("language") }));
+    }
+}
+
+test "the short tier keywords count only as words of the id" {
+    // Test names hold each keyword inside a longer word.
+    for ([_][]const u8{ "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta" }) |id| {
+        try std.testing.expectEqual(@as(u8, 1), modelTierRank(id));
+    }
+    for ([_][]const u8{ "openai/o1", "openai/o3", "openai/o3-pro", "moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4-pro" }) |id| {
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
+    }
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("amazon/nova-lite"));
+    try std.testing.expectEqual(@as(u8, 4), modelTierRank("interfaze/interfaze-beta"));
+}
+
+test "catalog order lists newer gpt and grok releases before older ones" {
     // The Gateway lists models oldest first.
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("openai/gpt-4.1"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol-fast"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.5"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6.1-sol"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6.1-sol-fast"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-5"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
     };
 
     sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
@@ -1160,16 +1336,18 @@ test "catalog order lists newer gpt and grok majors before older ones" {
         "openai/gpt-6-sol",
         "openai/gpt-5.6-sol",
         "openai/gpt-5.6-sol-fast",
-        "xai/grok-5",
         "xai/grok-4.7",
+        "xai/grok-4.5",
         "openai/gpt-4.1",
     };
     for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
 }
 
 test "featured deepseek slot prefers the pro variant at equal recency" {
+    // deepseek/deepseek-v4-test is a test name for the family's plain model, shorter
+    // than the flash id, so it sorts first at an equal release date.
     const candidates = [_]ModelCatalogEntry{
-        .{ .id = @constCast("deepseek/deepseek-v4"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
+        .{ .id = @constCast("deepseek/deepseek-v4-test"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
         .{ .id = @constCast("deepseek/deepseek-v4-flash"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
         .{ .id = @constCast("deepseek/deepseek-v4-pro"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
     };
@@ -1179,7 +1357,7 @@ test "featured deepseek slot prefers the pro variant at equal recency" {
 
     try std.testing.expectEqual(@as(usize, 3), curated.items.len);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-pro", curated.items[0].id);
-    try std.testing.expectEqualStrings("deepseek/deepseek-v4", curated.items[1].id);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4-test", curated.items[1].id);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-flash", curated.items[2].id);
 }
 

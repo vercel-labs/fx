@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../core/config/experiments.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -64,6 +65,7 @@ pub fn loadModServersForProfile(
         _ = .{ home, profile, diagnostics, out_pins, out_mods_root };
         return .empty;
     }
+    if (!experiments.on(.mods)) return .empty;
     const mods_dir = try profile_paths.modsDir(alloc, home);
     errdefer alloc.free(mods_dir);
 
@@ -138,20 +140,7 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
         return loaded;
     };
     defer choice_load.deinit(alloc);
-    for (choice_load.diagnostics.items) |diagnostic| {
-        var name_buf: [256]u8 = undefined;
-        debug_trace.logf(
-            "mcp",
-            "workspace MCP choice diagnostic cause={s} server={s}",
-            .{
-                @tagName(diagnostic.cause),
-                if (diagnostic.server_name) |name|
-                    debug_trace.terminalPreview(name_buf[0..], name)
-                else
-                    "none",
-            },
-        );
-    }
+    traceChoiceDiagnostics(choice_load.diagnostics.items);
 
     var workspace = try workspace_config.load(
         alloc,
@@ -336,6 +325,24 @@ pub fn renderNotes(alloc: Allocator, diagnostics: []const project_config.Workspa
         rendered += 1;
     }
     return notes;
+}
+
+fn traceChoiceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
+    for (diagnostics) |diagnostic| {
+        var name_buf: [256]u8 = undefined;
+        debug_trace.logf(
+            "mcp",
+            "workspace MCP choice diagnostic cause={s} server={s}",
+            .{
+                @tagName(diagnostic.cause),
+                if (diagnostic.server_name) |name|
+                    debug_trace.terminalPreview(name_buf[0..], name)
+                else
+                    "none",
+            },
+        );
+    }
 }
 
 fn traceWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
@@ -1552,6 +1559,49 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
     try std.testing.expectEqual(@as(usize, 0), inspected.snapshot.configuration_issues.len);
 }
 
+test "with experimental.mods off, no mod MCP server loads and the mods folder gets no pin" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcp\":{\"prof\":{\"command\":\"prof-cmd\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"from_mod\":{\"command\":\"bin/srv\"}}}" });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    const pins_path = "home/.fx/mods/.locks/" ++ mods_mod.pins.pins_dir_name;
+
+    {
+        experiments.forceForTest(.mods, false);
+        defer experiments.forceForTest(.mods, true);
+        var loaded = try loadNativeConfigs(alloc, workspace);
+        defer loaded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+        try std.testing.expectEqualStrings("prof", loaded.configs.items[0].name);
+        try std.testing.expect(loaded.mod_pins == null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, pins_path, .{}));
+    }
+
+    var loaded = try loadNativeConfigs(alloc, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
+    try tmp.dir.access(io, pins_path, .{});
+}
+
 test "a broken mod MCP manifest in the store skips only that mod and keeps profile servers" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -1693,4 +1743,39 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
         io_mod.sleep(20 * std.time.ns_per_ms);
     }
     try std.testing.expect(collected);
+}
+
+test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const diagnostics = [_]project_config.WorkspaceDiagnostic{.{
+        .cause = .approved_rejected_overlap,
+        .server_name = @constCast("overlap-srv"),
+    }};
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    traceChoiceDiagnostics(&diagnostics);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
+    traceChoiceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    traceChoiceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
 }

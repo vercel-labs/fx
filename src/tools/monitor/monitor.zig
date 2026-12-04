@@ -8,6 +8,7 @@
 const std = @import("std");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
@@ -42,7 +43,7 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "monitor" };
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "monitor" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
     const args = parsed.value.object;
@@ -67,7 +68,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     input.* = .{ .action = action };
     errdefer input.deinit(ctx.allocator);
     input.command = try ctx.allocator.dupe(u8, command);
-    input.label = try cleanLabel(ctx.allocator, if (label.len > 0) label else command);
+    input.label = try cleanLabel(ctx.allocator, ctx.scratch_allocator, if (label.len > 0) label else command);
     input.id = try ctx.allocator.dupe(u8, id);
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -78,10 +79,11 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     alloc.destroy(input);
 }
 
-/// One terminal-safe line of at most `max_label_bytes`.
-fn cleanLabel(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
-    var encoded = try text_utils.encodeTerminalSafeInline(alloc, raw, max_label_bytes);
-    defer encoded.deinit(alloc);
+/// One terminal-safe line of at most `max_label_bytes`. The encoding's buffers
+/// live in `scratch`; only the label is kept in `alloc`.
+fn cleanLabel(alloc: Allocator, scratch: Allocator, raw: []const u8) Allocator.Error![]u8 {
+    var encoded = try text_utils.encodeTerminalSafeInline(scratch, raw, max_label_bytes);
+    defer encoded.deinit(scratch);
     return alloc.dupe(u8, encoded.bytes);
 }
 
@@ -124,11 +126,11 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
         },
         .success => |body| {
             defer ctx.allocator.free(body);
-            const id = sessionId(ctx.allocator, body) catch |err| {
+            const id = sessionId(ctx.allocator, ctx.scratch_allocator, body) catch |err| {
                 if (shell_commit) |token| tool_dispatch.reportResultCommit(ctx, token);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
-                    error.NoSessionId => .{ .failure = try endedAtOnce(ctx.allocator, body) },
+                    error.NoSessionId => .{ .failure = try endedAtOnce(ctx.allocator, ctx.scratch_allocator, body) },
                 };
             };
             defer ctx.allocator.free(id);
@@ -185,9 +187,11 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
 }
 
 /// The failure for a command whose shell result already reports its end,
-/// read from that result's `output_delta` and `exit_code`.
-fn endedAtOnce(alloc: Allocator, body: []const u8) Allocator.Error![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+/// read from that result's `output_delta` and `exit_code`. The parse tree
+/// lives in `scratch`; the returned text is built in `alloc` before the tree
+/// is freed.
+fn endedAtOnce(alloc: Allocator, scratch: Allocator, body: []const u8) Allocator.Error![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return endedText(alloc, "", .unknown),
     };
@@ -296,10 +300,11 @@ fn shellArguments(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The `session_id` a shell result names, owned. A result without one means
-/// the command had ended and left nothing to monitor.
-fn sessionId(alloc: Allocator, body: []const u8) error{ OutOfMemory, NoSessionId }![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+/// The `session_id` a shell result names, owned by `alloc`. The parse tree
+/// lives in `scratch`. A result without one means the command had ended and
+/// left nothing to monitor.
+fn sessionId(alloc: Allocator, scratch: Allocator, body: []const u8) error{ OutOfMemory, NoSessionId }![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NoSessionId,
     };
@@ -380,6 +385,32 @@ fn expectRefused(args: []const u8, needle: []const u8) !void {
     }
 }
 
+test "monitor decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"action\":\"list\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Action.list, input.action);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "monitor start with a 64 KB label cuts it and leaves only its input in the turn" {
+    const arguments = "{\"action\":\"start\",\"command\":\"x\",\"label\":\"" ++ text_utils.repeat("a", 64 * 1024) ++ "\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Action.start, input.action);
+    try std.testing.expectEqualStrings("x", input.command);
+    try std.testing.expect(input.label.len <= max_label_bytes);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "start reads its command and label, and a missing label is the command" {
     const input = try testDecode("{\"action\":\"start\",\"command\":\"gh pr checks 9 --watch\",\"label\":\"ci\"}");
     defer input.deinit(std.testing.allocator);
@@ -445,11 +476,32 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
 }
 
 test "the session id comes from a running shell result" {
-    const id = try sessionId(std.testing.allocator, "{\"session_id\":\"shell-3\",\"state\":\"running\"}");
+    const id = try sessionId(std.testing.allocator, std.testing.allocator, "{\"session_id\":\"shell-3\",\"state\":\"running\"}");
     defer std.testing.allocator.free(id);
     try std.testing.expectEqualStrings("shell-3", id);
-    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, "{\"state\":\"completed\"}"));
-    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, "not json"));
+    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, std.testing.allocator, "{\"state\":\"completed\"}"));
+    try std.testing.expectError(error.NoSessionId, sessionId(std.testing.allocator, std.testing.allocator, "not json"));
+}
+
+test "monitor session id parses the shell result in the scratch allocator and leaves only the id in the turn" {
+    const body = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"session_id\":\"shell-3\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const id = try sessionId(turn.allocator(), std.testing.allocator, body);
+    try std.testing.expectEqualStrings("shell-3", id);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "monitor ended-at-once text parses the shell result in the scratch allocator and leaves only the text in the turn" {
+    const body = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"exit_code\":1,\"output_delta\":\"done\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const text = try endedAtOnce(turn.allocator(), std.testing.allocator, body);
+    try std.testing.expectEqualStrings(
+        "monitor not started: the command ended within 2 seconds; it exited with code 1. Its output:\ndone",
+        text,
+    );
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {

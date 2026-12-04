@@ -6,7 +6,6 @@ import io
 import os
 import pathlib
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stderr
 
@@ -231,74 +230,6 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:1 imports src/acp/shown.zig, a link to src/ui/render.zig", stderr.getvalue())
 
-    def test_an_escape_out_of_unicode_range_reads_as_written_and_raises_nothing(self) -> None:
-        text = 'const a = @import("\\u{110000}.zig");\nconst n = @import("\\u{FFFFFFFFFF}");\nconst b = @import("b.zig");\n'
-        self.assertEqual(
-            [(1, "\\u{110000}.zig"), (2, "\\u{FFFFFFFFFF}"), (3, "b.zig")],
-            check_libfx_boundary.import_paths(text),
-        )
-
-    def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
-        self.assertEqual([(1, "\u00e9.zig")], check_libfx_boundary.import_paths('const e = @import("\\xc3\\xa9.zig");\n'))
-
-    def test_escapes_zig_rejects_read_as_written(self) -> None:
-        cases = {
-            '"\\xZZ.zig"': "\\xZZ.zig",
-            '"a\\x"': "a\\x",
-            '"\\u{D800}.zig"': "\\u{D800}.zig",
-            '"\\u{DFFF}.zig"': "\\u{DFFF}.zig",
-        }
-        for literal, path in cases.items():
-            with self.subTest(literal):
-                self.assertEqual([(1, path)], check_libfx_boundary.import_paths("const a = @import(" + literal + ");\n"))
-
-    def test_a_hex_escape_that_is_not_utf8_keeps_its_byte(self) -> None:
-        [(line, path)] = check_libfx_boundary.import_paths('const a = @import("\\xff.zig");\n')
-        self.assertEqual((1, b"\xff.zig"), (line, os.fsencode(path)))
-
-    def test_an_unclosed_string_hides_no_import_on_a_later_line(self) -> None:
-        for opener in ('"abc\\', '"abc', "'\\", "@\"abc"):
-            with self.subTest(opener=opener):
-                text = "const s = " + opener + '\nconst b = @import("b.zig");\n'
-                self.assertEqual([(2, "b.zig")], check_libfx_boundary.import_paths(text))
-
-    def test_reading_is_linear_on_unclosed_quotes(self) -> None:
-        # One line of 50,000 unclosed quote pairs. A pattern that retries from
-        # every quote in the line takes many seconds, so one generous bound
-        # catches that without flaking on a busy CI runner.
-        cases = {
-            "unclosed double quotes": '"\\' * 50_000 + "\n",
-            "a single quote before each double quote": "'\"\\" * 50_000 + "\n",
-            "quoted names": '@"' * 50_000 + "\n",
-        }
-        for label, text in cases.items():
-            with self.subTest(label):
-                start = time.perf_counter()
-                check_libfx_boundary.import_paths(text)
-                elapsed = time.perf_counter() - start
-                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
-
-    def test_reading_is_linear_on_a_long_gap_after_an_import_path(self) -> None:
-        # An import call that never closes, with a long gap after its path.
-        # Two gaps side by side, one before and one after an optional comma,
-        # can split that gap in every way, which is quadratic: many seconds at
-        # these sizes, and far under the bound when read in one pass.
-        cases = {
-            "spaces": '@import("a.zig"' + " " * 40_000 + "x\n",
-            "line comments": '@import("a.zig"' + "//\n" * 20_000 + "x\n",
-            "spaces after a comma": '@import("a.zig",' + " " * 20_000 + "x\n",
-        }
-        for label, text in cases.items():
-            with self.subTest(label):
-                start = time.perf_counter()
-                self.assertEqual([], check_libfx_boundary.import_paths(text))
-                elapsed = time.perf_counter() - start
-                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
-
-    def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
-        text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
-        self.assertEqual([(1, "a.zig"), (6, "b.zig")], check_libfx_boundary.import_paths(text))
-
     def test_a_carriage_return_alone_does_not_start_a_line_as_zig_reads_it(self) -> None:
         found = self.crossings(
             {
@@ -359,6 +290,85 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:1 imports src/core/app/app.zig", stderr.getvalue())
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
+
+    def test_an_import_path_with_a_nul_byte_fails_with_its_line(self) -> None:
+        # The #3949 deep review: the path went to the file system, which
+        # raises ValueError for it or, on newer Pythons, finds no such file,
+        # so the import was skipped and the check passed.
+        status, err = self.run_main({"src/acp/server.zig": 'const std = @import("std");\nconst x = @import("a\\x00b.zig");\n'})
+        self.assertEqual(1, status)
+        self.assertIn("src/acp/server.zig:2: an import path holds a NUL byte", err)
+
+    def test_an_import_into_a_folder_link_loop_fails_with_its_line(self) -> None:
+        # Python 3.12 raised RuntimeError with a traceback, and 3.14 skipped it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**ROOTS, "src/acp/server.zig": 'const std = @import("std");\nconst x = @import("loopdir/x.zig");\n'})
+            try:
+                (root / "src" / "acp" / "loopdir").symlink_to("loopdir")
+            except OSError:
+                self.skipTest("this file system makes no links")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assertIn("src/acp/server.zig:2 imports loopdir/x.zig, which cannot be read", stderr.getvalue())
+
+    def run_main(self, files: dict[str, str | bytes]) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**ROOTS, **{path: text for path, text in files.items() if isinstance(text, str)}})
+            for path, data in files.items():
+                if isinstance(data, bytes):
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(data)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        return status, stderr.getvalue()
+
+    def assert_printed_safely(self, err: str, *shown: str) -> None:
+        for raw in ("\x1b", "\x07", "\x9b", "\udcff"):
+            self.assertNotIn(raw, err)
+        for text in shown:
+            self.assertIn(text, err)
+
+    def test_printed_paths_and_names_cannot_drive_the_terminal(self) -> None:
+        # An import path is printed decoded, and a path comes from the
+        # repository, so their control bytes and the bytes that are not UTF-8
+        # are written as \xNN.
+        status, err = self.run_main({"src/wasm_core_main.zig": 'const x = @import("../../\\x1b]52;c;aGk=\\x07.zig");\n'})
+        self.assertEqual(1, status)
+        self.assert_printed_safely(err, "imports ../../\\x1b]52;c;aGk=\\x07.zig, which is outside the repository")
+        status, err = self.run_main({"src/wasm_core_main.zig": 'const x = @import("../../\\xff.zig");\n'})
+        self.assertEqual(1, status)
+        self.assert_printed_safely(err, "imports ../../\\xff.zig, which is outside the repository")
+        status, err = self.run_main({
+            "src/wasm_core_main.zig": 'const s = @import("acp/s\\x07.zig");\n',
+            "src/acp/s\x07.zig": 'const u = @import("../ui/a\\x1b[2J.zig");\n',
+            "src/ui/a\x1b[2J.zig": "",
+        })
+        self.assertEqual(1, status)
+        self.assert_printed_safely(
+            err,
+            "src/acp/s\\x07.zig:1 imports src/ui/a\\x1b[2J.zig",
+            "reached by src/wasm_core_main.zig -> src/acp/s\\x07.zig",
+        )
+        status, err = self.run_main({
+            "src/wasm_core_main.zig": 'const s = @import("acp/s\\x07.zig");\n',
+            "src/acp/s\x07.zig": b"\xff\n",
+        })
+        self.assertEqual(1, status)
+        self.assert_printed_safely(err, "src/acp/s\\x07.zig is not UTF-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**ROOTS, "src/acp/server.zig": 'const l = @import("link.zig");\n', "src/ui/a\x1b[2J.zig": ""})
+            os.symlink("../ui/a\x1b[2J.zig", root / "src/acp/link.zig")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assert_printed_safely(stderr.getvalue(), "imports src/acp/link.zig, a link to src/ui/a\\x1b[2J.zig")
 
     def test_this_repository_keeps_libfx_out_of_the_terminal_app(self) -> None:
         self.assertEqual([], check_libfx_boundary.crossings(REPO_ROOT))

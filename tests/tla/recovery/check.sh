@@ -11,7 +11,7 @@
 #   stale-socket        a dead pooled connection shown as a failure        NoFalseAlarm
 #   frozen-status       a retry warning left over a streaming answer       StatusHonest
 #   no-closing          a closed window treated as a crash                 ResumesAfterClose
-#   never-ask           a request that crashes fx resumes forever          CrashLoopAsks
+#   no-guard            a request that crashes fx resumes forever          CrashLoopStops
 #   hot-retry           resending at once after a failure                  NoHotRetry
 #   send-without-save   a retry sent without saving the record first       SaveBeforeSend
 #   yield-retry-status  a continued turn shown as a retry ("attempt 2")    NoFalseAlarm
@@ -38,22 +38,27 @@
 # resume-today.cfg is fx before it, which leaves an interrupted request for
 # the user (AutoResumes). Each resume-mutation-*.cfg plants one defect:
 #
-#   no-closing          a closed window counted as a crash                 NoFalseCrashQuestion
-#   no-clear            a finished request's record left behind            NoFalseCrashQuestion
-#   send-before-save    a send on the wire before its record is saved      CrashLoopAsks
-#   reset-on-resume     a resumed request saves a fresh death count        CrashLoopAsks
+#   no-closing          a closed window counted as a crash                 NoFalseCrash
+#   no-clear            a finished request's record left behind            NoFalseCrash
+#   send-before-save    a send on the wire before its record is saved      CrashLoopStops
+#   reset-on-resume     a resumed request saves a fresh death count        CrashLoopStops
 #   resume-answered     a turn whose final answer was saved sent again     DoneNeverResent
 #   resume-cancelled    a turn the user cancelled sent again               CancelNeverResumes
-#   ignore-age          a day-old request sent again without asking        OldAsks
 #   no-lock             a second fx resuming a session another holds       OneWorker
-#   yield-unclean       an upgrade's restart saved as a death              NoFalseCrashQuestion
+#   yield-unclean       an upgrade's restart saved as a death              NoFalseCrash
 #   yield-first         a turn stopped for a restart before it is logged   YieldContinues
-#   yield-unsaved       a stop whose save failed, left as a clean stop     NoFalseCrashQuestion
+#   yield-unsaved       a stop whose save failed, left as a clean stop     NoFalseCrash
 #   note-turn           a resumed turn started as a new turn with no work  SameTurn
 #   cancel-strands      a cancelled restart leaves a held turn stopped     HeldOnlyWhileRestartWaits
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
-#   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
-#   fail-open           a turn that failed for good left open              CancelNeverResumes
+#   cancel-unsaved      a held turn sends with its clean record            CrashLoopStops
+#   guard-asks          at the guard, the launch asks                      ResumeNeverAsks
+#   no-guard            the turn continues whatever its count              CrashLoopStops
+#   guard-late          the guard looks only at the first send, after a    CrashLoopStops
+#                       steer hid the count or a saved answer was delivered
+#   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
+#   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
+#   fail-open           a failed turn left open reads as a crash           NoFalseCrash
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel, with
@@ -73,11 +78,16 @@
 #   cancel-skips-subagents  a cancel leaves a held subagent held         HeldOnlyWhileRestartWaits
 #   auto-ignores-draft  the automatic restart fires with a draft open      AutoRestartOnlyWhenIdle
 #   screen-mail-ignored Ctrl+G skips a message waiting for the subagent on screen  NoMailLostAtExit
-#   admits-during-wait  a subagent not yet opened takes a message while the restart waits  NoTurnPassesBoundaryWhileWaiting
 #   queue-skips-wait    a message admitted before Ctrl+G queues during the wait  NoMailLostAtExit
 #   ctrlg-no-recheck    Ctrl+G waits for the turns though a message queued after its check  NoMailLostAtExit
 #   steer-skips-ask     a busy subagent's worker takes a steered message after the ask  NoMailLostAtExit
 #   recheck-skips-unregistered  Ctrl+G's check skips a message for a subagent the app does not list yet  NoMailLostAtExit
+#   copied-ask          a subagent the app lists after Ctrl+G asked begins its turn unasked  NoTurnPassesBoundaryWhileWaiting
+#   exit-skips-start    the restart exits while a subagent's start has not reached its worker  NoStartLostAtExit
+#
+# restart-wait-host-admits.cfg has the host admit a message while the
+# restart waits, and must pass: every worker reads the restart's stop
+# request, so the worker the message reaches refuses it.
 #
 # The two restart-wait-simulate-*.cfg run random behaviors with and
 # without faults.
@@ -100,7 +110,8 @@
 #
 # HeadlessClose.tla models how `fx ask` and `fx acp` end on a signal, or
 # on the end of the client's input, in the middle of a turn, with the
-# closer's two steps: the save, then the exit.
+# closer's three steps: the handler's take, the save, then the exit, and
+# the host's claim on its own exit.
 # headless-close-ask.cfg and headless-close-acp.cfg are the design and must
 # pass. headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
 # SIGTERM (CloseResumes) and dies on SIGHUP with its send's record
@@ -119,6 +130,13 @@
 #                       a death                                            NoFalseCrash
 #   latch-skips-record-only  a request after the save writes no record
 #                       but is still sent                                  NoStepAfterClose
+#   replay-skips-hold   the request a refreshed sign-in sends again skips
+#                       the hold                                           NoStepAfterClose
+#   exit-checks-latch-only  the host's exit looks only at the save's
+#                       latch, so a run that ends between the handler and
+#                       the save ends fx itself                            OneEnd
+#   eof-skips-claim     fx acp's end of input closes without the claim,
+#                       so during a signal's close it ends fx with status 0 OneEnd
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -128,7 +146,7 @@
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -141,7 +159,7 @@ Recovery recovery-mutation-stale-socket NoFalseAlarm
 Recovery recovery-mutation-yield-retry-status NoFalseAlarm
 Recovery recovery-mutation-frozen-status StatusHonest
 Recovery recovery-mutation-no-closing ResumesAfterClose
-Recovery recovery-mutation-never-ask CrashLoopAsks
+Recovery recovery-mutation-no-guard CrashLoopStops
 Recovery recovery-mutation-hot-retry NoHotRetry
 Recovery recovery-mutation-send-without-save SaveBeforeSend
 Recovery recovery-mutation-poll-reopens StatusHonest
@@ -163,22 +181,26 @@ RecoveryTimed recovery-mutation-never-poll PollBounded
 Resume resume -
 Resume resume-deep -
 Resume resume-today AutoResumes
-Resume resume-mutation-no-closing NoFalseCrashQuestion
-Resume resume-mutation-no-clear NoFalseCrashQuestion
-Resume resume-mutation-send-before-save CrashLoopAsks
-Resume resume-mutation-reset-on-resume CrashLoopAsks
+Resume resume-mutation-no-closing NoFalseCrash
+Resume resume-mutation-no-clear NoFalseCrash
+Resume resume-mutation-send-before-save CrashLoopStops
+Resume resume-mutation-reset-on-resume CrashLoopStops
 Resume resume-mutation-resume-answered DoneNeverResent
 Resume resume-mutation-resume-cancelled CancelNeverResumes
-Resume resume-mutation-ignore-age OldAsks
 Resume resume-mutation-no-lock OneWorker
-Resume resume-mutation-yield-unclean NoFalseCrashQuestion
+Resume resume-mutation-yield-unclean NoFalseCrash
 Resume resume-mutation-yield-first YieldContinues
-Resume resume-mutation-yield-unsaved NoFalseCrashQuestion
+Resume resume-mutation-yield-unsaved NoFalseCrash
 Resume resume-mutation-note-turn SameTurn
 Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
-Resume resume-mutation-cancel-unsaved CrashLoopAsks
-Resume resume-mutation-fail-open CancelNeverResumes
+Resume resume-mutation-cancel-unsaved CrashLoopStops
+Resume resume-mutation-guard-asks ResumeNeverAsks
+Resume resume-mutation-no-guard CrashLoopStops
+Resume resume-mutation-guard-late CrashLoopStops
+Resume resume-mutation-tool-death-uncounted CrashLoopStops
+Resume resume-mutation-rerun-death-uncounted CrashLoopStops
+Resume resume-mutation-fail-open NoFalseCrash -workers 1
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -192,11 +214,13 @@ RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle
 RestartWait restart-wait-mutation-screen-mail-ignored NoMailLostAtExit
-RestartWait restart-wait-mutation-admits-during-wait NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-host-admits -
 RestartWait restart-wait-mutation-queue-skips-wait NoMailLostAtExit
 RestartWait restart-wait-mutation-ctrlg-no-recheck NoMailLostAtExit
 RestartWait restart-wait-mutation-steer-skips-ask NoMailLostAtExit
 RestartWait restart-wait-mutation-recheck-skips-unregistered NoMailLostAtExit
+RestartWait restart-wait-mutation-copied-ask NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-mutation-exit-skips-start NoStartLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
@@ -222,4 +246,7 @@ HeadlessClose headless-close-mutation-no-record KillCounts
 HeadlessClose headless-close-mutation-no-latch NoStepAfterClose
 HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
 HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
+HeadlessClose headless-close-mutation-replay-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
+HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
 EOF

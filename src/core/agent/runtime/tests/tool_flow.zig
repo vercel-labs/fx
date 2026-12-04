@@ -788,11 +788,10 @@ test "a turn asked to yield stops at its next step boundary after the first requ
     // One request went out; the tool ran; the second request never did.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The record the yield left resumes without counting a death.
+    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
-    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
 test "a turn held for a cancelled restart sends its request in the same turn" {
@@ -1071,9 +1070,11 @@ test "a steer that joins a held turn saves the send's record with the rebuilt ch
 
 // A restart asked while a request is on the wire holds the retry that follows
 // its failure. A steer that cancels that hold must not carry the retry's state
-// into the steered request: the steered request opens a first attempt of a new
-// step, so its checkpoint counts no provider attempt before it.
-test "a steer that cancels a held retry starts a new step with a first attempt" {
+// into the steered request: the steered request opens a first attempt, so its
+// checkpoint counts no provider attempt before it. The model had not replied,
+// so the steer joins the step and does not spend it: the turn's second and
+// last step still sends the steered request.
+test "a steer that cancels a held retry joins its step with a first attempt" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
     var yield_flag = std.atomic.Value(bool).init(false);
@@ -1095,6 +1096,7 @@ test "a steer that cancels a held retry starts a new step with a first attempt" 
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
     var config = fixture.config();
     config.yield_flag = &yield_flag;
+    config.agent_step_limit = 2;
     hooks.restart_hold_end = .cancelled;
     hooks.restart_yield_flag = &yield_flag;
 
@@ -1272,11 +1274,10 @@ test "a failed marker write still leaves the yielded turn resumable" {
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.turn_yielded_marks);
-    // The record the yield left resumes without counting a death.
+    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
-    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
 test "a turn on a provider other than the gateway goes on to its end when asked to yield" {
@@ -1372,11 +1373,10 @@ test "a turn whose closing save fails goes on and stops at the next boundary" {
     // The refused stop let the second request go out; the next boundary stopped the turn.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The record the yield left resumes without counting a death.
+    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
-    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
 test "a turn whose closing saves all fail runs to its end and is never marked" {
@@ -1465,8 +1465,8 @@ test "a turn that continues a yielded one sends the user's own message, not the 
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var job = fixture.job();
-    job.recovery_resume = .{};
-    job.continuation = .yielded;
+    job.resumed.request = .{};
+    job.resumed.stop = .yielded;
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -1485,12 +1485,31 @@ test "a resumed request that continues no yielded turn sends the resume note" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var job = fixture.job();
-    job.recovery_resume = .{};
+    job.resumed.request = .{};
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "session_resumed") != null);
+}
+
+test "a resumed request at the crash-loop guard sends nothing and ends the turn with the notice" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var job = fixture.job();
+    job.resumed.request = .{ .crashes = recovery.crash_loop_after };
+
+    try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+    try std.testing.expectEqualStrings(recovery.crash_loop_notice, hooks.system_notices.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_event_count);
 }
 
 test "a turn that continues a yielded resume projects the stopped turn without its abort note" {
@@ -1511,8 +1530,8 @@ test "a turn that continues a yielded resume projects the stopped turn without i
     var continued = continued_fixture.job();
     continued.prompt = @constCast(session_runtime.resumed_request_prompt);
     continued.history = history[0..];
-    continued.recovery_resume = .{};
-    continued.continuation = .yielded;
+    continued.resumed.request = .{};
+    continued.resumed.stop = .yielded;
     try runFakePrompt(&continued_gateway, &continued_hooks, continued_fixture.config(), continued);
 
     var resumed_gateway = FakeGateway.init(alloc, &completions);
@@ -1523,7 +1542,7 @@ test "a turn that continues a yielded resume projects the stopped turn without i
     var resumed = resumed_fixture.job();
     resumed.prompt = @constCast(session_runtime.resumed_request_prompt);
     resumed.history = history[0..];
-    resumed.recovery_resume = .{};
+    resumed.resumed.request = .{};
     try runFakePrompt(&resumed_gateway, &resumed_hooks, resumed_fixture.config(), resumed);
 
     try std.testing.expectEqual(@as(usize, 1), continued_gateway.request_bodies.items.len);
@@ -1541,8 +1560,8 @@ test "a stopped continuation sends the user's prompt, its steps, and the resume 
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var job = fixture.job();
-    job.recovery_resume = .{};
-    job.continuation = .interrupted;
+    job.resumed.request = .{};
+    job.resumed.stop = .interrupted;
     var calls = [_]types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{}" }};
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call_1"),
@@ -1554,7 +1573,7 @@ test "a stopped continuation sends the user's prompt, its steps, and the resume 
     }};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     var steering = [_]types.PersistedSteering{.{ .text = @constCast(continuation.resume_notice), .after_tool_step_count = steps.len }};
-    job.recovery_checkpoint = .{
+    job.resumed.checkpoint = .{
         .turn_id = 1,
         .user = .{ .text = @constCast("user prompt") },
         .assistant_source = @constCast(""),
@@ -4324,7 +4343,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer recovered_hooks.deinit();
     var recovered = fixture.job();
     recovered.prompt = @constCast("Use $requested-workflow.");
-    recovered.recovery_checkpoint = restored;
+    recovered.resumed.checkpoint = restored;
     try runFakePrompt(&recovered_gateway, &recovered_hooks, config, recovered);
     try std.testing.expectEqual(@as(usize, 1), recovered_gateway.request_bodies.items.len);
     const recovered_body = recovered_gateway.request_bodies.items[0];
@@ -4352,7 +4371,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer older_hooks.deinit();
     var older_job = fixture.job();
     older_job.prompt = @constCast("Use $requested-workflow.");
-    older_job.recovery_checkpoint = older;
+    older_job.resumed.checkpoint = older;
     try runFakePrompt(&older_gateway, &older_hooks, config, older_job);
     const older_body = older_gateway.request_bodies.items[0];
     try std.testing.expectEqualStrings(sent_users.items[0], (try userMessageTexts(arena, older_body)).items[0]);

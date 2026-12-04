@@ -51,20 +51,39 @@
 # their planted bugs; accepted-simulate-ideal and accepted-simulate-nonideal
 # run random behaviors. Pass `accepted` to run only the AcceptedInput checks.
 #
+# HistoryReadBack models the history fx sends live and the one a reload
+# reads, after any mix of compaction, crash, continuation, give-up, and a
+# turn fx drops. readback-current-* show fx before this design loses or
+# brings back a stopped turn's steps on reload, after a give-up, after a
+# request that failed in a turn fx dropped, or after a compaction inside
+# such a turn. readback-design-a, readback-design-a-replay, and
+# readback-design-b must pass; readback-design-a-by-number, which also names
+# the continued turn in the marker, reaches the same states as
+# readback-design-a-replay, and readback-mutant-a-number-only shows the
+# number alone fixes nothing. readback-design-a-rewrite adds a write that
+# reads back changed and writes the continuation's log turn again; it must
+# pass, and readback-mutant-a-one-turn, which looks for the give-up only in
+# the compaction line's own turn, must fail. readback-restated shows a give-up written as a
+# new compaction line fails under the old replay. Each other
+# readback-mutant-* plants one bug its property must catch, and each
+# readback-witness-* must be violated. Pass `readback` to run only these.
+#
 # Run the real binary along the models and have TLC check every run:
 #   bun test ../drivers/session/
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 if [ "$#" -gt 0 ]; then
     expanded=""
     for arg in "$@"; do
-        if [ "$arg" = "accepted" ]; then
+        if [ "$arg" = "readback" ]; then
+            expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-simulate-ideal readback-simulate-nonideal"
+        elif [ "$arg" = "accepted" ]; then
             expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-simulate-ideal accepted-simulate-nonideal"
         else
             expanded="$expanded $arg"
@@ -155,4 +174,31 @@ AcceptedInput accepted-mutant-a2-marker-later DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-withdraw-before-composer AcceptedSurvives
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted
+HistoryReadBack readback-current-pre-cut LiveIsReload
+HistoryReadBack readback-current-multi-hop LiveIsReload
+HistoryReadBack readback-design-a -
+HistoryReadBack readback-design-b -
+HistoryReadBack readback-restated LiveIsReload
+HistoryReadBack readback-mutant-a-no-pre-cut LiveIsReload
+HistoryReadBack readback-mutant-a-log-number LiveIsReload
+HistoryReadBack readback-mutant-a-no-pending LiveIsReload
+HistoryReadBack readback-mutant-b-no-pre-cut GiveUpKeepsStopped
+HistoryReadBack readback-current-idle-compact LiveIsReload
+HistoryReadBack readback-a-idle-compact -
+HistoryReadBack readback-current-failed-request LiveIsReload
+HistoryReadBack readback-design-a-replay -
+HistoryReadBack readback-design-a-by-number -
+HistoryReadBack readback-current-compact-in-dropped LiveIsReload
+HistoryReadBack readback-mutant-a-pieces-only LiveIsReload
+HistoryReadBack readback-mutant-a-number-only LiveIsReload
+HistoryReadBack readback-design-a-rewrite -
+HistoryReadBack readback-mutant-a-one-turn LiveIsReload
+HistoryReadBack readback-witness-failed-request NeverContinuedAfterDrop
+HistoryReadBack readback-witness-multi-hop-cut NeverGiveUpMultiHopCut
+HistoryReadBack readback-witness-pre-cut NeverGiveUpPreCut
+HistoryReadBack readback-witness-copy-cut NeverGiveUpCopyCut
+HistoryReadBack readback-witness-stale NeverStale
+HistoryReadBack readback-witness-retry NeverRetriedAfterGiveUp
+HistoryReadBack readback-simulate-ideal simulate $sim
+HistoryReadBack readback-simulate-nonideal simulate $sim
 EOF

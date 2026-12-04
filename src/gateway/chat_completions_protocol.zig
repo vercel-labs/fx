@@ -15,6 +15,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -121,7 +122,7 @@ fn check_json_depth(text: []const u8) Error!void {
 /// `body` itself.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
     const secret = credential orelse return body;
-    defer alloc.free(body);
+    defer secret_wipe.zeroAndFree(alloc, body);
     return redact_error_detail(alloc, body, secret);
 }
 
@@ -155,21 +156,24 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
 pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []const u8) Allocator.Error![]u8 {
     if (raw.len > 64 * 1024 or credential.len > 16 * 1024) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     check_json_depth(raw) catch return alloc.dupe(u8, "Provider error details exceeded the nesting limit");
+    // Built through Wiping: the parse tree and the growing writers give back blocks that hold the credential.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const json_shaped = trimmed.len != 0 and (trimmed[0] == '{' or trimmed[0] == '[' or trimmed[0] == '"');
-    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, wiped, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => if (json_shaped) return alloc.dupe(u8, "Provider error details could not be decoded") else null,
     };
     defer if (parsed) |*value| value.deinit();
-    const detail = if (parsed) |value| try std.json.Stringify.valueAlloc(alloc, value.value, .{}) else try alloc.dupe(u8, raw);
+    const detail = if (parsed) |value| try std.json.Stringify.valueAlloc(wiped, value.value, .{}) else try alloc.dupe(u8, raw);
     if (detail.len > 64 * 1024) {
-        defer alloc.free(detail);
+        secret_wipe.zeroAndFree(alloc, detail);
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
-    errdefer alloc.free(detail);
-    const encoded = try std.json.Stringify.valueAlloc(alloc, credential, .{});
-    defer alloc.free(encoded);
+    errdefer secret_wipe.zeroAndFree(alloc, detail);
+    const encoded = try std.json.Stringify.valueAlloc(wiped, credential, .{});
+    defer secret_wipe.zeroAndFree(alloc, encoded);
     text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
     text_utils.maskLiteral(detail, credential);
     return detail;
@@ -198,6 +202,42 @@ test "chat completions error masking survives JSON and recovery decoding" {
     const bounded = try redact_error_detail(alloc, nested, "alpha");
     defer alloc.free(bounded);
     try std.testing.expectEqualStrings("Provider error details exceeded the nesting limit", bounded);
+}
+
+test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const detail = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"bad key\"}}", "SECRET_MARK");
+    scan.allocator().free(detail);
+    try scan.expectWiped();
+}
+
+test "redactOwnedErrorBody wipes the body it replaces, echoed credential included" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused SECRET_MARK"), "SECRET_MARK");
+    alloc.free(plain);
+    const escaped = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\"}}"), "SECRET_MARK");
+    alloc.free(escaped);
+    const filler: [3000]u8 = @splat('x');
+    const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"refused SECRET_MARK {s}\"}}}}", .{filler[0..]});
+    defer std.testing.allocator.free(long_text);
+    const long = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, long_text), "SECRET_MARK");
+    alloc.free(long);
+    try scan.expectWiped();
+}
+
+test "redact_error_detail wipes an echoed credential it builds and frees" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const filler: [3000]u8 = @splat('x');
+    const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"rejected SECRET_MARK {s}\"}}}}", .{filler[0..]});
+    defer std.testing.allocator.free(long_text);
+    const long = try redact_error_detail(scan.allocator(), long_text, "SECRET_MARK");
+    scan.allocator().free(long);
+    const escaped = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"rejected \\u0053ECRET_MARK\"}}", "SECRET_MARK");
+    const escaped_has_secret = std.mem.find(u8, escaped, "SECRET_MARK") != null;
+    scan.allocator().free(escaped);
+    try std.testing.expect(!escaped_has_secret);
+    try scan.expectWiped();
 }
 
 test "chat completions error masking releases partial allocations" {

@@ -12,17 +12,28 @@
 \* its source token: every mark cell on screen is a mark of the final output on the same
 \* row, with the same token.
 \*
+\* Requirement NoUnfinalCell: never show a cell in a kind it does not keep. Every word or
+\* mark cell on screen is in the final output on the same row, from the same token, in the
+\* same inline kind (plain, bold, or mark).
+\*
 \* Unpaced variants (original StreamTail model, 1 token per Receive, immediate reveal):
 \*   "current"              today: held text is not shown, the tail is empty.
 \*   "design_a"             held text is shown in the tail. A line whose nl has come shows
-\*                          its final cells, as it will commit. The open line is repaired:
-\*                          an "o" opens bold. Rule A: an open line whose tokens are only "o"
-\*                          and "c" shows nothing, as fx's block-marker hide does. Rule B: a
-\*                          run of adjacent "c" with no open "o" before it shows as marks once
-\*                          a token other than "c" follows the run on the line; the run that
-\*                          ends the open text shows nothing.
+\*                          its final cells, as it will commit. The open line shows only its
+\*                          decided prefix, in its final cells: fx shows whole words, so the
+\*                          last word of the open line waits, and so does everything from an
+\*                          "o" that has no "c" yet (FXC-2779). A blank comes before every
+\*                          token except a "c" and a token right after an "o", as
+\*                          tests/tla/drivers/assistant_stream/encode.ts writes them, so a
+\*                          word is a run of tokens with no blank inside. A decided prefix
+\*                          whose tokens are only "o" and "c" shows nothing (rule A).
+\*   "current_repair"       fx before FXC-2779: the open line is repaired. An "o" opens bold
+\*                          to the end of the held text, and a run of adjacent "c" with no
+\*                          open "o" before it shows as marks once a token other than "c"
+\*                          follows it on the line (rule B). A word shown bold under an "o"
+\*                          that never closes turns plain, which NoUnfinalCell catches.
 \*   "design_b"             no tail: each word is written at once, speculatively.
-\*   "mutant_no_repair"     design_a, but the open line shows an unclosed "o" as a mark cell.
+\*   "mutant_no_repair"     current_repair, but the open line shows an unclosed "o" as a mark cell.
 \*   "mutant_tail_history"  design_a, but scrolling may move tail rows to history.
 \*   "mutant_commit_early"  design_a, but a line commits at its nl, before a "u"
 \*                          after it can be seen.
@@ -43,7 +54,7 @@
 \*
 \* ScrollLag 0: the terminal scrolls as soon as rows overflow. 1: one row later.
 \* ChunkMax: maximum tokens per received chunk. W: reveal smoothing window in frames.
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxLen, Variant, ScreenRows, ScrollLag, ChunkMax, W
 
@@ -142,12 +153,13 @@ HeadingAt(i, L) == i + 1 < Len(L) /\ IsUOnly(L[i + 1])
 
 HasClose(ts) == \E j \in 1..Len(ts) : ts[j].tok = "c"
 
+
 WordKind(heading, bold) == IF heading THEN "heading" ELSE IF bold THEN "bold" ELSE "plain"
 
 \* Cells of one line, by mode:
 \*   "final"   the reference rule: a paired mark is hidden, an unpaired "o" or a
 \*             lone "c" is a "mark" cell.
-\*   "tail"    the repaired rule: an "o" opens bold to the end of the held text, and
+\*   "tail"    current_repair's rule: an "o" opens bold to the end of the held text, and
 \*             a run of "c" with no open "o" before it is a "mark" cell only when a
 \*             token other than "c" follows it on the line (rule B).
 \*   "mutant"  the final rule for "o", but the repaired rule for "c".
@@ -172,6 +184,53 @@ Cells(ts, bold, heading, mode) ==
             THEN << [k |-> "mark", n |-> x.n] >> \o Cells(rest, bold, heading, mode)
             ELSE Cells(rest, bold, heading, mode)
 
+\* A blank comes before token j unless it is a "c" or the token before it is an "o"
+\* (tests/tla/drivers/assistant_stream/encode.ts pieceOf), so a word starts at j.
+WordStart(ts, j) == j = 1 \/ (ts[j - 1].tok /= "o" /\ ts[j].tok /= "c")
+
+\* Start of the word that holds token k.
+WordOf(ts, k) == CHOOSE g \in 1..k : WordStart(ts, g) /\ \A h \in (g + 1)..k : ~WordStart(ts, h)
+
+\* An "o" at k that the final rule shows as a mark: it has no partner in ts yet.
+UnpairedOpener(ts, k) ==
+    /\ ts[k].tok = "o"
+    /\ \E j \in 1..Len(Cells(ts, FALSE, FALSE, "final")) :
+           Cells(ts, FALSE, FALSE, "final")[j] = [k |-> "mark", n |-> ts[k].n]
+
+\* Drops everything from the word of the first unpaired "o", until none is left: a pair
+\* that the cut split loses its "c" and must wait too.
+RECURSIVE Settle(_)
+Settle(ts) ==
+    LET open == { k \in 1..Len(ts) : UnpairedOpener(ts, k) }
+    IN IF open = {} THEN ts
+       ELSE LET first == CHOOSE k \in open : \A m \in open : k <= m
+            IN Settle(SubSeq(ts, 1, WordOf(ts, first) - 1))
+
+\* The decided prefix of an open line: its last word may still grow, so it waits, and
+\* so does everything from an "o" that has no "c" yet (src/core/agent/presentation/
+\* inline_render.zig decidedOpenLength).
+Decided(ts) == IF ts = <<>> THEN ts ELSE Settle(SubSeq(ts, 1, WordOf(ts, Len(ts)) - 1))
+
+\* Position in ts of the token that a cell shows.
+PosOf(ts, n) == CHOOSE p \in 1..Len(ts) : ts[p].n = n
+
+\* The wrap's hold on the open line (src/ui/render_engine/assistant_wrap.zig
+\* OpenLineWords): each of the line's last two words waits when another word comes
+\* before it on its row, since a later word could still move it to another row. A
+\* word is a group of tokens between blanks that shows a cell. The driver's rows are
+\* wide, so the open line is one row. cs are the cells of ts.
+WrapShown(ts, cs) ==
+    LET starts == { WordOf(ts, PosOf(ts, cs[j].n)) : j \in 1..Len(cs) }
+        k == Cardinality(starts)
+        Nth(r) == CHOOSE g \in starts : Cardinality({ h \in starts : h < g }) = r - 1
+        cut == IF k >= 3 THEN Nth(k - 1) ELSE IF k = 2 THEN Nth(2) ELSE Len(ts) + 1
+    IN SelectSeq(cs, LAMBDA c : PosOf(ts, c.n) < cut)
+
+\* The cells of open line ts: its decided prefix in final cells, less what the wrap holds.
+OpenCells(ts, heading) ==
+    IF MarksOnly(Decided(ts)) THEN <<>>
+    ELSE WrapShown(Decided(ts), Cells(Decided(ts), FALSE, heading, "final"))
+
 \* Line i is final when the line after it has ended (its nl has come), or the stream
 \* ended. fx holds a line until the next line is processed, and it processes a line
 \* only once its nl has come. A blank line that has ended also settles the line before
@@ -193,7 +252,8 @@ Info(s, e, V) ==
              ended  |-> i < m,
              skip   |-> IsUOnly(L[i]) \/ (i = m /\ Len(L[i]) = 0),
              fcells |-> Cells(L[i], FALSE, HeadingAt(i, L), "final"),
-             tcells |-> IF i = m /\ MarksOnly(L[i]) THEN <<>> ELSE Cells(L[i], FALSE, HeadingAt(i, L), "tail"),
+             tcells |-> OpenCells(L[i], HeadingAt(i, L)),
+             rcells |-> IF i = m /\ MarksOnly(L[i]) THEN <<>> ELSE Cells(L[i], FALSE, HeadingAt(i, L), "tail"),
              mcells |-> Cells(L[i], FALSE, HeadingAt(i, L), "mutant")]]
 
 RECURSIVE CollectFinal(_), CollectHeld(_, _)
@@ -202,13 +262,15 @@ CollectFinal(inf) ==
     ELSE (IF inf[1].final /\ ~inf[1].skip THEN << inf[1].fcells >> ELSE <<>>)
          \o CollectFinal(Tail(inf))
 
-\* A held line whose nl has come shows its final cells. Only the open line shows
-\* repaired cells, or, in mutant_no_repair, its unclosed marks.
+\* A held line whose nl has come shows its final cells. Only the open line shows its
+\* decided cells, or, in current_repair, repaired cells, or, in mutant_no_repair, its
+\* unclosed marks.
 CollectHeld(inf, V) ==
     IF inf = <<>> THEN <<>>
     ELSE (IF ~inf[1].final /\ ~inf[1].skip
           THEN << IF inf[1].ended THEN inf[1].fcells
                   ELSE IF V = "mutant_no_repair" THEN inf[1].mcells
+                  ELSE IF V = "current_repair" THEN inf[1].rcells
                   ELSE inf[1].tcells >>
           ELSE <<>>)
          \o CollectHeld(Tail(inf), V)
@@ -569,6 +631,31 @@ NoUnfinalMark ==
 \* line, so the clause "not inside a u line" holds for every word.
 EveryWordVisible ==
     \A i \in 1..Len(src) : src[i] = "w" => i \in ScreenWords(Screen)
+
+\* 5b. Every decided word is on screen in the step it arrives. A word of the open line
+\* waits only while it is the line's last word, comes after an "o" that has no "c"
+\* yet, or is one of the two words the wrap holds; when the stream ends nothing waits.
+WaitingWords ==
+    IF Len(src) = Len(fullSrc) THEN {}
+    ELSE LET L == Lines(src)
+             open == L[Len(L)]
+             shownCells == OpenCells(open, HeadingAt(Len(L), L))
+         IN { open[j].n : j \in { jj \in 1..Len(open) : open[jj].tok = "w" } }
+            \ { shownCells[j].n : j \in 1..Len(shownCells) }
+
+EveryDecidedWordVisible ==
+    \A i \in 1..Len(src) : (src[i] = "w" /\ i \notin WaitingWords) => i \in ScreenWords(Screen)
+
+\* 5c. Never show a cell in a kind it does not keep. A setext line that waits for its "u"
+\* shows as text and then turns into a heading; that is a line kind, which this property
+\* leaves to the held-line rule, so it skips a row that ends as a heading.
+HeadingRow(row) == \E j \in 1..Len(row) : row[j].k = "heading"
+
+NoUnfinalCell ==
+    LET B == Batch(fullSrc)
+    IN \A l \in 1..Len(Screen) : \A j \in 1..Len(Screen[l]) :
+           /\ l <= Len(B)
+           /\ (HeadingRow(B[l]) \/ \E jj \in 1..Len(B[l]) : B[l][jj] = Screen[l][j])
 
 \* A word that is on screen stays on screen.
 VisibleNeverShrinks ==

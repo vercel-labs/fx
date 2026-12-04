@@ -24,6 +24,7 @@ import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 // runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
@@ -236,86 +237,84 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
   const providerHome = join(root, "provider");
   const gate = join(root, "gate");
   const stateDir = join(fxHome, "sandbox", "state");
-  mkdirSync(join(fxHome, "sandbox"), { recursive: true });
-  mkdirSync(repo);
-  mkdirSync(providerHome);
-  const spool = join(root, "spool");
-  mkdirSync(spool);
-  // Started in its own session, outside fx's process tree, before fx runs.
-  const daemon = spawn("sh", [DAEMON, spool], { stdio: "ignore", detached: true });
-  daemon.unref();
+  let daemon: ReturnType<typeof spawn> | undefined;
+  let gateway: ReturnType<typeof startFakeGateway> | undefined;
+  let bodyFailed = false;
   try {
+    mkdirSync(join(fxHome, "sandbox"), { recursive: true });
+    mkdirSync(repo);
+    mkdirSync(providerHome);
+    const spool = join(root, "spool");
+    mkdirSync(spool);
+    // Started in its own session, outside fx's process tree, before fx runs.
+    daemon = spawn("sh", [DAEMON, spool], { stdio: "ignore", detached: true });
+    daemon.unref();
     await waitForFile(join(spool, "daemon.pid"));
-  } catch (error) {
-    if (daemon.pid !== undefined) process.kill(daemon.pid, "SIGKILL");
-    throw error;
-  }
-  writeFileSync(join(repo, "a.txt"), "hello\n");
-  writeFileSync(join(repo, ".gitignore"), "out/\n");
-  git(repo, ["init", "-q"]);
-  git(repo, ["add", "-A"]);
-  git(repo, ["commit", "-q", "-m", "initial"]);
+    writeFileSync(join(repo, "a.txt"), "hello\n");
+    writeFileSync(join(repo, ".gitignore"), "out/\n");
+    git(repo, ["init", "-q"]);
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-q", "-m", "initial"]);
 
-  const remote = s.gated ? `while [ ! -e ${gate} ]; do sleep 0.05; done; ${s.command}` : s.command;
-  writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ experimental: { sandbox_execution: true } }));
-  const config: Record<string, unknown> = {
-    provider: ["/bin/sh"],
-    provider_args: [FIXTURE],
-    grace_ms: s.graceMs ?? 5000,
-    env: s.env ? ["SECRET"] : [],
-    rules: s.placement === "local" ? [] : [{ command: remote, runner: configRunner(s.placement) }],
-  };
-  if (s.ready === false) config.provider = ["/nonexistent/fx-sandbox-provider"];
-  writeFileSync(join(fxHome, "sandbox", "config.json"), JSON.stringify(config));
+    const remote = s.gated ? `while [ ! -e ${gate} ]; do sleep 0.05; done; ${s.command}` : s.command;
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ experimental: { sandbox_execution: true } }));
+    const config: Record<string, unknown> = {
+      provider: ["/bin/sh"],
+      provider_args: [FIXTURE],
+      grace_ms: s.graceMs ?? 5000,
+      env: s.env ? ["SECRET"] : [],
+      rules: s.placement === "local" ? [] : [{ command: remote, runner: configRunner(s.placement) }],
+    };
+    if (s.ready === false) config.provider = ["/nonexistent/fx-sandbox-provider"];
+    writeFileSync(join(fxHome, "sandbox", "config.json"), JSON.stringify(config));
 
-  const callArgs = s.then ? { yield_time_ms: 500 } : s.tty ? { tty: true } : {};
-  const responses: unknown[] = [fakeShellRun("run_1", remote, { ...callArgs, ...(s.timeoutMs ? { timeout_ms: s.timeoutMs } : {}) })];
-  if (s.then === "stop") {
-    responses.push(async (body: string) => {
-      // The stop follows the start, so the before-start case (holdMs) stops first on purpose.
-      if (!s.holdMs) await waitForEvent(providerHome, "start");
-      appendEvent(providerHome, "stop");
-      return fakeGatewayToolCall("stop_1", "shell", { request: { action: "stop", session_id: sessionId(body) } });
-    });
-  } else if (s.then === "crash") {
-    responses.push(async (body: string) => {
-      await waitForEvent(providerHome, "start");
-      const pid = providerPid(stateDir);
-      if (!pid) throw new Error("no provider process to crash");
-      appendEvent(providerHome, "crash");
-      process.kill(pid, "SIGKILL");
-      return fakeGatewayToolCall("wait_1", "shell", { request: { action: "interact", session_id: sessionId(body), yield_time_ms: 6000 } });
-    });
-  }
-  responses.push(fakeGatewayFinalText("Done."));
-  const gateway = startFakeGateway(responses);
-
-  const env: Record<string, string | undefined> = testEnvironment({
-    HOME: home,
-    AI_GATEWAY_API_KEY: "sandbox-driver-key",
-    FX_GATEWAY_BASE_URL: gateway.baseUrl,
-    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_MODEL: FAKE_GATEWAY_MODEL,
-    L2_PROVIDER_LOG: join(providerHome, "events.jsonl"),
-    L2_SPOOL: spool,
-    L2_ACT: s.act ?? "",
-    L2_HOLD_S: s.holdMs ? String(s.holdMs / 1000) : "0",
-    L2_KILL_DELAY_S: s.killDelayMs ? String(s.killDelayMs / 1000) : "0",
-    SECRET: "s3cret",
-  });
-  // runFx passes this process's environment through; no real login reaches fx.
-  env.VERCEL_TOKEN = undefined;
-  env.VERCEL_OIDC_TOKEN = undefined;
-
-  const editor = s.gated && !s.then
-    ? (async () => {
+    const callArgs = s.then ? { yield_time_ms: 500 } : s.tty ? { tty: true } : {};
+    const responses: unknown[] = [fakeShellRun("run_1", remote, { ...callArgs, ...(s.timeoutMs ? { timeout_ms: s.timeoutMs } : {}) })];
+    if (s.then === "stop") {
+      responses.push(async (body: string) => {
+        // The stop follows the start, so the before-start case (holdMs) stops first on purpose.
+        if (!s.holdMs) await waitForEvent(providerHome, "start");
+        appendEvent(providerHome, "stop");
+        return fakeGatewayToolCall("stop_1", "shell", { request: { action: "stop", session_id: sessionId(body) } });
+      });
+    } else if (s.then === "crash") {
+      responses.push(async (body: string) => {
         await waitForEvent(providerHome, "start");
-        writeFileSync(gate, "");
-      })()
-    : Promise.resolve();
+        const pid = providerPid(stateDir);
+        if (!pid) throw new Error("no provider process to crash");
+        appendEvent(providerHome, "crash");
+        process.kill(pid, "SIGKILL");
+        return fakeGatewayToolCall("wait_1", "shell", { request: { action: "interact", session_id: sessionId(body), yield_time_ms: 6000 } });
+      });
+    }
+    responses.push(fakeGatewayFinalText("Done."));
+    gateway = startFakeGateway(responses);
 
-  try {
+    const env: Record<string, string | undefined> = testEnvironment({
+      HOME: home,
+      AI_GATEWAY_API_KEY: "sandbox-driver-key",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      L2_PROVIDER_LOG: join(providerHome, "events.jsonl"),
+      L2_SPOOL: spool,
+      L2_ACT: s.act ?? "",
+      L2_HOLD_S: s.holdMs ? String(s.holdMs / 1000) : "0",
+      L2_KILL_DELAY_S: s.killDelayMs ? String(s.killDelayMs / 1000) : "0",
+      SECRET: "s3cret",
+    });
+    // runFx passes this process's environment through; no real login reaches fx.
+    env.VERCEL_TOKEN = undefined;
+    env.VERCEL_OIDC_TOKEN = undefined;
+
+    const editor = s.gated && !s.then
+      ? (async () => {
+          await waitForEvent(providerHome, "start");
+          writeFileSync(gate, "");
+        })()
+      : Promise.resolve();
+
     const saving = s.tty ? [] : ["--no-save"];
     const result = await runFx(["ask", "--json", ...saving, "--permission-mode", "full-access", "Run the command."], {
       cwd: repo, env, timeoutMs: 120_000,
@@ -351,21 +350,39 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
     };
     writeFileSync(join(dir, "observation.json"), JSON.stringify({ observation, constants, text }, null, 2));
     return { observation, constants, text };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    // Stop only the commands this run's provider started: each one leads its own
-    // session, so its process group is the command and its children.
-    for (const pid of commandPids(readEvents(providerHome))) {
-      if (alive(pid)) {
-        try { process.kill(-pid, "SIGKILL"); } catch {}
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
-    }
-    // The daemon is the process this run started; stop it by its pid.
-    if (daemon.pid !== undefined) {
-      try { process.kill(daemon.pid, "SIGKILL"); } catch {}
-    }
-    cleanupIsolatedTestHome(root);
+    runTeardownSync(
+      [
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "kill provider commands",
+          () => {
+            // Stop only the commands this run's provider started: each one leads its own
+            // session, so its process group is the command and its children.
+            for (const pid of commandPids(readEvents(providerHome))) {
+              if (alive(pid)) {
+                try { process.kill(-pid, "SIGKILL"); } catch {}
+                try { process.kill(pid, "SIGKILL"); } catch {}
+              }
+            }
+          },
+        ],
+        [
+          "kill daemon",
+          () => {
+            // The daemon is the process this run started; stop it by its pid.
+            if (daemon?.pid !== undefined) {
+              try { process.kill(daemon.pid, "SIGKILL"); } catch {}
+            }
+          },
+        ],
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(root)],
+      ],
+      bodyFailed,
+    );
   }
 }
 

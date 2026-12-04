@@ -1,8 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,12 +65,11 @@ pub fn terminalActionFieldCorrectionJson(
 pub const terminal_ended_error_code = "TerminalEnded";
 
 pub fn isTerminalEndedFailure(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!bool {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -92,25 +93,21 @@ pub fn isTerminalEndedFailure(
 }
 
 test "terminal ended failures are recognized only by their exact code" {
-    const alloc = std.testing.allocator;
     try std.testing.expect(try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalEnded\"}}",
     ));
     try std.testing.expect(!try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalSessionLost\"}}",
     ));
-    try std.testing.expect(!try isTerminalEndedFailure(alloc, "TerminalEnded"));
+    try std.testing.expect(!try isTerminalEndedFailure("TerminalEnded"));
 }
 
 pub fn inspectTerminalActionFieldCorrection(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!?TerminalActionFieldCorrectionView {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -348,7 +345,7 @@ pub fn isToolReviewHeldOutput(output: []const u8) bool {
 }
 
 pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenialReason {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return null;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -569,7 +566,7 @@ pub fn classifyToolOutput(output: []const u8) ToolOutputClassification {
 }
 
 fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return false;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -972,6 +969,29 @@ test "tool output classification preserves structured and legacy categories" {
         try std.testing.expect(!isToolExecutionFailedOutput(output));
         try std.testing.expect(!isToolOutputError(output));
     }
+}
+
+test "the permission denial reason is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    try std.testing.expectEqual(
+        @as(?types.ToolPermissionDenialReason, .user_denied),
+        toolPermissionDenialReason(payload),
+    );
+
+    const saved = testing_allocator.refuse();
+    const reason = toolPermissionDenialReason(payload);
+    testing_allocator.restore(saved);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, null), reason);
+}
+
+test "the tool error type is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_execution_failed\"}}";
+    try std.testing.expect(isToolExecutionFailedOutput(payload));
+
+    const saved = testing_allocator.refuse();
+    const failed = isToolExecutionFailedOutput(payload);
+    testing_allocator.restore(saved);
+    try std.testing.expect(!failed);
 }
 
 test "malformed tool arguments JSON requests a schema-valid retry" {

@@ -28,7 +28,7 @@ const flash_lite_id = "gemini-3.5-flash-lite";
 const flash_lite_alias = "gemini-flash-lite-latest";
 
 pub const title_model = flash_lite_id;
-pub const default_model = hydrogen_id;
+pub const default_model = model_catalog.gemini_lineup[0];
 
 /// The auto mode safety reviewer on each route. On the corpus in
 /// `tests/evals/auto-permission-reliability.test.ts`, gemini-3.5-flash-lite
@@ -76,35 +76,34 @@ const Model = struct {
     id: []const u8,
     alias: ?[]const u8 = null,
     name: []const u8,
+    /// The thinking levels Google documents for the model. fx keeps no
+    /// default level: a request on `auto` names none, and Google picks.
     levels: []const ThinkingLevel,
-    default_level: ThinkingLevel,
 };
 
+/// Listed in the order fx shows them; `catalogEntries` and the live list put
+/// `model_catalog.gemini_lineup` first either way.
 const models = [_]Model{
-    .{
-        .id = hydrogen_id,
-        .name = "Gemini 4 Hydrogen",
-        .levels = &.{ .low, .medium, .high, .xhigh },
-        .default_level = .high,
-    },
     .{
         .id = neon_id,
         .name = "Gemini 4 Neon",
         .levels = &.{ .low, .medium, .high, .xhigh },
-        .default_level = .high,
     },
     .{
         .id = carbon_id,
         .name = "Gemini 4 Carbon",
         .levels = &.{ .low, .medium, .high },
-        .default_level = .medium,
+    },
+    .{
+        .id = hydrogen_id,
+        .name = "Gemini 4 Hydrogen",
+        .levels = &.{ .low, .medium, .high, .xhigh },
     },
     .{
         .id = flash_lite_id,
         .alias = flash_lite_alias,
         .name = "Gemini 3.5 Flash-Lite",
         .levels = &.{ .minimal, .low, .medium, .high },
-        .default_level = .low,
     },
 };
 
@@ -134,22 +133,18 @@ pub const cli_model_catalog_provider = gateway_provider.CliModelCatalogProvider{
     .fetch_fn = fetchCliModelCatalog,
 };
 
-/// Maps fx's effort to the thinking level sent to `model_id`. `auto` asks for
-/// the model's default level. A named effort maps to the level of the same
-/// name, and gives null when the model does not list that level.
+/// Maps fx's effort to the thinking level sent to `model_id`. `auto` gives
+/// null: the request names no level and Google uses the model's own default.
+/// A named effort maps to the level of the same name, and gives null when the
+/// model does not list that level.
 pub fn thinkingLevel(model_id: []const u8, effort: types.ReasoningEffort) ?ThinkingLevel {
     const model = findModel(model_id) orelse return null;
     const level = switch (effort) {
-        .auto => model.default_level,
+        .auto => return null,
         .named => std.meta.stringToEnum(ThinkingLevel, effort.label()) orelse return null,
     };
     if (std.mem.findScalar(ThinkingLevel, model.levels, level) == null) return null;
     return level;
-}
-
-/// True when the fixed table gives `model_id` its thinking levels.
-pub fn knowsLevels(model_id: []const u8) bool {
-    return findModel(model_id) != null;
 }
 
 fn findModel(model_id: []const u8) ?Model {
@@ -317,9 +312,9 @@ fn parsePage(arena: Allocator, body: []const u8) !ListPage {
     };
 }
 
-/// The catalog of the listed models that run a text chat, in Google's order.
-/// Fails when none does, so the caller falls back to the fixed table. Caller
-/// owns the returned entries.
+/// The catalog of the listed models that run a text chat: the Gemini lineup
+/// first, then the rest in Google's order. Fails when none does, so the
+/// caller falls back to the fixed table. Caller owns the returned entries.
 fn catalogFromListed(
     alloc: Allocator,
     listed: []const ListedModel,
@@ -338,6 +333,7 @@ fn catalogFromListed(
         try entries.append(alloc, entry);
     }
     if (entries.items.len == 0) return error.GoogleModelListEmpty;
+    model_catalog.leadWithGeminiLineup(entries.items);
     return entries;
 }
 
@@ -444,6 +440,7 @@ fn catalogEntries(alloc: Allocator) Allocator.Error!std.ArrayList(model_catalog.
         });
         entries.appendAssumeCapacity(entry);
     }
+    model_catalog.leadWithGeminiLineup(entries.items);
     return entries;
 }
 
@@ -546,7 +543,7 @@ fn fetchPage(
 
 // Tests.
 
-test "cli catalog lists the four model ids in table order" {
+test "cli catalog lists Neon, Carbon, Hydrogen, then Flash-Lite" {
     const alloc = std.testing.allocator;
     const result = cli_model_catalog_provider.fetch(alloc, .{ .endpoint = "" });
     var loaded = switch (result) {
@@ -555,7 +552,7 @@ test "cli catalog lists the four model ids in table order" {
     };
     defer collections.freeStringList(alloc, &loaded.ids);
     defer model_catalog.freeModelCatalog(alloc, &loaded.entries);
-    const expected = [_][]const u8{ hydrogen_id, neon_id, carbon_id, flash_lite_id };
+    const expected = fixed_table_ids;
     try std.testing.expectEqual(expected.len, loaded.ids.items.len);
     for (expected, loaded.ids.items) |want, got| {
         try std.testing.expectEqualStrings(want, got);
@@ -573,8 +570,8 @@ test "each catalog model lists its thinking levels" {
     defer model_catalog.freeModelCatalog(alloc, &loaded.entries);
     const expected_levels = [_][]const []const u8{
         &.{ "low", "medium", "high", "xhigh" },
-        &.{ "low", "medium", "high", "xhigh" },
         &.{ "low", "medium", "high" },
+        &.{ "low", "medium", "high", "xhigh" },
         &.{ "minimal", "low", "medium", "high" },
     };
     try std.testing.expectEqual(expected_levels.len, loaded.entries.items.len);
@@ -586,12 +583,11 @@ test "each catalog model lists its thinking levels" {
     }
 }
 
-test "each model's auto effort maps to its recommended default level" {
+test "auto names no thinking level on any model, so Google uses the model's own default" {
     const auto: types.ReasoningEffort = .auto;
-    try std.testing.expectEqual(@as(?ThinkingLevel, .high), thinkingLevel(hydrogen_id, auto));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .high), thinkingLevel(neon_id, auto));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .medium), thinkingLevel(carbon_id, auto));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .low), thinkingLevel(flash_lite_id, auto));
+    for ([_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id, flash_lite_alias }) |id| {
+        try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(id, auto));
+    }
 }
 
 test "thinkingLevel refuses minimal on gemini-4-hydrogen" {
@@ -613,7 +609,7 @@ test "gemini-flash-lite-latest maps like gemini-3.5-flash-lite" {
     const minimal = types.ReasoningEffort.literal("minimal");
     const auto: types.ReasoningEffort = .auto;
     try std.testing.expectEqual(@as(?ThinkingLevel, .minimal), thinkingLevel(flash_lite_alias, minimal));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .low), thinkingLevel(flash_lite_alias, auto));
+    try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(flash_lite_alias, auto));
 }
 
 test "thinkingLevel gives no level for an id outside the list" {
@@ -630,7 +626,14 @@ test "model catalog fetch returns the fixed list without a transport" {
     };
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     try std.testing.expectEqual(models.len, catalog.items.len);
-    try std.testing.expectEqualStrings(hydrogen_id, catalog.items[0].id);
+    try std.testing.expectEqualStrings(neon_id, catalog.items[0].id);
+}
+
+test "the Google route's default model is Neon, the first of the Gemini lineup" {
+    try std.testing.expectEqualStrings("gemini-4-neon", default_model);
+    try std.testing.expectEqualStrings(neon_id, model_catalog.gemini_lineup[0]);
+    try std.testing.expectEqualStrings(carbon_id, model_catalog.gemini_lineup[1]);
+    try std.testing.expectEqualStrings(hydrogen_id, model_catalog.gemini_lineup[2]);
 }
 
 const testing_listener = @import("../core/shared/testing_listener.zig");
@@ -655,6 +658,9 @@ const live_list_fixture =
     \\]}
 ;
 
+/// The fixed table as every list shows it.
+const fixed_table_ids = [_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id };
+
 fn expectIds(entries: []const model_catalog.ModelCatalogEntry, want: []const []const u8) !void {
     try std.testing.expectEqual(want.len, entries.len);
     for (want, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
@@ -674,11 +680,26 @@ fn catalogFromBody(alloc: Allocator, body: []const u8) !std.ArrayList(model_cata
     return catalogFromListed(alloc, page.models);
 }
 
-test "the live list keeps text chat models in Google's order and leaves out the rest" {
+test "the live list keeps text chat models and leaves out the rest" {
     const alloc = std.testing.allocator;
     var catalog = try catalogFromBody(alloc, live_list_fixture);
     defer model_catalog.freeModelCatalog(alloc, &catalog);
     try expectIds(catalog.items, &.{ hydrogen_id, "gemini-3.8-flash", flash_lite_alias, "gemma-4-31b-it" });
+}
+
+test "the live list leads with Neon, Carbon, Hydrogen and keeps the rest in Google's order" {
+    const alloc = std.testing.allocator;
+    var catalog = try catalogFromBody(alloc,
+        \\{"models":[
+        \\{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]},
+        \\{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]},
+        \\{"name":"models/gemini-4-carbon","supportedGenerationMethods":["generateContent"]},
+        \\{"name":"models/gemma-4-31b-it","supportedGenerationMethods":["generateContent"]},
+        \\{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]}
+        \\]}
+    );
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    try expectIds(catalog.items, &.{ neon_id, carbon_id, hydrogen_id, "gemini-3.8-flash", "gemma-4-31b-it" });
 }
 
 test "a refused list traces only Google's upper-case error status" {
@@ -727,13 +748,13 @@ test "a listed name fx cannot send back or draw is refused or replaced" {
         \\{"models":[
         \\{"name":"gemini-no-prefix","supportedGenerationMethods":["generateContent"]},
         \\{"name":"models/Gemini Upper","supportedGenerationMethods":["generateContent"]},
-        \\{"name":"models/gemini-x","displayName":"bad\u001b[31m","supportedGenerationMethods":["generateContent"],"inputTokenLimit":99999999999},
-        \\{"name":"models/gemini-x","displayName":"Second copy","supportedGenerationMethods":["generateContent"]}
+        \\{"name":"models/gemini-test-model","displayName":"bad\u001b[31m","supportedGenerationMethods":["generateContent"],"inputTokenLimit":99999999999},
+        \\{"name":"models/gemini-test-model","displayName":"Second copy","supportedGenerationMethods":["generateContent"]}
         \\]}
     );
     defer model_catalog.freeModelCatalog(alloc, &catalog);
-    try expectIds(catalog.items, &.{"gemini-x"});
-    try std.testing.expectEqualStrings("gemini-x", catalog.items[0].name.?);
+    try expectIds(catalog.items, &.{"gemini-test-model"});
+    try std.testing.expectEqualStrings("gemini-test-model", catalog.items[0].name.?);
     try std.testing.expectEqual(std.math.maxInt(u32), catalog.items[0].context_window);
 }
 
@@ -937,7 +958,7 @@ test "a plan sign-in uses the fixed table and sends no list request" {
     defer server.deinit();
     var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.google_subscription, "ya29.plan-token", null)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    try expectIds(catalog.items, &fixed_table_ids);
     try std.testing.expectEqual(@as(usize, 0), server.served);
 }
 
@@ -969,7 +990,7 @@ test "a refused or unreadable live list falls back to the fixed table" {
         defer server.deinit();
         var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
         defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-        try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+        try expectIds(catalog.items, &fixed_table_ids);
     }
 }
 
@@ -986,7 +1007,7 @@ fn expectFixedTableFrom(answers: []const []const u8, want_served: usize) !void {
     defer server.deinit();
     var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    try expectIds(catalog.items, &fixed_table_ids);
     server.deinit();
     try std.testing.expectEqual(want_served, server.served);
 }
@@ -1004,7 +1025,7 @@ test "a list of max_list_pages pages is read whole" {
         \\{"models":[{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"more"}
     ;
     const last =
-        \\{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"]}]}
+        \\{"models":[{"name":"models/gemma-4-31b-it","supportedGenerationMethods":["generateContent"]}]}
     ;
     const answers = [_][]const u8{ okAnswer(more), okAnswer(more), okAnswer(more), okAnswer(last) };
     comptime std.debug.assert(answers.len == max_list_pages);
@@ -1012,17 +1033,17 @@ test "a list of max_list_pages pages is read whole" {
     defer server.deinit();
     var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
     defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-    try expectIds(catalog.items, &.{ "gemini-3.8-flash", hydrogen_id });
+    try expectIds(catalog.items, &.{ "gemini-3.8-flash", "gemma-4-31b-it" });
 }
 
-/// A list of `count` text chat models, gemini-x-0 and up. Caller owns it.
+/// A list of `count` text chat models, gemini-test-model-0 and up. Caller owns it.
 fn listOfModels(alloc: Allocator, count: usize) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(alloc);
     errdefer body.deinit();
     try body.writer.writeAll("{\"models\":[");
     for (0..count) |index| {
         if (index != 0) try body.writer.writeByte(',');
-        try body.writer.print("{{\"name\":\"models/gemini-x-{d}\",\"supportedGenerationMethods\":[\"generateContent\"]}}", .{index});
+        try body.writer.print("{{\"name\":\"models/gemini-test-model-{d}\",\"supportedGenerationMethods\":[\"generateContent\"]}}", .{index});
     }
     try body.writer.writeAll("]}");
     return body.toOwnedSlice();
@@ -1102,7 +1123,7 @@ test "a redirected list is not followed and falls back to the fixed table" {
     answers[0] = redirect;
     var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
     defer model_catalog.freeModelCatalog(alloc, &catalog);
-    try expectIds(catalog.items, &.{ hydrogen_id, neon_id, carbon_id, flash_lite_id });
+    try expectIds(catalog.items, &fixed_table_ids);
     server.deinit();
     try std.testing.expectEqual(@as(usize, 1), server.served);
 }

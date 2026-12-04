@@ -2,6 +2,7 @@ const std = @import("std");
 const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
+const experiments = @import("../core/config/experiments.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -809,6 +810,46 @@ pub const top_level_registry = TopLevelRegistry{
     .resources = top_level_resources[0..],
 };
 
+/// The commands this process offers. While `experimental.mods` is off, `fx mod`
+/// leaves the registry, so dispatch, typo suggestions, help, and completion all
+/// treat it as an unknown word.
+pub fn topLevelRegistry() TopLevelRegistry {
+    return if (experiments.on(.mods)) top_level_registry else top_level_registry_without_mods;
+}
+
+const top_level_registry_without_mods = blk: {
+    var registry = top_level_registry;
+    registry.specs = &top_level_specs_without_mods;
+    registry.help_groups = &top_level_help_groups_without_mods;
+    break :blk registry;
+};
+
+const top_level_specs_without_mods = blk: {
+    var specs: [top_level_specs.len - 1]TopLevelSpec = undefined;
+    var index: usize = 0;
+    for (top_level_specs) |spec| {
+        if (spec.kind == .mod) continue;
+        specs[index] = spec;
+        index += 1;
+    }
+    const kept = specs;
+    break :blk kept;
+};
+
+const top_level_help_groups_without_mods = blk: {
+    var groups: [top_level_help_groups.len]TopLevelHelpGroup = undefined;
+    for (top_level_help_groups, &groups) |group, *kept_group| {
+        var entries: []const command_specs.TopLevelHelpEntry = &.{};
+        for (group.entries) |entry| {
+            if (entry.kind) |kind| if (kind == .mod) continue;
+            entries = entries ++ [_]command_specs.TopLevelHelpEntry{entry};
+        }
+        kept_group.* = .{ .entries = entries };
+    }
+    const kept = groups;
+    break :blk kept;
+};
+
 pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {
     return command_specs.matchesTopLevel(top_level_registry, token, kind);
 }
@@ -873,6 +914,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .ultrafast, .command = "/ultrafast", .help_entry = "/ultrafast [on|off|status]", .completion_description = "request Ultrafast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|workspace]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
@@ -882,6 +924,27 @@ pub const slash_specs = [_]SlashSpec{
 };
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
+
+/// The slash commands this process offers. While `experimental.mods` is off,
+/// `/mods` leaves the registry, so the menu, `/help`, and routing treat it as
+/// an unknown command.
+pub fn slashRegistry() SlashRegistry {
+    return if (experiments.on(.mods)) slash_registry else slash_registry_without_mods;
+}
+
+const slash_registry_without_mods = SlashRegistry{ .commands = &slash_specs_without_mods };
+
+const slash_specs_without_mods = blk: {
+    var specs: [slash_specs.len - 1]SlashSpec = undefined;
+    var index: usize = 0;
+    for (slash_specs) |spec| {
+        if (spec.kind == .mods) continue;
+        specs[index] = spec;
+        index += 1;
+    }
+    const kept = specs;
+    break :blk kept;
+};
 
 /// Whether a personal shortcut may bind this fx command line: the same command-kind
 /// rule the key press applies. A refused command is refused when the profile loads,
@@ -997,6 +1060,7 @@ test "built-in slash commands register exact active order" {
         "/ultrafast",
         "/statusline",
         "/sound",
+        "/theme",
         "/workspace",
         "/shell",
         "/sandbox",
@@ -1036,6 +1100,21 @@ test "built-in slash registry resolves primary commands and aliases" {
     try std.testing.expect(slash_registry.lookup("/models") == null);
 
     try std.testing.expect(command_specs.matchedSlashPrefix(slash_registry, "/model\nmodel-id", .model) == null);
+}
+
+test "with experimental.mods off, /mods is an unknown slash command and leaves /help" {
+    try std.testing.expect(std.meta.activeTag(command_router.parse(slashRegistry(), "/mods list")) == .mods);
+    const all = command_specs.helpCatalogCount(slashRegistry(), "");
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    const dark = slashRegistry();
+    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods"));
+    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods list"));
+    try std.testing.expectEqual(all - 1, command_specs.helpCatalogCount(dark, ""));
+    try std.testing.expectEqual(@as(usize, 0), command_specs.helpCatalogCount(dark, "mods"));
+    for (dark.commands) |spec| try std.testing.expect(spec.kind != .mods);
+    try std.testing.expect(command_router.parse(dark, "/mcp list") == .mcp);
 }
 
 test "retired appearance slash commands are not registered" {

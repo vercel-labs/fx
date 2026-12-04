@@ -3319,6 +3319,25 @@ test "prior tool result evidence is byte bounded unmasked and terminal safe" {
     try std.testing.expect(std.mem.find(u8, out.written(), "prior_tool_result_evidence_incomplete: true") != null);
 }
 
+test "a question's result whose answer is an array of numbers is never the user's answer in review evidence" {
+    const alloc = std.testing.allocator;
+    const pending_calls = [_]types.ToolCall{.{ .id = "pending", .name = "shell", .arguments_json = "{}" }};
+    // "yes" as bytes, which fx never writes. Even marked as the user's, the
+    // result lists no answers, so the review shows it as tool output.
+    const bytes = "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]";
+    const messages = [_]types.ChatMessage{
+        .{ .role = .tool, .content = bytes, .tool_call_id = "ask-1", .tool_name = "ask_user_question", .tool_result_status = .success, .user_answer = true },
+        .{ .role = .assistant, .tool_calls = &pending_calls },
+    };
+    const selected = try selectPriorToolResults(alloc, &messages, "pending");
+    defer alloc.free(selected.entries);
+    try std.testing.expectEqual(@as(usize, 1), selected.entries.len);
+    var rendered = try renderPriorToolResult(alloc, 0, selected.entries[0]);
+    defer rendered.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, rendered.text, "user_answer") == null);
+    try std.testing.expect(std.mem.find(u8, rendered.text, "questions_untrusted") == null);
+}
+
 test "question tool answers are user answers in review evidence" {
     const alloc = std.testing.allocator;
     const pending_calls = [_]types.ToolCall{.{ .id = "pending", .name = "shell", .arguments_json = "{}" }};

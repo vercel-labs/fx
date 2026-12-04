@@ -2,11 +2,9 @@ const std = @import("std");
 
 // Share one stable sort across element types to avoid duplicating generic code.
 // Runs of `run_length` are sorted by insertion, then merged bottom-up through
-// a stack buffer. Only those inner loops, which compare elements, are
-// compiled per type, so comparisons inline as they do in std.mem.sort; the
-// schedule, the buffer, and the fallback are shared. A merge whose runs are
-// both larger than the buffer falls back to in-place SymMerge (Kim and
-// Kutzner, 2004), whose smaller merges and rotations use the buffer again.
+// a stack buffer. The insertion loop, merge loops, stack buffer, schedule, and
+// in-place SymMerge fallback (Kim and Kutzner, 2004) are all shared once across
+// types; only a thin type-erased comparator thunk is compiled per call site.
 
 /// Byte order of two strings, as a `sort` comparator.
 pub fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {

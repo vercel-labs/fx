@@ -9,6 +9,7 @@ export type ShardPlan = {
 type WeightEntry = {
   file: string;
   weight: number;
+  parts: number;
 };
 
 function compareFilenames(left: string, right: string): number {
@@ -23,7 +24,7 @@ function parseManifest(value: unknown): WeightEntry[] {
     if (!entry || typeof entry !== "object") {
       throw new Error(`invalid manifest entry at index ${index}`);
     }
-    const { file, weight } = entry as Partial<WeightEntry>;
+    const { file, weight, parts = 1 } = entry as Partial<WeightEntry>;
     if (typeof file !== "string" || !/^[^/\r\n]+\.test\.ts$/.test(file)) {
       throw new Error(`invalid manifest filename at index ${index}`);
     }
@@ -34,8 +35,23 @@ function parseManifest(value: unknown): WeightEntry[] {
         weight <= 0) {
       throw new Error(`weight must be a positive integer: ${file}`);
     }
-    return { file, weight };
+    if (typeof parts !== "number" || !Number.isSafeInteger(parts) || parts <= 0) {
+      throw new Error(`parts must be a positive integer: ${file}`);
+    }
+    return { file, weight, parts };
   });
+}
+
+// An entry with "parts" runs as that many units, <file>#<part>/<parts>, each
+// with an equal share of its weight. tests/e2e/ci-run-files.sh runs a unit with
+// FX_E2E_PART=<part>/<parts>, and tests/e2e/e2e-part.ts picks its tests.
+export function shardUnits(entry: WeightEntry): Array<{ unit: string; weight: number }> {
+  if (entry.parts === 1) return [{ unit: entry.file, weight: entry.weight }];
+  const weight = Math.ceil(entry.weight / entry.parts);
+  return Array.from({ length: entry.parts }, (_, index) => ({
+    unit: `${entry.file}#${index + 1}/${entry.parts}`,
+    weight,
+  }));
 }
 
 export function buildShardPlan(
@@ -68,8 +84,9 @@ export function buildShardPlan(
     .sort(compareFilenames);
   if (stale.length > 0) throw new Error(`stale manifest entry: ${stale[0]}`);
 
-  const ordered = [...manifest].sort((left, right) =>
-    right.weight - left.weight || compareFilenames(left.file, right.file)
+  const units = manifest.flatMap(shardUnits);
+  const ordered = [...units].sort((left, right) =>
+    right.weight - left.weight || compareFilenames(left.unit, right.unit)
   );
   const shards = Array.from({ length: shardCount }, () => [] as string[]);
   const totals = Array.from({ length: shardCount }, () => 0);
@@ -78,15 +95,19 @@ export function buildShardPlan(
     for (let index = 1; index < shardCount; index += 1) {
       if (totals[index]! < totals[target]!) target = index;
     }
-    shards[target]!.push(entry.file);
+    shards[target]!.push(entry.unit);
     totals[target]! += entry.weight;
   }
 
   const emptyIndex = shards.findIndex((shard) => shard.length === 0);
   if (emptyIndex >= 0) throw new Error(`shard ${emptyIndex} is empty`);
+  const expected = discovered
+    .flatMap((file) => shardUnits(manifest.find((entry) => entry.file === file)!))
+    .map((entry) => entry.unit)
+    .sort(compareFilenames);
   const assigned = shards.flat().sort(compareFilenames);
-  if (assigned.length !== discovered.length ||
-      assigned.some((file, index) => file !== discovered[index])) {
+  if (assigned.length !== expected.length ||
+      assigned.some((unit, index) => unit !== expected[index])) {
     throw new Error("shard assignment is not the discovered set exactly once");
   }
   return { shards, totals };
