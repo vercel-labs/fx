@@ -7716,6 +7716,110 @@ test "a provider switch that fetches its catalog does not hold its session's set
     if (switch_answer.failed.load(.seq_cst) or same.failed.load(.seq_cst)) return error.SwitchOrSameRequestFailed;
 }
 
+/// Opens a Gateway session on `state` that another connection can load.
+fn openSharedGatewaySessionForCatalogTest(state: *server.ServerState, alloc: Allocator) !*server.ActiveSessionState {
+    const session_id = try alloc.dupe(u8, "session_shared");
+    errdefer alloc.free(session_id);
+    const model = try alloc.dupe(u8, "openai/gpt-5.5");
+    errdefer alloc.free(model);
+    return server.openSession(state, .{
+        .session_id = session_id,
+        .model = model,
+        .mode = "normal",
+        .workspace_root = &.{},
+        .api_key = &.{},
+        .agent_step_limit = 4,
+        .max_tool_result_bytes = 1024 * 1024,
+        .fast_mode = false,
+        .ultrafast_mode = true,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 8 },
+    }, null);
+}
+
+/// Sends `session/load` for a session another connection has open, on its own thread.
+const FollowForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    cwd: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *FollowForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ self.session_id, self.cwd }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 5 }, .method = "session/load", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "a follower connection's session/load does not wait for a provider switch's catalog fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = GatedConfiguredForTest.bundle;
+    catalog_set.configured_context = &gated;
+    fixture.host.cfg.provider_set = catalog_set;
+    var owner: server.ServerState = undefined;
+    try fixture.connect(alloc, &owner);
+    defer owner.deinit();
+    owner.connection_id = 1;
+    var follower: server.ServerState = undefined;
+    try fixture.connect(alloc, &follower);
+    defer follower.deinit();
+    follower.connection_id = 2;
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    follower.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+
+    // The owner opens the session the way a shared session is opened, so a follower can load it.
+    const session = try openSharedGatewaySessionForCatalogTest(&owner, alloc);
+
+    // The owner's switch fetches the configured catalog, and the fetch waits on the gate.
+    gated.armed.store(true, .seq_cst);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &owner, .session_id = session.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+        return error.SwitchFetchNeverConnected;
+    }
+
+    // The follower connection loads the same session while the fetch waits.
+    var follow = FollowForCatalogTest{ .state = &follower, .session_id = session.session_id, .cwd = fixture.workspace };
+    const follow_thread = try std.Thread.spawn(.{}, FollowForCatalogTest.run, .{&follow});
+    const answered_during_fetch = awaitFlagForCatalogTest(&follow.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    joinCatalogThreadWithin(follow_thread, &follow.done, 5_000);
+    if (!answered_during_fetch) return error.FollowerLoadWaitedForFetch;
+    if (follow.failed.load(.seq_cst) or std.mem.find(u8, reply.buf.items, "\"error\"") != null) {
+        std.debug.print("follow reply: {s}\n", .{reply.buf.items});
+        return error.FollowerLoadRefused;
+    }
+}
+
 /// Sends `initialize` on each connection in `states`, and then `then` on one
 /// that initialized, one connection after another on its own thread. It
 /// ignores the answers: a start override that the catalog rejects fails
