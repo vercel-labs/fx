@@ -17,6 +17,7 @@ import {
   FX_BIN,
   REPO_ROOT,
 } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 
 // A pane inherits the tmux server's environment, which a developer's shell
 // may have filled, so a test's tmux launch drops the same names as every
@@ -607,10 +608,10 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
-  // Settles when the test stops the gateway. A reply the test held and never
-  // released then ends with the server instead of staying parked (RULES.md R3.9).
-  let markStopped!: () => void;
-  const stopped = new Promise<void>((resolve) => (markStopped = resolve));
+  // The replies still out, each with a way to end it. `stop()` ends them, so a
+  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // A reply leaves the set as soon as it settles, so finished replies are not kept.
+  const pending = new Set<() => void>();
   const handle = async (req: Request): Promise<Response> => {
     if (new URL(req.url).pathname === "/coding-agent/v1/models") {
       modelRequests.push({ headers: new Headers(req.headers), url: req.url });
@@ -690,7 +691,7 @@ function serveFakeGateway(
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
-    fetch: (req) => Promise.race([handle(req), stopped.then(() => new Response("fake gateway stopped", { status: 503 }))]),
+    fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped"),
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -704,11 +705,11 @@ function serveFakeGateway(
     requestCount() {
       return requests.length;
     },
-    // The server closes first, so fx sees a closed connection as before;
-    // the held replies settle after it, into requests that are gone.
+    // `server.stop(true)` closes every connection at once, so fx sees a closed
+    // connection as before, and the replies ended here go nowhere.
     stop() {
       server.stop(true);
-      markStopped();
+      endPending(pending);
     },
   };
 }

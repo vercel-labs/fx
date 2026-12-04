@@ -1,6 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, runTeardownSync } from "../../evals/eval-helpers";
+import { endPending, untilStopped } from "./held-replies";
 
 /// `cachedTokens` adds the detail a server that caches prompts reports, as
 /// `fixtures/custom-endpoint-captures/chat-text.sse` shows it.
@@ -53,9 +54,8 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
     mkdirSync(workspace);
     mkdirSync(join(home, ".fx"), { mode: 0o700 });
     const requests: Array<{ path: string; method: string; authorization: string | null; headers: Record<string, string>; at: number; body: any }> = [];
-    // Settles when the fixture closes, so a held reply ends with the server.
-    let markStopped!: () => void;
-    const stopped = new Promise<void>((resolve) => (markStopped = resolve));
+    // The replies still out; `close()` ends them, so a held reply ends with the server.
+    const pending = new Set<() => void>();
     const handle = async (request: Request): Promise<Response> => {
       const path = new URL(request.url).pathname;
       const body = request.method === "POST" ? await request.json() : null;
@@ -66,7 +66,7 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
     };
     const activeServer = Bun.serve({
       hostname: "127.0.0.1", port: 0,
-      fetch: (request) => Promise.race([handle(request), stopped.then(() => new Response("fixture closed", { status: 503 }))]),
+      fetch: (request) => untilStopped(pending, handle(request), "fixture closed"),
     });
     server = activeServer;
     const settingsPath = join(home, ".fx", "settings.json");
@@ -98,7 +98,7 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
       close() {
         runTeardownSync([
           ["server.stop", () => activeServer.stop(true)],
-          ["release held replies", () => markStopped()],
+          ["end held replies", () => endPending(pending)],
           ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
         ]);
       },
