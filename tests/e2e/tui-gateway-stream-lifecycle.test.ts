@@ -10901,6 +10901,82 @@ test("the saved cache-read total leaves out a line fx is still appending", () =>
   }
 });
 
+test.skipIf(!tmuxAvailable())("a manual /compact stops the pings before its summary request, and none goes out while it runs", async () => {
+  // Claude 4.5 has no provider compaction, so `/compact` asks fx's own
+  // summary right away, between turns, while the warmer is armed.
+  const model = "anthropic/claude-sonnet-4.5";
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cache-warming-compact-")));
+  const home = join(root, "home"), workspace = join(root, "workspace"), stderr = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  writeFileSync(join(home, ".fx/settings.json"), "{}");
+  writeFileSync(join(workspace, "big.txt"), "WARM_COMPACT_LINE\n".repeat(4_000));
+  const pings: number[] = [];
+  let agentRequests = 0;
+  let summaryAt = 0;
+  const summaryArrived = Promise.withResolvers<void>();
+  const releaseSummary = Promise.withResolvers<void>();
+  const host = startDynamicFakeGateway(async (body) => {
+    if (JSON.parse(body).maxOutputTokens === 1) {
+      pings.push(Date.now());
+      return fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "length", raw: "max_tokens" },
+        usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: PING_CACHE_READ, cacheWrite: 0 }, outputTokens: { total: 1 } },
+      }]);
+    }
+    agentRequests += 1;
+    if (agentRequests === 1) return fakeGatewayToolCall("warm_compact_read", "read_file", { path: "big.txt" });
+    if (agentRequests === 2) return fakeGatewayFinalText("WARM_READ_DONE");
+    if (agentRequests === 3) return fakeGatewayFinalText("WARM_SECOND_DONE");
+    if (agentRequests === 4) {
+      summaryAt = Date.now();
+      summaryArrived.resolve();
+      await releaseSummary.promise;
+    }
+    return fakeGatewayFinalText("The user read big.txt and asked to keep going.");
+  }, {
+    models: [{ id: model, type: "language", tags: ["explicit-caching", "tool-use"], context_window: 128_000, max_tokens: 64_000 }],
+    classifierDecision: "clear",
+  });
+  gateway = host;
+  try {
+    session = await TmuxSession.create({
+      cwd: workspace, width: 120, height: 40, stderrPath: stderr, isolated: true, remainOnExit: true,
+      env: {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Read big.txt.");
+    await session.waitForText("WARM_READ_DONE", TIMEOUT);
+    await session.sendText("Keep going.");
+    await session.waitForText("WARM_SECOND_DONE", TIMEOUT);
+    // The warmer pings the second turn's request while the session waits.
+    const secondDoneAt = Date.now();
+    await waitForCondition(() => pings.some((at) => at >= secondDoneAt), "first ping after the turn");
+
+    await session.sendText("/compact");
+    await summaryArrived.promise;
+    // Longer than two ping intervals, well inside the warming cap.
+    await Bun.sleep(2 * WARM_TTL_MS + 500);
+    const pingsDuringSummary = pings.filter((at) => at >= summaryAt).length;
+    releaseSummary.resolve();
+    expect(pingsDuringSummary).toBe(0);
+
+    await session.waitForText("Context compacted", TIMEOUT);
+    await session.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    releaseSummary.resolve();
+  }
+}, 90_000);
+
 test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last request until the cap, and the next prompt saves their usage", async () => {
   const { home, trace, stderr, requests } = await startWarmingSession("idle");
   await session!.sendText("warm this up");

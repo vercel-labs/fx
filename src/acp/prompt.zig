@@ -1851,17 +1851,6 @@ fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcom
     } };
 }
 
-fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
-    const deps: *const agent_runtime.AgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
-    const warmer = deps.cache_warmer orelse return;
-    warmer.disarm("manual_compaction");
-    const usage = warmer.takeUsage() orelse return;
-    const record = deps.record_usage orelse return;
-    record(deps.ctx, usage) catch |err| {
-        debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
-    };
-}
-
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
     if (err == error.SessionPersistenceUncertain or session_adapter.writeMayHaveLanded(err)) {
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
@@ -1885,7 +1874,6 @@ const ManualCompactStart = struct {
     fn run(raw: *anyopaque) anyerror!void {
         const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
         sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
-        try disarmManualCompactWarmer(@ptrCast(@constCast(self.deps)));
     }
 };
 
