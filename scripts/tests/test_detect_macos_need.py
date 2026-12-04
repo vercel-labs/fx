@@ -372,6 +372,7 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "tests/e2e/ci-run-files.sh",
+            "tests/e2e/ci-retry-filter.ts",
             "tests/e2e/ci-shards.ts",
             "tests/e2e/e2e-part.ts",
             "tests/e2e/macos-shard-weights.json",
