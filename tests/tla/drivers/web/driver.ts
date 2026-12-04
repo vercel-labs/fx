@@ -231,13 +231,17 @@ function buildLab(dir: string, edit: (source: string) => string = (source) => so
   const policy = join(src, "tools", "web", "url_policy.zig");
   writeFileSync(policy, edit(readFileSync(policy, "utf8")));
   writeFileSync(join(src, "fx_web_lab_root.zig"), LAB_ROOT);
+  // The shared module's debug trace imports the build_options module that
+  // build.zig makes for fx; the lab gives it the one option it reads.
+  writeFileSync(join(dir, "build_options.zig"), "pub const trace_log: bool = true;\n");
   const bin = join(dir, "web-lab");
   const build = Bun.spawnSync(
     ["zig", "build-exe", "-O", "ReleaseSafe", "-lc", "--dep", "fx_web",
       `-Mroot=${join(TLA_ROOT, "drivers", "web", "lab.zig")}`,
       // src/'s files take fx's shared helpers from the shared module, as build.zig builds them.
       "--dep", "shared", `-Mfx_web=${join(src, "fx_web_lab_root.zig")}`,
-      `-Mshared=${join(src, "core", "shared", "shared.zig")}`,
+      "--dep", "build_options", `-Mshared=${join(src, "core", "shared", "shared.zig")}`,
+      `-Mbuild_options=${join(dir, "build_options.zig")}`,
       "--name", "web-lab", `-femit-bin=${bin}`],
     { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
   );
