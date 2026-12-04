@@ -100,16 +100,29 @@ pub fn supportedFor(env: Environment) bool {
         return versionAtLeast(version, 3, 6, 6);
     }
 
-    if (eqlIgnoreCase(env.term_program, "kitty") or nonEmpty(env.kitty_window_id) or eqlIgnoreCase(env.term, "xterm-kitty")) {
-        return true;
-    }
-
-    if (eqlIgnoreCase(env.term_program, "WezTerm") or nonEmpty(env.wezterm_executable)) {
-        return true;
-    }
-
     if (eqlIgnoreCase(env.term_program, "vscode")) {
         return true;
+    }
+
+    if (eqlIgnoreCase(env.term_program, "kitty") or
+        (!nonEmpty(env.term_program) and (nonEmpty(env.kitty_window_id) or eqlIgnoreCase(env.term, "xterm-kitty"))))
+    {
+        // kitty < 0.38.0 displays OSC 9;4 as a desktop notification, and kitty
+        // does not export a version variable by default, so fail closed unless
+        // TERM_PROGRAM_VERSION proves >= 0.38.0.
+        const version = nonEmptySlice(env.term_program_version) orelse return false;
+        return versionAtLeast(version, 0, 38, 0);
+    }
+
+    if (eqlIgnoreCase(env.term_program, "WezTerm") or
+        (!nonEmpty(env.term_program) and nonEmpty(env.wezterm_executable)))
+    {
+        // Stable WezTerm (e.g. 20240203-110809-5046fc22) shows OSC 9;4 as toast
+        // notifications. OSC 9;4 parsing landed in commit 44866cc1 (2025-02-10
+        // UTC), so require a YYYYMMDD build date >= 20250210 and fail closed
+        // for missing or non-date versions.
+        const version = nonEmptySlice(env.term_program_version) orelse return false;
+        return weztermVersionAtLeast(version, 2025_02_10);
     }
 
     if (nonEmptySlice(env.vte_version)) |raw_vte| {
@@ -209,6 +222,28 @@ fn parseLeadingUint(raw: []const u8, index: *usize) ?u32 {
     return std.fmt.parseInt(u32, raw[start..end], 10) catch null;
 }
 
+fn weztermVersionAtLeast(raw: []const u8, min_yyyymmdd: u32) bool {
+    if (raw.len < 8) return false;
+    if (raw.len > 8) {
+        switch (raw[8]) {
+            '-', '.', '_', '+' => {},
+            else => return false,
+        }
+    }
+    const year = parseFixedDigits(raw[0..4]) orelse return false;
+    const month = parseFixedDigits(raw[4..6]) orelse return false;
+    const day = parseFixedDigits(raw[6..8]) orelse return false;
+    if (month < 1 or month > 12 or day < 1 or day > 31) return false;
+    return year * 10_000 + month * 100 + day >= min_yyyymmdd;
+}
+
+fn parseFixedDigits(slice: []const u8) ?u32 {
+    for (slice) |byte| {
+        if (!std.ascii.isDigit(byte)) return null;
+    }
+    return std.fmt.parseInt(u32, slice, 10) catch null;
+}
+
 test "supportedFor enables OSC 9;4 for known terminals and enforces version floors" {
     try std.testing.expect(supportedFor(.{ .term_program = "ghostty", .term_program_version = "1.2.0" }));
     try std.testing.expect(supportedFor(.{ .term_program = "ghostty", .term_program_version = "1.3.1-arch2" }));
@@ -223,15 +258,39 @@ test "supportedFor enables OSC 9;4 for known terminals and enforces version floo
     try std.testing.expect(!supportedFor(.{ .term_program = "iTerm.app" }));
     try std.testing.expect(!supportedFor(.{ .term_program = "iTerm.app", .term_program_version = "nightly" }));
 
-    try std.testing.expect(supportedFor(.{ .term_program = "kitty" }));
-    try std.testing.expect(supportedFor(.{ .kitty_window_id = "1" }));
-    try std.testing.expect(supportedFor(.{ .term = "xterm-kitty" }));
-    try std.testing.expect(supportedFor(.{ .term_program = "WezTerm" }));
-    try std.testing.expect(supportedFor(.{ .wezterm_executable = "/usr/bin/wezterm" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "kitty", .term_program_version = "0.38.0" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "kitty", .term_program_version = "0.40.1" }));
+    try std.testing.expect(supportedFor(.{ .kitty_window_id = "1", .term_program_version = "0.38.0" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "kitty", .term_program_version = "0.37.0" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "kitty", .term_program_version = "0.37.9" }));
+    try std.testing.expect(!supportedFor(.{ .kitty_window_id = "1", .term_program_version = "0.37.0" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "kitty" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "kitty", .term_program_version = "nightly" }));
+    try std.testing.expect(!supportedFor(.{ .kitty_window_id = "1" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty" }));
+
+    try std.testing.expect(supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20250210-012623-44866cc1" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20260715-162330-31c758f1" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20250301.120000.abcdef12" }));
+    try std.testing.expect(supportedFor(.{ .wezterm_executable = "/usr/bin/wezterm", .term_program_version = "20250210-012623-44866cc1" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20240203-110809-5046fc22" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20250209-182622-00000000" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "nightly" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "202502100" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20251301-000000-deadbeef" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20250200-000000-deadbeef" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20250210abc" }));
+    try std.testing.expect(!supportedFor(.{ .wezterm_executable = "/usr/bin/wezterm" }));
+
     try std.testing.expect(supportedFor(.{ .wt_session = "guid-123" }));
     try std.testing.expect(supportedFor(.{ .conemu_ansi = "ON" }));
     try std.testing.expect(supportedFor(.{ .conemu_pid = "42" }));
     try std.testing.expect(supportedFor(.{ .term_program = "vscode" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "vscode", .kitty_window_id = "1" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "vscode", .wezterm_executable = "/usr/bin/wezterm" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "Apple_Terminal", .term_program_version = "453.1", .kitty_window_id = "1" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "Apple_Terminal", .term_program_version = "20260101", .wezterm_executable = "/usr/bin/wezterm" }));
     try std.testing.expect(supportedFor(.{ .vte_version = "7900" }));
     try std.testing.expect(!supportedFor(.{ .vte_version = "7800" }));
 }

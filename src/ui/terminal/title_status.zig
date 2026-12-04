@@ -26,11 +26,14 @@ const error_prefix = "✗ ";
 /// never tick.
 pub const spinner_interval_ms: i64 = 1_000;
 
-/// Matches `terminal_title_max_content_bytes` in `src/ui/render.zig`; any
-/// longer base title would be clipped there anyway.
-const max_base_bytes: usize = 128;
+/// Shared OSC 0 title content budget used by both `Tracker` and `src/ui/render.zig`.
+/// Reserving `max_prefix_bytes` up front keeps a clipped base title identical
+/// across idle, working, blocked, and error states so `render.zig` never re-clips
+/// the end when a status prefix appears or clears.
+pub const max_content_bytes: usize = 128;
 const max_prefix_bytes: usize = 4; // 3-byte UTF-8 glyph + ASCII space
-const max_formatted_bytes: usize = max_prefix_bytes + max_base_bytes;
+const ellipsis = "...";
+const max_base_bytes: usize = max_content_bytes - max_prefix_bytes;
 
 pub const Status = enum {
     idle,
@@ -46,7 +49,7 @@ pub const Tracker = struct {
     status: Status = .idle,
     frame_index: usize = 0,
     last_frame_ms: i64 = 0,
-    formatted: [max_formatted_bytes]u8 = undefined,
+    formatted: [max_content_bytes]u8 = undefined,
     formatted_len: usize = 0,
     has_written: bool = false,
 
@@ -54,12 +57,15 @@ pub const Tracker = struct {
     /// when it differs from the last written title. The returned slice borrows
     /// `self` until the next mutating call.
     pub fn setBase(self: *Tracker, label: []const u8) ?[]const u8 {
-        const clipped_len = if (label.len <= max_base_bytes)
-            label.len
-        else
-            text_utils.utf8BackwardBoundary(label, max_base_bytes);
-        @memcpy(self.base[0..clipped_len], label[0..clipped_len]);
-        self.base_len = clipped_len;
+        if (label.len <= max_base_bytes) {
+            @memcpy(self.base[0..label.len], label);
+            self.base_len = label.len;
+        } else {
+            const head_len = text_utils.utf8BackwardBoundary(label, max_base_bytes - ellipsis.len);
+            @memcpy(self.base[0..head_len], label[0..head_len]);
+            @memcpy(self.base[head_len .. head_len + ellipsis.len], ellipsis);
+            self.base_len = head_len + ellipsis.len;
+        }
         return self.formatIfChanged();
     }
 
@@ -101,7 +107,7 @@ pub const Tracker = struct {
     }
 
     fn formatIfChanged(self: *Tracker) ?[]const u8 {
-        var next_buf: [max_formatted_bytes]u8 = undefined;
+        var next_buf: [max_content_bytes]u8 = undefined;
         const pfx = self.prefix();
         @memcpy(next_buf[0..pfx.len], pfx);
         @memcpy(next_buf[pfx.len .. pfx.len + self.base_len], self.base[0..self.base_len]);
@@ -168,5 +174,32 @@ test "Tracker wraps cleanly around all braille spinner frames and clips long UTF
     const clipped = tracker.setBase(long_utf8).?;
     try std.testing.expect(std.unicode.utf8ValidateSlice(clipped));
     try std.testing.expect(std.mem.startsWith(u8, clipped, "⠋ "));
-    try std.testing.expect(clipped.len <= max_formatted_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, clipped, "..."));
+    try std.testing.expect(clipped.len <= max_content_bytes);
+}
+
+test "Tracker keeps clipped long base identical across idle, working, blocked, and error within 128 bytes" {
+    var tracker: Tracker = .{};
+    const long_title = "fx / " ++ text_utils.repeat("终端标题", 15); // 185 bytes
+    const idle_initial = try std.testing.allocator.dupe(u8, tracker.setBase(long_title).?);
+    defer std.testing.allocator.free(idle_initial);
+
+    const working = try std.testing.allocator.dupe(u8, tracker.updateStatus(.working, 0).?);
+    defer std.testing.allocator.free(working);
+    const blocked = try std.testing.allocator.dupe(u8, tracker.updateStatus(.blocked, 100).?);
+    defer std.testing.allocator.free(blocked);
+    const err_title = try std.testing.allocator.dupe(u8, tracker.updateStatus(.@"error", 200).?);
+    defer std.testing.allocator.free(err_title);
+    const idle_after = try std.testing.allocator.dupe(u8, tracker.updateStatus(.idle, 300).?);
+    defer std.testing.allocator.free(idle_after);
+
+    try std.testing.expect(idle_initial.len <= max_content_bytes);
+    try std.testing.expect(working.len <= max_content_bytes);
+    try std.testing.expect(blocked.len <= max_content_bytes);
+    try std.testing.expect(err_title.len <= max_content_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, idle_initial, "..."));
+    try std.testing.expectEqualStrings(idle_initial, idle_after);
+    try std.testing.expectEqualStrings(idle_initial, working["⠋ ".len..]);
+    try std.testing.expectEqualStrings(idle_initial, blocked["? ".len..]);
+    try std.testing.expectEqualStrings(idle_initial, err_title["✗ ".len..]);
 }

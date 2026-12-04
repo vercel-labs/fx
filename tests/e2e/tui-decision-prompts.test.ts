@@ -4937,4 +4937,74 @@ describe("terminal status signals on a direct PTY", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "stable WezTerm and kitty < 0.38 PTYs emit OSC 0 title status without OSC 9;4 sequences",
+    async () => {
+      const cases = [
+        {
+          name: "stable WezTerm",
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "WezTerm",
+            TERM_PROGRAM_VERSION: "20240203-110809-5046fc22",
+          },
+        },
+        {
+          name: "kitty 0.37.0",
+          env: {
+            TERM: "xterm-kitty",
+            TERM_PROGRAM: "kitty",
+            TERM_PROGRAM_VERSION: "0.37.0",
+            KITTY_WINDOW_ID: "1",
+          },
+        },
+      ];
+
+      for (const tc of cases) {
+        const root = createIsolatedRoot("ask");
+        const gateway = startFakeGateway([
+          outerText(`${tc.name} turn finished`),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 120,
+          rows: 36,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            ...tc.env,
+            FX_SOUND: "0",
+            ...fakeGatewayEnv(root, gateway),
+          }),
+        });
+        try {
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          pty.write(`Finish ${tc.name} turn.\r`);
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+
+          const out = pty.output();
+          const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+          expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
+          expect(titles.at(-1)).toBe("");
+          expect(out).not.toContain("\x1b]9;4;");
+          expect(out).not.toContain("\x07");
+        } finally {
+          await pty.dispose();
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
 });
