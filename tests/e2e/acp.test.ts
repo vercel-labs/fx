@@ -17323,6 +17323,44 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note reads its words past redirections and with process substitutions",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-redirect-words-note-");
+      // bash and zsh run `rm -rf /tmp/x` or `git reset --hard` in each of the first four: a redirection is no
+      // word of the command, and a `<( )` stays in its word. In the last, rm gets no operand.
+      const commands = [
+        "su -c 'sudo --prompt=<(echo hello) rm -rf /tmp/x'",
+        "su -c 'CI=a<(echo 1) rm -rf /tmp/x'",
+        "su -c 'git &>/dev/null reset --hard'",
+        "su -c 'sudo &>/dev/null rm -rf /tmp/x'",
+        "su -c 'rm -rf &>/dev/null'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_redirect_words_${index}`, command)),
+        finalText("all five commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the five commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, true, true, true, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a removal after nice -n 10>/dev/null gets its note, as dash runs it",
     async () => {
       const root = createIsolatedRoot("fx-acp-digits-risk-note-");

@@ -603,7 +603,27 @@ fn nextArgument(command: []const u8, start: usize, digits: RedirectDigits) ?stru
         if (end == at) return .{ .text = "", .start = at, .end = at };
         const word = command[at..end];
         if (opensHereDocument(word)) return null;
-        const text = argumentPart(word, digits);
+        const text = argumentPart(word, digits, .word);
+        if (text.len > 0) return .{ .text = text, .start = at, .end = end };
+        cursor = end;
+    }
+}
+
+/// The next argument the program of a command gets after `start`, with its
+/// words read as `commandWordEnd` reads them, so a quote or a `<( )` stays in
+/// its word, as in `--prompt=<(echo hi)`. A word that is only a redirection,
+/// as `&>/dev/null`, `> out`, or `2>&1`, is no argument, and the reader goes
+/// past it. Two or more digits before a `<` or `>` are an argument, as dash
+/// and zsh read them. Null at the end, at a newline, at a control operator,
+/// or at a word that never closes.
+pub fn nextCommandArgument(command: []const u8, start: usize) ?Token {
+    var cursor = start;
+    while (true) {
+        const at = skipArgumentBlanks(command, cursor);
+        if (at >= command.len or command[at] == '\n') return null;
+        const end = commandWordEnd(command, at) orelse return null;
+        if (end == at) return null;
+        const text = argumentPart(command[at..end], .word, .command_word);
         if (text.len > 0) return .{ .text = text, .start = at, .end = end };
         cursor = end;
     }
@@ -632,8 +652,10 @@ fn skipArgumentBlanks(command: []const u8, start: usize) usize {
 /// zsh read the word, so `nice -n 10>out rm -rf x` runs `rm` there, and bash
 /// reads a file descriptor. A `<` or `>` after a `\` or in a quote or substitution,
 /// read as `word_end` reads them, is part of the argument, and a line
-/// continuation is no byte of it, as in `2\<newline>> out`.
-fn argumentPart(word: []const u8, digits: RedirectDigits) []const u8 {
+/// continuation is no byte of it, as in `2\<newline>> out`. In a word that
+/// `commandWordEnd` read, `text` is `command_word`, and a `<( )` or `>( )` is
+/// part of the argument too, as in `a<(pwd)`.
+fn argumentPart(word: []const u8, digits: RedirectDigits, text: ShellText) []const u8 {
     var i: usize = 0;
     while (i < word.len) {
         switch (word[i]) {
@@ -641,7 +663,15 @@ fn argumentPart(word: []const u8, digits: RedirectDigits) []const u8 {
                 i += 2;
                 continue;
             },
-            '<', '>' => return if (isRedirectionPrefix(word[0..i], digits)) "" else word[0..i],
+            '<', '>' => {
+                if (text == .command_word) {
+                    if (processSubstitutionOpen(word, i)) |open| {
+                        i = shellTextEnd(word, open + 1, .command, 1) orelse return word;
+                        continue;
+                    }
+                }
+                return if (isRedirectionPrefix(word[0..i], digits)) "" else word[0..i];
+            },
             '&' => if (lex.byteAfterContinuations(word, i + 1) == '>') return word[0..i],
             else => {},
         }
@@ -1615,6 +1645,42 @@ test "the tail reads the prefixes of the next line from its start" {
     // An assignment that opens a here-document is not peeled.
     const heredoc = "CI=1<<EOF\nrm -rf /tmp/x\nEOF";
     try std.testing.expectEqualStrings(heredoc, analysis_command_tail(heredoc));
+}
+
+test "a command's next argument goes past redirections and keeps a process substitution in its word" {
+    const Case = struct { command: []const u8, text: ?[]const u8 };
+    for ([_]Case{
+        .{ .command = "  rm -rf", .text = "rm" },
+        .{ .command = "&>/dev/null rm", .text = "rm" },
+        .{ .command = "> out 2>&1 <in rm", .text = "rm" },
+        .{ .command = "\\\n>/dev/null\\\n rm", .text = "rm" },
+        .{ .command = "-o>out x", .text = "-o" },
+        .{ .command = "--prompt=<(echo hi) rm", .text = "--prompt=<(echo hi)" },
+        .{ .command = "<(echo 1) rm", .text = "<(echo 1)" },
+        .{ .command = "CI=a<(echo 1) rm", .text = "CI=a<(echo 1)" },
+        .{ .command = "'a b' c", .text = "'a b'" },
+        .{ .command = "> >(cat) rm", .text = "rm" },
+        .{ .command = "&><(echo 1) rm", .text = "rm" },
+        // dash and zsh pass the `10` of `10>out` on as an argument.
+        .{ .command = "10>out rm", .text = "10" },
+        // A redirection with nothing after it, a control operator, a
+        // newline, and a word that never closes end the arguments.
+        .{ .command = "&>/dev/null", .text = null },
+        .{ .command = "  ", .text = null },
+        .{ .command = "; rm", .text = null },
+        .{ .command = "\nrm", .text = null },
+        .{ .command = "'rm", .text = null },
+    }) |case| {
+        const got: ?[]const u8 = if (nextCommandArgument(case.command, 0)) |argument| argument.text else null;
+        std.testing.expectEqualDeep(case.text, got) catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
+            return err;
+        };
+    }
+    // Its start and end are its word's, past the redirections before it.
+    const argument = nextCommandArgument("> out -o>x y", 0).?;
+    try std.testing.expectEqual(@as(usize, 6), argument.start);
+    try std.testing.expectEqual(@as(usize, 10), argument.end);
 }
 
 test "a here-document opens outside comments, quotes, and substitutions" {
