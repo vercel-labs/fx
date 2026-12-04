@@ -191,6 +191,21 @@ class ImportGraphTests(unittest.TestCase):
         self.assertNotIn("src/unit_test_files.zig", data["files"])
         self.assertEqual([], data["doors"]["src/core/agents"]["violations"])
 
+    def test_the_fuzz_root_is_not_read(self) -> None:
+        # src/fuzz_targets.zig lists test roots for the fuzz binary, as the
+        # unit test list does, so it may import a fuzz target's own file (X147).
+        write_tree(
+            self.root,
+            {
+                "src/fuzz_targets.zig": imports("core/agents/agent.zig"),
+                "src/core/agents/agents.zig": imports("agent.zig"),
+                "src/core/agents/agent.zig": "",
+            },
+        )
+        data = graph(self.root)
+        self.assertNotIn("src/fuzz_targets.zig", data["files"])
+        self.assertEqual([], data["doors"]["src/core/agents"]["violations"])
+
     def test_door_violations_are_listed(self) -> None:
         write_tree(
             self.root,
