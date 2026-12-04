@@ -174,8 +174,8 @@ jobs:
       - name: Check the libfx folder boundary
         run: ./scripts/check-libfx-folder-boundary.sh
 
-      - name: Test the libfx folder check and the engine move tool
-        run: python3 -m unittest scripts.tests.test_check_libfx_folder scripts.tests.test_move_engine_folder
+      - name: Test the libfx folder check, the engine move tool and the shared module rewrite
+        run: python3 -m unittest scripts.tests.test_check_libfx_folder scripts.tests.test_move_engine_folder scripts.tests.test_shared_module_imports
 
       - name: Check the session format boundary
         run: ./scripts/check-session-format-boundary.sh
