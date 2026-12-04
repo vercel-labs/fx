@@ -304,6 +304,127 @@ pub const ReplyRenderer = struct {
     }
 };
 
+pub const staged_tail_preview_cap_bytes: usize = 4096;
+pub const staged_tail_preview_stride_words: usize = 16;
+
+/// The preview of a reply that the response-language check holds back: the
+/// held text rendered as the open tail only, so nothing commits until the
+/// check accepts it. Its links are numbered from where the reply's renderer
+/// stands, without taking those numbers from it.
+pub const StagedPreview = struct {
+    markdown: assistant_presentation.MarkdownProcessor = .{},
+    link_id: u32 = 1,
+    out: std.ArrayList(u8) = .empty,
+    saw_visible_text: bool = false,
+    initial_line_prefix: std.ArrayList(u8) = .empty,
+    /// How many bytes of the held text the preview has shown.
+    shown_bytes: usize = 0,
+    words_since_preview: usize = 0,
+    cap_traced: bool = false,
+
+    pub fn deinit(self: *StagedPreview, alloc: Allocator) void {
+        self.markdown.deinit(alloc);
+        self.out.deinit(alloc);
+        self.initial_line_prefix.deinit(alloc);
+    }
+
+    /// Starts the preview over, numbering links from where `renderer` stands.
+    pub fn reset(self: *StagedPreview, alloc: Allocator, renderer: *const ReplyRenderer) void {
+        self.deinit(alloc);
+        self.* = .{ .link_id = renderer.markdown.link_ids.* };
+    }
+
+    /// Previews `chunk`, the last chunk of the held text, which is
+    /// `held_bytes` long with it. The tail goes to `sink` through `renderer`,
+    /// which keeps the tail last sent.
+    pub fn push(
+        self: *StagedPreview,
+        renderer: *ReplyRenderer,
+        alloc: Allocator,
+        sink: SemanticPresentationSink,
+        chunk: []const u8,
+        held_bytes: usize,
+    ) !void {
+        if (!self.saw_visible_text) {
+            self.link_id = renderer.markdown.link_ids.*;
+        }
+        self.markdown.link_ids = &self.link_id;
+        var start: usize = 0;
+        var clear_initial_prefix = false;
+        defer if (clear_initial_prefix) self.initial_line_prefix.clearRetainingCapacity();
+        if (!self.saw_visible_text) {
+            while (start < chunk.len and isTrimmedPrefixByte(chunk[start])) : (start += 1) {
+                switch (chunk[start]) {
+                    ' ', '\t' => try self.initial_line_prefix.append(alloc, chunk[start]),
+                    '\n' => self.initial_line_prefix.clearRetainingCapacity(),
+                    else => {},
+                }
+            }
+            if (start == chunk.len) return;
+            if (hasLeadingIndentedCodePrefix(self.initial_line_prefix.items)) {
+                try self.markdown.pushWithCompletions(alloc, self.initial_line_prefix.items, &self.out, .{});
+            }
+            self.saw_visible_text = true;
+            clear_initial_prefix = true;
+        }
+
+        const EmitState = struct {
+            preview: *StagedPreview,
+            renderer: *ReplyRenderer,
+            sink: SemanticPresentationSink,
+            chunk_start: usize,
+            held_bytes: usize,
+
+            fn emitSlice(state: *@This(), alloc_arg: Allocator, slice: []const u8, piece_end: usize, force_deliver: bool) !void {
+                const preview = state.preview;
+                try preview.markdown.pushWithCompletions(alloc_arg, slice, &preview.out, .{});
+                if (force_deliver or preview.out.items.len < staged_tail_preview_cap_bytes) {
+                    try preview.deliverSnapshot(state.renderer, alloc_arg, state.sink);
+                    preview.shown_bytes = if (force_deliver) state.held_bytes else state.chunk_start + piece_end;
+                    preview.words_since_preview = 0;
+                    return;
+                }
+                if (!preview.cap_traced) {
+                    preview.cap_traced = true;
+                    debug_trace.logf(
+                        "agent",
+                        "staged tail preview throttled staged_bytes={d} cap_bytes={d} stride_words={d}",
+                        .{ preview.out.items.len, staged_tail_preview_cap_bytes, staged_tail_preview_stride_words },
+                    );
+                }
+                preview.words_since_preview += 1;
+                if (preview.words_since_preview >= staged_tail_preview_stride_words) {
+                    preview.words_since_preview = 0;
+                    try preview.deliverSnapshot(state.renderer, alloc_arg, state.sink);
+                    preview.shown_bytes = state.chunk_start + piece_end;
+                }
+            }
+        };
+        var emit_state = EmitState{
+            .preview = self,
+            .renderer = renderer,
+            .sink = sink,
+            .chunk_start = held_bytes - chunk.len,
+            .held_bytes = held_bytes,
+        };
+        try renderer.pushPaced(alloc, &self.markdown, chunk, start, sink.paced_steps, !sink.paced_steps, &emit_state, EmitState.emitSlice);
+    }
+
+    fn deliverSnapshot(self: *StagedPreview, renderer: *ReplyRenderer, alloc: Allocator, sink: SemanticPresentationSink) !void {
+        var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer deinitEventList(alloc, &tail);
+        if (self.out.items.len > 0) {
+            const text = try alloc.dupe(u8, self.out.items);
+            errdefer alloc.free(text);
+            try tail.append(alloc, .{ .text = text });
+        }
+        renderer.tail_previews_built += 1;
+        _ = try self.markdown.renderProvisional(alloc, &tail);
+        if (renderer.tailAlreadyShown(tail.items)) return;
+        try renderer.deliverTail(alloc, sink, try tail.toOwnedSlice(alloc));
+    }
+};
+
 /// One render call's completions: they send the blocks the markdown finishes.
 const Pass = struct {
     renderer: *ReplyRenderer,

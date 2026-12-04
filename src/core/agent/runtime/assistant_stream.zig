@@ -40,8 +40,6 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
 const response_language_probe_limit_bytes: usize = 4096;
-const staged_tail_preview_cap_bytes: usize = 4096;
-const staged_tail_preview_stride_words: usize = 16;
 const max_word_steps_per_chunk = reply_renderer.max_word_steps_per_chunk;
 const max_paced_tail_bytes = reply_renderer.max_paced_tail_bytes;
 
@@ -185,14 +183,7 @@ pub const StreamChunkContext = struct {
     response_language_accepted: bool = false,
     response_language_hold_until_completion: bool = false,
     response_language_next_probe_bytes: usize = 5,
-    staged_markdown: assistant_presentation.MarkdownProcessor = .{},
-    staged_link_id: u32 = 1,
-    staged_out: std.ArrayList(u8) = .empty,
-    staged_saw_visible_text: bool = false,
-    staged_initial_line_prefix: std.ArrayList(u8) = .empty,
-    staged_shown_bytes: usize = 0,
-    staged_words_since_preview: usize = 0,
-    staged_preview_cap_traced: bool = false,
+    staged: reply_renderer.StagedPreview = .{},
 
     fn markModelOutput(self: *StreamChunkContext) void {
         if (self.first_model_output_at_ms == null) self.first_model_output_at_ms = io_mod.milliTimestamp();
@@ -243,17 +234,7 @@ pub const StreamChunkContext = struct {
     }
 
     fn resetStagedPresentation(self: *StreamChunkContext) void {
-        self.staged_markdown.deinit(self.alloc);
-        self.staged_markdown = .{};
-        self.staged_link_id = self.renderer.markdown.link_ids.*;
-        self.staged_out.deinit(self.alloc);
-        self.staged_out = .empty;
-        self.staged_initial_line_prefix.deinit(self.alloc);
-        self.staged_initial_line_prefix = .empty;
-        self.staged_saw_visible_text = false;
-        self.staged_shown_bytes = 0;
-        self.staged_words_since_preview = 0;
-        self.staged_preview_cap_traced = false;
+        self.staged.reset(self.alloc, &self.renderer);
     }
 
     pub fn start_response(self: *StreamChunkContext) !void {
@@ -319,7 +300,7 @@ pub const StreamChunkContext = struct {
     pub fn accept_staged_response_language(self: *StreamChunkContext) !void {
         if (!self.response_language_staging()) return;
         self.response_language_accepted = true;
-        const shown_len = @min(self.staged_shown_bytes, self.raw_text.items.len);
+        const shown_len = @min(self.staged.shown_bytes, self.raw_text.items.len);
         defer self.resetStagedPresentation();
         if (shown_len > 0) {
             try publishAssistantChunkResolvedWithMode(self, self.raw_text.items[0..shown_len], .one_shot);
@@ -582,111 +563,7 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
     const sink = stream_ctx.semantic_presentation orelse return;
     if (sink.assistant_tail == null) return;
 
-    const alloc = stream_ctx.alloc;
-    if (!stream_ctx.staged_saw_visible_text) {
-        stream_ctx.staged_link_id = stream_ctx.renderer.markdown.link_ids.*;
-    }
-    stream_ctx.staged_markdown.link_ids = &stream_ctx.staged_link_id;
-    var start: usize = 0;
-    var clear_staged_initial_prefix = false;
-    defer if (clear_staged_initial_prefix) stream_ctx.staged_initial_line_prefix.clearRetainingCapacity();
-    if (!stream_ctx.staged_saw_visible_text) {
-        while (start < chunk.len and reply_renderer.isTrimmedPrefixByte(chunk[start])) : (start += 1) {
-            switch (chunk[start]) {
-                ' ', '\t' => try stream_ctx.staged_initial_line_prefix.append(alloc, chunk[start]),
-                '\n' => stream_ctx.staged_initial_line_prefix.clearRetainingCapacity(),
-                else => {},
-            }
-        }
-        if (start == chunk.len) return;
-        if (reply_renderer.hasLeadingIndentedCodePrefix(stream_ctx.staged_initial_line_prefix.items)) {
-            try stream_ctx.staged_markdown.pushWithCompletions(
-                alloc,
-                stream_ctx.staged_initial_line_prefix.items,
-                &stream_ctx.staged_out,
-                .{},
-            );
-        }
-        stream_ctx.staged_saw_visible_text = true;
-        clear_staged_initial_prefix = true;
-    }
-
-    const chunk_raw_start = stream_ctx.raw_text.items.len - chunk.len;
-    const StagedEmitState = struct {
-        stream_ctx: *StreamChunkContext,
-        sink: SemanticPresentationSink,
-        chunk_raw_start: usize,
-
-        fn emitSlice(self: *@This(), alloc_arg: Allocator, slice: []const u8, piece_end: usize, force_deliver: bool) !void {
-            try self.stream_ctx.staged_markdown.pushWithCompletions(
-                alloc_arg,
-                slice,
-                &self.stream_ctx.staged_out,
-                .{},
-            );
-            if (force_deliver or self.stream_ctx.staged_out.items.len < staged_tail_preview_cap_bytes) {
-                try deliverStagedTailSnapshot(self.sink, self.stream_ctx);
-                self.stream_ctx.staged_shown_bytes = if (force_deliver)
-                    self.stream_ctx.raw_text.items.len
-                else
-                    self.chunk_raw_start + piece_end;
-                self.stream_ctx.staged_words_since_preview = 0;
-                return;
-            }
-            if (!self.stream_ctx.staged_preview_cap_traced) {
-                self.stream_ctx.staged_preview_cap_traced = true;
-                debug_trace.logf(
-                    "agent",
-                    "staged tail preview throttled staged_bytes={d} cap_bytes={d} stride_words={d}",
-                    .{
-                        self.stream_ctx.staged_out.items.len,
-                        staged_tail_preview_cap_bytes,
-                        staged_tail_preview_stride_words,
-                    },
-                );
-            }
-            self.stream_ctx.staged_words_since_preview += 1;
-            if (self.stream_ctx.staged_words_since_preview >= staged_tail_preview_stride_words) {
-                self.stream_ctx.staged_words_since_preview = 0;
-                try deliverStagedTailSnapshot(self.sink, self.stream_ctx);
-                self.stream_ctx.staged_shown_bytes = self.chunk_raw_start + piece_end;
-            }
-        }
-    };
-    var staged_state = StagedEmitState{
-        .stream_ctx = stream_ctx,
-        .sink = sink,
-        .chunk_raw_start = chunk_raw_start,
-    };
-    try stream_ctx.renderer.pushPaced(
-        alloc,
-        &stream_ctx.staged_markdown,
-        chunk,
-        start,
-        sink.paced_steps,
-        !sink.paced_steps,
-        &staged_state,
-        StagedEmitState.emitSlice,
-    );
-}
-
-fn deliverStagedTailSnapshot(
-    sink: SemanticPresentationSink,
-    stream_ctx: *StreamChunkContext,
-) !void {
-    const alloc = stream_ctx.alloc;
-    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer reply_renderer.deinitEventList(alloc, &tail);
-
-    if (stream_ctx.staged_out.items.len > 0) {
-        const text = try alloc.dupe(u8, stream_ctx.staged_out.items);
-        errdefer alloc.free(text);
-        try tail.append(alloc, .{ .text = text });
-    }
-    stream_ctx.renderer.tail_previews_built += 1;
-    _ = try stream_ctx.staged_markdown.renderProvisional(alloc, &tail);
-    if (stream_ctx.renderer.tailAlreadyShown(tail.items)) return;
-    try stream_ctx.renderer.deliverTail(alloc, sink, try tail.toOwnedSlice(alloc));
+    try stream_ctx.staged.push(&stream_ctx.renderer, stream_ctx.alloc, sink, chunk, stream_ctx.raw_text.items.len);
 }
 
 pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
@@ -2791,12 +2668,12 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
         try all_input.appendSlice(alloc, line);
     }
     try std.testing.expectEqual(@as(usize, 810), tail_cap.calls);
-    try std.testing.expect(!stream_ctx.staged_preview_cap_traced);
+    try std.testing.expect(!stream_ctx.staged.cap_traced);
 
     // Line 82's 10th word pushes staged_out to 4100 >= 4096 and starts throttling.
     try streamAssistantChunk(&stream_ctx, line);
     try all_input.appendSlice(alloc, line);
-    try std.testing.expect(stream_ctx.staged_preview_cap_traced);
+    try std.testing.expect(stream_ctx.staged.cap_traced);
     try std.testing.expectEqual(@as(usize, 819), tail_cap.calls);
 
     // 31 more words complete 32 words past cap (2 * staged_tail_preview_stride_words).
