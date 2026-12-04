@@ -2671,6 +2671,79 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "the /settings status draws escape bytes in the model id and the workspace path as text",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-safe-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      // A workspace folder and a model id with a C1 CSI and a BiDi override.
+      const workspace = join(root, "ws\u009b31m\u202ex");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      const settingsPath = join(home, ".fx", "settings.json");
+      writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: "acme/y\u009b31m\u202ez",
+        },
+        width: 140,
+        height: 30,
+      });
+      await session.waitForComposer(10_000);
+      // fx does not start on a settings file that does not load, so it breaks
+      // while fx runs; /settings then shows the text status, not the menu.
+      writeFileSync(settingsPath, "{\"theme\":", { mode: 0o600 });
+      await session.sendText("/settings");
+      await session.waitForText("model: acme/y\\u{009b}31m\\u{202e}z", 10_000);
+      await session.waitForText("/ws\\u{009b}31m\\u{202e}x", 5_000);
+      const pane = await session.capturePane();
+      const status = pane.slice(pane.indexOf("model: acme/"));
+      expect(status).not.toContain("\u202e");
+      expect(status).not.toContain("\u009b");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/allowlist notices draw escape bytes in rule names and patterns as text",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-allowlist-safe-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      // Rules from settings.json with a C1 CSI and a BiDi override.
+      writeFileSync(
+        join(home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { bash: { "make \u009b31m\u202ex": "allow" }, "mcp_\u202etool": { "*": "allow" } } }) + "\n",
+        { mode: 0o600 },
+      );
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: { HOME: home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0" },
+        width: 140,
+        height: 30,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/allowlist view global");
+      await session.waitForText("make \\u{009b}31m\\u{202e}x", 10_000);
+      await session.waitForText("mcp_\\u{202e}tool: *", 5_000);
+      // A change names the pattern it saved the same way.
+      await session.sendText("/allowlist global add command \"deploy \u202e*\"");
+      await session.waitForText("command: \"deploy \\u{202e}*\" (scope=global)", 10_000);
+      const notices = (await session.capturePane()).split("\n").filter((line) => line.includes("allowlist:") || line.includes("mcp_") || line.includes("make "));
+      for (const line of notices) expect(line).not.toContain("\u202e");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "settings can hide slash menu metadata and persist the choice",
     async () => {
       const { home, workspace } = createSkillsMenuFixture();

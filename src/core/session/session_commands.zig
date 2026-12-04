@@ -2203,8 +2203,9 @@ fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayK
 }
 
 fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
+    // Rule names and patterns come from the settings files.
     switch (group.kind) {
-        .tool => try writer.print("    {s}: ", .{group.name}),
+        .tool => try writer.print("    {f}: ", .{text_utils.terminalSafe(group.name)}),
         .command, .url, .web_fetch_domain => try writer.writeAll("    "),
     }
 
@@ -2224,7 +2225,7 @@ fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, patt
         try writer.writeAll("workspace");
         return;
     }
-    try writer.writeAll(pattern);
+    try writer.print("{f}", .{text_utils.terminalSafe(pattern)});
 }
 
 fn isWorkspacePathToolPermission(permission: []const u8) bool {
@@ -2283,15 +2284,48 @@ fn formatAllowlistChange(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.print("{s} ", .{verb});
+    const pattern = text_utils.terminalSafe(target.pattern);
     switch (target.kind) {
-        .command => try out.writer.print("command: \"{s}\"", .{target.pattern}),
-        .url => try out.writer.print("url: \"{s}\"", .{target.pattern}),
-        .tool => try out.writer.print("tool {s}: \"{s}\"", .{ target.category, target.pattern }),
-        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{s}\"", .{target.pattern}),
+        .command => try out.writer.print("command: \"{f}\"", .{pattern}),
+        .url => try out.writer.print("url: \"{f}\"", .{pattern}),
+        .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
+        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
     }
     try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
     if (detail.len > 0) try out.writer.print("; {s}", .{detail});
     return out.toOwnedSlice();
+}
+
+test "allowlist notices draw escapes in rule names and patterns as text" {
+    const alloc = std.testing.allocator;
+    var tool_name = "mcp_x\x1b]0;t\x07".*;
+    var tool_pattern = "src/\x1b[31m**".*;
+    var command_name = "bash".*;
+    var command_pattern = "make \u{202e}x".*;
+    const rules = [_]types.PermissionRule{
+        .{ .permission = &tool_name, .pattern = &tool_pattern, .action = .allow },
+        .{ .permission = &command_name, .pattern = &command_pattern, .action = .allow },
+    };
+    var status: std.Io.Writer.Allocating = .init(alloc);
+    defer status.deinit();
+    try writeAllowlistRuleGroups(&status.writer, &rules);
+    try std.testing.expectEqualStrings(
+        "  tools:\n    mcp_x\\x1b]0;t\\x07: src/\\x1b[31m**\n  commands:\n    make \\u{202e}x\n",
+        status.written(),
+    );
+
+    for ([_]AllowlistTarget{
+        .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\x1b[31m**" },
+        .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" },
+        .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" },
+    }) |target| {
+        const msg = try formatAllowlistChange(alloc, "allowed", target, .user, "");
+        defer alloc.free(msg);
+        try std.testing.expect(std.mem.findScalar(u8, msg, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, msg, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, msg, "\u{202e}") == null);
+        try std.testing.expect(std.mem.find(u8, msg, "\\x1b") != null or std.mem.find(u8, msg, "\\u{202e}") != null);
+    }
 }
 
 const FakeSession = struct {
