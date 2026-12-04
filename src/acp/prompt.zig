@@ -9479,6 +9479,112 @@ test "two clients of a session get the same bytes for fx's own text, and only th
     ++ "\n", follower_bytes);
 }
 
+// Pins the bytes each client of a shared session gets when a reply restarts:
+// its first attempt's text, the restart, then the new attempt's text. Of the
+// four clients, two show notices and two do not, and in each pair one lists
+// `sh.fx/fxText`. A client that lists it gets the restart's kind and the id of
+// the message the restart drops; the others get the bytes fx sent before.
+test "four clients of a session get the same bytes for a restarted reply, and only the clients that list sh.fx/fxText get the restart's kind" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.fx_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+
+    var wires: [3]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [3]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Shows notices, lists nothing; shows none, lists sh.fx/fxText; shows none, lists nothing.
+    const shows_notices = [_]bool{ true, false, false };
+    const lists_fx_text = [_]bool{ false, true, false };
+    for (&followers, shows_notices, lists_fx_text) |*follower, notices, listed| {
+        try server.joinMemberForTest(session, follower);
+        const last = session.members.items.len - 1;
+        session.members.items[last].client_notices = notices;
+        session.members.items[last].extensions = if (listed) sh_fx.Set.initMany(&.{.fx_text}) else sh_fx.Set.initMany(&.{});
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_updates.pushText(&ctx.updates, .assistant_started);
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "First try." });
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_restarted = "\n\n↻ Restarted the answer\n\n" });
+    try turn_updates.pushText(&ctx.updates, .assistant_started);
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "Second try." });
+
+    const first =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"First try."}}}}
+    ;
+    const second =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Second try."}}}}
+    ;
+    const expected = [_][]const u8{
+        // Shows notices, lists nothing: today's bytes.
+        first ++ "\n" ++
+            \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"notice","severity":"info","title":"↻ Restarted the answer"}}}
+        ++ "\n" ++ second ++ "\n",
+        // Shows none, lists sh.fx/fxText: the fallback text with the restart's kind.
+        first ++ "\n" ++
+            \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"\n\n↻ Restarted the answer\n\n"},"_meta":{"sh.fx/fxText":{"kind":"restart","replacesMessageId":"<id>"}}}}}
+        ++ "\n" ++ second ++ "\n",
+        // Shows none, lists nothing: today's bytes.
+        first ++ "\n" ++
+            \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"\n\n↻ Restarted the answer\n\n"}}}}
+        ++ "\n" ++ second ++ "\n",
+    };
+    // The clients that list nothing first: their bytes must not change.
+    for ([_]usize{ 0, 2, 1 }) |index| {
+        const got = try withMessageIdsHidden(alloc, wires[index].bytes.items);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(expected[index], got);
+    }
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings(first ++ "\n" ++
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"notice","severity":"info","title":"↻ Restarted the answer","_meta":{"sh.fx/fxText":{"kind":"restart","replacesMessageId":"<id>"}}}}}
+    ++ "\n" ++ second ++ "\n", owner);
+
+    // The id the restart names is the first attempt's, and the new attempt has its own.
+    for ([_][]const u8{ owner_wire.bytes.items, wires[1].bytes.items }) |bytes| {
+        const first_id = idAfter(bytes, "\"messageId\":\"", 0).?;
+        const replaced = idAfter(bytes, "\"replacesMessageId\":\"", 0).?;
+        try std.testing.expectEqualStrings(first_id, replaced);
+        const second_at = std.mem.find(u8, bytes, "Second try.").?;
+        const second_id = idAfter(bytes, "\"messageId\":\"", std.mem.findLast(u8, bytes[0..second_at], "\"messageId\":\"").?).?;
+        try std.testing.expect(!std.mem.eql(u8, first_id, second_id));
+    }
+}
+
+/// The 32-character id that follows the first `key` at or after `from` in `bytes`.
+fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
+    const at = std.mem.findPos(u8, bytes, from, key) orelse return null;
+    const start = at + key.len;
+    if (start + 32 > bytes.len) return null;
+    return bytes[start .. start + 32];
+}
+
 // Pins the bytes each client of a shared session gets for reply chunks that
 // carry escape bytes, one of them split inside a sequence. The owner lists
 // `sh.fx/rawText` and gets each changed chunk's raw text; the follower lists
