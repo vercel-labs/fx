@@ -10936,7 +10936,10 @@ test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the su
     kind: headers.get("x-ai-trace-kind"),
     parent: headers.get("x-ai-parent-trace-id"),
   });
-  const mainId = host.requests.find((request) => !request.body.includes("You are the subagent"))!.headers.get("x-session-id")!;
+  const mainTurn = host.requests.find((request) => !request.body.includes("You are the subagent"));
+  expect(mainTurn).toBeDefined();
+  const mainId = mainTurn!.headers.get("x-session-id");
+  expect(mainId).toBeTruthy();
 
   await session.sendKeys("C-x");
   await session.waitForText("worker", TIMEOUT);
@@ -10946,10 +10949,12 @@ test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the su
   const before = host.requests.length;
   await session.sendText("CHILD_OWN_TURN reply");
   await session.waitForReplyAndTurnEnd("CHILD_OWN_REPLY", TIMEOUT);
-  const ownTurn = host.requests.slice(before).find((request) => request.body.includes("CHILD_OWN_TURN"))!;
-  const childId = ownTurn.headers.get("x-session-id")!;
+  const ownTurn = host.requests.slice(before).find((request) => request.body.includes("CHILD_OWN_TURN"));
+  expect(ownTurn).toBeDefined();
+  const childId = ownTurn!.headers.get("x-session-id");
+  expect(childId).toBeTruthy();
   expect(childId).not.toBe(mainId);
-  expect(traceOf(ownTurn.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+  expect(traceOf(ownTurn!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
 
   const childPing = () => host.requests.slice(before).find((request) =>
     JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);

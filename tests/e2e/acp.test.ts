@@ -4301,7 +4301,7 @@ describe("acp: model-independent", () => {
       });
       let traceClient: AcpClient | undefined;
       try {
-        traceClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        traceClient = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
         const sessionId = await startAutoSession(traceClient);
         expect((await runPrompt(traceClient, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         expect((await runPrompt(traceClient, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
@@ -4318,6 +4318,7 @@ describe("acp: model-independent", () => {
           kind: summary.headers.get("x-ai-trace-kind"),
           parent: summary.headers.get("x-ai-parent-trace-id"),
         }).toEqual({ session: sessionId, trace: sessionId, kind: "main", parent: null });
+        expect(traceClient.stderr).toBe("");
       } finally {
         await traceClient?.close();
         gateway.stop();
@@ -16053,7 +16054,7 @@ describe("acp: model-independent", () => {
       ]);
       let traceClient: AcpClient | undefined;
       try {
-        traceClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        traceClient = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
         const sessionId = await startAutoSession(traceClient);
         const prompt = await runPromptBlocks(traceClient, [
           { type: "text", text: "Describe the image." },
