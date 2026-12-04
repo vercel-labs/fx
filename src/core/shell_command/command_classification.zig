@@ -94,7 +94,7 @@ pub const Token = struct {
 };
 
 /// Returns true when a command grant should preserve the full command text.
-pub fn command_requires_literal_pattern(token: []const u8) bool {
+fn command_requires_literal_pattern(token: []const u8) bool {
     return command_hides_base_token(token);
 }
 
@@ -218,12 +218,17 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
                 continue;
             }
         }
-        if (is_env_assignment(token.text)) {
-            if (!is_safe_env_assignment(token.text)) return original;
+        // A line continuation may split the name, as the shell reads
+        // `NODE\<newline>_ENV=test` as `NODE_ENV=test`, also where a `$`
+        // keeps the policy from joining the lines first. The redirections
+        // after the assignment go with it, as in `CI=1 > out rm`.
+        if (startsAssignment(command[token.start..])) {
             const end = word_end(command, token.start) orelse return original;
+            const assignment = command[token.start..end];
+            if (!isSafeEnvArgument(assignment)) return original;
             // `CI=1<<EOF` opens a here-document, whose body is no command.
-            if (opensHereDocument(command[token.start..end])) return original;
-            cursor = end;
+            if (opensHereDocument(assignment)) return original;
+            cursor = programStart(command, end, digits) orelse return original;
             peeled = true;
             continue;
         }
@@ -249,8 +254,10 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
             peeled = true;
             continue;
         }
+        // The redirections after the prefix go with it, as in
+        // `nohup >/dev/null rm`.
         if (is_safe_passthrough_prefix(token.text)) {
-            cursor = token.end;
+            cursor = programStart(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
         }
@@ -821,6 +828,21 @@ fn isSafeEnvArgument(text: []const u8) bool {
         assignment[len] = byte;
         len += 1;
         if (byte == '=') return is_env_assignment(assignment[0..len]) and is_safe_env_assignment(assignment[0..len]);
+    }
+    return false;
+}
+
+/// Whether `text` starts with a variable's name and `=`, with its line
+/// continuations taken out, as the shell reads `NODE\<newline>_ENV=test`.
+/// The name is read as `is_env_name` reads one: an uppercase letter or `_`,
+/// then uppercase letters, digits, and `_`.
+fn startsAssignment(text: []const u8) bool {
+    var bytes: JoinedBytes = .{ .text = text };
+    const first = bytes.next() orelse return false;
+    if (!is_ascii_upper(first) and first != '_') return false;
+    while (bytes.next()) |byte| {
+        if (byte == '=') return true;
+        if (!is_ascii_upper(byte) and !is_ascii_digit(byte) and byte != '_') return false;
     }
     return false;
 }
@@ -1633,6 +1655,53 @@ test "env's assignment and timeout's duration take the redirections after them, 
     // and the next one is read.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("env CI=1 >/dev/null\nrm -rf /tmp/x"));
     try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail("timeout 5 >/dev/null;rm -rf /tmp/x"));
+}
+
+test "an assignment and nohup, time, or unbuffer take the redirections after them, and an assignment's name joins its lines" {
+    // sh, dash, bash, and zsh run `rm` in each: a redirection after an
+    // assignment or one of these prefixes only redirects, and the shell
+    // removes a line continuation first, so `NODE\<newline>_ENV=test` is
+    // `NODE_ENV=test`, also after a `$`.
+    for ([_][]const u8{
+        "nohup >/dev/null rm -rf /tmp/x",
+        "time >/dev/null rm -rf /tmp/x",
+        "unbuffer 2>&1 rm -rf /tmp/x",
+        "nohup > out 2>&1 rm -rf /tmp/x",
+        "CI=1 >/dev/null rm -rf /tmp/x",
+        "CI=1 2>&1 rm -rf /tmp/x",
+        "CI=1 > out NODE_ENV=test rm -rf /tmp/x",
+        "env CI=1 NODE_ENV=test >/dev/null rm -rf /tmp/x",
+        "NODE\\\n_ENV=test > out rm -rf /tmp/x",
+        "CI=$(echo 1) NODE\\\n_ENV=test rm -rf /tmp/x",
+        "CI=1 nohup >/dev/null rm -rf /tmp/x",
+    }) |command| {
+        for ([_][]const u8{ analysis_command_tail(command), bashAnalysisCommandTail(command) }) |tail| {
+            std.testing.expectEqualStrings("rm -rf /tmp/x", tail) catch |err| {
+                std.debug.print("command: {s}\n", .{command});
+                return err;
+            };
+        }
+    }
+    // bash reads the `10` of `10>/dev/null` as a file descriptor, so it runs
+    // `rm`; dash and zsh run `10`.
+    for ([_][]const u8{
+        "nohup 10>/dev/null rm -rf /tmp/x",
+        "CI=1 10>/dev/null rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("rm -rf /tmp/x", bashAnalysisCommandTail(command));
+        try std.testing.expectEqualStrings("10>/dev/null rm -rf /tmp/x", analysis_command_tail(command));
+    }
+    // A name that may not be set, also once its lines join, keeps the whole
+    // command, and so does an escaped `=`.
+    for ([_][]const u8{
+        "MY_\\\nSECRET=1 > out rm -rf /tmp/x",
+        "C\\=1 rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // An operator after the redirections ends the command there.
+    try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail("nohup >/dev/null;rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail("CI=1 >/dev/null;rm -rf /tmp/x"));
 }
 
 test "the tail reads the prefixes of the next line from its start" {
