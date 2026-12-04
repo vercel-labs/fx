@@ -2,7 +2,7 @@
 // scripted story through the real `fx acp` with a client that lists every
 // sh.fx extension that changes only what it is shown, and through the real
 // TUI in tmux with FX_TEST_TUI_MESSAGES set, which writes the messages the
-// TUI's turns build (src/core/app/tui_messages_test_controls.zig). Both runs
+// TUI's turns build (src/core/app/tui_messages.zig). Both runs
 // use the same folder, the same settings and the same fake Gateway replies.
 // The driver takes out only ids and times, and prints each difference
 // between the two lists of turn messages with its hook point.

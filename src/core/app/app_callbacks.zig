@@ -23,7 +23,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const tui_messages = @import("tui_messages_test_controls.zig");
+const tui_messages = @import("tui_messages.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1531,7 +1531,7 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// Whether this app can show its turns as protocol messages
-        /// (`tui_messages_test_controls.zig`): the TUI's own app.
+        /// (`tui_messages.zig`): the TUI's own app.
         const shows_messages = blk: {
             if (!@hasField(App, "main_agent") or !@hasDecl(App, "toolRegistry")) break :blk false;
             if (!@hasField(AppAgent, "session")) break :blk false;

@@ -417,7 +417,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_the_tui_message_shadow_needs_the_acp_check(self) -> None:
         self.commit_each((
             "src/core/app/app_callbacks.zig",
-            "src/core/app/tui_messages_test_controls.zig",
+            "src/core/app/tui_messages.zig",
         ), libfx=False, mcp=False, acp=True)
 
     def test_other_tui_app_files_need_no_acp_check(self) -> None:
