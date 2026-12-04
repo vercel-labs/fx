@@ -203,6 +203,18 @@ class BoundaryCheckTests(unittest.TestCase):
         # Zig's parser reads each file first, and names the error as Zig does.
         self.assertIn(b"boundary check: src/locked.zig: cannot be read: AccessDenied", result.stderr)
 
+    def test_a_tool_cache_that_cannot_be_made_fails_with_the_reason(self) -> None:
+        # The test-review of #4260: a file where the tool's cache folder
+        # goes ended the check with an OSError traceback and exit 1, which
+        # reads as a broken boundary.
+        cache = self.repo.path.parent / "zig-cache"
+        cache.mkdir()
+        (cache / "fx-zig-facts").write_text("")
+        result = self.repo.check("agents", env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(cache)})
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"boundary check: cannot build zig_facts.zig into ", result.stderr)
+
     def test_a_check_outside_a_repository_fails(self) -> None:
         # The callers found the root with git rev-parse, which exited 128.
         shutil.rmtree(self.repo.path / ".git")

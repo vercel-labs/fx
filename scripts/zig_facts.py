@@ -75,6 +75,24 @@ def zon_string(output: str, name: str) -> str | None:
     return None if match is None else string_value(match.group(1))
 
 
+# How long `zig env` and the one build of the tool may take. A Zig that
+# hangs, such as on a cache folder it cannot use, fails the check instead.
+ZIG_ENV_SECONDS = 60
+BUILD_SECONDS = 900
+
+
+def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
+    """`command` run to its end, or FactsError when it takes more than `seconds`."""
+    try:
+        return subprocess.run(command, capture_output=True, timeout=seconds, **options)
+    except subprocess.TimeoutExpired:
+        raise FactsError(f"{' '.join(command[:2])} did not finish in {seconds} s") from None
+
+
+def reason(stderr: bytes) -> str:
+    return stderr.decode("utf-8", "surrogateescape").strip()
+
+
 def tool() -> Path:
     """The built tool, built once for this source and Zig version."""
     global _tool
@@ -83,9 +101,9 @@ def tool() -> Path:
     zig = shutil.which("zig")
     if zig is None:
         raise FactsError("zig is not on PATH; the check reads Zig files with Zig's own parser")
-    env = subprocess.run([zig, "env"], capture_output=True)
+    env = zig_run([zig, "env"], ZIG_ENV_SECONDS)
     if env.returncode != 0:
-        raise FactsError(f"zig env failed with status {env.returncode}")
+        raise FactsError(f"zig env failed with status {env.returncode}: {reason(env.stderr)}")
     output = env.stdout.decode("utf-8", "surrogateescape")
     cache, version = zon_string(output, "global_cache_dir"), zon_string(output, "version")
     if cache is None or version is None:
@@ -96,20 +114,18 @@ def tool() -> Path:
         raise FactsError(f"cannot read {SOURCE}: {error.strerror or error}") from None
     binary = Path(cache) / "fx-zig-facts" / key / "zig_facts"
     if not binary.is_file():
-        binary.parent.mkdir(parents=True, exist_ok=True)
-        # A build beside it, moved in whole, so a check running at the same
-        # time never runs half a binary.
-        with tempfile.TemporaryDirectory(dir=binary.parent) as scratch:
-            built = Path(scratch) / "zig_facts"
-            result = subprocess.run(
-                [zig, "build-exe", "-O", "ReleaseSafe", str(SOURCE), f"-femit-bin={built}"],
-                cwd=REPOSITORY,
-                capture_output=True,
-            )
-            if result.returncode != 0:
-                reason = result.stderr.decode("utf-8", "surrogateescape").strip()
-                raise FactsError(f"zig build-exe {SOURCE.name} failed with status {result.returncode}: {reason}")
-            os.replace(built, binary)
+        try:
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            # A build beside it, moved in whole, so a check running at the
+            # same time never runs half a binary.
+            with tempfile.TemporaryDirectory(dir=binary.parent) as scratch:
+                built = Path(scratch) / "zig_facts"
+                result = zig_run([zig, "build-exe", "-O", "ReleaseSafe", str(SOURCE), f"-femit-bin={built}"], BUILD_SECONDS, cwd=REPOSITORY)
+                if result.returncode != 0:
+                    raise FactsError(f"zig build-exe {SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
+                os.replace(built, binary)
+        except OSError as error:
+            raise FactsError(f"cannot build {SOURCE.name} into {binary.parent}: {error.strerror or error}") from None
     _tool = binary
     return binary
 
@@ -128,8 +144,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
         command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else [])
         result = subprocess.run(command, capture_output=True)
         if result.returncode != 0:
-            reason = result.stderr.decode("utf-8", "surrogateescape").strip()
-            raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason}")
+            raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
         lines = output.read_bytes().splitlines()
     found = {}
     for line in lines:
