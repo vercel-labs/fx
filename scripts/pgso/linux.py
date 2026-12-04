@@ -35,7 +35,7 @@ from scripts.pgso.pipeline import (
     ir_size_argv,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture
+from scripts.pgso.toolchain import Toolchain, _capture, llvm_profile_runtime
 
 LIBLLVM_NAME = "libLLVM.so"
 # Record Zig's own link of the control, which the other links reuse.
@@ -97,6 +97,11 @@ def check_host(host_arch: str) -> str:
     return found
 
 
+def profile_runtime_path(triple: str) -> str:
+    """The profile runtime for `triple` in the `lib` folder of clang's resource directory."""
+    return f"{triple}/libclang_rt.profile.a"
+
+
 def discover_tools(
     zig_path: pathlib.Path,
     clang: pathlib.Path,
@@ -115,14 +120,9 @@ def discover_tools(
         # Keep the name: `ld.lld` links to `lld`, which picks its linker
         # flavor from the name it was run as.
         found[name] = candidate
-    resource_dir = pathlib.Path(
-        _capture((str(clang), "--print-resource-dir"), "clang resource directory")
-    ).expanduser().resolve()
     # LLVM's release build of the runtime targets glibc; it has no libc
     # dependency the static musl link cannot satisfy.
-    profile_runtime = resource_dir / "lib" / profile_runtime_triple / "libclang_rt.profile.a"
-    if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
-        raise PgsoError(f"missing LLVM profile runtime: {profile_runtime}")
+    profile_runtime = llvm_profile_runtime(clang, profile_runtime_path(profile_runtime_triple))
     return Tools(ld_lld=found["ld.lld"], readelf=found["llvm-readelf"]), profile_runtime
 
 

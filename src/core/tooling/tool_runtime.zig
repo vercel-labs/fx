@@ -378,7 +378,13 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const provider = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        // The reviewer is the one of `self.provider`, so it gets only a
+        // sign-in that provider takes (R4.8).
+        const reviewer = if (model_provider.authorizesCredential(self.provider, self.credential_source))
+            provider
+        else
+            sign_in_not_for_provider_reviewer;
+        return permission_auto_classifier.Classifier.withProvider(reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -389,6 +395,20 @@ pub const Context = struct {
         });
     }
 };
+
+/// Stands in for a reviewer whose provider does not take the sign-in at hand.
+/// The review is unavailable, which never approves (R4.2).
+const sign_in_not_for_provider_reviewer: permission_auto_classifier.Provider = .{ .review_fn = refuseSignInNotForProvider };
+
+fn refuseSignInNotForProvider(
+    _: ?*anyopaque,
+    _: Allocator,
+    input: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    debug_trace.logf("permission", "event=auto_review_refused reason=sign_in_not_for_provider source={?t}", .{input.credential_source});
+    return .{ .invalid = .provider_context_missing };
+}
 
 fn snapshotSessionPermissionState(
     raw_session: *anyopaque,
@@ -4125,6 +4145,34 @@ test "admission input represents prompt capability directly" {
     ctx.permission_prompter = .{ .context = &rt, .request_fn = unexpectedTestPrompt };
     const admission = ctx.admissionInput();
     try std.testing.expect(admission.permission_prompter != null);
+}
+
+fn unexpectedTestReview(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    return error.TestUnexpectedReview;
+}
+
+test "a safety review never gets a sign-in its provider does not take" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.permission_reviewer_provider = .{ .review_fn = unexpectedTestReview };
+    ctx.credential_source = .chatgpt_subscription;
+
+    // A ChatGPT token never goes to AI Gateway's reviewer.
+    ctx.provider = .gateway;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
+    // That review is unavailable, so it never approves (R4.2).
+    const refused = try sign_in_not_for_provider_reviewer.review_fn(null, std.testing.allocator, .{ .credential_source = .chatgpt_subscription }, undefined);
+    try std.testing.expect(refused == .invalid);
+
+    // Codex's reviewer takes it.
+    ctx.provider = .codex;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {

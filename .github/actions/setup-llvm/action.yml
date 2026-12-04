@@ -1,0 +1,76 @@
+name: Setup LLVM
+description: >-
+  Install the pinned LLVM 22 tools, profile runtime, and C library that
+  scripts/pgso uses, on macOS or Linux. Zig is set up by the caller.
+
+outputs:
+  llvm-bin:
+    description: Absolute LLVM bin directory
+    value: ${{ steps.llvm.outputs.path || steps.llvm-linux.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned LLVM
+      id: llvm
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install llvm@22
+        llvm_bin="$(brew --prefix llvm@22)/bin"
+        "$llvm_bin/opt" --version | grep -F "version 22.1.8"
+        echo "path=$llvm_bin" >> "$GITHUB_OUTPUT"
+
+    # The Linux release ships no libLLVM.so, which scripts/pgso/ir_size.py
+    # loads, so this links one from the release's own static archives.
+    - name: Install pinned LLVM
+      id: llvm-linux
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends g++ zlib1g-dev libzstd-dev libxml2-dev
+        case "$RUNNER_ARCH" in
+          ARM64)
+            name=LLVM-22.1.8-Linux-ARM64
+            digest=805efad2bb91cb4967fa569e0881d10c0f69c04461cf671cccbae19f547acc34
+            ;;
+          X64)
+            name=LLVM-22.1.8-Linux-X64
+            digest=df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384
+            ;;
+          *)
+            echo "::error::no pinned LLVM for Linux $RUNNER_ARCH"
+            exit 1
+            ;;
+        esac
+        archive="$RUNNER_TEMP/$name.tar.xz"
+        curl -fsSL \
+          "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$name.tar.xz" \
+          -o "$archive"
+        printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+        llvm="$RUNNER_TEMP/llvm"
+        mkdir -p "$llvm"
+        tar -xJf "$archive" -C "$llvm" --strip-components=1
+        rm "$archive"
+        "$llvm/bin/opt" --version | grep -F "version 22.1.8"
+        config="$llvm/bin/llvm-config"
+        read -r -a deps <<<"$("$config" --link-static --libfiles core bitreader bitwriter target)"
+        read -r -a raw_system <<<"$("$config" --link-static --system-libs)"
+        # The release names its builder's static libzstd.a, which is not PIC.
+        system=()
+        for item in "${raw_system[@]}"; do
+          if [[ "$item" == /*/lib*.a ]]; then
+            name="$(basename "$item" .a)"
+            system+=("-l${name#lib}")
+          else
+            system+=("$item")
+          fi
+        done
+        "$llvm/bin/clang++" -shared -fuse-ld=lld -o "$llvm/lib/libLLVM.so" \
+          -Wl,--whole-archive \
+          "$llvm/lib/libLLVMCore.a" "$llvm/lib/libLLVMBitReader.a" \
+          "$llvm/lib/libLLVMBitWriter.a" "$llvm/lib/libLLVMTarget.a" \
+          -Wl,--no-whole-archive "${deps[@]}" "${system[@]}" -Wl,--no-undefined
+        python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).LLVMParseBitcodeInContext2' "$llvm/lib/libLLVM.so"
+        echo "path=$llvm/bin" >> "$GITHUB_OUTPUT"

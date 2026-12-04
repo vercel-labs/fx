@@ -179,6 +179,18 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
 
+    def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
+        # Python's \s also takes a form feed, a vertical tab, and a no-break
+        # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
+        for space in ("\t", "\r\n    ", " "):
+            with self.subTest(space=repr(space)):
+                self.assertEqual(["--x"], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
+                self.assertIsNotNone(check_cli_shape.TEST_START.match(f'{space.strip(" ")}test "x" {{'))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            with self.subTest(space=repr(space)):
+                self.assertEqual([], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
+                self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
+
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
         # One line of 20,000 unclosed quote pairs. A closed-only pattern
         # retries from every quote, which is quadratic: seconds here.

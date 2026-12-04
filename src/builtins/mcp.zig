@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../core/config/experiments.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -64,6 +65,7 @@ pub fn loadModServersForProfile(
         _ = .{ home, profile, diagnostics, out_pins, out_mods_root };
         return .empty;
     }
+    if (!experiments.on(.mods)) return .empty;
     const mods_dir = try profile_paths.modsDir(alloc, home);
     errdefer alloc.free(mods_dir);
 
@@ -1555,6 +1557,49 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
     defer inspected.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 4), inspected.snapshot.servers.len);
     try std.testing.expectEqual(@as(usize, 0), inspected.snapshot.configuration_issues.len);
+}
+
+test "with experimental.mods off, no mod MCP server loads and the mods folder gets no pin" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcp\":{\"prof\":{\"command\":\"prof-cmd\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"from_mod\":{\"command\":\"bin/srv\"}}}" });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    const pins_path = "home/.fx/mods/.locks/" ++ mods_mod.pins.pins_dir_name;
+
+    {
+        experiments.forceForTest(.mods, false);
+        defer experiments.forceForTest(.mods, true);
+        var loaded = try loadNativeConfigs(alloc, workspace);
+        defer loaded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+        try std.testing.expectEqualStrings("prof", loaded.configs.items[0].name);
+        try std.testing.expect(loaded.mod_pins == null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, pins_path, .{}));
+    }
+
+    var loaded = try loadNativeConfigs(alloc, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
+    try tmp.dir.access(io, pins_path, .{});
 }
 
 test "a broken mod MCP manifest in the store skips only that mod and keeps profile servers" {

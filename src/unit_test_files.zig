@@ -189,6 +189,7 @@ test {
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
     _ = @import("core/config/env_settings.zig");
+    _ = @import("core/config/experiments.zig");
     _ = @import("core/config/model_capabilities.zig");
     _ = @import("core/config/model_preferences.zig");
     _ = @import("core/config/model_provider.zig");

@@ -215,7 +215,7 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
 /// `call` and `arena`.
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (std.mem.eql(u8, run.name, tool_name) or core_types.isMcpToolName(run.name)) return null;
+    if (isCall(run.name) or core_types.isMcpToolName(run.name)) return null;
     const tool = registry.lookup(run.name) orelse return null;
     if (!runs(tool.*)) return null;
     var shown = call;

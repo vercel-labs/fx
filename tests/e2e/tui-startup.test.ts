@@ -75,7 +75,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 45", 5_000);
+      const pane = await session.waitForText("Commands 44", 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -1114,9 +1114,58 @@ describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
   test(
+    "onboarding, /provider, and /login leave Google out while experimental.google is off",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-google-off-")));
+      const providerRows = (pane: string) => [...pane.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
+      const base = {
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        GEMINI_API_KEY: "gemini-key-that-does-nothing",
+        HOME: home,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "0",
+      };
+      try {
+        session = await TmuxSession.create({ env: { ...base, USER: "fx-e2e-google-off", FX_NO_OPEN_BROWSER: "1" } });
+        const initial = await session.waitForText("Welcome to fx", TIMEOUT);
+        const choiceRows = initial
+          .split("\n")
+          .map((line) => line.replace(/^\s*›?\s*/, "").trimEnd())
+          .filter((line) => /^(Sign in with|Gemini API key|Add an API key)/.test(line))
+          .map((line) => line.replace(/\s{2,}.*$/, ""));
+        expect(choiceRows).toEqual(["Sign in with Vercel", "Sign in with Codex", "Sign in with Grok", "Add an API key"]);
+        await session.kill();
+
+        session = await TmuxSession.create({ env: base });
+        await session.waitForComposer(TIMEOUT);
+        for (const command of ["/provider", "/login"]) {
+          await session.sendText(command);
+          const picker = await session.waitForPane((pane) => providerRows(pane).includes("grok"), TIMEOUT);
+          expect(providerRows(picker)).toEqual(["vercel", "codex", "grok"]);
+          await session.sendKeys("Escape");
+          await session.sendKeys("C-u");
+          await session.waitForComposer(TIMEOUT);
+        }
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  test(
     "/provider opens the inline provider picker columns",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-direct-setup-")));
+      // Google ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }), { mode: 0o600 });
       session = await TmuxSession.create({
         env: {
           AI_GATEWAY_API_KEY: undefined,
@@ -1164,6 +1213,9 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
     "startup shows credential onboarding on the first frame and Escape remains session-only",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-login-onboarding-")));
+      // Google ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }), { mode: 0o600 });
       const env = {
         AI_GATEWAY_API_KEY: undefined,
         VERCEL_OIDC_TOKEN: undefined,

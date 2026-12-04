@@ -10,6 +10,7 @@
 //! resolve outside its own folder or repository.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
@@ -135,6 +136,8 @@ pub const Roots = struct {
         return .{
             .home = if (home) |path| try profile_paths.agentsDir(arena, path) else null,
             .mods_dir = if (comptime build_options.libfx)
+                null
+            else if (!experiments.on(.mods))
                 null
             else if (home) |path|
                 try profile_paths.modsDir(arena, path)
@@ -953,6 +956,7 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
 /// via `ModClash.deinit` and the outer slice.
 pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
     if (comptime build_options.libfx) return &.{};
+    if (!experiments.on(.mods)) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
     defer alloc.free(root_path);
     const home_agents = if (home) |h| try profile_paths.agentsDir(alloc, h) else null;

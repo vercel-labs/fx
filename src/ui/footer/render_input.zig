@@ -759,12 +759,25 @@ test "steering preview rows never end in the spaces of their wrap point" {
         .{ .text = "      bbbb", .width = 4, .first = "    ", .second = "bbbb" },
         // A row that ends at a line break, not at a cut, keeps its spaces.
         .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .second = "bbb" },
+        // Tabs in the run stay off the row too, before the last space that
+        // fits and across the cut.
+        .{ .text = "aa\t bbbbbb", .width = 6, .first = "aa", .second = "bbbbbb" },
+        .{ .text = "aaaa\t\tbbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
     };
     for (cases) |case| {
         const layout = steering_message_layout(case.text, case.width, false, 2);
         try std.testing.expectEqual(@as(u16, 2), layout.row_count);
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
+    }
+}
+
+test "a one-row steering preview cut at a run of spaces ends at its last word before its ellipsis" {
+    for ([_][]const u8{ "aaaa  bbbb", "aaaa\t\tbbbb" }) |text| {
+        const layout = steering_message_layout(text, 6, false, 1);
+        try std.testing.expectEqual(@as(u16, 1), layout.row_count);
+        try std.testing.expect(layout.truncated);
+        try std.testing.expectEqualStrings("aaaa", layout.rows[0]);
     }
 }
 

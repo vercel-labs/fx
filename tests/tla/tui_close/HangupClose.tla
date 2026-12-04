@@ -33,7 +33,7 @@
 (* Rules, checked once fx has ended:                                      *)
 (* - RunningResumes: every turn running at the hang-up is left open and   *)
 (*   saved clean, not cancelled and not counted as a crash (Resume.tla     *)
-(*   Close, NoFalseCrashQuestion).                                         *)
+(*   Close, NoFalseCrash).                                                 *)
 (* - IdleCloseIsGraceful: with no turn running, the hang-up runs the      *)
 (*   normal shutdown, which commits every finished turn.                  *)
 (* - FinishedCommitted: every finished turn is committed. The close path  *)
