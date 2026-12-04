@@ -4429,6 +4429,13 @@ test "a malformed link escape does not stop the link tracker" {
     // The malformed escape itself opens and closes nothing.
     try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\bb"));
     try std.testing.expect(!linkOpenAfter("aa\x1b]8;bad\x1b\\bb"));
+    // An escape with no terminator runs to the end of the text and changes nothing.
+    try std.testing.expect(!linkOpenAfter("aa\x1b]8;bad"));
+    try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad"));
+    // An escape with an empty payload has no second `;` either.
+    try std.testing.expect(!linkOpenAfter("\x1b]8;\x07"));
+    try std.testing.expect(!linkOpenAfter("\x1b]8;\x1b\\"));
+    try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;\x07bb"));
 }
 
 test "tool status cuts read past a malformed link escape" {
