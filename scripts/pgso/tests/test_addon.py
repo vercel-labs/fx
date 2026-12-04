@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import pathlib
 import struct
+import tempfile
 import unittest
 from unittest import mock
 
@@ -250,7 +252,7 @@ class SpeedGateTests(unittest.TestCase):
         for metric in self.RUNTIME_METRICS:
             with self.subTest(metric=metric):
                 self.assertEqual(
-                    [f"{metric} p50: the median round is 1.110 x the control"],
+                    [f"{metric} p50: the median round is 1.11000 x the control"],
                     self.gate(metric, [1.0] * 12 + [2.0] * 8, [1.11] * 12 + [2.0] * 8),
                 )
 
@@ -258,7 +260,7 @@ class SpeedGateTests(unittest.TestCase):
         for metric in self.RUNTIME_METRICS:
             with self.subTest(metric=metric):
                 self.assertEqual(
-                    [f"{metric} p95: the median round is 1.110 x the control"],
+                    [f"{metric} p95: the median round is 1.11000 x the control"],
                     self.gate(metric, [1.0] * 12 + [2.0] * 8, [1.0] * 12 + [2.22] * 8),
                 )
 
@@ -270,7 +272,7 @@ class SpeedGateTests(unittest.TestCase):
     def test_a_capacity_run_more_than_10_percent_slower_fails(self) -> None:
         # bench-capacity.mjs gives one run time a round, so its p50 and p95 are that time.
         self.assertEqual(
-            ["capacity_run_ms p50: the median round is 1.110 x the control", "capacity_run_ms p95: the median round is 1.110 x the control"],
+            ["capacity_run_ms p50: the median round is 1.11000 x the control", "capacity_run_ms p95: the median round is 1.11000 x the control"],
             self.gate("capacity_run_ms", [1000.0], [1110.0]),
         )
         self.assertEqual([], self.gate("capacity_run_ms", [1000.0], [1100.0]))
@@ -280,9 +282,38 @@ class SpeedGateTests(unittest.TestCase):
             for slow in ("p50", "p95"):
                 with self.subTest(metric=metric, slow=slow):
                     ratios = {metric: {"p50": 1.0, "p95": 1.0, slow: 1.11}}
-                    self.assertEqual([f"{metric} {slow}: the median round is 1.110 x the control"], addon.speed_regressions(ratios))
+                    self.assertEqual([f"{metric} {slow}: the median round is 1.11000 x the control"], addon.speed_regressions(ratios))
             with self.subTest(metric=metric, slow="neither"):
                 self.assertEqual([], addon.speed_regressions({metric: {"p50": 1.1, "p95": 1.1}}))
+
+    def test_a_ratio_just_above_the_limit_fails_though_it_rounds_to_it(self) -> None:
+        self.assertEqual(
+            ["capacity_run_ms p50: the median round is 1.10004 x the control", "capacity_run_ms p95: the median round is 1.10004 x the control"],
+            self.gate("capacity_run_ms", [1000.0], [1100.04]),
+        )
+        self.assertEqual(
+            ["warm_first_text_ms p95: the median round is 1.10004 x the control"],
+            addon.speed_regressions({"warm_first_text_ms": {"p50": 1.0, "p95": 1.10004}}),
+        )
+
+    def test_a_sample_that_is_not_a_finite_time_fails(self) -> None:
+        for bad in (float("nan"), float("inf"), -1.0):
+            for side in ("control", "candidate"):
+                with self.subTest(bad=bad, side=side), self.assertRaisesRegex(PgsoError, "finite nonnegative"):
+                    rounds = {"control": [{"warm_first_text_ms": [1.0, 1.0]}], "candidate": [{"warm_first_text_ms": [1.0, 1.0]}]}
+                    rounds[side][0]["warm_first_text_ms"][1] = bad
+                    addon.median_round_ratios(rounds["control"], rounds["candidate"])
+
+    def test_a_control_time_of_zero_fails(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "the control's capacity_run_ms p50 is 0 in round 2"):
+            addon.median_round_ratios([{"capacity_run_ms": [1.0]}, {"capacity_run_ms": [0.0]}], [{"capacity_run_ms": [1.0]}] * 2)
+
+    def test_a_round_without_every_metric_fails(self) -> None:
+        both = {"warm_first_text_ms": [1.0], "capacity_run_ms": [1.0]}
+        with self.assertRaisesRegex(PgsoError, "round 2 of the candidate measured \\['warm_first_text_ms'\\]"):
+            addon.median_round_ratios([both, both], [both, {"warm_first_text_ms": [1.0]}])
+        with self.assertRaisesRegex(PgsoError, "round 2 of the control measured \\['capacity_run_ms', 'stream_1x1_completion_ms'"):
+            addon.median_round_ratios([both, {**both, "stream_1x1_completion_ms": [1.0]}], [both, both])
 
     def test_a_tail_slower_in_every_round_fails(self) -> None:
         control = [{"warm_first_text_ms": [1.0] * 20}] * 5
@@ -308,6 +339,38 @@ class SpeedGateTests(unittest.TestCase):
         self.assertIs(qualify.percentile, addon.percentile)
         self.assertEqual(2.0, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.5))
         self.assertEqual(4.0, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.95))
+
+
+class MeasurementTests(unittest.TestCase):
+    """One measurement decides; a later one never overrules it (scripts/pgso/README.md)."""
+
+    SLOW = {"control": [{"warm_first_text_ms": [1.0]}] * 3, "candidate": [{"warm_first_text_ms": [1.2]}] * 3}
+    FINE = {"control": [{"warm_first_text_ms": [1.0]}] * 3, "candidate": [{"warm_first_text_ms": [1.0]}] * 3}
+
+    def run_gate(self, *measurements: dict) -> tuple[int, dict, mock.MagicMock]:
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(addon, "measure_once", side_effect=list(measurements)) as measure_once:
+            output = pathlib.Path(folder) / "speed"
+            code = addon.main(["measure", "--control", "control.node", "--candidate", "candidate.node", "--output-dir", str(output), "--rounds", "3"])
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+        return code, manifest, measure_once
+
+    def test_a_candidate_slow_in_the_one_measurement_fails_without_another(self) -> None:
+        code, manifest, measure_once = self.run_gate(self.SLOW, self.FINE)
+        self.assertEqual(1, code)
+        self.assertEqual(1, measure_once.call_count)
+        self.assertFalse(manifest["passed"])
+        self.assertEqual(
+            ["warm_first_text_ms p50: the median round is 1.20000 x the control", "warm_first_text_ms p95: the median round is 1.20000 x the control"],
+            manifest["regressions"],
+        )
+
+    def test_a_candidate_within_the_limit_passes(self) -> None:
+        code, manifest, measure_once = self.run_gate(self.FINE)
+        self.assertEqual(0, code)
+        self.assertEqual(1, measure_once.call_count)
+        self.assertTrue(manifest["passed"])
+        self.assertEqual({"warm_first_text_ms": {"p50": 1.0, "p95": 1.0}}, manifest["median_round_ratios"])
 
 
 if __name__ == "__main__":

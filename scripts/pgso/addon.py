@@ -78,8 +78,9 @@ TRAINING = (
 # The size passes of ir_size.py that apply to a library: zero-fill-globals
 # needs a `main` to store its bytes from, and the addon has none.
 SIZE_PASSES: tuple[str, ...] = ("sparse-constants", "overlay-constants", "compact-error-names", "cold-memops")
-# LLVM runs the machine outliner on size-compiled AArch64 code by default. On
-# the addon it cost up to 10% speed and moved frame-record setups out of the
+# The candidate's code generation; the control keeps Zig's. LLVM runs the
+# machine outliner on size-compiled AArch64 code by default. On the addon it
+# cost up to 10% speed and moved frame-record setups out of the
 # functions that crash reports and profilers walk (scripts/pgso/README.md).
 CODEGEN_FLAGS: tuple[str, ...] = ("-enable-machine-outliner=never",)
 
@@ -609,22 +610,29 @@ def median_round_ratios(control: Sequence[Round], candidate: Sequence[Round]) ->
     a slower addon is slower in every round."""
     if not control or len(control) != len(candidate):
         raise PgsoError("the control and the candidate need the same rounds")
+    metrics = sorted(control[0])
+    for name, rounds in (("control", control), ("candidate", candidate)):
+        for index, samples in enumerate(rounds):
+            if sorted(samples) != metrics:
+                raise PgsoError(f"round {index + 1} of the {name} measured {sorted(samples)}, not {metrics}")
     ratios: dict[str, dict[str, float]] = {}
-    for metric in sorted(control[0]):
-        ratios[metric] = {
-            label: round(statistics.median(
-                percentile(ours[metric], fraction) / percentile(theirs[metric], fraction)
-                for theirs, ours in zip(control, candidate)
-            ), 4)
-            for label, fraction in PERCENTILES
-        }
+    for metric in metrics:
+        ratios[metric] = {}
+        for label, fraction in PERCENTILES:
+            per_round = []
+            for index, (theirs, ours) in enumerate(zip(control, candidate)):
+                base = percentile(theirs[metric], fraction)
+                if base == 0:
+                    raise PgsoError(f"the control's {metric} {label} is 0 in round {index + 1}")
+                per_round.append(percentile(ours[metric], fraction) / base)
+            ratios[metric][label] = statistics.median(per_round)
     return ratios
 
 
 def speed_regressions(ratios: Mapping[str, Mapping[str, float]]) -> list[str]:
     """Each metric whose median round is more than the limit slower at p50 or p95."""
     return [
-        f"{metric} {label}: the median round is {ratio:.3f} x the control"
+        f"{metric} {label}: the median round is {ratio:.5f} x the control"
         for metric, by_percentile in sorted(ratios.items())
         for label, ratio in sorted(by_percentile.items())
         if ratio > SPEED_LIMIT_RATIO
@@ -684,25 +692,22 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
     """Fail when the candidate's median round is more than the limit slower on
     any p50 or p95.
 
-    Only a speed failure is measured once more, and the second measurement
-    decides, as the fx candidate's gate does (scripts/pgso/README.md)."""
+    One measurement decides. The median of paired rounds already leaves out a
+    runner's slow moments, and a second measurement that could overrule the
+    first would pass a candidate that either one passes (scripts/pgso/README.md)."""
     paths.home.mkdir(parents=True, exist_ok=True)
-    addons = {"control": control, "candidate": candidate}
-    attempts = []
-    for label in ("first", "retry"):
-        measured = measure_once(paths, addons, rounds, label)
-        ratios = median_round_ratios(measured["control"], measured["candidate"])
-        regressions = speed_regressions(ratios)
-        attempts.append({
-            "label": label,
-            "median_round_ratios": ratios,
-            "control": summarize(measured["control"]),
-            "candidate": summarize(measured["candidate"]),
-            "regressions": regressions,
-        })
-        if not regressions:
-            return {"passed": True, "limit_ratio": SPEED_LIMIT_RATIO, "rounds": rounds, "attempts": attempts}
-    return {"passed": False, "limit_ratio": SPEED_LIMIT_RATIO, "rounds": rounds, "attempts": attempts}
+    measured = measure_once(paths, {"control": control, "candidate": candidate}, rounds, "measure")
+    ratios = median_round_ratios(measured["control"], measured["candidate"])
+    regressions = speed_regressions(ratios)
+    return {
+        "passed": not regressions,
+        "limit_ratio": SPEED_LIMIT_RATIO,
+        "rounds": rounds,
+        "median_round_ratios": ratios,
+        "control": summarize(measured["control"]),
+        "candidate": summarize(measured["candidate"]),
+        "regressions": regressions,
+    }
 
 
 # Command line.
@@ -769,7 +774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = measure(paths, arguments.control.resolve(), arguments.candidate.resolve(), arguments.rounds)
         write_manifest(paths, {"command": "measure", **result})
         if not result["passed"]:
-            raise PgsoError("the candidate is too slow: " + "; ".join(result["attempts"][-1]["regressions"]))
+            raise PgsoError("the candidate is too slow: " + "; ".join(result["regressions"]))
         return 0
     except PgsoError as error:
         emit_progress(f"error: {error}")
