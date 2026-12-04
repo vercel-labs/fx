@@ -1541,6 +1541,18 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
     });
 }
 
+/// Where the name of the `$` mention whose name starts at `start` in
+/// `text` ends: after the bytes of a skill name, and the `.` and `:` a
+/// mention menu's query can hold. Typed and pasted mentions share it.
+pub fn skillTokenEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len) : (end += 1) {
+        const byte = text[end];
+        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
+    }
+    return end;
+}
+
 /// Whether a `$` mention menu stays open for `query`. Sending a prompt ends
 /// a mention at the first byte that cannot continue a skill name
 /// (`matchesSigilSkillAt`), so `$fx-commit.` is a finished mention and Enter
@@ -2871,6 +2883,22 @@ pub const Runtime = struct {
 
     pub fn closeMenu(self: *Runtime) void {
         self.menu.close();
+    }
+
+    /// Makes a `$` mention's menu follow the mention in `text`, the
+    /// composer after an edit: the menu takes the name there now as its
+    /// query, or closes when no `$` starts the mention any more. A menu
+    /// that `/skills` opened is left alone.
+    pub fn syncMentionMenu(self: *Runtime, alloc: Allocator, text: []const u8) void {
+        if (!self.menu.active or !self.menu.origin.isMention()) return;
+        const target = self.menu.target orelse return;
+        if (target.start >= text.len or text[target.start] != '$') {
+            self.closeMenu();
+            return;
+        }
+        const end = skillTokenEnd(text, target.start + 1);
+        self.menu.target = .{ .start = target.start, .end = end };
+        self.setMenuQuery(alloc, text[target.start + 1 .. end]);
     }
 
     pub fn moveMenuSelection(self: *Runtime, delta: i32) bool {

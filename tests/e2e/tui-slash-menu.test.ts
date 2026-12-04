@@ -6146,8 +6146,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
-  test(
-    "a pasted skill after a finished dollar mention opens its menu and is used",
+  // The paste holds the finished mention, or finishes the one typed before.
+  for (const [label, typed, pasted] of [
+    ["after a finished dollar mention", "", "$alpha. $beta"],
+    ["that finishes the typed dollar mention", "$alpha", ". $beta"],
+  ] as const) test(
+    `a pasted skill ${label} opens its menu and is used`,
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
       workDirs.push(root);
@@ -6180,10 +6184,18 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         });
         await session.waitForComposer(10_000);
 
-        await session.pasteText("$alpha. $beta");
-        await session.waitForPane((pane) => composerContains(pane, "$alpha. $beta") && pane.includes("beta-tool"), 5_000);
+        if (typed) {
+          await session.sendKeys(`-l '${typed}'`);
+          await session.waitForPane((pane) => composerContains(pane, typed) && pane.includes("skills   < All >"), 5_000);
+        }
+        await session.pasteText(pasted);
+        // The menu draws its header and the pasted skill's row.
+        await session.waitForPane(
+          (pane) => composerContains(pane, "$alpha. $beta") && pane.includes("skills   < All >") && pane.includes("beta-tool"),
+          5_000,
+        );
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !pane.includes("beta steps"), 5_000);
+        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !pane.includes("skills   < All >"), 5_000);
 
         await session.sendKeys("Enter");
         await session.waitForReplyAndTurnEnd("pasted mention prompt complete", 10_000);
