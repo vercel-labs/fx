@@ -23,6 +23,7 @@ test {
     _ = @import("core/mods/manifest.zig");
     _ = @import("core/mods/source.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
+    _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/orchestrator.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/response_language.zig");

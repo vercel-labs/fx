@@ -50,6 +50,8 @@
     {"name": "session_conversation_frame", "module": "fx", "test": "conversation frame decoder stays bounded under fuzzed bytes", "iterations": 3000000},
     {"name": "session_conversation_piece", "module": "fx", "test": "v2 conversation pieces stay bounded under fuzzed bytes", "iterations": 300000},
     {"name": "session_settings", "module": "fx", "test": "v2 session settings and compaction lines stay bounded under fuzzed bytes", "iterations": 300000},
+    {"name": "continued_crashes", "module": "fx", "test": "a turn_continued marker's crash count reads as fx wrote it or as none on fuzzed bytes", "iterations": 1000000},
+    {"name": "journal_crash_count", "module": "fx", "test": "a journal crash count reads or is refused on fuzzed bytes, and what reads writes back the same", "iterations": 1000000},
     {"name": "stable_tool_result_stamps", "module": "fx", "test": "rebuilt tool results keep the times their messages carry", "iterations": 50000},
     {"name": "session_log_scan", "module": "session_manager", "test": "scanning never panics on arbitrary bytes", "iterations": 5000000},
     {"name": "session_schema_header", "module": "session_manager", "test": "header parsing never panics on arbitrary bytes", "iterations": 5000000},
