@@ -286,7 +286,7 @@ test {
     _ = @import("core/input/editor_state.zig");
     _ = @import("core/input/effort_menu.zig");
     _ = @import("core/input/file_completion_state.zig");
-    _ = @import("core/input/file_picker_path.zig");
+    _ = @import("core/shared/file_picker_path.zig");
     _ = @import("core/input/gesture_state.zig");
     _ = @import("core/input/horizontal_navigation.zig");
     _ = @import("core/input/input_action.zig");
@@ -362,7 +362,7 @@ test {
     _ = @import("core/output/activity_status.zig");
     _ = @import("core/output/compaction_activity.zig");
     _ = @import("core/output/compaction_progress.zig");
-    _ = @import("core/output/diff.zig");
+    _ = @import("core/shared/diff.zig");
     _ = @import("core/output/full_transcript_metadata.zig");
     _ = @import("core/output/full_transcript_page.zig");
     _ = @import("core/output/output_contracts.zig");

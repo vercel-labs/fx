@@ -58,7 +58,7 @@ test {
     _ = @import("libfx/mcp/mcp.zig").tool_result;
     _ = @import("libfx/mcp/mcp.zig").tool_search;
     _ = @import("core/monitor/saved.zig");
-    _ = @import("core/output/diff.zig");
+    _ = @import("core/shared/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");

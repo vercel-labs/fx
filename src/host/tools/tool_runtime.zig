@@ -25,7 +25,7 @@ const image_provider = @import("../../libfx/agent/agent.zig").runtime_image_prov
 const token_pass = @import("../../core/shared/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const change_tracker = @import("../../core/workspace/change_tracker.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("../../core/shared/diff.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../../libfx/hooks/hooks.zig");
@@ -9810,7 +9810,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
             resp_alloc: Allocator,
             _: permission_request.PermissionRequest,
             _: ToolCall,
-            _: ?*const @import("../../core/output/diff.zig").FileReview,
+            _: ?*const @import("../../core/shared/diff.zig").FileReview,
             _: ?[]const PermissionGrant,
         ) anyerror!permission_request.OwnedPermissionResponse {
             return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);

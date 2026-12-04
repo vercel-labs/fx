@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_index = @import("../workspace/file_index.zig");
-const file_picker_path = @import("file_picker_path.zig");
+const file_picker_path = @import("../shared/file_picker_path.zig");
 const list_window = @import("../shared/list_window.zig");
 
 pub const capacity = 32;

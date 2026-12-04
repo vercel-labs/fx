@@ -1,6 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const file_picker_path = @import("../input/file_picker_path.zig");
+const file_picker_path = @import("../shared/file_picker_path.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");

@@ -508,7 +508,7 @@ pub const TurnContext = struct {
         alloc: Allocator,
         request: permission_request.PermissionRequest,
         call: types.ToolCall,
-        review: ?*const @import("../../core/output/diff.zig").FileReview,
+        review: ?*const @import("../../core/shared/diff.zig").FileReview,
         grant_offer: ?[]const types.PermissionGrant,
     ) !permission_request.OwnedPermissionResponse {
         const self: *TurnContext = @ptrCast(@alignCast(raw));

@@ -224,7 +224,7 @@ pub const Job = struct {
     }
 };
 
-const picker_path = @import("../input/file_picker_path.zig");
+const picker_path = @import("../shared/file_picker_path.zig");
 
 fn bindTest(state: *completion.State, text: []const u8, epoch: u64) void {
     _ = state.reconcile(picker_path.query_at(text, text.len), epoch, false);

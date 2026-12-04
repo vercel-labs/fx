@@ -3247,7 +3247,7 @@ const App = struct {
         presentation: types.CommittedFilePresentation,
     ) !agent_runtime.DiffEntryPayload {
         _ = self;
-        const diff_mod = @import("core/output/diff.zig");
+        const diff_mod = @import("core/shared/diff.zig");
         return diff_mod.formatPersistedFileChangePayload(
             std.heap.c_allocator,
             presentation,
@@ -3256,7 +3256,7 @@ const App = struct {
     }
 
     /// Reads the active theme, so it is evaluated at each use.
-    fn persistedDiffStyles() @import("core/output/diff.zig").FormatStyles {
+    fn persistedDiffStyles() @import("core/shared/diff.zig").FormatStyles {
         return .{
             .added_fg = ui_render.diff_added_style,
             .removed_fg = ui_render.diff_removed_style,
@@ -3268,7 +3268,7 @@ const App = struct {
     }
 
     pub fn registerAndEmitDiffBlock(self: *App, agent: *agents.Agent, payload: agent_runtime.DiffEntryPayload) !void {
-        const diff_mod = @import("core/output/diff.zig");
+        const diff_mod = @import("core/shared/diff.zig");
         const c_alloc = std.heap.c_allocator;
 
         const id = agent.next_diff_id;
@@ -5798,7 +5798,7 @@ test "follow up prompt card does not over-pad when assistant ends with blank row
 test "diff block writes are classified" {
     const alloc = std.testing.allocator;
     const c_alloc = std.heap.c_allocator;
-    const diff_mod = @import("core/output/diff.zig");
+    const diff_mod = @import("core/shared/diff.zig");
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -5842,7 +5842,7 @@ test "diff block writes are classified" {
 test "deferred resumed diff builds once and degrades to its preview" {
     const alloc = std.testing.allocator;
     const c_alloc = std.heap.c_allocator;
-    const diff_mod = @import("core/output/diff.zig");
+    const diff_mod = @import("core/shared/diff.zig");
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -6183,7 +6183,7 @@ test {
     _ = @import("core/shared/child_wait.zig");
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/debug_trace.zig");
-    _ = @import("core/output/diff.zig");
+    _ = @import("core/shared/diff.zig");
     _ = @import("core/output/full_transcript_metadata.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/gateway_error_format.zig");
@@ -7842,7 +7842,7 @@ test "inline file approval flushes turn 1 pending text when begin_prompt boundar
     try app.pacer.enqueue(alloc, "turn 1 pending text");
     try std.testing.expect(app.pacer.hasPending());
 
-    const diff_mod = @import("core/output/diff.zig");
+    const diff_mod = @import("core/shared/diff.zig");
     var lines = [_]diff_mod.PreviewLine{
         .{ .op = .addition, .new_line = 1, .text = "SWITCH_WROTE" },
     };
@@ -7901,7 +7901,7 @@ test "open file approval alternate screen keeps later pending text paused out of
     defer app.main_agent.worker.deinit(gpa);
     defer app.main_agent.approval_prompt.deinit(alloc);
 
-    const diff_mod = @import("core/output/diff.zig");
+    const diff_mod = @import("core/shared/diff.zig");
     var lines = [_]diff_mod.PreviewLine{
         .{ .op = .addition, .new_line = 1, .text = "must not be written" },
     };

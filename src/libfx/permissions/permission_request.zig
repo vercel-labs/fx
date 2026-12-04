@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("../../core/shared/diff.zig");
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const types = @import("../../core/shared/types.zig");
 

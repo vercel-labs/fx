@@ -1,5 +1,5 @@
 const std = @import("std");
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("../../core/shared/diff.zig");
 const types = @import("../../core/shared/types.zig");
 
 pub const max_file_target_components: usize = 256;

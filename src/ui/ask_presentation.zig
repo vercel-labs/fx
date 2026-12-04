@@ -1,6 +1,6 @@
 const std = @import("std");
 const assistant_presentation = @import("../host/agent/assistant_presentation.zig");
-const diff_mod = @import("../core/output/diff.zig");
+const diff_mod = @import("../core/shared/diff.zig");
 const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
 const render_engine = @import("render_engine.zig");

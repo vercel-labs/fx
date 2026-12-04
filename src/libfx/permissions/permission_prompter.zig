@@ -1,6 +1,6 @@
 const std = @import("std");
 const observation = @import("../agent/agent.zig").runtime_observation;
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("../../core/shared/diff.zig");
 const permission_request = @import("permission_request.zig");
 const types = @import("../../core/shared/types.zig");
 

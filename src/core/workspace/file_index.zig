@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const file_picker_path = @import("../input/file_picker_path.zig");
+const file_picker_path = @import("../shared/file_picker_path.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
 const io_mod = @import("../shared/io.zig");

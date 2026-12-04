@@ -9,7 +9,7 @@ const command_output_content = @import("../libfx/tools/tools.zig").command_outpu
 const command_replay_store = @import("../libfx/session/session.zig").command_replay_store;
 const result_store = @import("../libfx/session/session.zig").result_store;
 const session_child_store = @import("../libfx/session/session.zig").session_child_store;
-const diff_mod = @import("../core/output/diff.zig");
+const diff_mod = @import("../core/shared/diff.zig");
 const transcript_presentation = @import("../core/output/transcript_presentation.zig");
 const full_transcript_metadata = @import("../core/output/full_transcript_metadata.zig");
 const assistant_wrap = @import("render_engine/assistant_wrap.zig");
@@ -761,13 +761,13 @@ test "full transcript shows a notice link as its label and URL" {
 
 test "full projection matches file details to full diffs by marker and lifecycle" {
     const alloc = std.testing.allocator;
-    const compact_first = try @import("../core/output/diff.zig").wrapWithMarkers(
+    const compact_first = try @import("../core/shared/diff.zig").wrapWithMarkers(
         alloc,
         101,
         "\x1b[38;5;252m  │ \x1b[38;5;203m1 -\x1b[38;5;252m ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnCOMPACT_FIRST_TAIL\x1b[0m\n",
     );
     defer alloc.free(compact_first);
-    const compact_second = try @import("../core/output/diff.zig").wrapWithMarkers(
+    const compact_second = try @import("../core/shared/diff.zig").wrapWithMarkers(
         alloc,
         102,
         "\x1b[38;5;252m  │ \x1b[38;5;77m1 +\x1b[38;5;252m ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnCOMPACT_SECOND_TAIL\x1b[0m\n",

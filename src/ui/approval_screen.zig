@@ -1,5 +1,5 @@
 const std = @import("std");
-const diff_mod = @import("../core/output/diff.zig");
+const diff_mod = @import("../core/shared/diff.zig");
 const input_action = @import("../core/input/input_action.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const permission_request = @import("../libfx/permissions/permissions.zig").permission_request;

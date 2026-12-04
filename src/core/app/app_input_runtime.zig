@@ -7,7 +7,7 @@ const ctrl_r_byte: u8 = 18;
 const ctrl_t_byte: u8 = 20;
 const ctrl_v_byte: u8 = 22;
 const ctrl_d_byte: u8 = 4;
-const file_picker_path = @import("../input/file_picker_path.zig");
+const file_picker_path = @import("../shared/file_picker_path.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const wait_card = @import("../../host/agent/wait_card.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -16233,7 +16233,7 @@ test "stale approval escape cancels and wakes the worker current request" {
 }
 
 const routing_file_approval_preview_lines =
-    [_]@import("../output/diff.zig").PreviewLine{
+    [_]@import("../shared/diff.zig").PreviewLine{
         .{
             .op = .deletion,
             .old_line = 2,
