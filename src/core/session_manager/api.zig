@@ -28,60 +28,60 @@ const diag = @import("diag.zig");
 
 pub const Role = schema.Role;
 pub const Host = schema.Host;
-pub const Reason = schema.Reason;
+const Reason = schema.Reason;
 pub const Outcome = schema.Outcome;
 pub const SetKey = schema.SetKey;
-pub const Kind = schema.Kind;
+const Kind = schema.Kind;
 pub const Body = schema.Body;
 pub const Event = fold.Event;
 pub const Piece = fold.Piece;
 pub const State = fold.State;
 pub const Child = fold.Child;
 pub const Diagnostic = diag.Event;
-pub const DiagnosticKind = diag.Kind;
-pub const Diagnostics = diag.Sink;
+const DiagnosticKind = diag.Kind;
+const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
 pub const Entry = session_mod.Entry;
 pub const Cursor = session_mod.Cursor;
 pub const From = session_mod.From;
 pub const Direction = session_mod.Direction;
 pub const ForkPoint = session_mod.ForkPoint;
-pub const Verified = session_mod.Verified;
+const Verified = session_mod.Verified;
 pub const VerifyOptions = session_mod.VerifyOptions;
 pub const Stop = session_mod.Stop;
-pub const LockStatus = session_mod.LockStatus;
+const LockStatus = session_mod.LockStatus;
 pub const Summary = catalog_mod.Summary;
-pub const ListPage = catalog_mod.Page;
+const ListPage = catalog_mod.Page;
 pub const ListCursor = catalog_mod.Cursor;
 pub const Filter = catalog_mod.Filter;
-pub const Rebuilt = catalog_mod.Rebuilt;
-pub const BlobHash = [schema.blob_hash_len]u8;
+const Rebuilt = catalog_mod.Rebuilt;
+const BlobHash = [schema.blob_hash_len]u8;
 pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
 /// Largest `data` or `value` accepted in one event; the adapter moves
 /// bodies above its own, smaller threshold into blobs.
-pub const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
+const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
 const max_text_bytes = 4096;
 
 /// An I/O failure with its OS cause when known, `Io` otherwise (D29).
 pub const IoFault = storage.IoFault;
 pub const OpenError = error{ InvalidArgument, NotFound, Busy, ChildSession, Corrupt, UnsupportedVersion, InvalidForkPoint, Exists, OutOfMemory } || storage.IoFault;
 pub const AppendError = error{ InvalidArgument, InvalidTransition, SessionClosed, TooLarge, OutOfMemory } || storage.IoFault;
-pub const CloseError = error{OutOfMemory} || storage.IoFault;
-pub const ReadError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
-pub const SessionReadError = error{ InvalidArgument, SessionClosed, OutOfMemory } || storage.IoFault;
+const CloseError = error{OutOfMemory} || storage.IoFault;
+const ReadError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
+const SessionReadError = error{ InvalidArgument, SessionClosed, OutOfMemory } || storage.IoFault;
 pub const BlobError = error{ InvalidArgument, NotFound, Corrupt, OutOfMemory } || storage.IoFault;
-pub const ListError = error{ Busy, OutOfMemory } || storage.IoFault;
-pub const DeleteError = error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault;
-pub const DiscardError = error{InvalidArgument} || storage.IoFault;
-pub const VerifyError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
-pub const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
+const ListError = error{ Busy, OutOfMemory } || storage.IoFault;
+const DeleteError = error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault;
+const DiscardError = error{InvalidArgument} || storage.IoFault;
+const VerifyError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
+const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
 
-pub const Backend = enum { posix };
+const Backend = enum { posix };
 
-pub const InitOptions = struct {
+const InitOptions = struct {
     /// The sessions root, `~/.fx/sessions/v2` in fx (D19); created on first
     /// use, with any missing parent folders, all `0700`.
     root: []const u8,
@@ -97,7 +97,7 @@ pub const InitOptions = struct {
     index_compact_bytes: u64 = 1 << 20,
 };
 
-pub const NewOptions = struct {
+const NewOptions = struct {
     workspace: []const u8,
     host: Host,
     role: Role = .root,
@@ -109,7 +109,7 @@ pub const NewOptions = struct {
     id: ?[]const u8 = null,
 };
 
-pub const ResumeTarget = union(enum) {
+const ResumeTarget = union(enum) {
     id: []const u8,
     /// The newest updated root session in the workspace (`--resume last`).
     last,
@@ -129,7 +129,7 @@ pub const ResumeOptions = struct {
     lock_wait_ms: ?u64 = null,
 };
 
-pub const ForkOptions = struct {
+const ForkOptions = struct {
     source: []const u8,
     at: ForkPoint,
     workspace: []const u8,
@@ -140,7 +140,7 @@ pub const ForkOptions = struct {
 
 pub const ChildCopy = session_mod.ChildCopy;
 
-pub const ImportOptions = struct {
+const ImportOptions = struct {
     /// The v1 id, kept (D8).
     id: []const u8,
     workspace: []const u8,
@@ -209,7 +209,9 @@ pub const Manager = struct {
     }
 
     /// Test and driver builds only: report internal steps to a tracer, and
-    /// optionally plant a known bug the trace check must reject.
+    /// optionally plant a known bug the trace check must reject. Kept `pub`
+    /// for the standalone trace driver and crash matrix outside this repo
+    /// (`tests/tla/session_manager/trace/README.md`).
     pub fn setTracing(
         m: *Manager,
         observer: if (storage.hooks) session_mod.Observer else void,
@@ -701,7 +703,9 @@ pub const Session = struct {
 };
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
-/// writer and the internals a tracer reads. Empty in the build fx uses.
+/// writer and the internals a tracer reads. Empty in the build fx uses. Kept
+/// `pub` for the standalone trace driver and crash matrix outside this repo
+/// (`tests/tla/session_manager/trace/README.md`).
 pub const hooks = if (storage.hooks) struct {
     pub const Fault = storage.Fault;
     pub const flipBit = @import("storage_fault.zig").flipBit;

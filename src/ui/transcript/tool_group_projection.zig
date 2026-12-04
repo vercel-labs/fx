@@ -17,6 +17,7 @@ const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const subagent_domain = @import("../../core/subagent/domain.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 const mcp_tool_names = @import("../../core/mcp/tool_names.zig");
@@ -3502,7 +3503,7 @@ const report_rewordings = [_]SubagentRewording{
 
 /// The first rewording in `rewordings` that fits `lead`, or null. A start
 /// may leave no name; an end must leave one.
-fn rewordSubagentLead(scratch: std.mem.Allocator, lead: []const u8, rewordings: []const SubagentRewording) !?[]const u8 {
+fn rewordSubagentLead(lead: []const u8, rewordings: []const SubagentRewording) ?SubagentRowParts {
     for (rewordings) |rewording| {
         const match = rewording.match;
         const name = if (match[match.len - 1] == ' ')
@@ -3511,10 +3512,83 @@ fn rewordSubagentLead(scratch: std.mem.Allocator, lead: []const u8, rewordings: 
             withoutSuffix(lead, match);
         if (name) |agent| {
             const star = findByte(rewording.reads, '*').?;
-            return try std.mem.concat(scratch, u8, &.{ rewording.reads[0..star], agent, rewording.reads[star + 1 ..] });
+            return .{ .before = rewording.reads[0..star], .names = agent, .after = rewording.reads[star + 1 ..] };
         }
     }
     return null;
+}
+
+/// A subagent row's phrase in three parts: what comes before the agent
+/// names, the names, one or several joined with ", ", and what follows them.
+/// The parts together are the phrase; only `names` takes agent colors.
+const SubagentRowParts = struct {
+    before: []const u8,
+    names: []const u8 = "",
+    after: []const u8 = "",
+
+    fn plain(self: SubagentRowParts, scratch: std.mem.Allocator) ![]const u8 {
+        if (self.names.len == 0 and self.after.len == 0) return self.before;
+        return std.mem.concat(scratch, u8, &.{ self.before, self.names, self.after });
+    }
+
+    /// The phrase with each agent name in its theme color, then `restyle`,
+    /// the style around the phrase, so the text after a name keeps its
+    /// color. A theme with no agent colors leaves the phrase as `plain`
+    /// writes it, byte for byte.
+    fn styled(self: SubagentRowParts, scratch: std.mem.Allocator, restyle: []const u8) ![]const u8 {
+        const theme = shared_theme.current();
+        var any = false;
+        var check = std.mem.splitSequence(u8, self.names, ", ");
+        while (check.next()) |name| if (agentNameStyle(theme, name).len > 0) {
+            any = true;
+            break;
+        };
+        if (!any) return self.plain(scratch);
+        var out: std.Io.Writer.Allocating = .init(scratch);
+        writeStyledAgentNames(&out.writer, theme, self, restyle) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+};
+
+/// The color of the agent called `name`, or "" for text that is not an
+/// agent's name, such as "subagents", a cut name ("buil..."), or "a
+/// subagent", and for a theme that sets no agent colors.
+fn agentNameStyle(theme: shared_theme.Theme, name: []const u8) []const u8 {
+    if (!subagent_domain.validAgentName(name)) return "";
+    return shared_theme.agentStyle(theme, name);
+}
+
+fn writeStyledAgentNames(writer: *std.Io.Writer, theme: shared_theme.Theme, parts: SubagentRowParts, restyle: []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(parts.before);
+    var names = std.mem.splitSequence(u8, parts.names, ", ");
+    var first = true;
+    while (names.next()) |name| {
+        if (!first) try writer.writeAll(", ");
+        first = false;
+        const open = agentNameStyle(theme, name);
+        if (open.len == 0) {
+            try writer.writeAll(name);
+            continue;
+        }
+        try writer.writeAll(open);
+        try writer.writeAll(name);
+        try writer.writeAll(shared_theme.closingFor(open));
+        try writer.writeAll(restyle);
+    }
+    try writer.writeAll(parts.after);
+}
+
+/// `lead` split around `agent`, the name the call's arguments give, where
+/// the lead starts or ends with it or is it, as in "reviewer working" or
+/// "Denied reviewer"; otherwise the whole lead names no agent.
+fn namedLeadParts(lead: []const u8, agent: ?[]const u8) SubagentRowParts {
+    const name = agent orelse return .{ .before = lead };
+    if (std.mem.eql(u8, lead, name)) return .{ .before = "", .names = lead };
+    if (lead.len > name.len and std.mem.startsWith(u8, lead, name) and lead[name.len] == ' ')
+        return .{ .before = "", .names = lead[0..name.len], .after = lead[name.len..] };
+    if (lead.len > name.len and std.mem.endsWith(u8, lead, name) and lead[lead.len - name.len - 1] == ' ')
+        return .{ .before = lead[0 .. lead.len - name.len], .names = lead[lead.len - name.len ..] };
+    return .{ .before = lead };
 }
 
 /// A subagent row by its action and the subagent's name, such as
@@ -3525,42 +3599,68 @@ fn rewordSubagentLead(scratch: std.mem.Allocator, lead: []const u8, rewordings: 
 /// and "Started scout" when it makes its subagent (`started`), and
 /// "Messaging scout" and "Messaged scout" otherwise. Null for other rows.
 fn subagentRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?[]const u8 {
+    const parts = try subagentRowPhraseParts(scratch, phrase, record, started) orelse return null;
+    return try parts.plain(scratch);
+}
+
+/// subagentRowPhrase's phrase, in parts, so the row can color the agent
+/// names in it. Core's text, which sessions save and `fx ask` and ACP
+/// print, stays plain; only this row adds color.
+fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     if (!std.mem.eql(u8, record.tool_name, "subagent")) return null;
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
     if (lead.len == 0) return null;
     const action = storyArgString(scratch, record, "action");
+    const agent = storyArgString(scratch, record, "agent");
     if (action) |name| if (std.mem.eql(u8, name, "message")) {
-        if (started and std.mem.startsWith(u8, lead, sent_lead)) return try std.mem.concat(scratch, u8, &.{ "Started ", lead[sent_lead.len..] });
-        if (try rewordSubagentLead(scratch, lead, &message_rewordings)) |ended| return ended;
+        if (started and std.mem.startsWith(u8, lead, sent_lead)) return .{ .before = "Started ", .names = lead[sent_lead.len..] };
+        if (rewordSubagentLead(lead, &message_rewordings)) |ended| return ended;
         // Core says "Managing reviewer" while the message streams and
         // "reviewer working" while it runs.
-        if (record.outcome == null) return try runningSubagentPhrase(scratch, phrase, record, started) orelse lead;
-        return lead;
+        if (record.outcome == null) return try runningSubagentParts(scratch, phrase, record, started) orelse namedLeadParts(lead, agent);
+        return namedLeadParts(lead, agent);
     };
     // A call whose arguments still stream in, once it names its agent.
     if (action == null and record.outcome == null and !record.subagent_report) {
-        if (try runningSubagentPhrase(scratch, phrase, record, started)) |running| return running;
+        if (try runningSubagentParts(scratch, phrase, record, started)) |running| return running;
     }
-    // A report or a message a subagent sent to main.
-    if (action == null) return try rewordSubagentLead(scratch, lead, &report_rewordings) orelse lead;
-    if (stoppedWaitNames(scratch, record, lead)) |names| return try std.mem.concat(scratch, u8, &.{ "Stopped waiting for ", names });
+    // A report or a message a subagent sent to main, which carries no
+    // arguments. Its other rows start with the subagent's name, as
+    // "reviewer failed" does.
+    if (action == null) return rewordSubagentLead(lead, &report_rewordings) orelse
+        namedLeadParts(lead, lead[0 .. findByte(lead, ' ') orelse lead.len]);
+    if (stoppedWaitNames(scratch, record, lead)) |names| return .{ .before = "Stopped waiting for ", .names = names };
     // A wait, status, stop, or close leads with its verb, which takes a
     // capital like "Ran" and "Read".
     const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "couldn't " };
     for (verbs) |verb| if (std.mem.startsWith(u8, lead, verb)) {
         const capital = try scratch.dupe(u8, lead);
         capital[0] = std.ascii.toUpper(capital[0]);
-        return capital;
+        // What follows the verb names the agent, or the agents a wait or
+        // status lists: "for reviewer, tester", "couldn't stop reviewer".
+        var target = capital[verb.len..];
+        for ([_][]const u8{ "wait for ", "check ", "stop ", "close ", "for " }) |word| {
+            if (std.mem.startsWith(u8, target, word)) {
+                target = target[word.len..];
+                break;
+            }
+        }
+        // A call that concerns every subagent says "subagents" when its host
+        // listed none.
+        const unlisted = std.mem.eql(u8, target, "subagents") and
+            !(agent != null and std.mem.eql(u8, agent.?, "subagents"));
+        if (unlisted) return .{ .before = capital };
+        return .{ .before = capital[0 .. capital.len - target.len], .names = target };
     };
     // Core's status while the call streams, "Managing reviewer". A call that
     // names no agent, such as a status check of every subagent, keeps core's
     // bare "Managing" from its stream's end until it runs, so it reads as core
     // words it once it runs.
     if (record.outcome == null) {
-        if (try runningSubagentPhrase(scratch, phrase, record, started)) |running| return running;
-        if (std.mem.findScalar(u8, lead, ' ') == null) if (try activeSubagentLead(scratch, record)) |active| return active;
+        if (try runningSubagentParts(scratch, phrase, record, started)) |running| return running;
+        if (std.mem.findScalar(u8, lead, ' ') == null) if (try activeSubagentLead(scratch, record)) |active| return .{ .before = active };
     }
-    return lead;
+    return namedLeadParts(lead, agent);
 }
 
 /// Core's words for a `subagent` call while it runs, such as "Checking
@@ -3606,14 +3706,14 @@ fn runningSubagentCall(scratch: std.mem.Allocator, phrase: []const u8, record: *
 /// The row of a `subagent` call that has not ended: "Starting scout" or
 /// "Messaging scout" for a message, and "Waiting for scout" and the like
 /// for the others. Null until the call names its agent.
-fn runningSubagentPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?[]const u8 {
+fn runningSubagentParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     const call = runningSubagentCall(scratch, phrase, record) orelse return null;
     const verb = if (std.mem.eql(u8, call.action, "message"))
         (if (started) "Starting " else "Messaging ")
     else for (streaming_subagent_verbs) |entry| {
         if (std.mem.eql(u8, entry.action, call.action)) break entry.verb;
     } else return null;
-    return try std.mem.concat(scratch, u8, &.{ verb, try terminalSafeText(scratch, call.agent) });
+    return .{ .before = verb, .names = try terminalSafeText(scratch, call.agent) };
 }
 
 /// The agent a streaming `subagent` call's status names, as core writes it
@@ -5273,7 +5373,8 @@ test "a fetch row never shows a user name or password, with or without the call'
         // A browser reads this host as evil.test, and fx's fetch as
         // example.com.
         .{ .url = "https://evil.test\\@example.com/spoof", .row = "● Couldn't fetch https://[redacted]@example.com/spoof" },
-        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:abc/x" },
+        // A port that is not a number may be a password, so it is hidden.
+        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:[redacted]/x" },
         .{ .url = "https://agent\x00client.com/x", .row = "● Couldn't fetch https://agent\\x00client.com/x" },
         .{ .url = "file://srv/share/x", .row = "● Couldn't fetch file://srv/share/x" },
         .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = "● Couldn't fetch javascript://agentclientprotocol.com/%0aalert(1)" },
@@ -6897,7 +6998,13 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     const raw_phrase = if (split_failure) |split| split.row else status_phrase;
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
     const full_phrase = try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase;
-    const agent_phrase = if (row.detail) |record| try subagentRowPhrase(scratch, full_phrase, record, row.starts) else null;
+    // A subagent row names its agents in their colors. A failed row is in
+    // the failure style, which comes back after each name.
+    const agent_restyle = if (storyCallFailed(row.detail)) style.failure_style else style.text_style;
+    const agent_phrase = if (row.detail) |record| if (try subagentRowPhraseParts(scratch, full_phrase, record, row.starts)) |parts|
+        try parts.styled(scratch, agent_restyle)
+    else
+        null else null;
     // A web search's row takes its words from the call's arguments, since
     // core's status cuts a long query and names no site (`webSearchRowText`).
     const search_text: ?WebSearchRowText = if (row.web_search) |call| try webSearchRowText(scratch, call, row.web_search_form) else null;
@@ -8132,8 +8239,8 @@ const word_roles_lists = .{
     .{ "plain", plain_programs },
     .{ "shell", shell_programs },
     .{ "interpreter", interpreter_programs },
-    .{ "command_operator", command_operators },
-    .{ "redirection", redirection_operators },
+    .{ "command_operator", command_lex.control_operators },
+    .{ "redirection", command_lex.redirection_operators },
 };
 
 const word_roles_meta = blk: {
@@ -8279,15 +8386,6 @@ const interpreter_programs = [_][]const u8{
     "sh",      "bash", "zsh", "dash", "fish", "python",
     "python3", "node", "bun", "deno", "ruby", "perl",
     "php",     "tsx",
-};
-
-const command_operators = [_][]const u8{
-    ";", "(", ")", "{", "}", "|", "||", "&", "&&",
-};
-
-const redirection_operators = [_][]const u8{
-    "<",  ">",  ">>", "<<",  "<<<", "<&", "<>",
-    ">|", ">&", "&>", "&>>",
 };
 
 /// One step of a shell command as the short form shows it.
@@ -8609,7 +8707,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.word_delimiters ++ "{}");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -8858,6 +8956,15 @@ const ShortTextScan = struct {
     /// here-document line are no continuation and never land here.
     joined_from: usize = 0,
     joined_until: usize = 0,
+    /// Where the last `$( )`, `$(( ))`, `<( )`, or `>( )` that the scan read
+    /// ended, for `atWordStart`. The word goes on after one, so a `#` right
+    /// after its `)`, as in `$(echo 1)#2`, starts no comment.
+    word_part_end: usize = 0,
+    /// Where the words that a `(` looks back to start: past the last comment
+    /// or here-document body the scan skipped. A `\` at the end of one joins
+    /// no lines, so `#\<newline>a=(` opens an array and `# a=\<newline>(` a
+    /// subshell.
+    line_start: usize = 0,
 
     const HereDoc = struct { delimiter: []const u8, strip_tabs: bool };
     const Error = std.mem.Allocator.Error;
@@ -8890,10 +8997,12 @@ const ShortTextScan = struct {
                 '$' => switch (self.dollarOpens()) {
                     .arithmetic => {
                         try self.arithmetic(keep);
+                        self.word_part_end = self.index;
                         continue;
                     },
                     .substitution => {
                         try self.substitution(keep);
+                        self.word_part_end = self.index;
                         continue;
                     },
                     .other => {},
@@ -8901,28 +9010,37 @@ const ShortTextScan = struct {
                 '#' => if (self.atWordStart()) {
                     // A comment runs to the end of its line.
                     self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                    self.line_start = self.index;
                     continue;
                 },
-                '<', '>' => if (rest.len > 1 and rest[1] == '(') {
-                    self.index += 2;
+                '<', '>' => if (self.operatorEnd("<(") orelse self.operatorEnd(">(")) |end| {
+                    self.index = end;
                     _ = try self.skipToClose();
+                    self.word_part_end = self.index;
                     try self.emit(keep, "''");
                     continue;
-                } else if (std.mem.startsWith(u8, rest, "<<<")) {
+                } else if (self.operatorEnd("<<<")) |end| {
                     // A here-string opens no here-document.
                     try self.emit(keep, "<<<");
-                    self.index += 3;
+                    self.index = end;
                     continue;
-                } else if (std.mem.startsWith(u8, rest, "<<")) {
-                    try self.hereDoc(keep);
+                } else if (self.operatorEnd("<<")) |end| {
+                    try self.hereDoc(keep, end);
                     continue;
                 },
-                '(' => if (self.opensArray() or self.qualifiesWord()) {
-                    // An array's words are values, not commands, and a glob
-                    // qualifier or pattern, as in `test(N.om)`, belongs to
-                    // its word.
+                '(' => if (self.opensArray()) {
+                    // An array's words are values, not commands. A `#` after
+                    // its `)` starts a comment.
                     self.index += 1;
                     _ = try self.skipToClose();
+                    continue;
+                } else if (self.qualifiesWord()) {
+                    // A glob qualifier or pattern, as in `test(N.om)` or
+                    // `@(a|b)`, belongs to its word, so a `#` right after its
+                    // `)` starts no comment.
+                    self.index += 1;
+                    try self.skipPattern();
+                    self.word_part_end = self.index;
                     continue;
                 } else if (closes) {
                     parens += 1;
@@ -8934,6 +9052,55 @@ const ShortTextScan = struct {
                 else => {},
             }
             try self.emit(keep, rest[0..1]);
+            self.index += 1;
+            if (byte == '\n' and self.here_docs.items.len > 0) self.skipHereDocBodies();
+        }
+    }
+
+    /// Skips the words of a glob qualifier or pattern, past the `)` that
+    /// closes it. They are no command's, so a `#` in one starts no comment
+    /// and a `<<` opens no here-document, as in `@(#a|b)` or `test(#qN)`, as
+    /// arithmetic's pattern part reads them. Quotes, a `\`, a `$( )` or
+    /// `$(( ))`, and a nested `(` keep their rule.
+    fn skipPattern(self: *ShortTextScan) Error!void {
+        const command = self.command;
+        var parens: usize = 0;
+        while (self.index < command.len) {
+            const byte = command[self.index];
+            switch (byte) {
+                '\'' => {
+                    try self.singleQuoted(false);
+                    continue;
+                },
+                '"' => {
+                    try self.doubleQuoted(false);
+                    continue;
+                },
+                '\\' => {
+                    try self.escape(false);
+                    continue;
+                },
+                '$' => switch (self.dollarOpens()) {
+                    .arithmetic => {
+                        try self.arithmetic(false);
+                        continue;
+                    },
+                    .substitution => {
+                        try self.substitution(false);
+                        continue;
+                    },
+                    .other => {},
+                },
+                '(' => parens += 1,
+                ')' => {
+                    if (parens == 0) {
+                        self.index += 1;
+                        return;
+                    }
+                    parens -= 1;
+                },
+                else => {},
+            }
             self.index += 1;
             if (byte == '\n' and self.here_docs.items.len > 0) self.skipHereDocBodies();
         }
@@ -8987,6 +9154,19 @@ const ShortTextScan = struct {
             }
         }
         return false;
+    }
+
+    /// Where `operator` ends when it starts at the scan's byte, or null. A line
+    /// continuation may come between its bytes, as in `<\<newline><`, since
+    /// the shell removes it first.
+    fn operatorEnd(self: *const ShortTextScan, operator: []const u8) ?usize {
+        var at = self.index;
+        for (operator, 0..) |byte, position| {
+            if (position > 0) at = command_lex.skipLineContinuations(self.command, at);
+            if (at >= self.command.len or self.command[at] != byte) return null;
+            at += 1;
+        }
+        return at;
     }
 
     /// What the `$` at the scan opens. A line continuation may come between
@@ -9065,49 +9245,166 @@ const ShortTextScan = struct {
         self.index = @min(next + 1, self.command.len);
     }
 
-    /// `$(( ... ))`, whose `<<` is a shift, not a here-document. Its line
-    /// continuations drop out, as `escape` drops them, so the text it keeps
-    /// reads `$((` with no bytes between. Any other `\` keeps the byte it
-    /// quotes, so `\\` and a newline stay an escaped `\` and a newline.
+    /// `$(( ... ))`, whose `<<` is a shift, not a here-document. It stays as
+    /// `$(())`, as a `$( )` stays as `$()`: its words run no step, and a quote
+    /// of a `$( )` inside it, as in `"$(( $(printf "1") ))"`, must not end the
+    /// quotes around it. A `\` outside single quotes takes the byte after it,
+    /// and a quoted `(` or `)`, as in `$(printf ")")`, opens or closes nothing.
+    /// In a `$( )` inside it the words are a command's: a `#` that starts a
+    /// word starts a comment, as in `$(( 1 + $(echo 2 # don't) ))`, and a
+    /// quote in the comment opens nothing. A `#` right after a part that
+    /// closes inside a word, as in `$(echo 1)#2`, `<(echo 1)#2`,
+    /// `"$(echo 1)"#2`, or `@(a|b)#2`, is part of the word; after a
+    /// subshell's `)`, as in `(echo 2)#note`, it starts a comment. In the
+    /// arithmetic itself a `#` is part of a number, as in `16#ff`.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
-        var piece_start = self.index;
-        var depth: usize = 0;
-        while (self.index < self.command.len) {
-            const byte = self.command[self.index];
-            if (byte == '\\' and self.index + 1 < self.command.len) {
-                if (self.command[self.index + 1] == '\n') {
-                    try self.emit(keep, self.command[piece_start..self.index]);
-                    piece_start = self.index + 2;
-                }
-                self.index += 2;
+        const command = self.command;
+        // Each part open at the scan, innermost last: one entry for each `(`
+        // of arithmetic, one for each `$(`, `<(`, or `>(` of a command, each
+        // `(` of a subshell in it, and each `(` of a glob qualifier or pattern
+        // that belongs to a word, as in `test(N)` or `@(a|b)`, and one for
+        // each pair of double quotes, so quotes inside a `$( )` in double
+        // quotes are their own.
+        const Part = enum { arithmetic, command, subshell, pattern, double };
+        var parts: std.ArrayList(Part) = .empty;
+        // The scan is at the `$` of `$((`.
+        self.index = arithmeticOpener(command, self.index) orelse self.index + 1;
+        try parts.appendSlice(self.scratch, &.{ .arithmetic, .arithmetic });
+        // Whether the byte at the scan starts a word of a command.
+        var word_start = false;
+        while (self.index < command.len and parts.items.len > 0) {
+            const byte = command[self.index];
+            if (byte == '\\') {
+                // A line continuation joins the word around it.
+                if (self.index + 1 < command.len and command[self.index + 1] != '\n') word_start = false;
+                self.index = @min(self.index + 2, command.len);
                 continue;
             }
+            if (byte == '$') {
+                if (arithmeticOpener(command, self.index)) |end| {
+                    try parts.appendSlice(self.scratch, &.{ .arithmetic, .arithmetic });
+                    self.index = end;
+                    word_start = false;
+                    continue;
+                }
+                const open = command_lex.skipLineContinuations(command, self.index + 1);
+                if (open < command.len and command[open] == '(') {
+                    try parts.append(self.scratch, .command);
+                    self.index = open + 1;
+                    word_start = true;
+                    continue;
+                }
+            }
             self.index += 1;
-            if (byte == '(') depth += 1;
-            if (byte == ')') {
-                depth -|= 1;
-                if (depth == 0) break;
+            const part = parts.items[parts.items.len - 1];
+            const closes = switch (part) {
+                .double => byte == '"',
+                .arithmetic, .command, .subshell, .pattern => byte == ')',
+            };
+            if (closes) {
+                _ = parts.pop();
+                // The word goes on after a `$( )`, quotes, arithmetic, or a
+                // pattern that closes in it, and a new one starts after a
+                // subshell.
+                word_start = part == .subshell;
+                continue;
+            }
+            switch (part) {
+                .double => {},
+                // A pattern's words are no command's, so a `#` in one starts
+                // no comment, as in arithmetic.
+                .arithmetic, .pattern => switch (byte) {
+                    '(' => try parts.append(self.scratch, part),
+                    '"' => try parts.append(self.scratch, .double),
+                    '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
+                    else => {},
+                },
+                .command, .subshell => {
+                    // A `<( )` or `>( )` runs a command, and the word goes on
+                    // after it, as after a `$( )`.
+                    if (byte == '<' or byte == '>') {
+                        const open = command_lex.skipLineContinuations(command, self.index);
+                        if (open < command.len and command[open] == '(') {
+                            try parts.append(self.scratch, .command);
+                            self.index = open + 1;
+                            word_start = true;
+                            continue;
+                        }
+                    }
+                    switch (byte) {
+                        '#' => if (word_start) {
+                            self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                            self.line_start = self.index;
+                        },
+                        '(' => {
+                            // A `(` right after a word's byte opens a glob
+                            // qualifier or pattern of that word, as `run`
+                            // reads it. An array's `(`, as in `a=(1 # one`,
+                            // and a function's empty `( )` open a part whose
+                            // words keep the comment rule, as a subshell's do.
+                            // A `(` that starts a word opens a subshell: a
+                            // `\` at the end of a comment joins no lines, so
+                            // the words before it end at the comment's newline.
+                            const line = self.wordsSinceLineStart();
+                            const open = (self.index - 1) -| self.line_start;
+                            const before = command_lex.endBeforeContinuations(line, open);
+                            const pattern = !word_start and !command_lex.opensArrayAt(line, before) and qualifiesWordAt(line, before, open + 1);
+                            try parts.append(self.scratch, if (pattern) .pattern else .subshell);
+                        },
+                        '"' => try parts.append(self.scratch, .double),
+                        '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
+                        else => {},
+                    }
+                    word_start = std.mem.findScalar(u8, command_lex.word_delimiters, byte) != null;
+                },
             }
         }
-        try self.emit(keep, self.command[piece_start..self.index]);
+        try self.emit(keep, "$(())");
+    }
+
+    /// Where the `$((` that starts at `at` ends, or null when `at` starts
+    /// none. A line continuation may come between its bytes.
+    fn arithmeticOpener(command: []const u8, at: usize) ?usize {
+        if (at >= command.len or command[at] != '$') return null;
+        const first = command_lex.skipLineContinuations(command, at + 1);
+        if (first >= command.len or command[first] != '(') return null;
+        const second = command_lex.skipLineContinuations(command, first + 1);
+        if (second >= command.len or command[second] != '(') return null;
+        return second + 1;
     }
 
     /// A here-document's `<<` and delimiter, which stay as `<< ''`. Its body
     /// is on the lines after the one that opens it, and drops out there. In
     /// a command core folded into one line, the body runs on from here to
     /// the delimiter as a word of its own, or to the end, and drops out, and
-    /// what comes after it starts a new line.
-    fn hereDoc(self: *ShortTextScan, keep: bool) Error!void {
+    /// what comes after it starts a new line. `operator_end` is where its `<<`
+    /// ends. A line continuation may come before the `-` of `<<-`, among the
+    /// blanks, and in the delimiter.
+    fn hereDoc(self: *ShortTextScan, keep: bool, operator_end: usize) Error!void {
         const command = self.command;
-        var scan = self.index + "<<".len;
+        var scan = command_lex.skipLineContinuations(command, operator_end);
         const strip_tabs = scan < command.len and command[scan] == '-';
         if (strip_tabs) scan += 1;
-        while (scan < command.len and (command[scan] == ' ' or command[scan] == '\t')) scan += 1;
+        while (true) {
+            scan = command_lex.skipLineContinuations(command, scan);
+            if (scan >= command.len or (command[scan] != ' ' and command[scan] != '\t')) break;
+            scan += 1;
+        }
         // The delimiter is one word, with its quotes and escapes taken out.
         var delimiter: std.ArrayList(u8) = .empty;
         var delimiter_quote: u8 = 0;
         while (scan < command.len and command[scan] != '\n') : (scan += 1) {
             const c = command[scan];
+            if (delimiter_quote == '"' and c == '\\' and scan + 1 < command.len) {
+                // In double quotes a line continuation goes, a `\` before `"`, `\`, `$`, or a
+                // backquote quotes it, and any other `\` stays.
+                const next = command[scan + 1];
+                if (next == '\n' or std.mem.findScalar(u8, "\"\\$`", next) != null) {
+                    scan += 1;
+                    if (next != '\n') try delimiter.append(self.scratch, next);
+                    continue;
+                }
+            }
             if (delimiter_quote != 0) {
                 if (c == delimiter_quote) delimiter_quote = 0 else try delimiter.append(self.scratch, c);
                 continue;
@@ -9116,8 +9413,15 @@ const ShortTextScan = struct {
                 delimiter_quote = c;
                 continue;
             }
-            if (c == '\\') continue;
-            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (c == '\\') {
+                // A line continuation joins the word, and any other `\` quotes the byte after it.
+                if (scan + 1 < command.len) {
+                    scan += 1;
+                    if (command[scan] != '\n') try delimiter.append(self.scratch, command[scan]);
+                }
+                continue;
+            }
+            if (std.mem.findScalar(u8, command_lex.word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -9126,6 +9430,7 @@ const ShortTextScan = struct {
         self.here_document = true;
         if (!self.folded) return self.here_docs.append(self.scratch, .{ .delimiter = delimiter.items, .strip_tabs = strip_tabs });
         self.index = foldedBodyEnd(command, scan, delimiter.items);
+        self.line_start = self.index;
         try self.emit(keep, "\n");
     }
 
@@ -9151,35 +9456,68 @@ const ShortTextScan = struct {
         // The newline after the last closing line follows the opening line,
         // which already ended with one.
         if (self.index < command.len) self.index += 1;
+        self.line_start = self.index;
     }
 
     /// Whether a word starts at the scan's byte, so a `#` there opens a
     /// comment. A line continuation that `escape` dropped just before it
     /// joins it to the word before, so `a\<newline>#b` is the word `a#b`.
     /// A `\` that ends a comment or a here-document line joins nothing.
+    /// The `)` of a `$( )`, `$(( ))`, `<( )`, or `>( )` ends no word, but a
+    /// subshell's does.
     fn atWordStart(self: *const ShortTextScan) bool {
-        const at = if (self.index == self.joined_until) self.joined_from else self.index;
-        return at == 0 or std.mem.findScalar(u8, " \t\n;&|()<>", self.command[at - 1]) != null;
+        const at = self.joinedAt();
+        if (at == 0) return true;
+        if (at == self.word_part_end) return false;
+        return std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) != null;
+    }
+
+    /// The scan's byte, or the start of the line continuations that `escape`
+    /// dropped just before it, so the byte before that is the one the shell
+    /// reads before the scan's byte.
+    fn joinedAt(self: *const ShortTextScan) usize {
+        return if (self.index == self.joined_until) self.joined_from else self.index;
     }
 
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
+    /// A line continuation may come before or after the `(`.
     fn qualifiesWord(self: *const ShortTextScan) bool {
-        const next = self.index + 1;
-        if (self.index == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, " \t\n;&|()<>", self.command[self.index - 1]) == null;
+        return qualifiesWordAt(self.command, self.joinedAt(), self.index + 1);
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
-    /// `files=(a b)`.
+    /// `files=(a b)`, where a line continuation may come before the `(`,
+    /// the `=`, or the `+`, and in the name, but not at the end of a comment
+    /// or here-document line before them (`line_start`).
     fn opensArray(self: *const ShortTextScan) bool {
-        const before = self.command[0..self.index];
-        if (!std.mem.endsWith(u8, before, "=")) return false;
-        var start = before.len - 1;
-        if (start > 0 and before[start - 1] == '+') start -= 1;
-        const name_end = start;
-        while (start > 0 and (std.ascii.isAlphanumeric(before[start - 1]) or before[start - 1] == '_')) start -= 1;
-        return start < name_end and (start == 0 or std.mem.findScalar(u8, " \t\n;&|(", before[start - 1]) != null);
+        return command_lex.opensArrayAt(self.wordsSinceLineStart(), self.joinedAt() -| self.line_start);
+    }
+
+    /// The command from `line_start` on, for a rule that looks back from a
+    /// `(`: it never reads into the comment or here-document line before.
+    fn wordsSinceLineStart(self: *const ShortTextScan) []const u8 {
+        return self.command[@min(self.line_start, self.command.len)..];
+    }
+
+    /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
+    /// a ksh pattern does, and is no function's empty `()`, which may hold
+    /// blanks and line continuations, as in `f( )`. After a ksh pattern's
+    /// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
+    /// `( )` and `()` as a pattern too. The words before the `(` end at
+    /// `before`, and `after` is the byte after it.
+    fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
+        if (before == 0) return false;
+        if (std.mem.findScalar(u8, command_lex.word_delimiters, command[before - 1]) != null) return false;
+        if (command_lex.followsPatternOperator(command, before)) return true;
+        var next = after;
+        while (true) {
+            var at = command_lex.skipLineContinuations(command, next);
+            while (at < command.len and (command[at] == ' ' or command[at] == '\t')) at += 1;
+            if (at == next) break;
+            next = at;
+        }
+        return next < command.len and command[next] != ')';
     }
 };
 
@@ -15562,6 +15900,208 @@ test "repeated bare subagent waits share one row of their own" {
     try std.testing.expectEqualStrings("● Waited for tester", waits.entry_actions.items[0].override.bytes);
 }
 
+/// fx_dark with three agent colors set, for tests that color agent names.
+fn agentColorThemeForTest() shared_theme.Theme {
+    var theme = shared_theme.fx_dark;
+    theme.agent_1_style = "\x1b[38;2;255;0;0m";
+    theme.agent_2_style = "\x1b[1;38;2;0;255;0m";
+    theme.agent_3_style = "\x1b[38;2;0;0;255;48;2;9;9;9m";
+    return theme;
+}
+
+/// `text` without its SGR escapes, in `alloc`.
+fn withoutSgrForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (std.mem.startsWith(u8, text[index..], "\x1b[")) {
+            if (std.mem.findScalarPos(u8, text, index, 'm')) |end| {
+                index = end + 1;
+                continue;
+            }
+        }
+        try out.append(alloc, text[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// The subagent calls of "repeated bare subagent waits share one row of
+/// their own", with a report and a failed message, for agent color tests.
+const AgentColorFixture = struct {
+    entries: [7]TranscriptEntry,
+    details: [7]ToolDetailRecord,
+
+    fn init() AgentColorFixture {
+        const statuses = [_][]const u8{
+            "● sent to reviewer · review the change\n",
+            "● sent to tester · run the tests\n",
+            "● waited for reviewer, tester\n",
+            "● checked reviewer, tester\n",
+            "● waited for subagents\n",
+            "● tester failed · the token expired\n",
+            "● reviewer busy; message not sent · again\n",
+        };
+        const args = [_][]const u8{
+            "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"review the change\"}",
+            "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"run the tests\"}",
+            "{\"action\":\"wait\"}",
+            "{\"action\":\"status\"}",
+            "{\"action\":\"wait\"}",
+            "{}",
+            "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"again\"}",
+        };
+        var fixture: AgentColorFixture = undefined;
+        for (&fixture.entries, &fixture.details, statuses, args, 0..) |*entry, *detail, status, arguments_json, index| {
+            entry.* = .{ .raw_bytes = .{ .id = @intCast(index + 1), .bytes = status, .class = .tool_status } };
+            detail.* = .{
+                .entry_id = @intCast(index + 1),
+                .tool_name = @constCast("subagent"),
+                .activity_kind = .subagent,
+                .arguments_json = @constCast(arguments_json),
+                .outcome = if (index >= 5) .failed else .completed,
+            };
+        }
+        return fixture;
+    }
+};
+
+test "subagent rows name each agent in its theme color and give the row its style back after it" {
+    const alloc = std.testing.allocator;
+    const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
+    const fixture = AgentColorFixture.init();
+    var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    defer builtin.deinit(alloc);
+
+    const theme = agentColorThemeForTest();
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    var colored = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    defer colored.deinit(alloc);
+    const bytes = colored.entry_actions.items[0].override.bytes;
+    errdefer std.debug.print("group:\n{s}\n", .{bytes});
+
+    const reviewer = shared_theme.agentStyle(theme, "reviewer");
+    const tester = shared_theme.agentStyle(theme, "tester");
+    try std.testing.expect(reviewer.len > 0 and tester.len > 0);
+    const name = struct {
+        fn of(scratch: std.mem.Allocator, open: []const u8, agent: []const u8, restyle: []const u8) ![]const u8 {
+            return std.mem.concat(scratch, u8, &.{ open, agent, shared_theme.closingFor(open), restyle });
+        }
+    }.of;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const expected = [_][]const u8{
+        // Main's message, and its status, which lists several. Reviewer's
+        // row shows its latest message, which failed.
+        try std.mem.concat(arena, u8, &.{ "Messaged ", try name(arena, tester, "tester", style.text_style) }),
+        try std.mem.concat(arena, u8, &.{ "Checked ", try name(arena, reviewer, "reviewer", style.text_style), ", ", try name(arena, tester, "tester", style.text_style) }),
+        // A failed row's words stay in the failure style after the name.
+        try std.mem.concat(arena, u8, &.{ "\x1b[31m", try name(arena, tester, "tester", style.failure_style), " failed" }),
+        try std.mem.concat(arena, u8, &.{ "\x1b[31mCouldn't message ", try name(arena, reviewer, "reviewer", style.failure_style), " (busy)" }),
+    };
+    for (expected) |want| {
+        std.testing.expect(std.mem.find(u8, bytes, want) != null) catch |err| {
+            std.debug.print("missing: {f}\n", .{std.zig.fmtString(want)});
+            return err;
+        };
+    }
+    // "subagents" names no agent, so it stays plain.
+    try std.testing.expect(std.mem.find(u8, bytes, "Waited for subagents") != null);
+
+    // The colors change no text and no width.
+    const plain = try withoutSgrForTest(alloc, bytes);
+    defer alloc.free(plain);
+    const builtin_plain = try withoutSgrForTest(alloc, builtin.entry_actions.items[0].override.bytes);
+    defer alloc.free(builtin_plain);
+    try std.testing.expectEqualStrings(builtin_plain, plain);
+}
+
+test "a narrow subagent row clips a colored name without changing its width or leaving the color on" {
+    const alloc = std.testing.allocator;
+    const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
+    const fixture = AgentColorFixture.init();
+    for ([_]u16{ 12, 18, 24, 40 }) |cols| {
+        var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
+        defer builtin.deinit(alloc);
+        shared_theme.activate(agentColorThemeForTest());
+        const colored = buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
+        shared_theme.activate(shared_theme.fx_dark);
+        var projection = try colored;
+        defer projection.deinit(alloc);
+        var builtin_lines = std.mem.splitScalar(u8, builtin.entry_actions.items[0].override.bytes, '\n');
+        var lines = std.mem.splitScalar(u8, projection.entry_actions.items[0].override.bytes, '\n');
+        while (lines.next()) |line| {
+            const builtin_line = builtin_lines.next().?;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+            try std.testing.expectEqual(display_width.visibleWidthIgnoringAnsi(builtin_line), display_width.visibleWidthIgnoringAnsi(line));
+            // A styled line ends with a reset, so no color stays on.
+            if (std.mem.find(u8, line, "\x1b[") != null) try std.testing.expect(std.mem.endsWith(u8, line, "\x1b[0m"));
+        }
+        try std.testing.expect(builtin_lines.next() == null);
+    }
+}
+
+test "a builtin theme leaves subagent rows byte for byte as they were" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("", shared_theme.agentStyle(shared_theme.current(), "reviewer"));
+    const fixture = AgentColorFixture.init();
+    for (fixture.entries, fixture.details) |entry, record| {
+        const phrase = std.mem.trim(u8, entry.raw_bytes.bytes[4..], "\n");
+        const parts = (try subagentRowPhraseParts(arena, phrase, &record, false)).?;
+        try std.testing.expectEqualStrings(try parts.plain(arena), try parts.styled(arena, "\x1b[2m"));
+        try std.testing.expectEqualStrings((try subagentRowPhrase(arena, phrase, &record, false)).?, try parts.styled(arena, "\x1b[2m"));
+    }
+}
+
+test "subagent row parts find the agent names wherever the row puts them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { phrase: []const u8, args: ?[]const u8, names: []const u8 };
+    const message = "{\"action\":\"message\",\"agent\":\"pr-lister\",\"message\":\"List open PRs\"}";
+    const cases = [_]Case{
+        .{ .phrase = "sent to pr-lister · List open PRs", .args = message, .names = "pr-lister" },
+        .{ .phrase = "pr-lister working · List open PRs", .args = message, .names = "pr-lister" },
+        .{ .phrase = "pr-lister still running", .args = message, .names = "pr-lister" },
+        .{ .phrase = "pr-lister feedback not applied", .args = message, .names = "pr-lister" },
+        .{ .phrase = "Denied pr-lister", .args = message, .names = "pr-lister" },
+        .{ .phrase = "waiting for pr-lister, tester", .args = "{\"action\":\"wait\"}", .names = "pr-lister, tester" },
+        .{ .phrase = "waited for subagents", .args = "{\"action\":\"wait\",\"agent\":\"tester\"}", .names = "" },
+        .{ .phrase = "checked subagents", .args = "{\"action\":\"status\"}", .names = "" },
+        .{ .phrase = "closed subagents", .args = "{\"action\":\"close\",\"agent\":\"subagents\"}", .names = "subagents" },
+        .{ .phrase = "couldn't wait for pr-lister", .args = "{\"action\":\"wait\"}", .names = "pr-lister" },
+        .{ .phrase = "couldn't stop pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "stopping pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "pr-lister completed · done", .args = "{}", .names = "pr-lister" },
+        .{ .phrase = "pr-lister failed · the token expired", .args = "{}", .names = "pr-lister" },
+        .{ .phrase = "from pr-lister · need the repo name", .args = "{}", .names = "pr-lister" },
+        .{ .phrase = "report from a subagent · done", .args = null, .names = "a subagent" },
+    };
+    for (cases) |case| {
+        const record: ToolDetailRecord = .{
+            .entry_id = 1,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = if (case.args) |args| @constCast(args) else null,
+        };
+        const parts = (try subagentRowPhraseParts(arena, case.phrase, &record, false)).?;
+        std.testing.expectEqualStrings(case.names, parts.names) catch |err| {
+            std.debug.print("phrase: {s}\n", .{case.phrase});
+            return err;
+        };
+    }
+    // A cut roster and a name that is not one stay plain.
+    const theme = agentColorThemeForTest();
+    try std.testing.expectEqualStrings("", agentNameStyle(theme, "buil..."));
+    try std.testing.expectEqualStrings("", agentNameStyle(theme, "a subagent"));
+    try std.testing.expect(agentNameStyle(theme, "builder").len > 0);
+}
+
 test "saved arguments that are not usable leave rows unmerged" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
@@ -16626,7 +17166,7 @@ test "a backslash that ends a comment or a here-document line joins no lines in 
     try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<'EOF\\'\nhi\nEOF\\\n# comment; ls -la")).?);
 }
 
-test "an escaped backslash before a newline in arithmetic stays in the short command" {
+test "an escaped backslash before a newline in arithmetic is no line continuation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -16635,6 +17175,360 @@ test "an escaped backslash before a newline in arithmetic stays in the short com
     try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $(( $(printf \"\\\\\n\" | wc -c) ))\nls -la")).?);
     // A continuation inside the arithmetic still drops out.
     try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $((1 <<\\\n 2))\nls -la")).?);
+}
+
+test "arithmetic in double quotes keeps the quotes around it in the short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The quotes of the `$( )` inside the arithmetic are its own, so they do
+    // not end the quotes around it, and the command runs echo, then ls.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( $(printf \"\\\\\n\" | wc -c) ))\"\nls -la")).?);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( $(printf \"; rm x\") ))\"\nls -la")).?);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( 2 \\) ))\"\nls -la")).?);
+}
+
+test "a line continuation between the bytes of an operator changes no short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // sh and bash remove each `\` and newline before they read words, so
+    // each command reads as the one with its line continuations taken out.
+    const Case = struct { joined: []const u8, split: []const u8 };
+    for ([_]Case{
+        .{ .joined = "cat <(ls a) b\nwc -l b", .split = "cat <\\\n(ls a) b\nwc -l b" },
+        .{ .joined = "tee >(wc -l) < a\nls -la", .split = "tee >\\\n\\\n(wc -l) < a\nls -la" },
+        .{ .joined = "grep x <<< \"it's\" && wc -l y", .split = "grep x <\\\n<\\\n< \"it's\" && wc -l y" },
+        .{ .joined = "cat <<'EOF'\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "cat <<-EOF\n\tThe model's notes\n\tEOF\nwc -l notes.md", .split = "cat <<\\\n-EOF\n\tThe model's notes\n\tEOF\nwc -l notes.md" },
+        .{ .joined = "cat << EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat << \\\nEOF\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "cat <<EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <<E\\\nOF\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "files=(a b); ls -la; wc -l y", .split = "files=\\\n(a b); ls -la; wc -l y" },
+        .{ .joined = "files=(a # it's\n b); ls -la; wc -l y", .split = "files\\\n=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files+=(a # it's\n b); ls -la; wc -l y", .split = "files+\\\n=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files+=(a # it's\n b); ls -la; wc -l y", .split = "files\\\n+=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files=(a # it's\n b); ls -la; wc -l y", .split = "fi\\\nles=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "ls *(N)\nwc -l y", .split = "ls *\\\n(N)\nwc -l y" },
+        .{ .joined = "ls *(N)\nwc -l y", .split = "ls *(\\\nN)\nwc -l y" },
+    }) |case| {
+        // Null means the row keeps the command's own text.
+        const joined = (try shortCommand(a, case.joined)) orelse "(own text)";
+        const split = (try shortCommand(a, case.split)) orelse "(own text)";
+        std.testing.expectEqualStrings(joined, split) catch |err| {
+            std.debug.print("split: {s}\n", .{case.split});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md")).?);
+    try std.testing.expectEqualStrings("grep, wc", (try shortCommand(a, "grep x <\\\n<\\\n< \"it's\" && wc -l y")).?);
+    try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "files+\\\n=(a # it's\n b); ls -la; wc -l y")).?);
+    // A `\` at the end of a comment joins nothing, so the `(` on the next
+    // line opens a subshell, and an escaped `\` before a newline is no
+    // continuation either.
+    try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "# a\\\n(ls)\nwc -l y")).?);
+    try std.testing.expectEqualStrings("echo, ls, wc", (try shortCommand(a, "echo a\\\\\n(ls)\nwc -l y")).?);
+}
+
+test "a double-quoted here-document delimiter reads its escapes and line continuations as the shell does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // sh, dash, bash, and zsh read the delimiters `EOF`, `E"F`, `E\xF`,
+    // `E$F`, and ``E`F``,
+    // so the body never runs and `wc` does.
+    for ([_][]const u8{
+        "cat <<\"E\\\nOF\"\nThe model's notes\nEOF\nwc -l notes.md",
+        "cat <<\"E\\\"F\"\nThe model's notes\nE\"F\nwc -l notes.md",
+        "cat <<\"E\\\\F\"\nThe model's notes\nE\\F\nwc -l notes.md",
+        "cat <<\"E\\xF\"\nThe model's notes\nE\\xF\nwc -l notes.md",
+        "cat <<\"E\\$F\"\nThe model's notes\nE$F\nwc -l notes.md",
+        "cat <<\"E\\`F\"\nThe model's notes\nE`F\nwc -l notes.md",
+    }) |command| {
+        std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a quoted parenthesis in arithmetic opens or closes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo \"$(( $(printf \")))\" | wc -c) ))\"\nls -la",
+        "echo $(( $(printf \"(\" | wc -c) ))\nls -la",
+        "echo $(( $(printf ')' | wc -c) ))\nls -la",
+        // In single quotes a `\` is plain, so the `'` after it closes them.
+        "echo $(( $(printf '\\' | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a comment in a $( ) inside arithmetic runs to its newline, and its quotes open nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // dash, bash, and zsh read `# don't` as a comment, so its `'` opens
+    // nothing, and each command runs echo, then ls. In the arithmetic itself
+    // `#` starts no comment: bash and zsh read `16#ff` as a number, and dash
+    // refuses it. Inside a word it starts no comment either.
+    for ([_][]const u8{
+        "echo $(( 1 + $(echo 2 # don't\n) ))\nls -la",
+        "echo $(( 1 + $( # don't\necho 2\n) ))\nls -la",
+        "echo $(( 16#ff + 1 ))\nls -la",
+        "echo $(( 1 + $(echo 2#1) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a part that closes in a word is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // dash, bash, and zsh read `$(echo 1)#2`, `"$(echo 1)"#2`, and
+    // `$(( 1 + $(echo 2) ))#2` as one word each, so the `#` starts no
+    // comment, and each command runs echo, then ls. After a subshell's `)`,
+    // a `#` starts a comment, whose `'` opens nothing.
+    for ([_][]const u8{
+        "echo $(( 1 + $(printf %s $(echo 1)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s \"$(echo 1)\"#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s $(( 1 + $(echo 2) ))#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s 'a'#2 | wc -c) ))\nls -la",
+        "echo $(( $( (echo 2)# don't\n) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a process substitution in arithmetic is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // bash and zsh read `<(echo 1)#2` and `>(cat >/dev/null)#2` as one word
+    // each, also with a line continuation before the `#`, so each command
+    // prints 13, then runs ls.
+    for ([_][]const u8{
+        "echo $(( 1 + $(printf %s <(echo 1)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s >(cat >/dev/null)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s <(echo 1)\\\n#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a glob qualifier or pattern is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // zsh reads `test(N)#2`, and bash with extglob reads `@(a|b)#2`, as one
+    // word, also in arithmetic's `$( )`, so each command runs echo, then ls.
+    for ([_][]const u8{
+        "echo test(N)#2; ls -la",
+        "echo @(a|b)#2; ls -la",
+        "echo $(( 1 + $(printf %s test(N)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s @(a|b)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s @(a|@(b|c))#2 | wc -c) ))\nls -la",
+        "shopt -s extglob\necho @(a|b)#2; ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A function's `()` opens no pattern, so its body runs as before.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $(( $(f() { echo 2; }; f) ))\nls -la")).?);
+}
+
+test "an array's or a function's ( opens no pattern, so its words keep the comment rule" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // bash and zsh read a `#` that starts a word in an array's words as
+        // a comment, also in arithmetic's `$( )`, so its `'` opens no quote.
+        "echo $(( $(a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a+=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a=( 1 # ) don't\n 2 ); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a=\\\n(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        // A line continuation before the `=` or the `+` joins the name.
+        "echo $(( $(a\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a+\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a\\\n+=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        // zsh reads a `#` right after an array's `)` as a comment.
+        "echo $(( $(a=(1 2)# don't\necho ${#a[@]}) ))\nls -la",
+        // bash reads `f( )` as a function's empty `()`, so the `#` after it
+        // starts a comment, in arithmetic's `$( )` and outside it.
+        "echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la",
+        "echo $(f( )# don't\n{ echo 2; }; f)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a \\ at the end of a comment or a here-document line joins no array's name or (" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { command: []const u8, steps: []const u8 };
+    for ([_]Case{
+        // bash and zsh read the `(` after `# a=\` or after a here-document
+        // whose delimiter is `a=\` as a subshell, which runs echo.
+        .{ .command = "# a=\\\n(echo subshell_ok)\nls -la", .steps = "echo, ls" },
+        .{ .command = "cat <<'a=\\'\nhi\na=\\\n(echo subshell_ok)\nls -la", .steps = "cat, echo, ls" },
+        // They read `a=(` after `#\`, `# path/to/dir\`, or a here-document
+        // whose delimiter is `x-y\` as an array, whose `# don't` is a
+        // comment, also in arithmetic's `$( )`.
+        .{ .command = "#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+        .{ .command = "# path/to/dir\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+        .{ .command = "echo $(( $(\n#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la", .steps = "echo, ls" },
+        .{ .command = "cat <<'x-y\\'\nhi\nx-y\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "cat, echo, ls" },
+        // A real line continuation still joins the name: `a\<newline>=(` is `a=(`.
+        .{ .command = "# c\na\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+    }) |case| {
+        std.testing.expectEqualStrings(case.steps, (try shortCommand(a, case.command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
+            return err;
+        };
+    }
+}
+
+test "a comment's last \\ joins no line, and a ksh pattern of blanks or of nothing is a pattern" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // bash and zsh read a `\` at the end of a comment as part of it, so
+        // the `(` on the next line in arithmetic's `$( )` starts a subshell,
+        // also after a line continuation, and its `# don't` is a comment.
+        "echo $(( $( # x\\\n(echo 1 # don't\n) ) ))\nls -la",
+        "echo $(( $( # x\\\n\\\n(echo 1 # don't\n) ) ))\nls -la",
+        // bash with extglob reads `@( )`, `*( )`, `+( )`, `!( )`, `?( )`,
+        // `@(<tab>)`, and `@()` as patterns, never as a function's `()`, so
+        // the `#` after each `)` is part of the word, also in `${x#...}` and
+        // in arithmetic's `$( )`.
+        "shopt -s extglob\necho @( )#2; ls -la",
+        "shopt -s extglob\necho *( )#2; ls -la",
+        "shopt -s extglob\necho +( )#2; ls -la",
+        "shopt -s extglob\necho !( )#2; ls -la",
+        "shopt -s extglob\necho ?( )#2; ls -la",
+        "shopt -s extglob\necho @(\t)#2; ls -la",
+        "shopt -s extglob\necho @()#2; ls -la",
+        "shopt -s extglob\necho ${x#@( )#2}; ls -la",
+        "shopt -s extglob\necho $(( $(printf %s @( )#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // bash reads `f\@()`, `f\@( )`, and `f\*( )` as a function's empty
+        // `()`, also past a line continuation, so the `#` after the `)`
+        // starts a comment, in arithmetic's `$( )` and outside it.
+        "echo $(f\\@()# don't\n{ echo 2; }; f@)\nls -la",
+        "echo $(f\\@( )# don't\n{ echo 2; }; f@)\nls -la",
+        "echo $(f\\*\\\n( )# don't\n{ echo 2; }; f\\*)\nls -la",
+        "echo $(( $(f\\@( )# don't\n{ echo 2; }; f@) ))\nls -la",
+        // After `\\`, the `@` is an operator again, so bash with extglob
+        // reads `@( )` as a pattern and the `#2` after it as part of the word.
+        "shopt -s extglob\necho f\\\\@( )#2; ls -la",
+        "shopt -s extglob\necho $(( $(printf %s f\\\\@( )#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # in a glob qualifier or pattern starts no comment outside arithmetic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // bash with extglob reads `#a` in `@(#a|b)` as part of the pattern,
+        // and zsh reads `(#qN)` as a glob qualifier, so no comment hides the
+        // rest of the line.
+        "shopt -s extglob\necho @(#a|b)#2; ls -la",
+        "shopt -s extglob\necho @(a|#b)#2; ls -la",
+        "shopt -s extglob\necho +(#a)x; ls -la",
+        "echo test(#qN); ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a part that closes in a word is part of the word outside arithmetic too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // dash, bash, and zsh read `$(echo 1)#2` and `$(( 1 + 1 ))#2` as one
+    // word each, also with a line continuation before the `#`, and bash and
+    // zsh read `<(echo 1)#2` and `>(cat >/dev/null)#2` the same way, so each
+    // command runs echo, then ls.
+    for ([_][]const u8{
+        "echo $(echo 1)#2; ls -la",
+        "echo $(( 1 + 1 ))#2; ls -la",
+        "echo $(printf %s $(echo 1)#2 | wc -c)\nls -la",
+        "echo <(echo 1)#2; ls -la",
+        "echo >(cat >/dev/null)#2; ls -la",
+        "echo $(echo 1)\\\n#2; ls -la",
+        // A blank before the `#`, or a subshell's `)`, still starts a
+        // comment, which hides the `rm`.
+        "echo $(echo 1) #2; rm -rf x\nls -la",
+        "echo <(echo 1) #2; rm -rf x\nls -la",
+        "(echo 2)#2; rm -rf x\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "quotes of a $( ) in double quotes inside arithmetic are their own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The `"` after `printf` opens new quotes inside the inner `$( )`, so its
+    // `)))` closes nothing, and the command runs echo, then ls.
+    for ([_][]const u8{
+        "echo \"$(( $(echo \"$(printf \")))\" | wc -c)\") ))\"\nls -la",
+        "echo $(( $(echo \"$(printf \")\")\" | wc -c) ))\nls -la",
+        "echo $(( $(echo \"$(( 1 + $(printf \")\" | wc -c) ))\") ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
 }
 
 test "a here-document closes only on a line that is its delimiter, carriage return and all" {

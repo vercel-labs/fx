@@ -451,6 +451,11 @@ pub noinline fn statusPrefixEnd(label: []const u8) usize {
 pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     const prefix = prefixByWidthIgnoringAnsi(text, max_width);
     if (prefix.len == text.len) return prefix;
+    // A cut right before a space keeps the whole word before it, without the
+    // spaces between that word and the cut. The prefix takes every escape and
+    // every tab (a tab has no width) before the next visible byte, so only a
+    // space can come right after it.
+    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix);
 
     var last_space: ?usize = null;
     var index: usize = 0;
@@ -465,9 +470,18 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
         index += unit.byte_len;
     }
     if (last_space) |space_index| {
-        if (space_index > 0) return text[0..space_index];
+        // The spaces before that space stay off the line too.
+        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index]);
     }
     return prefix;
+}
+
+/// `line` without the spaces and tabs at its end, while something visible is
+/// left. A line of only spaces, even after an escape, keeps them, so it still
+/// takes its columns. A space before an escape at the end stays.
+fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
+    const kept = std.mem.trimEnd(u8, line, " \t");
+    return if (visibleWidthIgnoringAnsi(kept) > 0) kept else line;
 }
 
 pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
@@ -516,7 +530,7 @@ pub fn joinsPrevious(text: []const u8, index: usize) bool {
     return isRegionalIndicator(previous) and isRegionalIndicator(next);
 }
 
-fn isRegionalIndicator(codepoint: u21) bool {
+pub fn isRegionalIndicator(codepoint: u21) bool {
     return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
 }
 
@@ -635,6 +649,34 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
 
     while (i < bytes.len and isWordPieceWhitespace(bytes[i])) : (i += 1) {}
     return i;
+}
+
+test "joinsPrevious joins only a code point that forms one shown character with the one before it" {
+    const Case = struct { text: []const u8, index: usize, joins: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{1F468}\u{200D}", .index = 4, .joins = true }, // ZWJ after an emoji
+        .{ .text = "\u{1F468}\u{200D}\u{1F469}", .index = 7, .joins = true }, // emoji after a ZWJ
+        .{ .text = "\u{1F44D}\u{1F3FD}", .index = 4, .joins = true }, // skin tone
+        .{ .text = "e\u{0301}", .index = 1, .joins = true }, // combining acute
+        .{ .text = "\u{304B}\u{3099}", .index = 3, .joins = true }, // kana voiced mark
+        .{ .text = "\u{304B}\u{309A}", .index = 3, .joins = true }, // kana semi-voiced mark
+        .{ .text = "\u{1100}\u{1161}", .index = 3, .joins = true }, // Hangul vowel jamo
+        .{ .text = "\u{1100}\u{D7B0}", .index = 3, .joins = true }, // Hangul extended-B jamo
+        .{ .text = "\u{1F1FA}\u{1F1F8}", .index = 4, .joins = true }, // second flag half
+        .{ .text = "\u{304B}\u{304D}", .index = 3, .joins = false }, // two kana
+        .{ .text = "\u{1F468}a", .index = 4, .joins = false }, // letter after an emoji
+        .{ .text = "\u{1F1FA}a", .index = 4, .joins = false }, // letter after a flag half
+        .{ .text = "\u{200D}", .index = 0, .joins = false }, // nothing before it
+        .{ .text = "ab", .index = 2, .joins = false }, // past the end
+        .{ .text = "\xff\xfea", .index = 2, .joins = false }, // malformed bytes before it
+        .{ .text = "\xe3\x81\u{3099}", .index = 2, .joins = true }, // cut sequence before a voiced mark
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case.joins, joinsPrevious(case.text, case.index)) catch |err| {
+            std.debug.print("text {f} index {d}\n", .{ std.zig.fmtString(case.text), case.index });
+            return err;
+        };
+    }
 }
 
 test "RGI runtime lookup data stays within the measured size budget" {
@@ -873,8 +915,33 @@ test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
     try std.testing.expectEqualStrings(" a", wrapCutIgnoringAnsi(" abcd", 2));
     try std.testing.expectEqualStrings("aaaa bbbb cccc", wrapCutIgnoringAnsi("aaaa bbbb cccc", 20));
     try std.testing.expectEqualStrings("\x1b[31maaaa", wrapCutIgnoringAnsi("\x1b[31maaaa bbbb\x1b[0m", 6));
+    // A space inside an OSC 8 URL is not a break.
     try std.testing.expectEqualStrings(
         "see",
+        wrapCutIgnoringAnsi("see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 7),
+    );
+}
+
+test "wrapCutIgnoringAnsi keeps the whole word when a space or tab comes right after the width" {
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb cccc", 9));
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb\tcccc", 9));
+    // One cell short of the space, the cut still goes back to the last space.
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa bbbb cccc", 8));
+    // The spaces before the cut stay off the line.
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa  bbbb", 5));
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa \t bbbb", 5));
+    // So do the spaces before an earlier space that the cut goes back to.
+    try std.testing.expectEqualStrings("aa", wrapCutIgnoringAnsi("aa  bbbbbb", 7));
+    // A line of only spaces keeps them, so it still takes the columns.
+    try std.testing.expectEqualStrings("  ", wrapCutIgnoringAnsi("   abc", 2));
+    try std.testing.expectEqualStrings("\x1b[41m  ", wrapCutIgnoringAnsi("\x1b[41m   abc", 2));
+    // An escape right before the space stays on the line.
+    try std.testing.expectEqualStrings(
+        "\x1b[31maaaa bbbb\x1b[0m",
+        wrapCutIgnoringAnsi("\x1b[31maaaa bbbb\x1b[0m cccc", 9),
+    );
+    try std.testing.expectEqualStrings(
+        "see \x1b]8;id=1;https://x.io/a b\x1b\\docs",
         wrapCutIgnoringAnsi("see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 8),
     );
 }

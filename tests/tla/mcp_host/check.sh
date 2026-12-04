@@ -18,7 +18,7 @@
 # Needs Java 11+, Bun, and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # A new private folder per run, so nothing planted in the temp folder can
 # redirect the gate's output.
 out="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-mcp_host.XXXXXX")"

@@ -98,7 +98,7 @@ const google_context = host_google_gemini.Context{ .transport = js_host_stream_p
 
 const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
-        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
+        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
         .presentation = provider_catalog.find(.gateway),
         .auth_strategy = .vercel,
         .fallback_model_capabilities_fn = vercel_model_policy.capabilitiesForModel,

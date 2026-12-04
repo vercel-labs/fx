@@ -40,6 +40,7 @@ const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.z
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
+const mcp_host_menu_presentation = @import("../../ui/footer/mcp_host_menu_presentation.zig");
 const settings_menu_presentation = @import("../../ui/footer/settings_menu_presentation.zig");
 const usage_presentation = @import("../../ui/footer/usage_presentation.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
@@ -179,14 +180,30 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        fn navigateSlashCompletion(app: *App, delta: i32, count: usize) void {
-            navigatePickerOptions(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta);
+        fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
+            const rows = try slashCompletionVisibleRows(app, agent, count);
+            list_window.advanceSelectionWithin(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta, rows);
         }
 
-        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) bool {
+        /// The rows the footer shows slash completions in now, so the window
+        /// moves exactly as the drawn one does.
+        fn slashCompletionVisibleRows(app: *App, agent: *AppAgent, count: usize) !u16 {
+            const budget = try footerRowBudget(app, agent);
+            const prefix = command_specs.slashCompletionPrefix(app.slashRegistry(), app.input_runtime.edit_state.input.items) orelse "";
+            return picker_presentation.slashCompletionVisibleRows(prefix, count, app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+        }
+
+        /// The rows the footer shows a list picker in now, such as `/model`'s,
+        /// `/copy`'s, or `/provider`'s, so the window moves as the drawn one does.
+        fn listPickerVisibleRows(app: *App, agent: *AppAgent) !u16 {
+            const budget = try footerRowBudget(app, agent);
+            return picker_presentation.activeListPickerReservedRows(app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+        }
+
+        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return false;
-            navigateSlashCompletion(app, delta, count);
+            try navigateSlashCompletion(app, agent, delta, count);
             return true;
         }
 
@@ -234,7 +251,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const visible_slash_count = if (capped.input_extra == 0) visibleSlashCompletionCount(app, agent) else 0;
             if (visible_slash_count > 0) {
                 app.input_runtime.vertical_navigation.reset();
-                navigateSlashCompletion(app, picker_delta, visible_slash_count);
+                try navigateSlashCompletion(app, agent, picker_delta, visible_slash_count);
                 return;
             }
 
@@ -379,12 +396,12 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn routeVisiblePickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeNonSlashPickerMove(app, agent, delta)) return true;
-            return routeSlashCompletionMove(app, agent, delta);
+            return try routeSlashCompletionMove(app, agent, delta);
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeAgentsMenuMove(app, agent, delta)) return true;
-            if (try routeMcpHostMenuMove(app, delta)) return true;
+            if (try routeMcpHostMenuMove(app, agent, delta)) return true;
             if (try routeSettingsMenuMove(app, agent, delta)) return true;
             if (try routeHelpMenuMove(app, agent, delta)) return true;
             if (try routeModelMenuMove(app, agent, delta)) return true;
@@ -401,7 +418,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 app.input_runtime.picker.copy_completion_index = copyPickerIndex(app, labels);
                 app.input_runtime.picker.copy_completion_window_start = copyPickerWindowStart(app, labels.len, app.input_runtime.picker.copy_completion_index);
                 app.input_runtime.picker.copy_completion_moved = true;
-                navigatePickerOptions(&app.input_runtime.picker.copy_completion_index, &app.input_runtime.picker.copy_completion_window_start, labels.len, delta);
+                navigatePickerOptions(&app.input_runtime.picker.copy_completion_index, &app.input_runtime.picker.copy_completion_window_start, labels.len, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             if (hasFileQuery(app)) {
@@ -409,11 +426,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return true;
             }
             if (hasModelQuery(app)) {
-                navigateModelPicker(app, delta);
+                navigateModelPicker(app, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) {
-                if (!agent.stream.active) provider_picker_runtime.Runtime(App).navigate(app, delta);
+                if (!agent.stream.active) provider_picker_runtime.Runtime(App).navigate(app, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
@@ -421,11 +438,27 @@ pub fn CompletionRuntime(comptime App: type) type {
             return false;
         }
 
-        fn routeMcpHostMenuMove(app: *App, delta: i32) !bool {
+        fn routeMcpHostMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
             if (!app.mcp.hostMenuActive()) return false;
+            // A server's screen moves within the lines the terminal draws.
+            syncMcpHostMenuWindow(app, agent);
             try app.mcpHostMenuKey(if (delta < 0) .up else .down);
             return true;
+        }
+
+        /// Gives the `/mcp` menu the lines its server screen draws now, so a
+        /// move, a tool filter, and a refresh each keep the selection in view
+        /// in the lines on screen, also after the terminal changed size.
+        /// A closed menu costs nothing: the composer calls this on each edit.
+        pub fn syncMcpHostMenuWindow(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow")) return;
+            if (!app.mcp.hostMenuActive()) return;
+            const budget = inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows) catch |err| {
+                debug_trace.logf("mcp", "MCP menu kept its last window err={s}", .{@errorName(err)});
+                return;
+            };
+            app.mcp.fitHostMenuWindow(mcp_host_menu_presentation.serverWindow(budget));
         }
 
         fn routeSettingsMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -516,23 +549,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const menu = &agent.session_persistence.fork_menu;
             if (!menu.active()) return false;
+            const row_budget = try inlineMenuRowBudget(app, agent, fork_menu_presentation.max_inline_rows);
+            // The move starts from the lines the terminal draws, which differ
+            // from `window_start` after it shrinks.
+            menu.window_start = fork_menu_presentation.windowStart(app_session_runtime.forkMenuProjection(menu), app.shell.layout.cols, row_budget);
             menu.move(delta);
-            menu.window_start = fork_menu_presentation.windowStart(
-                app_session_runtime.forkMenuProjection(menu),
-                app.shell.layout.cols,
-                try inlineMenuRowBudget(app, agent, fork_menu_presentation.max_inline_rows),
-            );
+            menu.window_start = fork_menu_presentation.windowStart(app_session_runtime.forkMenuProjection(menu), app.shell.layout.cols, row_budget);
             return true;
         }
 
         fn routeEffortMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const menu = &app.input_runtime.effort_menu;
             if (!menu.active) return false;
+            const row_budget = try inlineMenuRowBudget(app, agent, effort_menu_presentation.max_inline_rows);
+            // The move starts from the levels the terminal draws.
+            menu.window_start = effort_menu_presentation.windowStart(render_input.effortMenuProjection(menu), row_budget);
             menu.move(delta);
-            menu.window_start = effort_menu_presentation.windowStart(
-                render_input.effortMenuProjection(menu),
-                try inlineMenuRowBudget(app, agent, effort_menu_presentation.max_inline_rows),
-            );
+            menu.window_start = effort_menu_presentation.windowStart(render_input.effortMenuProjection(menu), row_budget);
             return true;
         }
 
@@ -1201,13 +1234,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn navigateModelPicker(app: *App, delta: i32) void {
+        /// Moves the `/model` picker's selection in a list `rows` rows tall.
+        pub fn navigateModelPicker(app: *App, delta: i32, rows: u16) void {
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return;
             switch (query.stage) {
-                .model => navigateModelCompletion(app, query.query, delta),
+                .model => navigateModelCompletion(app, query.query, delta, rows),
                 .effort => {
                     var values: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = undefined;
-                    navigatePickerOptions(&app.input_runtime.picker.model_picker_effort_index, &app.input_runtime.picker.model_picker_effort_window_start, effortCompletionValues(app, effortPickerModel(app, query.command), query.query, &values), delta);
+                    navigatePickerOptions(&app.input_runtime.picker.model_picker_effort_index, &app.input_runtime.picker.model_picker_effort_window_start, effortCompletionValues(app, effortPickerModel(app, query.command), query.query, &values), delta, rows);
                 },
                 .fast => {
                     var labels: [3][]const u8 = undefined;
@@ -1219,6 +1253,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         &app.input_runtime.picker.model_picker_fast_window_start,
                         count,
                         delta,
+                        rows,
                     );
                     app.input_runtime.picker.model_picker_fast_index = speedOptionIndex(
                         labels[display_index % count],
@@ -1227,14 +1262,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
         }
 
-        fn navigateModelCompletion(app: *App, query: []const u8, delta: i32) void {
+        fn navigateModelCompletion(app: *App, query: []const u8, delta: i32, rows: u16) void {
             var buf: [32][]const u8 = undefined;
             const count = modelPickerCompletions(app, query, &buf);
             if (count == 0) return;
             app.input_runtime.picker.model_completion_index = modelPickerIndex(app, buf[0..count]);
             app.input_runtime.picker.model_completion_window_start = modelPickerWindowStart(app, count, app.input_runtime.picker.model_completion_index);
             app.input_runtime.picker.model_completion_anchor_current = false;
-            navigatePickerOptions(&app.input_runtime.picker.model_completion_index, &app.input_runtime.picker.model_completion_window_start, count, delta);
+            navigatePickerOptions(&app.input_runtime.picker.model_completion_index, &app.input_runtime.picker.model_completion_window_start, count, delta, rows);
         }
 
         pub fn modelPickerCompletions(app: *App, query: []const u8, out: *[32][]const u8) usize {
@@ -1287,7 +1322,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        const navigatePickerOptions = list_window.advanceSelection;
+        const navigatePickerOptions = list_window.advanceSelectionWithin;
 
         fn setModelComposerText(app: *App, comptime fmt: []const u8, args: anytype) !void {
             const text = try app.alloc.print(fmt, args);
@@ -1333,11 +1368,22 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     const effort_index = model_capabilities.reasoningEffortIndex(capabilities, effort);
                     const speed = selectedSpeedCompletion(app, capabilities) orelse return;
+                    // Read before the composer changes, which can reset the flow.
+                    const carried = app.input_runtime.picker.model_picker_effort_preselect;
                     try setModelComposerText(app, "/model {s} {s} {s}", .{ model, effort.label(), speed.label });
                     try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, speed.fast_mode, speed.ultrafast_mode, .fast);
+                    carryEffortPreselect(app, carried, effort_index);
                 },
             }
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Keeps the effort step's untouched mark (`model_picker_effort_preselect`)
+        /// across a step that keeps its level, such as Tab on the Fast step or
+        /// Left back to the effort step: the person still typed no level.
+        fn carryEffortPreselect(app: *App, carried: ?usize, effort_index: usize) void {
+            const preselect = carried orelse return;
+            if (preselect == effort_index) app.input_runtime.picker.model_picker_effort_preselect = preselect;
         }
 
         pub fn advanceModelPickerOnSpace(app: *App, agent: *AppAgent) !bool {
@@ -1406,12 +1452,17 @@ pub fn CompletionRuntime(comptime App: type) type {
                         return true;
                     };
                     const capabilities = pickerCapabilitiesFrom(model, raw);
+                    // Read before the composer changes: a typed level is the person's own.
+                    const untouched = effortStepUntouched(app);
                     if (capabilities.supports_fast_mode) {
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.label() });
-                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
+                        const effort_index = model_capabilities.reasoningEffortIndex(capabilities, effort);
+                        try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, true, false, .fast);
+                        if (untouched) app.input_runtime.picker.model_picker_effort_preselect = effort_index;
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, effort, pickerFastMode(app, agent, model), false);
+                        const saved = if (untouched) pickedEffort(app, agent, raw, effort) else effort;
+                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, saved, pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1426,8 +1477,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                         return true;
                     };
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
+                    // The effort step's pick carried over, untouched or typed.
+                    const untouched = app.input_runtime.picker.model_picker_effort_preselect != null;
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, effort, speed.fast_mode, speed.ultrafast_mode);
+                    const saved = if (untouched) pickedEffort(app, agent, capabilities, effort) else effort;
+                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, saved, speed.fast_mode, speed.ultrafast_mode);
                     app.shell.render_requests.request(.footer);
                     return true;
                 },
@@ -1584,15 +1638,19 @@ pub fn CompletionRuntime(comptime App: type) type {
             } else {
                 try setModelComposerText(app, "/model {s} auto ", .{model});
             }
-            // Preselect the product effort default, and Fast mode when supported.
+            // Preselect the level the model runs at for the saved effort
+            // (`model_capabilities.reasoningEffortIndex`), so Enter keeps it,
+            // and Fast mode when supported.
+            const preselect = model_capabilities.reasoningEffortIndex(capabilities, pickerTarget(app, agent).effort);
             try app.input_runtime.picker.beginModelPickerFlow(
                 app.alloc,
                 model,
-                model_capabilities.reasoningEffortIndex(capabilities, .auto),
+                preselect,
                 supports_fast,
                 false,
                 stage,
             );
+            if (supports_effort) app.input_runtime.picker.model_picker_effort_preselect = preselect;
             app.shell.render_requests.request(.footer);
         }
 
@@ -1604,6 +1662,24 @@ pub fn CompletionRuntime(comptime App: type) type {
             var offered = capabilities;
             offered.supports_fast_mode = token_pass.offersFastMode(token_pass_team.paysFor(model), capabilities.supports_fast_mode);
             return offered;
+        }
+
+        /// Whether the effort step still shows the level it preselected and
+        /// the person typed no level after the model.
+        fn effortStepUntouched(app: *App) bool {
+            const preselect = app.input_runtime.picker.model_picker_effort_preselect orelse return false;
+            if (app.input_runtime.picker.model_picker_effort_index != preselect) return false;
+            const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return false;
+            return std.mem.trim(u8, query.query, " \t").len == 0;
+        }
+
+        /// The effort a pick saves, for a pick of the untouched preselected
+        /// level (`effortStepUntouched`): the saved effort itself when `picked` is the
+        /// level the model runs at for it, as the picker preselects it, so Enter
+        /// keeps the wish for the models that offer it; else `picked`.
+        fn pickedEffort(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities, picked: types.ReasoningEffort) types.ReasoningEffort {
+            const wish = pickerTarget(app, agent).effort;
+            return if (model_capabilities.effectiveEffort(capabilities, wish).eql(picked)) wish else picked;
         }
 
         /// The agent a picker pick applies to: the one a wait card or worker
@@ -1648,8 +1724,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (capabilities.reasoning_efforts.len > 0) {
                         const effort_index = model_capabilities.reasoningEffortIndex(capabilities, model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index));
                         const target = pickerTarget(app, agent);
+                        // Read before the composer changes, which can reset the flow.
+                        const carried = app.input_runtime.picker.model_picker_effort_preselect;
                         try setModelComposerText(app, "/model {s} ", .{model});
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, target), target.worker.agent_turn_settings.ultrafast_mode, .effort);
+                        carryEffortPreselect(app, carried, effort_index);
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }
@@ -2411,6 +2490,68 @@ test "model picker effort autocomplete reads the picked model's capabilities onc
     try rt.autocompleteModelPickerSelection(&app);
     try std.testing.expectEqualStrings("/model test/model auto", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+/// Opens the speed stage of a pick of "test/model" at "high", as Enter on the
+/// effort step leaves it, with the effort step's untouched mark set to `mark`.
+/// Returns the index of "high".
+fn openSpeedStageAtHighForTest(comptime Rt: type, alloc: std.mem.Allocator, app: *ModelPickerCompletionTestApp, mark: ?usize) !usize {
+    const high = model_capabilities.reasoningEffortIndex(app.resolvedModelCapabilities("test/model"), types.ReasoningEffort.literal("high"));
+    // The text comes first: replacing the composer clears the picker's flow.
+    try Rt.setModelComposerText(app, "/model {s} {s} ", .{ "test/model", "high" });
+    try app.input_runtime.picker.beginModelPickerFlow(alloc, "test/model", high, false, false, .fast);
+    app.input_runtime.picker.model_picker_effort_preselect = mark;
+    return high;
+}
+
+test "model picker Tab on the speed stage keeps the untouched effort mark only for its own level" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const high = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    // The mark names the level the speed stage holds, so Tab keeps it.
+    app.input_runtime.picker.model_picker_effort_preselect = high;
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqualStrings("/model test/model high normal", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, high), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // A mark for another level, as after the model's levels change, is dropped.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, high - 1);
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // No mark, as after a typed level, stays no mark.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+}
+
+test "model picker step back from speed keeps the untouched effort mark only for its own level" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const high = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    // The mark names the level the speed stage holds, so Left keeps it.
+    app.input_runtime.picker.model_picker_effort_preselect = high;
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqualStrings("/model test/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
+    try std.testing.expectEqual(high, app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expectEqual(@as(?usize, high), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // A mark for another level, as after the model's levels change, is dropped.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, high - 1);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // No mark, as after a typed level, stays no mark.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
 }
 
 test "inline slash completion uses the shared visible suffix and acceptance path" {

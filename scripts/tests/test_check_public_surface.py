@@ -140,6 +140,137 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, code, output)
         self.assertIn("corpus/input:1:/Users/al", output)
 
+    def check_bytes(self) -> tuple[int, bytes]:
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(["bash", str(SCRIPT_PATH)], cwd=self.root, env=self.env, capture_output=True)
+        return result.returncode, result.stdout + result.stderr
+
+    def assert_reported_safely(self, output: bytes, shown: bytes) -> None:
+        # A finding prints text from the repository, so its control bytes are
+        # written as \xNN and cannot drive the terminal.
+        for raw in (b"\x1b", b"\x07", b"\x9b"):
+            self.assertNotIn(raw, output)
+        self.assertIn(shown, output)
+
+    def test_a_personal_path_with_control_bytes_is_reported_safely(self) -> None:
+        self.write("src/leak.txt", b"/Users/" + b"alice\x1b]52;c;aGk=\x07/file\n")
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"src/leak.txt:1:/Users/" + b"alice\\x1b]52;c;aGk=\\x07/")
+
+    def test_an_internal_slug_line_with_control_bytes_is_reported_safely(self) -> None:
+        self.write("notes.md", b"vercel-internal-" + b"team \x1b[2J\x07\n")
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"notes.md:1:vercel-internal-" + b"team \\x1b[2J\\x07")
+
+    def test_an_archive_match_with_control_bytes_is_reported_safely(self) -> None:
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "bug.fxtape": b"\x00/Users/" + b"ali\x1b]0;x\x07ce/\x00\n"})
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"/Users/" + b"ali\\x1b]0;x\\x07ce/")
+
+    def test_an_archive_owner_with_control_bytes_is_reported_safely(self) -> None:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            info = tarfile.TarInfo("fx-render-bug-20260510-075848/final-grid.txt")
+            content = b"sanitized-v1\n"
+            info.size = len(content)
+            info.uid = info.gid = 501
+            info.uname = "al\x1b]0;x\x07ice"
+            info.gname = "staff"
+            tar.addfile(info, io.BytesIO(content))
+        self.write(CAPTURE, buffer.getvalue())
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"non-root owner")
+
+    def test_a_call_by_a_relative_path_from_a_subfolder_keeps_the_finding(self) -> None:
+        # The script changes to the repository root after it sources its
+        # helper, so the helper must find its own folder by an absolute path.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "../scripts/check-public-surface.sh"], cwd=self.root / "src", env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"Tracked personal paths found:\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_a_finding_leaves_no_python_bytecode(self) -> None:
+        # report runs Python with -B, so a finding writes no scripts/__pycache__,
+        # which would make a sandbox sync of the worktree refuse.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", self.env)
+        result = subprocess.run(["bash", "scripts/check-public-surface.sh"], cwd=self.root, env=self.env, capture_output=True)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"Tracked personal paths found:", result.stderr)
+        self.assertEqual([], [str(p) for p in self.root.rglob("__pycache__")])
+
+    def test_a_script_name_that_starts_with_a_dash_still_runs(self) -> None:
+        # dirname takes a leading - as an option unless -- comes first.
+        self.write("scripts/-check-public-surface.sh", SCRIPT_PATH.read_bytes())
+        for name in ("zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-check-public-surface.sh"], cwd=self.root / "scripts", env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_a_script_in_a_folder_whose_name_starts_with_a_dash_still_runs(self) -> None:
+        # dirname -- gives -tree/scripts, which source reads as an option
+        # unless -- comes first.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"-tree/scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-tree/scripts/check-public-surface.sh"], cwd=self.root, env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_a_script_in_a_folder_named_dash_still_runs(self) -> None:
+        # dirname gives -, and cd -- - goes to $OLDPWD instead.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"-/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        (self.root / "elsewhere").mkdir()
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-/check-public-surface.sh"], cwd=self.root,
+            env={**self.env, "OLDPWD": str(self.root / "elsewhere")}, capture_output=True,
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_a_finding_is_reported_with_cdpath_exported(self) -> None:
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "scripts").mkdir(parents=True)
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "scripts/check-public-surface.sh"], cwd=self.root,
+            env={**self.env, "CDPATH": f".:{elsewhere}"}, capture_output=True,
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"Tracked personal paths found:\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_every_finding_with_outside_text_goes_through_report(self) -> None:
+        for number, line in enumerate(SCRIPT_PATH.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("printf") and "%s" in line:
+                with self.subTest(line=number):
+                    self.assertTrue(line.rstrip().endswith("| report"), line)
+
     def test_a_match_in_the_archive_is_named_by_its_path_inside_the_archive(self) -> None:
         self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
         code, output = self.check()
@@ -171,6 +302,34 @@ class CheckPublicSurfaceTests(unittest.TestCase):
                 output.splitlines()[1:],
                 f"{shell}: {output}",
             )
+
+    def test_no_temporary_folder_is_left_behind(self) -> None:
+        # zig-imports.sh makes a folder and a trap that removes it; the audit's
+        # own trap replaces that one, so it must remove both folders.
+        tools = tempfile.TemporaryDirectory()
+        self.addCleanup(tools.cleanup)
+        if os.pathsep in tools.name:
+            self.skipTest(f"a PATH entry cannot hold {os.pathsep!r}, so the stand-in cannot go on PATH")
+        made = pathlib.Path(tools.name) / "made"
+        made.mkdir()
+        bin_dir = pathlib.Path(tools.name) / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "mktemp"
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f"path={shlex.quote(str(made))}/t$$.$(ls {shlex.quote(str(made))} | wc -l | tr -d ' ')\n"
+            'if [ "$1" = -d ]; then mkdir "$path"; else : > "$path"; fi\n'
+            "printf '%s\\n' \"$path\"\n"
+        )
+        stand_in.chmod(0o755)
+        self.write("notes.md", f"see {PERSONAL_PATH}\n".encode())
+        code, output = self.check(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+        self.assertEqual(1, code, output)
+        self.assertEqual([], sorted(made.iterdir()), output)
+        self.write("notes.md", b"fx\n")
+        code, output = self.check(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+        self.assertEqual(0, code, output)
+        self.assertEqual([], sorted(made.iterdir()), output)
 
     def test_archive_paths_are_the_same_with_the_system_bash(self) -> None:
         # macOS ships Bash 3.2 as /bin/bash, and a developer may run the audit with it.

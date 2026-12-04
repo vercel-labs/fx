@@ -13,6 +13,12 @@
 # unseen.
 export LC_ALL=C
 
+# This file's own folder, found once while it is sourced: a caller may source
+# it by a relative path and then change folder, so the functions below must
+# not look it up again. CDPATH is cleared for this cd, which would otherwise
+# print the folder it enters and add it to the path.
+zig_imports_home="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/." && pwd)"
+
 # A folder for the lists of imports a check saves, removed when it exits. A
 # list holds NUL bytes, which a shell variable cannot.
 zig_imports_dir="$(mktemp -d)"
@@ -22,7 +28,7 @@ trap 'rm -rf "$zig_imports_dir"' EXIT
 # path, never as an option or a command, and a file it cannot read stops it
 # with an error.
 zig_imports_in() {
-  python3 "$(dirname "${BASH_SOURCE[0]}")/zig_imports.py" -- "$@"
+  python3 "$zig_imports_home/zig_imports.py" -- "$@"
 }
 
 # Prints the imports in the files git grep finds with the given options and
@@ -77,18 +83,18 @@ from zig_imports import display
 name = display(sys.argv[2])
 text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 sys.stdout.buffer.write("".join(f"{name}:{display(line)}\n" for line in text.split("\n")).encode("utf-8"))
-' "$(dirname "${BASH_SOURCE[0]}")" "$1"
+' "$zig_imports_home" "$1"
 }
 
 # report prints its input to stderr with each line's control bytes and the
 # bytes that are not UTF-8 written as \xNN, the rule of display in
 # zig_imports.py, so a file name or a source line cannot drive the terminal.
 report() {
-  python3 -c '
+  python3 -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from zig_imports import display
 text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).encode("utf-8"))
-' "$(dirname "${BASH_SOURCE[0]}")"
+' "$zig_imports_home"
 }

@@ -38,6 +38,7 @@ import {
   isDividerRow,
   isInputRow,
   type FooterBlock,
+  catalogMenuItemCount,
 } from "./tui-render-assertions";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
@@ -628,7 +629,7 @@ async function waitForSkillsMenuGrid(
   while (Date.now() < deadline) {
     last = await s.capturePaneGrid();
     const text = last.join("\n");
-    if (text.includes(`Skills ${count}`) && findInlineSkillsPicker(last) !== null) {
+    if (catalogMenuItemCount(last, "skills") === count && findInlineSkillsPicker(last) !== null) {
       return last;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -644,12 +645,9 @@ function expectSkillsMenuGrid(
   names: string[],
 ): void {
   const text = grid.join("\n");
-  expect(text).toContain(`Skills ${count}`);
-  expect(text).toContain("[All]");
-  expect(text).toContain("fx");
-  expect(text).not.toContain("[Fx]");
-  expect(text).toContain("Workspace");
-  expect(text).toContain("Codex");
+  expect(catalogMenuItemCount(grid, "skills")).toBe(count);
+  // The title shows only the active source; Tab moves through the rest.
+  expect(text).toContain("skills   < All >");
   expect(text).toContain("fx · Global");
   expect(names.some((name) => text.includes(name))).toBe(true);
   expect(text).not.toContain("Visible skills (");
@@ -1066,7 +1064,7 @@ function findFooter(grid: string[]): FooterBlock | null {
 function findInlineSkillsPicker(
   grid: string[],
 ): { input: number; topDivider: number; header: number; bottomDivider: number; hint: number } | null {
-  const header = grid.findIndex((line) => line.includes("Skills "));
+  const header = grid.findIndex((line) => /^skills\s/.test(line));
   if (header <= 1 || !isDividerRow(grid[header - 1]!)) return null;
   const input = header - 2;
   if (!isInputRow(grid[input]!)) return null;
@@ -1167,7 +1165,7 @@ async function runLargeSkillResizeAttempt(attempt: number): Promise<string> {
     expect(historyLimit).toBeGreaterThanOrEqual(MINIMUM_RESIZE_HISTORY_LINES);
     await s.waitForComposer(10_000);
 
-    const menuHeading = `Skills ${LARGE_SKILL_COUNT}`;
+    const menuHeading = "skills   < All >";
     await s.sendText("/skills list");
     const beforeShrinkGrid = await waitForSkillsMenuGrid(
       s,
@@ -3168,8 +3166,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("/help", 10_000);
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
-      expect(shrinkStage).toContain("Commands 44 · type to filter");
-      expect(shrinkStage).toContain("1–4");
+      expect(shrinkStage).toMatch(/^commands\s*$/m);
+      expect(shrinkStage).toContain("↓ 42 more");
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
       await session.resizeWindow(120, 34, 250);
@@ -3181,7 +3179,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         10_000,
       );
       semanticMarkerRows(growStage, [beforeMarker]);
-      expect(growStage).toContain("1–6");
+      expect(growStage).toContain("↓ 40 more");
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
@@ -4145,11 +4143,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText("Commands 45", 5_000);
       await session.resizeWindow(76, 24, 400);
 
       const grid = await session.capturePaneGrid();
-      expect(grid.join("\n")).toContain("Commands 44");
+      expect(grid.join("\n")).toContain("Commands 45");
       expect(findInlineHelpPicker(grid)).not.toBeNull();
 
       await session.sendKeys("Escape");
@@ -4167,7 +4165,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText("Commands 45", 5_000);
 
       const captureScrollback = () =>
         execSync(`tmux capture-pane -t ${session!.name} -p -S -`, {
@@ -4175,7 +4173,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           stdio: "pipe",
         });
       const expectHelpCatalog = (grid: string[]) => {
-        expect(grid.join("\n")).toContain("Commands 44");
+        expect(grid.join("\n")).toContain("Commands 45");
         expect(findInlineHelpPicker(grid)).not.toBeNull();
       };
 
@@ -4193,7 +4191,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const restored = captureScrollback();
       expect(restored.match(/𝒇x v\d+\.\d+\.\d+\b/g)).toHaveLength(1);
       expect(restored.match(/Run \/help for commands/g)).toHaveLength(1);
-      expect(restored).not.toContain("Commands 44");
+      expect(restored).not.toContain("Commands 45");
       expect(findFooter(await session.capturePaneGrid())).not.toBeNull();
     },
     TIMEOUT,
@@ -4763,7 +4761,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(await session.captureFullScrollback()).toContain(marker);
 
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText("Commands 45", 5_000);
       await session.resizeWindow(84, 28, 500);
 
       const catalog = await session.capturePaneGrid();
@@ -4777,7 +4775,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).not.toContain(marker);
-      expect(scrollback).not.toContain("Commands 44");
+      expect(scrollback).not.toContain("Commands 45");
       const finalGrid = await session.capturePaneGrid();
       expect(findFooter(finalGrid), finalGrid.join("\n")).not.toBeNull();
 
@@ -4947,6 +4945,56 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expectEmptyStderr(stderrPath);
     },
     90_000,
+  );
+
+  test(
+    "a right-aligned table cell cut at a run of spaces stays flush right after a resize",
+    async () => {
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "| Name | Value |\n" +
+            "|:-----|------:|\n" +
+            "| one | aaaa  bbbb cccc dddd |\n" +
+            "| two | short |\n\n" +
+            "TABLE_RIGHT_TAIL\n",
+        ),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          AI_GATEWAY_API_KEY: "fake-table-right-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 80,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the right-aligned table.");
+      await session.waitForText("TABLE_RIGHT_TAIL", TIMEOUT);
+
+      // At 18 columns the Value column holds 5 cells, and the cut of "aaaa
+      // bbbb ..." falls in its run of 2 spaces. The kept line ends at "aaaa",
+      // so it sits flush right like the cell's other lines.
+      await session.resizeWindow(18, 40);
+      await session.waitForPane(
+        (pane) => pane.split("\n").some((row) => row.startsWith("  │ one")) && pane.includes("dddd"),
+        TIMEOUT,
+      );
+      const rows = (await session.capturePaneGrid()).map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("  │ one"));
+      expect(rows.slice(first, first + 4)).toEqual([
+        "  │ one  │  aaaa │",
+        "  │      │  bbbb │",
+        "  │      │  cccc │",
+        "  │      │  dddd │",
+      ]);
+    },
+    TIMEOUT,
   );
 
   test(

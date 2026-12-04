@@ -17,6 +17,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   HAS_API_KEY,
+  runFx,
 } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -28,6 +29,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -73,7 +75,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 44", 5_000);
+      const pane = await session.waitForText("Commands 45", 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -846,7 +848,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         await session.waitForComposer(10_000);
         expect(loaded()).toBe(false);
         await session.sendText("/mcp");
-        await session.waitForText("MCP servers  1", 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         // Still being read when the menu shows.
         expect(loaded()).toBe(false);
         // Once they're read, the menu goes on working.
@@ -854,7 +856,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
         expect(loaded()).toBe(true);
         await session.sendKeys("Enter");
-        await session.waitForText("› Remove        /mcp remove remote", 5_000);
+        await session.waitForText("  Remove        /mcp remove remote", 5_000);
       } finally {
         holder.kill();
         if (session) {
@@ -1451,6 +1453,201 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       }
     },
     TIMEOUT,
+  );
+
+  // A theme name this fx cannot show, from a newer build, a removed file, or
+  // a typo, says so once with the name and the fix, and fx keeps its own
+  // colors.
+  async function expectThemeFallbackNotice(
+    root: string,
+    options: { fxTheme?: string; settingsTheme?: string },
+    expected: string,
+  ) {
+    const { escapes, stderrPath } = await startThemedSession(root, {}, { ...options, colorFgBg: "15;0" });
+    const pane = (
+      await session!.waitForPane((current) => current.replace(/\s+/g, " ").includes(expected), 8_000)
+    ).replace(/\s+/g, " ");
+    expect(pane).toContain(expected);
+    expect(pane.split("so fx uses its own colors").length - 1).toBe(1);
+    // fx's own dark hint color, not the terminal's plain text.
+    expect(escapes).toContain("38;5;255");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }
+
+  for (const scenario of [
+    {
+      name: "a settings.json theme this fx does not have says so once and keeps fx's own colors",
+      options: { settingsTheme: "geist-from-a-newer-build" },
+      expected:
+        "theme: settings.json names geist-from-a-newer-build, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx",
+    },
+    {
+      name: "an FX_THEME this fx does not have says so once and keeps fx's own colors",
+      options: { fxTheme: "typo-theme", settingsTheme: "fx" },
+      expected:
+        "theme: FX_THEME names typo-theme, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    },
+    {
+      name: "a settings.json theme whose file is broken names the file and why, and keeps fx's own colors",
+      options: { settingsTheme: "mine" },
+      brokenFile: "mine.json",
+      expected:
+        "theme: settings.json names mine, but ~/.fx/themes/mine.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme",
+    },
+  ]) {
+    test(
+      scenario.name,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-fallback-")));
+        try {
+          if (scenario.brokenFile) {
+            mkdirSync(join(root, "home", ".fx", "themes"), { recursive: true });
+            writeFileSync(join(root, "home", ".fx", "themes", scenario.brokenFile), '{ "type": "dark", "colors": ');
+          }
+          await expectThemeFallbackNotice(root, scenario.options, scenario.expected);
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "after a settings.json theme this fx does not have, /theme says fx shows its own colors",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-shown-")));
+      const flat = (text: string) => text.replace(/\s+/g, "");
+      try {
+        mkdirSync(join(root, "home", ".fx", "themes"), { recursive: true });
+        writeFileSync(join(root, "home", ".fx", "themes", "half.json"), '{ "type": "dark", "colors": ');
+        const { stderrPath } = await startThemedSession(root, {}, { settingsTheme: "nope", colorFgBg: "15;0" });
+        await session!.waitForPane((pane) => flat(pane).includes(flat("settings.json names nope, which this fx doesn't have")), 8_000);
+        await session!.sendText("/theme half");
+        const refused = "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme";
+        const pane = await session!.waitForPane((current) => flat(current).includes(flat(refused)), 8_000);
+        expect(flat(pane)).not.toContain(flat("fx keeps nope"));
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const scenario of [
+    { name: "theme off in settings.json starts in the terminal's own colors", options: { settingsTheme: "off" } },
+    { name: "FX_THEME=off wins over a settings.json theme", options: { fxTheme: "off", settingsTheme: "geist" } },
+  ]) {
+    test(
+      scenario.name,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-off-")));
+        try {
+          const { pane, escapes, stderrPath } = await startThemedSession(root, {}, { ...scenario.options, colorFgBg: "15;0" });
+          expect(pane).toContain("Run /help for commands");
+          expect(escapes).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(escapes).toContain("\x1b[90m");
+          expect(pane).not.toContain("theme:");
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "a running fx follows the theme another surface chooses, and edits to the active theme's file",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-live-")));
+      const home = join(root, "home");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const minePath = join(home, ".fx", "themes", "mine.json");
+      // Wrapping can break a line after a slash, with no space to keep.
+      const flat = (text: string) => text.replace(/\s+/g, "");
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_THEME: undefined,
+      };
+      const waitForEscapes = async (check: (escapes: string) => boolean) => {
+        const deadline = Date.now() + 8_000;
+        let escapes = await session!.capturePaneEscapes();
+        while (!check(escapes) && Date.now() < deadline) {
+          await Bun.sleep(100);
+          escapes = await session!.capturePaneEscapes();
+        }
+        return escapes;
+      };
+      try {
+        // Exact 256-color cube colors: #D7AF5F is 179 and #5FAFD7 is 74.
+        const { escapes } = await startThemedSession(
+          root,
+          { "mine.json": { type: "dark", colors: { hint: "#D7AF5F" } } },
+          { settingsTheme: "mine", colorFgBg: "15;0" },
+        );
+        expect(escapes).toContain("38;5;179");
+
+        // fx config set in another shell reaches the running fx.
+        const set = await runFx(["config", "set", "theme", "dotmatrix"], { cwd: root, env });
+        expect(set.code).toBe(0);
+        await session!.waitForText("theme: dotmatrix · from settings.json", 8_000);
+
+        // So does a hand edit of settings.json, off included.
+        writeFileSync(settingsPath, JSON.stringify({ theme: "off" }));
+        await session!.waitForText("theme: off · from settings.json", 8_000);
+        expect(await waitForEscapes((current) => !/\x1b\[[0-9;]*[34]8;[25];/.test(current))).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+
+        // A name this fx does not have says so once, and the theme stays.
+        writeFileSync(settingsPath, JSON.stringify({ theme: "nope" }));
+        const kept = "settings.json names nope, which this fx doesn't have, so fx keeps off · pick one with /theme, or run fx config set theme fx";
+        // Later checks of the same file stay quiet: `src/core/app/app_theme_runtime.zig`
+        // "a settings theme this fx does not have says so once while the file stays the same".
+        await session!.waitForPane((pane) => flat(pane).includes(flat(kept)), 8_000);
+        expect(flat(await session!.capturePane()).split(flat(kept)).length - 1).toBe(1);
+        expect(await session!.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+
+        expect((await runFx(["config", "set", "theme", "mine"], { cwd: root, env })).code).toBe(0);
+        await session!.waitForText("theme: mine · from settings.json", 8_000);
+        expect(await waitForEscapes((current) => current.includes("38;5;179"))).toContain("38;5;179");
+
+        // An edit to the active theme's file recolors fx.
+        writeFileSync(minePath, JSON.stringify({ type: "dark", colors: { hint: "#5FAFD7" } }));
+        expect(await waitForEscapes((current) => current.includes("38;5;74"))).toContain("38;5;74");
+
+        // An edit that breaks it keeps its colors and says why.
+        writeFileSync(minePath, '{ "type": "dark", "colors": ');
+        await session!.waitForPane(
+          (pane) => flat(pane).includes(flat("~/.fx/themes/mine.json is not valid JSON, so fx keeps mine's colors · fix the file, or pick another with /theme")),
+          8_000,
+        );
+        expect(await session!.capturePaneEscapes()).toContain("38;5;74");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test(

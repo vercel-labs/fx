@@ -146,6 +146,9 @@ pub const SessionPicker = struct {
         self.selection_failure = null;
         const count = self.navigationItemCount();
         if (count == 0) return true;
+        // The move starts from the window these rows draw, which differs
+        // from `window_start` when it was set for more rows.
+        self.syncWindowStart(visible_items);
         // Clamp at both ends instead of wrapping: at the top the selection
         // stays on the first session, at the bottom on the last row.
         const current: i32 = @intCast(self.selected % count);

@@ -13,8 +13,9 @@
 // (src/core/mcp/mrtr.zig), so no run through fx reaches that check. Only the Zig tests in
 // src/core/mcp/elicitation.zig cover it.
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { artifacts, binary, targetHelpers, worktree } from "../lib/context";
 import { fixture, fxEnv, save, writeProfile } from "./driver";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
@@ -49,41 +50,46 @@ function toolResults(body: string): Record<string, string> {
 }
 
 async function run(c: Case, index: number): Promise<TraceRecord> {
-  const f = fixture(artifacts, `wire-depth-${index}`);
-  writeProfile(f, {
-    fixture: {
-      command: process.execPath,
-      args: [SERVER],
-      env: {
-        FX_MCP_LEGACY_VERSION: "2025-11-25",
-        FX_MCP_DEEP_SITE: c.site,
-        FX_MCP_DEEP_DEPTH: String(c.depth),
-        FX_MCP_PID_PATH: join(f.base, "mcp.pid"),
-      },
-    },
-  });
-  const { startFakeGateway, fakeGatewayToolCall, fakeGatewayFinalText } = await targetHelpers();
-  const gateway = startFakeGateway([
-    fakeGatewayToolCall("open", "toolbox", { open: TOOL }),
-    fakeGatewayToolCall("call", "toolbox", { run: TOOL, arguments: { text: "hello" } }),
-    ...(c.entry === "tool" ? [fakeGatewayToolCall("deep", "toolbox", { open: "mcp_fixture_deep" })] : []),
-    fakeGatewayFinalText("WIRE_DEPTH_TURN_DONE"),
-  ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-  const traceLog = join(f.base, "trace.log");
-  const proc = Bun.spawn([binary, "ask", "--no-save", "Call the fixture's echo tool."], {
-    cwd: f.workspace,
-    env: fxEnv(f, {
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_MODEL: MODEL,
-      FX_PERMISSION_MODE: "full-access",
-      FX_TRACE_LOG: traceLog,
-      FX_TRACE_SCOPES: "mcp",
-    }),
-    stdout: "pipe", stderr: "pipe", stdin: "ignore",
-  });
-  const timer = setTimeout(() => proc.kill(), 30_000);
+  // Keep HOME under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const home = realpathSync(mkdtempSync(join("/tmp", "fx-tla-mcp-")));
+  let gateway: { baseUrl: string; chatUrl: string; requests: Array<{ body: string }>; stop: () => void } | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
   try {
+    const f = fixture(artifacts, `wire-depth-${index}`, { home });
+    writeProfile(f, {
+      fixture: {
+        command: process.execPath,
+        args: [SERVER],
+        env: {
+          FX_MCP_LEGACY_VERSION: "2025-11-25",
+          FX_MCP_DEEP_SITE: c.site,
+          FX_MCP_DEEP_DEPTH: String(c.depth),
+          FX_MCP_PID_PATH: join(f.base, "mcp.pid"),
+        },
+      },
+    });
+    const { startFakeGateway, fakeGatewayToolCall, fakeGatewayFinalText } = await targetHelpers();
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("open", "toolbox", { open: TOOL }),
+      fakeGatewayToolCall("call", "toolbox", { run: TOOL, arguments: { text: "hello" } }),
+      ...(c.entry === "tool" ? [fakeGatewayToolCall("deep", "toolbox", { open: "mcp_fixture_deep" })] : []),
+      fakeGatewayFinalText("WIRE_DEPTH_TURN_DONE"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const traceLog = join(f.base, "trace.log");
+    const proc = Bun.spawn([binary, "ask", "--no-save", "Call the fixture's echo tool."], {
+      cwd: f.workspace,
+      env: fxEnv(f, {
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_TRACE_LOG: traceLog,
+        FX_TRACE_SCOPES: "mcp",
+      }),
+      stdout: "pipe", stderr: "pipe", stdin: "ignore",
+    });
+    timer = setTimeout(() => proc.kill(), 30_000);
     const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     const code = await proc.exited;
     const crashed = proc.signalCode !== null || /panic|index out of bounds/i.test(stderr);
@@ -103,9 +109,18 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
     };
     save(join(f.base, "record.json"), { record, stdout: stdout.slice(0, 200), stderr: stderr.slice(0, 300), log: existsSync(traceLog) ? readFileSync(traceLog, "utf8").split("\n").filter((l) => l.includes("JSON refused")).slice(0, 3) : [] });
     return record;
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    clearTimeout(timer);
-    gateway.stop();
+    runTeardownSync(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["gateway.stop", () => gateway?.stop()],
+        ["rmSync(home)", () => rmSync(home, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 

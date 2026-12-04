@@ -17,10 +17,10 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -122,13 +122,19 @@ type FixtureRoot = {
 type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 
 function createFixtureRoot(label: string): FixtureRoot {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-gateway-lifecycle-${label}-`)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), "{}");
-  return { root, home, workspace: realpathSync(workspace) };
+  // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    return { root, home, workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
+  }
 }
 
 // Main compacts its turn while a subagent finishes. Both write main's
@@ -1847,7 +1853,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
-  test("ask names an effort the gateway catalog does not list, and sends none", async () => {
+  test("ask runs an effort the gateway catalog does not list at the level it fits to, with no notice", async () => {
     const root = createFixtureRoot("ask-unlisted-effort");
     const tracePath = join(root.root, "trace.log");
     const gateway = startDynamicFakeGateway(
@@ -1885,14 +1891,12 @@ describe("gateway stream lifecycle", () => {
       expect(parseAskJson(result.stdout).output).toContain(
         "UNLISTED_EFFORT_COMPLETE",
       );
-      const notices = result.stderr.trim().split("\n");
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).toBe(
-        `[notice] Effort xhigh is not available for ${MODEL}, so it is not sent.`,
-      );
+      expect(result.stderr).not.toContain("[notice]");
+      expect(result.stderr).not.toContain("is not available for");
       expect(gateway.requests).toHaveLength(1);
+      // The catalog lists low and high, so xhigh runs at high.
       const request = JSON.parse(gateway.requests[0]!.body);
-      expect(request).not.toHaveProperty("reasoning");
+      expect(request.reasoning).toBe("high");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

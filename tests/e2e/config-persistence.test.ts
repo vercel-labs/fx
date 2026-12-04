@@ -1139,9 +1139,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("anthropic/claude-opus-4.8", TIMEOUT);
         expect(readFileSync(settingsPath, "utf8")).toBe(initialSettings);
         await session.sendKeys("Enter");
-        // Gateway order is preserved after fx's default sentinel.
+        // Gateway order is preserved after fx's default sentinel. The effort
+        // step starts on the saved high, so one Down reaches xhigh.
         await session.waitForText("default", TIMEOUT);
-        for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
+        await session.sendKeys("Down");
         await session.waitForText("xhigh", TIMEOUT);
         await session.sendKeys("Enter");
         await session.waitForText("normal", TIMEOUT);
@@ -1203,7 +1204,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-openai-capabilities-"));
       const gateway = startFakeGateway(
         [
-          fakeGatewayFinalText("GPT 5.6 stale effort filtered"),
+          fakeGatewayFinalText("GPT 5.6 stale effort fitted"),
           fakeGatewayFinalText("GPT 5.6 max fast complete"),
         ],
         {
@@ -1263,9 +1264,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(staleResult.code).toBe(0);
         expect(gateway.requests).toHaveLength(1);
-        expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty(
-          "reasoning",
-        );
+        // The model lists no level at or below minimal, so it runs at the
+        // lowest level it lists; future-tier is not on the ladder.
+        expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
+          reasoning: "max",
+        });
         expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("fast");
         expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
           providerOptions: { gateway: { speed: "fast" } },
@@ -1287,7 +1290,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("Enter");
         const efforts = await session.waitForText("default", TIMEOUT);
         expect(efforts).not.toContain("minimal");
-        for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
+        // The effort step starts on max, the level the model runs at for the
+        // saved minimal.
         await session.waitForText("max", TIMEOUT);
         await session.sendKeys("Enter");
         await session.waitForText("normal", TIMEOUT);
@@ -1301,9 +1305,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const stored = JSON.parse(
           readFileSync(settingsPath, "utf8"),
         );
+        // Enter kept the preselected max, the level the model runs at for the
+        // saved minimal, so the saved wish stays minimal.
         expect(stored).toMatchObject({
           models: { gateway: "openai/gpt-5.6-sol" },
-          effort: "max",
+          effort: "minimal",
           fast_mode: true,
         });
 

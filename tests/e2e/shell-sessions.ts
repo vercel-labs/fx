@@ -6,7 +6,7 @@
 // `tests/tla/drivers/session/` use it.
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
@@ -36,21 +36,34 @@ export class Profile {
 
   constructor(label: string, readonly bin: string = FX_BIN) {
     this.root = realpathSync(createIsolatedTestHome());
-    this.home = join(this.root, "home");
-    this.workspace = join(this.root, `workspace-${label}`);
-    this.wiring = join(this.root, "wiring.log");
-    mkdirSync(join(this.home, ".fx"), { recursive: true, mode: 0o700 });
-    mkdirSync(this.workspace);
-    this.gateway = startDynamicFakeGateway((body) => {
-      const prompt = [...this.answers.keys(), ...this.held.keys(), ...this.scripted.keys()]
-        .map((text) => [text, body.lastIndexOf(text)] as const)
-        .filter(([, at]) => at >= 0)
-        .sort((a, b) => b[1] - a[1])[0]?.[0];
-      if (prompt === undefined) return fakeGatewayFinalText("UNSCRIPTED PROMPT");
-      const script = this.scripted.get(prompt);
-      if (script) return script.shift()?.() ?? fakeGatewayFinalText("UNSCRIPTED REQUEST");
-      return this.held.get(prompt)?.response ?? fakeGatewayFinalText(this.answers.get(prompt)!);
-    });
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    try {
+      this.home = join(this.root, "home");
+      this.workspace = join(this.root, `workspace-${label}`);
+      this.wiring = join(this.root, "wiring.log");
+      mkdirSync(join(this.home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(this.workspace);
+      gateway = startDynamicFakeGateway((body) => {
+        const prompt = [...this.answers.keys(), ...this.held.keys(), ...this.scripted.keys()]
+          .map((text) => [text, body.lastIndexOf(text)] as const)
+          .filter(([, at]) => at >= 0)
+          .sort((a, b) => b[1] - a[1])[0]?.[0];
+        if (prompt === undefined) return fakeGatewayFinalText("UNSCRIPTED PROMPT");
+        const script = this.scripted.get(prompt);
+        if (script) return script.shift()?.() ?? fakeGatewayFinalText("UNSCRIPTED REQUEST");
+        return this.held.get(prompt)?.response ?? fakeGatewayFinalText(this.answers.get(prompt)!);
+      });
+      this.gateway = gateway;
+    } catch (err) {
+      runTeardownSync(
+        [
+          ["gateway.stop", () => gateway?.stop()],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(this.root)],
+        ],
+        true,
+      );
+      throw err;
+    }
   }
 
   /// Puts a file where `~/.fx/sessions` belongs, so no process started until
@@ -175,10 +188,17 @@ export class Profile {
 
   /// Ends every shell and the gateway. Keeps the files when `keep` is set.
   async close(keep: boolean) {
-    for (const shell of this.shells) await shell.session.kill().catch(() => {});
-    this.gateway.stop();
-    if (keep) console.error(`retained status session artifacts at ${this.root}`);
-    else cleanupIsolatedTestHome(this.root);
+    await runTeardown([
+      ...this.shells.map((shell) => ["shell.session.kill", () => shell.session.kill().catch(() => {})] as const),
+      ["gateway.stop", () => this.gateway.stop()],
+      [
+        "cleanupIsolatedTestHome",
+        () => {
+          if (keep) console.error(`retained status session artifacts at ${this.root}`);
+          else cleanupIsolatedTestHome(this.root);
+        },
+      ],
+    ]);
   }
 }
 

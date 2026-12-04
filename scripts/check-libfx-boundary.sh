@@ -7,6 +7,6 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
-exec python3 -m scripts.check_libfx_boundary
+exec python3 -B -m scripts.check_libfx_boundary

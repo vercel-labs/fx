@@ -352,7 +352,7 @@ const Builder = struct {
         check_mode: bool,
     ) std.mem.Allocator.Error!bool {
         const io = io_mod.getIo();
-        const stat = std.Io.Dir.cwd().statFile(io, file_path, .{}) catch |err| switch (err) {
+        const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 _ = try self.watch(file_path, .missing);
                 return false;
@@ -528,7 +528,7 @@ fn stampOf(stat: std.Io.File.Stat) Stamp {
 /// The stamp of `file_path` now, or null when it cannot be read for a reason
 /// other than being missing.
 fn statStamp(file_path: []const u8) ?Stamp {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), file_path, .{}) catch |err| switch (err) {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .missing,
         else => return null,
     };
@@ -1124,4 +1124,97 @@ test "problems from the hook files pass through" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
     try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
     try std.testing.expectEqualStrings("unknown event \"Nope\"", snapshot.problems[0].message);
+}
+
+test "hooks loader reports a problem when a candidate parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    // Missing candidate -> no hooks, no problems.
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
+        try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+    }
+
+    // Present candidate -> loads hook with no problems.
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./p.sh\",\"id\":\"ok\"}]}]}}");
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.hooks.len);
+        try std.testing.expectEqual(@as(usize, 0), snapshot.problems.len);
+    }
+
+    // Regular file in place of parent (`workspace/.fx`).
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        var file = try fixture.tmp.dir.createFile(io, "workspace/.fx", .{});
+        file.close(io);
+        const project_file = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, ".fx/hooks.json" });
+        defer alloc.free(project_file);
+
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
+        try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
+        try std.testing.expectEqualStrings("could not read this file: NotDir", snapshot.problems[0].message);
+    }
+
+    // Regular file in place of higher ancestor (`workspace` itself).
+    {
+        var fixture = try Fixture.init(alloc);
+        defer fixture.deinit(alloc);
+        var file = try fixture.tmp.dir.createFile(io, "blocked_workspace", .{});
+        file.close(io);
+        const blocked_ws = try io_mod.dirRealpathAlloc(alloc, fixture.tmp.dir, "blocked_workspace");
+        defer alloc.free(blocked_ws);
+        const project_file = try std.Io.Dir.path.join(alloc, &.{ blocked_ws, ".fx/hooks.json" });
+        defer alloc.free(project_file);
+
+        var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = blocked_ws });
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
+        try std.testing.expectEqualStrings(project_file, snapshot.problems[0].path);
+        try std.testing.expectEqualStrings("could not read this file: NotDir", snapshot.problems[0].message);
+    }
+}
+
+test "statStamp returns null when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    // Missing -> .missing.
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "hooks.json" });
+    defer alloc.free(missing_path);
+    try std.testing.expectEqual(@as(?Stamp, .missing), statStamp(missing_path));
+
+    // Present -> .present.
+    try tmp.dir.createDirPath(io, "present");
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "present", "hooks.json" });
+    defer alloc.free(present_path);
+    try writeFixture(alloc, present_path, "{}");
+    const present_stamp = statStamp(present_path) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(present_stamp == .present);
+
+    // Regular file in place of parent or higher ancestor -> null.
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "hooks.json" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectEqual(@as(?Stamp, null), statStamp(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks.json" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectEqual(@as(?Stamp, null), statStamp(ancestor_blocked));
 }

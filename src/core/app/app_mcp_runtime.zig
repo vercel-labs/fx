@@ -868,6 +868,11 @@ pub const State = struct {
         }
     }
 
+    /// The lines the menu's server screen draws below its title.
+    pub fn fitHostMenuWindow(self: *State, window: usize) void {
+        self.host_menu.window = window;
+    }
+
     /// The composer changed: on a server's screen, that's its tool filter.
     pub fn hostMenuFilterChanged(self: *State, filter: []const u8) void {
         if (!self.host_menu.active or self.host_menu.screen != .server) return;

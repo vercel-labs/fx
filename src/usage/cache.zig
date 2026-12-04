@@ -201,7 +201,9 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
 /// string, so `bytes` may be freed right after.
 pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
+    // `encode` writes every text, from a provider's JSON or a hex digest, as
+    // a JSON string, so one saved as an array of numbers is not fx's.
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
         arena.deinit();
         return null;
     };
@@ -402,6 +404,30 @@ test "the cache file round-trips and rejects other identities" {
     try testing.expect(decode(testing.allocator, b, bytes) == null);
     try testing.expect(decode(testing.allocator, a, "{\"schema_version\":2}") == null);
     try testing.expect(decode(testing.allocator, a, "garbage") == null);
+}
+
+test "the cache file reads its text only from JSON strings" {
+    const alloc = testing.allocator;
+    const id = identityOf(.api_key, "k", "");
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = oneRow(1.5) } };
+    const bytes = try encode(alloc, id, entry);
+    defer alloc.free(bytes);
+    var decoded = decode(alloc, id, bytes).?;
+    decoded.deinit();
+    // The identity and a model's name as arrays of their bytes, which
+    // `encode` never writes.
+    for ([_][]const u8{ &id, oneRow(1.5)[0].model }) |text| {
+        const quoted = try std.mem.concat(alloc, u8, &.{ "\"", text, "\"" });
+        defer alloc.free(quoted);
+        var numbers: std.Io.Writer.Allocating = .init(alloc);
+        defer numbers.deinit();
+        for (text, 0..) |byte, index| try numbers.writer.print("{s}{d}", .{ if (index == 0) "[" else ",", byte });
+        try numbers.writer.writeByte(']');
+        const saved = try std.mem.replaceOwned(u8, alloc, bytes, quoted, numbers.written());
+        defer alloc.free(saved);
+        try testing.expect(!std.mem.eql(u8, saved, bytes));
+        try testing.expect(decode(alloc, id, saved) == null);
+    }
 }
 
 test "a decoded entry outlives the bytes it came from" {

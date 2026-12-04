@@ -40,6 +40,42 @@ def records(output: str) -> list[tuple[str, str, str, str]]:
     return [tuple(fields[i : i + 4]) for i in range(0, len(fields), 4)]
 
 
+COMMAND_START = r"(?:^|[;&|({!`]|\b(?:then|do|else|if|elif|while|until)\b)\s*"
+ASSIGNMENTS = r"((?:\w+=(?:'[^']*'|\"[^\"]*\"|[^\s;&|`()]*)\s+)*)"
+CD_COMMAND = re.compile(COMMAND_START + ASSIGNMENTS + r"(?:(?:builtin|command)\s+)?(?:cd|pushd)(?=[\s;&|)`]|$)(\s+--(?=\s))?")
+CDPATH_ASSIGNMENT = re.compile(r"(?:^|\s)CDPATH=('[^']*'|\"[^\"]*\"|\S*)(?=\s)")
+PATH_NAME = re.compile(r"(?<![\w$-])(?:dirname|basename)(?=\s)(?!\s+--\s)")
+# source and . take no -- in POSIX sh, so a script sources by an absolute
+# folder or a literal path, never by a dirname that can start with -.
+# dirname gives - for a script called as -/x.sh, and cd -- - goes to $OLDPWD,
+# so a cd into a dirname adds /. to it.
+BARE_DIRNAME_CD = re.compile(r"\b(?:cd|pushd)\s+--\s+\"?\$\(dirname\s+--\s+(?:[^()]|\$\([^()]*\))+\)\"?(?=[\s;&|)`<>]|$)")
+SOURCE_COMMAND = re.compile(COMMAND_START + r"(?:source|\.)\s+(?:--\s|\"?\$\(dirname\b)")
+
+
+def shell_path_problems(line: str) -> list[str]:
+    """Names each cd or pushd that keeps CDPATH, has no --, or enters a bare
+    dirname, each dirname or basename with no --, and each source or . of a
+    dirname path or with --."""
+    if line.lstrip().startswith("#"):
+        return []
+    problems = []
+    for match in CD_COMMAND.finditer(line):
+        # The last assignment wins, so it must be the one that clears CDPATH.
+        cdpath = CDPATH_ASSIGNMENT.findall(" " + match.group(1))
+        if not cdpath or cdpath[-1] not in ("", "''", '""'):
+            problems.append("cd keeps CDPATH")
+        if match.group(2) is None:
+            problems.append("cd without --")
+    if PATH_NAME.search(line):
+        problems.append("dirname or basename without --")
+    if SOURCE_COMMAND.search(line):
+        problems.append("source or . of a relative dirname, or with --")
+    if BARE_DIRNAME_CD.search(line):
+        problems.append("cd into a bare dirname, which can be -")
+    return problems
+
+
 class ZigImportsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -229,7 +265,6 @@ class ZigImportsTests(unittest.TestCase):
         self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
         self.write("src/core/compactor/checkpoint.zig", "pub fn save() void {}\n")
         (self.repo / "src" / "app\x1b]0;x\x07.zig").write_bytes(b'const inner = @import("core/compactor/checkpoint.zig");\n')
-        self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
         git(self.repo, "add", "-A")
         result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
         self.assertEqual(1, result.returncode, result.stderr)
@@ -293,6 +328,15 @@ class ZigImportsTests(unittest.TestCase):
                 self.assertIsNotNone(sourced)
                 self.assertTrue(all(n > sourced for n in reads), check.name)
 
+    def test_a_boundary_check_works_with_cdpath_exported(self) -> None:
+        # With CDPATH set, bash's cd prints the folder it enters, which must
+        # not become part of the helper's own folder.
+        self.add_compactor_check()
+        elsewhere = pathlib.Path(self.temp.name) / "elsewhere"
+        (elsewhere / "scripts").mkdir(parents=True)
+        result = self.compactor_check(env={**os.environ, "CDPATH": f".:{elsewhere}"})
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_every_boundary_check_reports_through_report(self) -> None:
         for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):
             for number, line in enumerate(check.read_text(encoding="utf-8").splitlines(), 1):
@@ -325,6 +369,117 @@ class ZigImportsTests(unittest.TestCase):
             'src/core/agents/sub:x/a.zig:1:@import("../../../helper.zig") leads to src/helper.zig:1:@import("ui/screen.zig")',
             result.stderr,
         )
+
+    def test_the_agents_check_finds_a_crossing_with_cdpath_exported(self) -> None:
+        # With CDPATH set, cd on a relative folder prints the folder it enters,
+        # which doubled the captured path, so the check skipped the import.
+        shutil.copy(ROOT / "scripts" / "check-agents-boundary.sh", self.repo / "scripts" / "check-agents-boundary.sh")
+        self.write("src/core/agents/agents.zig", 'const helper = @import("../../helper.zig");\n')
+        self.write("src/helper.zig", 'const view = @import("ui/view.zig");\n')
+        self.write("src/ui/view.zig", "")
+        git(self.repo, "add", "-A")
+        elsewhere = pathlib.Path(self.temp.name) / "elsewhere"
+        (elsewhere / "src").mkdir(parents=True)
+        for cdpath in (None, ".", f".:{elsewhere}"):
+            env = {k: v for k, v in os.environ.items() if k != "CDPATH"}
+            if cdpath is not None:
+                env["CDPATH"] = cdpath
+            with self.subTest(cdpath=cdpath):
+                result = subprocess.run(
+                    ["bash", "scripts/check-agents-boundary.sh"], cwd=self.repo, capture_output=True, text=True, env=env
+                )
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn('leads to src/helper.zig:1:@import("ui/view.zig")', result.stderr)
+
+    def test_no_python_check_writes_bytecode(self) -> None:
+        # Python writes scripts/__pycache__ unless it runs with -B, and that
+        # ignored folder makes a sandbox sync of the worktree refuse.
+        for name in ("__init__.py", "check_unused_imports.py", "check_libfx_boundary.py",
+                     "check-unused-imports.sh", "check-libfx-boundary.sh"):
+            shutil.copy(ROOT / "scripts" / name, self.repo / "scripts" / name)
+        self.write("src/wasm_core_main.zig", 'const std = @import("std");\n')
+        self.write("src/napi_core_main.zig", "")
+        git(self.repo, "add", "-A")
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        for check in ("check-unused-imports.sh", "check-libfx-boundary.sh"):
+            with self.subTest(check=check):
+                result = subprocess.run(["bash", f"scripts/{check}"], cwd=self.repo, env=env, capture_output=True, text=True)
+                self.assertIn(result.returncode, (0, 1), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual([], [str(p) for p in self.repo.rglob("__pycache__")])
+
+    def test_every_cd_in_a_shell_script_clears_cdpath(self) -> None:
+        # With CDPATH set, a cd on a relative folder that does not start with
+        # ./ or ../ goes to the first CDPATH folder that has it, and prints the
+        # folder. So each cd runs with CDPATH cleared, captured or not, and
+        # with -- so that a folder whose name starts with - is not an option.
+        names = subprocess.run(["git", "ls-files", "-z", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        for name in filter(None, names.split("\0")):
+            for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                for problem in shell_path_problems(line):
+                    with self.subTest(file=name, line=number, problem=problem):
+                        self.fail(line.strip())
+
+    def test_the_cd_rule_sees_each_way_a_cd_can_start(self) -> None:
+        for line in (
+            'cd "$(dirname -- "$0")"',
+            "CDPATH='' cd \"$x\"",
+            'CDPATH=. cd -- "$x"',
+            'CDPATH=/tmp cd -- "$x"',
+            'X=1 cd -- "$x"',
+            'builtin cd -- "$x"',
+            "command cd -- \"$x\"",
+            'here=$(x; cd -- "$x" && pwd)',
+            'here=`cd -- "$x" && pwd`',
+            'if true; then cd -- "$x"; fi',
+            'pushd "$x"',
+            'if cd "$x"; then :; fi',
+            'elif cd "$x"; then :',
+            'while cd -- "$x"; do :; done',
+            'until cd "$x"; do :; done',
+            '! cd "$x"',
+            '  cd -- "$x" || exit 1',
+            'dir=$(dirname "$0")',
+            'dir=`dirname $0`',
+            "CDPATH='' CDPATH=/tmp cd -- \"$x\"",
+            'name=$(basename "$x")',
+            'source "$(dirname -- "${BASH_SOURCE[0]}")/zig-imports.sh"',
+            '. "$(dirname -- "$0")/tlc.sh"',
+            '. -- "$here/../../lib/tlc.sh"',
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")\"",
+            "here=$(CDPATH='' cd -- \"$(dirname -- \"$2\")\" && pwd)",
+            "CDPATH=\"\" pushd -- \"$(dirname -- \"$0\")\"",
+            "CDPATH='' cd -- \"$(dirname -- '$0')\"",
+            "CDPATH='' cd -- $(dirname -- \"$0\")",
+            "CDPATH='' cd --  \"$(dirname  --  \"$0\")\" || exit 1",
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")\">/dev/null",
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")\"</dev/null",
+            "CDPATH='' cd -- \"$(dirname -- \"$(pwd)/x\")\"",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(shell_path_problems(line))
+        for line in (
+            "CDPATH='' cd -- \"$x\"",
+            'CDPATH= cd -- "$x"',
+            'X=1 CDPATH="" builtin cd -- "$x"',
+            "here=$(CDPATH='' cd -- \"$(dirname -- \"$0\")/.\" && pwd)",
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")/..\"",
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")\"/",
+            "CDPATH='' cd -- \"$(dirname -- \"$(pwd)\")\"/sub",
+            "CDPATH='' cd -- \"$(dirname -- \"$(readlink -- \"$0\")\")/.\"",
+            "CDPATH='' pushd -- \"$(dirname -- \"$0\")/.\"",
+            "# cd \"$x\"",
+            "tr -cd '[:print:]'",
+            'echo "$dirname" "$cdpath"',
+            "CDPATH=/tmp CDPATH='' cd -- \"$x\"",
+            'name=$(basename -- "$x")',
+            '. ../lib/tlc.sh',
+            'source scripts/zig-imports.sh',
+            '. "$here/../../lib/tlc.sh"',
+            "source \"$(CDPATH='' cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")/.\" && pwd)/zig-imports.sh\"",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual([], shell_path_problems(line))
 
     def test_the_agents_check_reads_a_target_that_holds_the_text_an_import_line_has(self) -> None:
         # The target holds ":1:@import(", which the line's own split is made

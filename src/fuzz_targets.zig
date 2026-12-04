@@ -18,6 +18,7 @@ test {
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/oauth_session.zig");
+    _ = @import("core/auth/login_flow.zig");
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/mods/manifest.zig");
     _ = @import("core/mods/source.zig");
@@ -100,6 +101,7 @@ test {
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
+    _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");
@@ -122,6 +124,7 @@ test {
     _ = @import("tools/session/read_tool_result.zig");
     _ = @import("tools/web/http_fetch.zig");
     _ = @import("tools/web/url_policy.zig");
+    _ = @import("ui/footer/mcp_host_menu_presentation.zig");
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

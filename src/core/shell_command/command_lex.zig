@@ -91,15 +91,9 @@ pub fn byteAfterContinuations(input: []const u8, i: usize) u8 {
     return if (at < input.len) input[at] else 0;
 }
 
-/// The byte before `i` once line continuations are skipped, or 0 at the
-/// start. A newline after an escaped `\`, as in `a\\` and a newline, is no
-/// continuation, so the backslashes before it are counted.
-pub fn byteBeforeContinuations(input: []const u8, i: usize) u8 {
-    const at = indexBeforeContinuations(input, i) orelse return 0;
-    return input[at];
-}
-
-/// Where the byte that `byteBeforeContinuations` reads is, or null at the start.
+/// Where the byte before `i` is once line continuations are skipped, or null
+/// at the start. A newline after an escaped `\`, as in `a\\` and a newline,
+/// is no continuation, so the backslashes before it are counted.
 fn indexBeforeContinuations(input: []const u8, i: usize) ?usize {
     var at = i;
     while (at >= 2 and input[at - 1] == '\n' and input[at - 2] == '\\') {
@@ -109,12 +103,27 @@ fn indexBeforeContinuations(input: []const u8, i: usize) ?usize {
     return if (at > 0) at - 1 else null;
 }
 
+/// Where the words before `i` end once the line continuations right before
+/// `i` are skipped, as the shell reads `a=\<newline>(` as `a=(`. A `\` that
+/// another `\` quotes joins no lines.
+pub fn endBeforeContinuations(input: []const u8, i: usize) usize {
+    return if (indexBeforeContinuations(input, i)) |at| at + 1 else 0;
+}
+
 /// Whether the byte at `i` follows an odd run of backslashes, so one of
 /// them quotes it.
 fn escapedAt(input: []const u8, i: usize) bool {
     var backslashes: usize = 0;
     while (backslashes < i and input[i - 1 - backslashes] == '\\') backslashes += 1;
     return backslashes % 2 == 1;
+}
+
+/// Whether the byte before `i` is a ksh pattern's operator that no `\`
+/// quotes, so a `(` at `i` opens a pattern even when only blanks or nothing
+/// come before its `)`, as bash with extglob reads `@( )` and `*()`. bash
+/// reads `f\@()` as a function's `()`.
+pub fn followsPatternOperator(input: []const u8, i: usize) bool {
+    return i > 0 and std.mem.findScalar(u8, ksh_pattern_operators, input[i - 1]) != null and !escapedAt(input, i - 1);
 }
 
 /// Whether the `|` or `&` at `i` joins the `>` before it, past line
@@ -152,6 +161,12 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
     try scan.finish();
     try segments.append(alloc, trim_segment(command, segment_start, command.len));
     return segments.toOwnedSlice(alloc);
+}
+
+/// `text` without the blanks, newlines, and line continuations at its ends,
+/// which run no command, as trim_segment cuts a pipe segment.
+pub fn trimCommand(text: []const u8) []const u8 {
+    return trim_segment(text, 0, text.len).text;
 }
 
 /// The segment without the blanks, newlines, and line continuations at its
@@ -352,7 +367,7 @@ fn append_operator_token(
 const RedirectionOperator = struct { len: usize, value: []const u8 };
 
 /// The redirection operators, each before any that starts it.
-const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
+pub const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
 
 fn redirection_operator(input: []const u8, start: usize) ?RedirectionOperator {
     for (redirection_operators) |operator| {
@@ -384,6 +399,57 @@ pub fn redirection_kind(value: []const u8) ?RedirectionKind {
     return null;
 }
 
+/// The control operators that end a command in a list or a pipeline.
+const list_operators = [_][]const u8{ ";", "|", "||", "&", "&&" };
+
+/// The control operators that `tokenize_argv` gives as tokens of their own,
+/// the ones control_operator_len reads: the list operators and the ones
+/// that group commands.
+pub const control_operators = list_operators ++ [_][]const u8{ "(", ")", "{", "}" };
+
+/// Whether `value` is one of `list_operators`.
+pub fn isListOperator(value: []const u8) bool {
+    return isOneOf(&list_operators, value);
+}
+
+/// Whether `value` is one of `control_operators`.
+pub fn isControlOperator(value: []const u8) bool {
+    return isOneOf(&control_operators, value);
+}
+
+fn isOneOf(operators: []const []const u8, value: []const u8) bool {
+    for (operators) |operator| {
+        if (std.mem.eql(u8, operator, value)) return true;
+    }
+    return false;
+}
+
+/// The bytes that open a ksh pattern with the `(` right after them, as in
+/// `@(a|b)`, `*( )`, or `!()`: bash with extglob reads such a `(` as a
+/// pattern's even when only blanks or nothing come before its `)`.
+const ksh_pattern_operators = "@?*+!";
+
+/// The bytes after which a new word starts, so a `#` there starts a
+/// comment: the shell's blanks and newline, and the bytes of its operators
+/// and redirections.
+pub const word_delimiters = whitespace ++ ";&|()<>";
+
+/// Whether a `(` opens an array's words, as in `files=(a b)` or
+/// `files+=(c)`. The words before the `(` end at `before_end`. A line
+/// continuation may come before the `=` or the `+`, and in the name, as the
+/// shell reads `files\<newline>+=(c)` as `files+=(c)`.
+pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
+    var start = endBeforeContinuations(command, before_end);
+    if (start == 0 or command[start - 1] != '=') return false;
+    start = endBeforeContinuations(command, start - 1);
+    if (start > 0 and command[start - 1] == '+') start = endBeforeContinuations(command, start - 1);
+    const name_end = start;
+    while (start > 0 and (std.ascii.isAlphanumeric(command[start - 1]) or command[start - 1] == '_')) {
+        start = endBeforeContinuations(command, start - 1);
+    }
+    return start < name_end and (start == 0 or std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null);
+}
+
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
 /// have line continuations between their two bytes. Null for other bytes.
 fn control_operator_len(input: []const u8, start: usize) ?usize {
@@ -402,146 +468,6 @@ fn control_operator_len(input: []const u8, start: usize) ?usize {
 fn control_operator_value(input: []const u8, start: usize, len: usize) []const u8 {
     if (len == 1) return input[start .. start + 1];
     return if (input[start] == '|') "||" else "&&";
-}
-
-pub fn wrapper_strip_argv(argv: []const ArgvToken) ?[]const ArgvToken {
-    var rest = argv;
-    while (rest.len > 0) {
-        if (is_safe_env_assignment(rest[0].value)) {
-            rest = rest[1..];
-            continue;
-        }
-
-        const command = rest[0].value;
-        if (std.mem.eql(u8, command, "env")) {
-            rest = strip_env(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "nice")) {
-            rest = strip_nice(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "stdbuf")) {
-            rest = strip_stdbuf(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "unbuffer") or std.mem.eql(u8, command, "nohup")) {
-            if (rest.len < 2) return null;
-            rest = rest[1..];
-            continue;
-        }
-        if (std.mem.eql(u8, command, "time")) {
-            rest = strip_time(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "timeout")) {
-            rest = strip_timeout(rest) orelse return null;
-            continue;
-        }
-        return rest;
-    }
-    return rest;
-}
-
-fn strip_env(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    var saw_assignment = false;
-    while (index < argv.len and is_safe_env_assignment(argv[index].value)) : (index += 1) {
-        saw_assignment = true;
-    }
-    if (!saw_assignment or index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_nice(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    if (index < argv.len) {
-        const arg = argv[index].value;
-        if (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--adjustment")) {
-            if (index + 1 >= argv.len or !is_signed_integer(argv[index + 1].value)) return null;
-            index += 2;
-        } else if (std.mem.startsWith(u8, arg, "--adjustment=")) {
-            if (!is_signed_integer(arg["--adjustment=".len..])) return null;
-            index += 1;
-        } else if (arg.len > 1 and arg[0] == '-' and is_signed_integer(arg[1..])) {
-            index += 1;
-        }
-    }
-    if (index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_stdbuf(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    var saw_option = false;
-    while (index < argv.len) {
-        const arg = argv[index].value;
-        if (!std.mem.startsWith(u8, arg, "-")) break;
-        saw_option = true;
-        if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "-e") or
-            std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "--error"))
-        {
-            if (index + 1 >= argv.len or has_shell_metachar(argv[index + 1].raw)) return null;
-            index += 2;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "-i") or std.mem.startsWith(u8, arg, "-o") or std.mem.startsWith(u8, arg, "-e") or
-            std.mem.startsWith(u8, arg, "--input=") or std.mem.startsWith(u8, arg, "--output=") or std.mem.startsWith(u8, arg, "--error="))
-        {
-            if (has_shell_metachar(argv[index].raw)) return null;
-            index += 1;
-            continue;
-        }
-        return null;
-    }
-    if (!saw_option or index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_time(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    while (index < argv.len and std.mem.eql(u8, argv[index].value, "-p")) : (index += 1) {}
-    if (index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_timeout(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    while (index < argv.len) {
-        const arg = argv[index].value;
-        if (!std.mem.startsWith(u8, arg, "-") or std.mem.eql(u8, arg, "-")) break;
-
-        if (std.mem.eql(u8, arg, "--foreground") or std.mem.eql(u8, arg, "--preserve-status") or std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
-            index += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--kill-after")) {
-            if (index + 1 >= argv.len or !is_duration(argv[index + 1].value) or has_shell_metachar(argv[index + 1].raw)) return null;
-            index += 2;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--signal")) {
-            if (index + 1 >= argv.len or !is_signal(argv[index + 1].value) or has_shell_metachar(argv[index + 1].raw)) return null;
-            index += 2;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--kill-after=")) {
-            if (!is_duration(arg["--kill-after=".len..]) or has_shell_metachar(argv[index].raw)) return null;
-            index += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--signal=")) {
-            if (!is_signal(arg["--signal=".len..]) or has_shell_metachar(argv[index].raw)) return null;
-            index += 1;
-            continue;
-        }
-        return null;
-    }
-
-    if (index >= argv.len or !is_duration(argv[index].value) or has_shell_metachar(argv[index].raw)) return null;
-    index += 1;
-    if (index >= argv.len) return null;
-    return argv[index..];
 }
 
 pub fn is_safe_env_assignment(token: []const u8) bool {
@@ -611,53 +537,6 @@ fn check_input(input: []const u8) LexError!void {
 /// Whether `ch` is one of the shell's blanks or a newline, which end a word.
 pub fn is_whitespace(ch: u8) bool {
     return std.mem.findScalar(u8, whitespace, ch) != null;
-}
-
-fn is_signed_integer(value: []const u8) bool {
-    if (value.len == 0) return false;
-    const start: usize = if (value[0] == '+' or value[0] == '-') 1 else 0;
-    if (start >= value.len) return false;
-    for (value[start..]) |ch| {
-        if (!std.ascii.isDigit(ch)) return false;
-    }
-    return true;
-}
-
-fn is_duration(value: []const u8) bool {
-    if (value.len == 0) return false;
-    var saw_digit = false;
-    var saw_dot = false;
-    for (value, 0..) |ch, i| {
-        if (std.ascii.isDigit(ch)) {
-            saw_digit = true;
-            continue;
-        }
-        if (ch == '.' and !saw_dot and i + 1 < value.len) {
-            saw_dot = true;
-            continue;
-        }
-        if (i + 1 == value.len and (ch == 's' or ch == 'm' or ch == 'h' or ch == 'd')) return saw_digit;
-        return false;
-    }
-    return saw_digit;
-}
-
-fn is_signal(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |ch| {
-        if (!std.ascii.isAlphanumeric(ch)) return false;
-    }
-    return true;
-}
-
-fn has_shell_metachar(value: []const u8) bool {
-    for (value) |ch| {
-        switch (ch) {
-            ';', '&', '|', '(', ')', '{', '}', '<', '>', '$', '`', '\'', '"' => return true,
-            else => {},
-        }
-    }
-    return false;
 }
 
 test "pipe_segments splits unquoted pipes" {
@@ -738,6 +617,7 @@ test "a redirection split by a line continuation is one operator token" {
     const alloc = std.testing.allocator;
     for ([_][2][]const u8{
         .{ "echo a >\\\n&2", "echo a >& 2" },
+        .{ "echo a >\\\n\\\n&2", "echo a >& 2" },
         .{ "printf x >\\\n| out", "printf x >| out" },
         .{ "echo a >\\\n>out", "echo a >> out" },
         .{ "echo a &\\\n>out", "echo a &> out" },
@@ -761,6 +641,12 @@ test "a redirection split by a line continuation is one operator token" {
     defer argv.deinit(alloc);
     // The token's raw text keeps the bytes the shell read, continuation and all.
     try std.testing.expectEqualStrings(">\\\n&", argv.tokens[2].raw);
+
+    // An escaped `\` before a newline is no continuation, so `>` stays alone.
+    var plain = try tokenize_argv(alloc, "echo a >\\\\\n&2");
+    defer plain.deinit(alloc);
+    try std.testing.expectEqualStrings(">", plain.tokens[2].value);
+    try std.testing.expectEqualStrings("\\", plain.tokens[3].value);
 }
 
 test "pipe_segments reports unbalanced quotes" {
@@ -787,6 +673,30 @@ test "an escaped > before | or & is a plain byte, so | is a pipe and & a backgro
     try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
 }
 
+test "a ksh pattern's operator that a \\ quotes is a plain byte" {
+    for ([_]struct { before: []const u8, operator: bool }{
+        .{ .before = "", .operator = false },
+        .{ .before = "f", .operator = false },
+        .{ .before = "echo @", .operator = true },
+        .{ .before = "*", .operator = true },
+        .{ .before = "x+", .operator = true },
+        .{ .before = "x!", .operator = true },
+        .{ .before = "x?", .operator = true },
+        // bash reads `f\@()` as a function's `()`, and `f\\@()` as `f\`
+        // and the pattern `@()`.
+        .{ .before = "f\\@", .operator = false },
+        .{ .before = "f\\*", .operator = false },
+        .{ .before = "\\?", .operator = false },
+        .{ .before = "f\\\\@", .operator = true },
+        .{ .before = "f\\\\\\@", .operator = false },
+    }) |case| {
+        std.testing.expectEqual(case.operator, followsPatternOperator(case.before, case.before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{case.before});
+            return err;
+        };
+    }
+}
+
 test "pipe segments keep a line continuation and an escaped blank whole at their ends, so each one lexes" {
     const alloc = std.testing.allocator;
     for ([_]struct { []const u8, []const []const u8 }{
@@ -797,6 +707,18 @@ test "pipe segments keep a line continuation and an escaped blank whole at their
         .{ "\\>| grep", &.{ "\\>", "grep" } },
         .{ "printf x\\ | cat", &.{ "printf x\\ ", "cat" } },
         .{ "ls |\\\n grep x", &.{ "ls", "grep x" } },
+        .{ "printf x\\\t| cat", &.{ "printf x\\\t", "cat" } },
+        .{ "printf x\\   | cat", &.{ "printf x\\ ", "cat" } },
+        .{ "ls | \\  | cat", &.{ "ls", "\\ ", "cat" } },
+        // An even run of backslashes quotes no newline or blank after it, and
+        // an odd run quotes the last one.
+        .{ "echo a\\\\\n| cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\\\\n| cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\ | cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\\\ | cat", &.{ "echo a\\\\\\ ", "cat" } },
+        // A segment of only line continuations is empty.
+        .{ "\\\n", &.{""} },
+        .{ "ls | \\\n\\\n", &.{ "ls", "" } },
     }) |case| {
         const segments = try pipe_segments(alloc, case[0]);
         defer alloc.free(segments);
@@ -921,6 +843,39 @@ test "tokenize_argv emits redirection operators as tokens" {
     try std.testing.expectEqualStrings("<&", argv.tokens[16].value);
 }
 
+test "the list operators are the control operators that end a command" {
+    for (list_operators) |operator| {
+        try std.testing.expect(isListOperator(operator));
+        try std.testing.expect(isControlOperator(operator));
+    }
+    for ([_][]const u8{ "(", ")", "{", "}" }) |operator| {
+        try std.testing.expect(!isListOperator(operator));
+        try std.testing.expect(isControlOperator(operator));
+    }
+    for ([_][]const u8{ "", ">", "2>&1", ";;", "|&", "&>" }) |text| {
+        try std.testing.expect(!isControlOperator(text));
+    }
+}
+
+test "each control operator in the shared list is one token, and no other byte starts one" {
+    const alloc = std.testing.allocator;
+    for (control_operators) |operator| {
+        const command = try std.mem.concat(alloc, u8, &.{ "a ", operator, " b" });
+        defer alloc.free(command);
+        var argv = try tokenize_argv(alloc, command);
+        defer argv.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), argv.tokens.len);
+        try std.testing.expectEqualStrings(operator, argv.tokens[1].value);
+    }
+    for (0..256) |byte| {
+        const one = [_]u8{@intCast(byte)};
+        const listed = for (control_operators) |operator| {
+            if (operator[0] == byte) break true;
+        } else false;
+        try std.testing.expectEqual(listed, control_operator_len(&one, 0) != null);
+    }
+}
+
 test "redirection_kind classifies shell redirects" {
     try std.testing.expectEqual(RedirectionKind.read_path, redirection_kind("<").?);
     try std.testing.expectEqual(RedirectionKind.read_write_path, redirection_kind("<>").?);
@@ -968,33 +923,51 @@ test "unsafe_compound_indicator ignores escaped and quoted compound characters" 
     try std.testing.expect(!unsafe_compound_indicator("printf \"$(literal)\""));
 }
 
-test "wrapper_strip_argv strips safe env and process wrappers" {
-    var argv = try tokenize_argv(std.testing.allocator, "env NODE_ENV=prod nice -n 5 timeout --foreground 10s grep x file");
-    defer argv.deinit(std.testing.allocator);
-
-    const stripped = wrapper_strip_argv(argv.tokens).?;
-    try std.testing.expectEqualStrings("grep", stripped[0].value);
-    try std.testing.expectEqualStrings("file", stripped[2].value);
-}
-
-test "wrapper_strip_argv declines ambiguous wrappers" {
-    var env_argv = try tokenize_argv(std.testing.allocator, "env -i grep x");
-    defer env_argv.deinit(std.testing.allocator);
-    try std.testing.expect(wrapper_strip_argv(env_argv.tokens) == null);
-
-    var timeout_argv = try tokenize_argv(std.testing.allocator, "timeout --kill-after '1;rm' 10s grep x");
-    defer timeout_argv.deinit(std.testing.allocator);
-    try std.testing.expect(wrapper_strip_argv(timeout_argv.tokens) == null);
+test "an array's ( follows its name and = past line continuations" {
+    const Case = struct { before: []const u8, array: bool };
+    for ([_]Case{
+        .{ .before = "a=", .array = true },
+        .{ .before = "a+=", .array = true },
+        .{ .before = "x; files=", .array = true },
+        // bash and zsh take each `\` and newline out before they read words,
+        // so each of these is `a=` or `a+=`.
+        .{ .before = "a=\\\n", .array = true },
+        .{ .before = "a\\\n=", .array = true },
+        .{ .before = "a\\\n\\\n=", .array = true },
+        .{ .before = "a+\\\n=", .array = true },
+        .{ .before = "a\\\n+=", .array = true },
+        .{ .before = "fi\\\nles=", .array = true },
+        .{ .before = "\\\nfiles=", .array = true },
+        .{ .before = "x;\\\nfiles=", .array = true },
+        // `-files=` and `$files=` assign nothing, and a `\` that another `\`
+        // quotes joins no lines, so its newline ends the command.
+        .{ .before = "-fi\\\nles=", .array = false },
+        .{ .before = "$fi\\\nles=", .array = false },
+        .{ .before = "a\\\\\n=", .array = false },
+        .{ .before = "a\\=", .array = false },
+        .{ .before = "=", .array = false },
+        .{ .before = "+=", .array = false },
+        .{ .before = "\\\n=", .array = false },
+        .{ .before = "a", .array = false },
+    }) |case| {
+        std.testing.expectEqual(case.array, opensArrayAt(case.before, case.before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{case.before});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 2), endBeforeContinuations("a=\\\n\\\n", 6));
+    try std.testing.expectEqual(@as(usize, 5), endBeforeContinuations("a=\\\\\n", 5));
+    try std.testing.expectEqual(@as(usize, 0), endBeforeContinuations("\\\n", 2));
 }
 
 /// Pieces of generated commands, weighted toward the quoting, escapes, and
 /// operators where two readings of a command can disagree.
 const fuzz_fragments = [_][]const u8{
-    " ",    "\t", "a",    "-x", "=",  "'",    "\"",     "\\",
-    "\\ ",  "''", "\"\"", "|",  "||", "&",    "&&",     ";",
-    "(",    ")",  ">",    ">>", "<",  "2>&1", "&>",     "<<<",
-    ">|",   "$",  "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
-    "\xff",
+    " ",    "\t",   "a",    "-x", "=",  "'",    "\"",     "\\",
+    "\\ ",  "''",   "\"\"", "|",  "||", "&",    "&&",     ";",
+    "(",    ")",    ">",    ">>", "<",  "2>&1", "&>",     "<<<",
+    ">|",   "$",    "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
+    "\xff", "\\\n", "\\\t",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1024,7 +997,19 @@ fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
         return;
     };
     defer argv.deinit(alloc);
-    alloc.free(try pipe_segments(alloc, command));
+
+    // Each pipe segment is the command's bytes between its bounds, in order,
+    // and lexes on its own: it never ends in a `\` that escapes nothing.
+    const segments = try pipe_segments(alloc, command);
+    defer alloc.free(segments);
+    var segment_end: usize = 0;
+    for (segments) |segment| {
+        try std.testing.expect(segment_end <= segment.start and segment.start <= segment.end and segment.end <= command.len);
+        try std.testing.expectEqualStrings(command[segment.start..segment.end], segment.text);
+        var segment_argv = try tokenize_argv(alloc, segment.text);
+        segment_argv.deinit(alloc);
+        segment_end = segment.end;
+    }
 
     var previous_end: usize = 0;
     for (argv.tokens) |token| {

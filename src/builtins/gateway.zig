@@ -160,7 +160,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
 };
 
 pub const provider_bundle = provider_set.Bundle{
-    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
+    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true, .authoritative_model_catalog = true },
     .presentation = provider_catalog.find(.gateway),
     .auth_strategy = .vercel,
     .title_model = title_model,
@@ -409,7 +409,7 @@ test "the Gateway stream names every OpenAI and Anthropic model as theirs, whate
     try std.testing.expect(agent_stream_provider.from_openai_or_anthropic_fn == &vercel_model_policy.fromOpenAIOrAnthropic);
     try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
     try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("openai/gpt-5.4-mini"));
-    try std.testing.expect(!agent_stream_provider.fromOpenAIOrAnthropic("google/gemini-3-pro"));
+    try std.testing.expect(!agent_stream_provider.fromOpenAIOrAnthropic("google/gemini-3-flash"));
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -761,6 +761,7 @@ fn streamAgentCompletion(
         .api_key = request.credential.secret(),
         .team = request.credential.tenant(),
         .session_id = request.session_id,
+        .agent_trace = request.agent_trace,
         .model = request.model,
         .retry_count = request.retry_count,
         .chat_url = agentChatUrl(),
@@ -3639,7 +3640,7 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         \\  {"id":"zai/glm-5.2-fast","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.1","type":"language","released":90,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5","type":"language","released":80,"tags":["tool-use"]},
-        \\  {"id":"deepseek/deepseek-v4","type":"language","released":110,"tags":["tool-use"]},
+        \\  {"id":"deepseek/deepseek-v4-test","type":"language","released":110,"tags":["tool-use"]},
         \\  {"id":"deepseek/deepseek-v4-flash","type":"language","released":110,"tags":["tool-use"]},
         \\  {"id":"deepseek/deepseek-v4-pro","type":"language","released":110,"tags":["tool-use"]},
         \\  {"id":"minimax/minimax-m3","type":"language","released":140,"tags":["tool-use"]},
@@ -3689,7 +3690,7 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         "zai/glm-5.2-fast",
         "zai/glm-5.1",
         "zai/glm-5",
-        "deepseek/deepseek-v4",
+        "deepseek/deepseek-v4-test",
         "deepseek/deepseek-v4-flash",
         "deepseek/deepseek-v4-pro",
         "minimax/minimax-m3",

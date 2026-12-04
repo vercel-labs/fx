@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -2231,15 +2231,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           await session.sendText("/exit");
-          await session.waitForSessionEnd(15_000);
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = log.split("\n").filter((line) => line.includes("child_finished"));
-        expect(finishes.length).toBe(1);
-        expect(finishes[0]).toContain("cancelled");
-        expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
+        const finishes = (endedLogLines(home, closedId) as any[]).filter((line) => line.kind === "child_finished");
+        expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
+        expect(JSON.stringify(finishes[0])).not.toMatch(/report\\?"\s*:\s*true/);
 
         // Reopening the closed session by hand brings back its turns and
         // runs no report turn.
@@ -2307,7 +2305,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = parseEndedJsonlLines<any>(readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8"));
+        const log = endedLogLines(home, oldId) as any[];
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');
@@ -3348,6 +3346,38 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const sent = bodies.find((body) => letterOf(body) === "C")!;
       expect(userTexts(sent).join("\n")).toContain("HOST_B second");
       expect(userTexts(sent).join("\n")).not.toContain("HOST_A first");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "after the terminal shrinks, Up moves the agent list's highlight within the rows it draws",
+    async () => {
+      await withHost(answerByLetter, { instances: 6 }, async ({ session }) => {
+        await session.waitForPane((pane) => pane.includes("fx 1/6"), 30_000);
+        await session.sendKeys("C-x");
+        await waitForSelected(session, "fx 1");
+        for (let step = 2; step <= 5; step += 1) {
+          await session.sendKeys("Down");
+          await waitForSelected(session, `fx ${step}`);
+        }
+
+        // A short terminal draws only the rows up to the highlighted one.
+        await session.resizeWindow(120, 15);
+        await session.waitForPane((pane) => !instanceRow(1).test(pane) && instanceRow(5).test(pane), 10_000);
+        await waitForSelected(session, "fx 5");
+        const short = agentRows(await session.capturePaneEscapes());
+        expect(short.length).toBeGreaterThanOrEqual(2);
+        expect(short.length).toBeLessThan(6);
+        expect(short.at(-1)).toEqual({ name: "fx 5", selected: true });
+
+        // Up highlights fx 4 among the same rows: the list does not scroll.
+        // The list draws the move and its window in one frame.
+        await session.sendKeys("Up");
+        await waitForSelected(session, "fx 4");
+        const after = agentRows(await session.capturePaneEscapes());
+        expect(after.map((row) => row.name)).toEqual(short.map((row) => row.name));
+      });
     },
     TIMEOUT,
   );

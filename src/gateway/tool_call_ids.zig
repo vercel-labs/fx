@@ -442,13 +442,19 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "reply call ids stay usable, new, and the provider's own when they can" {
+    const fuzz_seed = @import("fuzz_seed");
+    const some = comptime fuzz_seed.value(bool, true);
+    const none = comptime fuzz_seed.value(bool, false);
     try std.testing.fuzz({}, fuzzReplyIds, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &([_][]const u8{
             "",
-            "\x02dup\x03dup\x01\x03dup\x01\x03dup",
-            "\x01\x09fx_call_1\x04\x01\x00\x01\x09fx_call_1\x00",
-            "\x02\x10functions.read:0\x02 \t\x03\x01\x04bad\xff\x01\x00",
-        }) ++ @import("fuzz_corpus").reply_call_ids.*),
+            // Two saved calls with one id, then a reply that sends it twice more.
+            fuzz_seed.encode(&.{ .{ .int = 2 }, .{ .bytes = "dup" }, .{ .bytes = "dup" }, .{ .int = 3 }, some, .{ .bytes = "dup" }, none, some, .{ .bytes = "dup" } }),
+            // A saved id in fx's own form, then a reply with an empty id, that id, and no ids.
+            fuzz_seed.encode(&.{ .{ .int = 1 }, .{ .bytes = "fx_call_1" }, .{ .int = 4 }, some, .{ .bytes = "" }, some, .{ .bytes = "fx_call_1" }, none, none }),
+            // A provider's id and a blank one saved, then an id that is not text.
+            fuzz_seed.encode(&.{ .{ .int = 2 }, .{ .bytes = "functions.read:0" }, .{ .bytes = " \t" }, .{ .int = 3 }, some, .{ .bytes = "bad\xff" }, some, .{ .bytes = "" }, none }),
+        } ++ @import("fuzz_corpus").reply_call_ids.*),
     });
 }
 

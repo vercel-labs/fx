@@ -66,6 +66,10 @@ pub const Cause = enum { user_stop, fx_quit, user_close };
 pub const EndFacts = struct {
     started_by: reports.StartedBy = .parent,
     cause: ?Cause = null,
+    /// How many of the parent's messages the work carried when its turn
+    /// never began, as for a start that failed or that the child's worker
+    /// refused; null for a work whose turn began.
+    unrun_messages: ?usize = null,
 };
 
 pub const ActiveWork = struct {
@@ -831,35 +835,40 @@ pub const TestParent = struct {
 /// `purpose` is the text a model or an older session gave, and `std.json`
 /// writes bytes that are not UTF-8 as an array of numbers, so it reads both
 /// and its reader checks it.
+/// Every field but `purpose` reads only from a JSON string: fx writes each as
+/// one (names, tags, ids, a hex digest, and the user's words and context,
+/// which are UTF-8). A field saved as an array of numbers makes the line one
+/// this fx can't read, as a number there would.
 const SpawnData = struct {
     /// A named child's name; null for a one-off.
     agent: ?json_decode.Text = null,
-    fingerprint: []const u8,
+    fingerprint: json_decode.Text,
     /// The agent profile the child started in. fx writes `main` when the
     /// parent named none; older fx wrote null there.
-    profile: ?[]const u8 = null,
+    profile: ?json_decode.Text = null,
     /// Its report rule. This fx writes it on every spawn, which also marks
     /// the work as one whose end owes its parent a report, so a crash that
     /// repair closes as interrupted still reports (`spawnNamesRule`). Older
     /// fx and converted v1 sessions never write it; a name this fx does not
     /// know reads as `final`.
-    report: ?[]const u8 = null,
+    report: ?json_decode.Text = null,
     /// Who started a work its parent didn't: `user` or `child`. Crash
     /// repair's finish carries no fx data, so its report reads this.
     by: ?json_decode.Text = null,
     /// What the child is for (`Child.purpose`). Older fx never writes it
-    /// and skips it.
+    /// and skips it. Any text: fx's writer saves one that is not UTF-8 as
+    /// an array of numbers, and `savedPurpose` keeps only one fx would write.
     purpose: ?[]const u8 = null,
     /// The work this one continues (`ActiveWork.replaces`). Absent on a
     /// work that continues none, and on every line before continuations.
-    replaces: ?[]const u8 = null,
+    replaces: ?json_decode.Text = null,
     /// The admission the work ran under (`ActiveWork`). Absent on a line from
     /// before it was saved; a continuation then has no admission to copy.
     /// A string, so a mode a later fx wrote still parses: `savedAdmission`
     /// converts it and gives none for a mode this fx does not know.
-    permission_mode: ?[]const u8 = null,
-    root_user_intent_context: ?[]const u8 = null,
-    root_user_messages: ?[]const []const u8 = null,
+    permission_mode: ?json_decode.Text = null,
+    root_user_intent_context: ?json_decode.Text = null,
+    root_user_messages: ?[]const json_decode.Text = null,
     root_user_evidence_complete: ?bool = null,
 };
 
@@ -1079,7 +1088,7 @@ pub fn spawnNamesRule(data: ?[]const u8) bool {
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const Wire = struct { report: ?[]const u8 = null };
-    const wire = std.json.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
     return wire.report != null;
 }
 
@@ -1091,7 +1100,7 @@ pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const Wire = struct { replaces: ?[]const u8 = null };
-    const wire = std.json.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
     const replaces = wire.replaces orelse return false;
     return std.mem.eql(u8, replaces, work_id);
 }
@@ -1120,6 +1129,8 @@ const FinishData = struct {
     report: ?bool = null,
     by: ?json_decode.Text = null,
     cause: ?json_decode.Text = null,
+    /// `EndFacts.unrun_messages`. Older fx ignores it.
+    unrun: ?usize = null,
     /// The child is closed for good (`closeLines`). Older fx ignores it.
     closed: ?bool = null,
 };
@@ -1241,9 +1252,26 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null };
+    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .{};
-    return endFactsOf(wire.by, wire.cause);
+    var end = endFactsOf(wire.by, wire.cause);
+    end.unrun_messages = wire.unrun;
+    return end;
+}
+
+/// Pure: the failure a `child_finished` line's `data` saved for its work,
+/// so a report posted after a restart says why the work failed, as the one
+/// posted when it ended does. Null for none, or for data this fx can't read.
+/// The failure is any text, as `forkCopy` reads it.
+pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
+    const bytes = data orelse return null;
+    // A saved failure is at most `max_bytes`, and each of its bytes takes at
+    // most six in JSON.
+    var buf: [types.ModelFailureDiagnostic.max_bytes * 8]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const Wire = struct { failure: ?[]const u8 = null };
+    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    return types.ModelFailureDiagnostic.init(wire.failure orelse return null);
 }
 
 /// Pure: whether a fork can take a copy of folded child `entry` (D97):
@@ -1296,11 +1324,34 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
             .report = if (report_owed) true else null,
             .by = if (report_owed and end.started_by != .parent) .{ .text = @tagName(end.started_by) } else null,
             .cause = if (!report_owed) null else if (end.cause) |cause| .{ .text = @tagName(cause) } else null,
+            .unrun = if (report_owed) end.unrun_messages else null,
         },
         .{ .emit_null_optional_fields = false },
         &out.writer,
     ) catch return error.OutOfMemory;
     return out.written();
+}
+
+test "a finish whose work never began saves its failure and how many messages never ran, for a report after a restart" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const end: EndFacts = .{ .unrun_messages = 2 };
+    const data = (try finishData(arena, "start_failed: ReceiverRestarting", true, end)).?;
+    try std.testing.expectEqual(end, finishEndFacts(data));
+    try std.testing.expectEqualStrings("start_failed: ReceiverRestarting", finishFailure(data).?.view());
+    // A continuation carries none, and says so.
+    try std.testing.expectEqual(@as(?usize, 0), finishEndFacts((try finishData(arena, null, true, .{ .unrun_messages = 0 })).?).unrun_messages);
+    // A finish that owes no report saves no count; an older fx's line has
+    // none, and a line with no failure gives none.
+    try std.testing.expectEqual(@as(?usize, null), finishEndFacts((try finishData(arena, "boom", false, end)).?).unrun_messages);
+    try std.testing.expectEqual(@as(?usize, null), finishEndFacts("{\"report\":true}").unrun_messages);
+    try std.testing.expect(finishFailure("{\"report\":true}") == null);
+    try std.testing.expect(finishFailure(null) == null);
+    // The longest failure fx saves, all of it escaped, still reads back.
+    const longest: [types.ModelFailureDiagnostic.max_bytes]u8 = @splat(0x01);
+    const escaped = (try finishData(arena, &longest, true, .{})).?;
+    try std.testing.expectEqual(longest.len, finishFailure(escaped).?.view().len);
 }
 
 test "a finish that owes a report saves who started its work and why it was cancelled" {
@@ -1468,11 +1519,11 @@ test "a spawn line saves a work's admission and what it continues, and a folded 
     };
     const line = try spawnData(arena, "reviewer", text_utils.repeat("ab", 32), null, .final, .user, null, null, work);
     const spawn = try std.json.parseFromSliceLeaky(SpawnData, arena, line, .{});
-    try std.testing.expectEqualStrings("work-1", spawn.replaces.?);
-    try std.testing.expectEqualStrings("ask", spawn.permission_mode.?);
-    try std.testing.expectEqualStrings("ship it", spawn.root_user_intent_context.?);
+    try std.testing.expectEqualStrings("work-1", spawn.replaces.?.text);
+    try std.testing.expectEqualStrings("ask", spawn.permission_mode.?.text);
+    try std.testing.expectEqualStrings("ship it", spawn.root_user_intent_context.?.text);
     try std.testing.expectEqual(@as(usize, 2), spawn.root_user_messages.?.len);
-    try std.testing.expectEqualStrings("then review", spawn.root_user_messages.?[1]);
+    try std.testing.expectEqualStrings("then review", spawn.root_user_messages.?[1].text);
     try std.testing.expect(spawn.root_user_evidence_complete.?);
 
     const folded: session_adapter.Child = .{
@@ -1529,7 +1580,7 @@ test "a spawn line with a permission mode this fx does not know parses and folds
     const fingerprint = text_utils.repeat("ab", 32);
     const line = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":null,\"report\":\"final\",\"by\":\"user\",\"permission_mode\":\"some_future_mode\",\"root_user_evidence_complete\":true}";
     const spawn = try std.json.parseFromSliceLeaky(SpawnData, arena_state.allocator(), line, .{});
-    try std.testing.expectEqualStrings("some_future_mode", spawn.permission_mode.?);
+    try std.testing.expectEqualStrings("some_future_mode", spawn.permission_mode.?.text);
 
     const folded: session_adapter.Child = .{
         .id = @constCast("01J00000000000000000000001"),
@@ -1566,7 +1617,7 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     try std.testing.expect(bare.len <= session_adapter.max_child_data_bytes);
     const bare_spawn = try json_decode.parseFromSliceLeaky(SpawnData, arena, bare, .{ .ignore_unknown_fields = true });
     try std.testing.expect(std.mem.find(u8, bare, "\"" ++ started_with_mod.key ++ "\":") != null);
-    try std.testing.expectEqualStrings("work-1", bare_spawn.replaces.?);
+    try std.testing.expectEqualStrings("work-1", bare_spawn.replaces.?.text);
     try std.testing.expect(bare_spawn.permission_mode == null);
     try std.testing.expect(bare_spawn.root_user_intent_context == null);
 
@@ -1579,8 +1630,8 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     const without_requests = try spawnData(arena, "reviewer", fingerprint, "reviewer", .final, .parent, null, started, work);
     try std.testing.expect(without_requests.len <= session_adapter.max_child_data_bytes);
     const cut = try json_decode.parseFromSliceLeaky(SpawnData, arena, without_requests, .{ .ignore_unknown_fields = true });
-    try std.testing.expectEqualStrings("ask", cut.permission_mode.?);
-    try std.testing.expectEqualStrings("ship it", cut.root_user_intent_context.?);
+    try std.testing.expectEqualStrings("ask", cut.permission_mode.?.text);
+    try std.testing.expectEqualStrings("ship it", cut.root_user_intent_context.?.text);
     try std.testing.expect(cut.root_user_messages == null);
     try std.testing.expect(!cut.root_user_evidence_complete.?);
 
@@ -1724,7 +1775,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         FinishData{};
     const last_outcome = fxOutcome(outcome);
     if (finish.failure != null and last_outcome != .failed) return error.InvalidState;
-    const fingerprint = try parseFingerprint(spawn.fingerprint);
+    const fingerprint = try parseFingerprint(spawn.fingerprint.text);
 
     const id = try alloc.dupe(u8, entry.id);
     errdefer alloc.free(id);
@@ -1739,8 +1790,8 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .one_off => {},
         .persistent => |*persistent| persistent.deinit(alloc),
     };
-    if (spawn.profile) |name| if (!profiles.validName(name)) return error.InvalidState;
-    const profile = if (spawn.profile) |name| try alloc.dupe(u8, name) else null;
+    if (textOf(spawn.profile)) |name| if (!profiles.validName(name)) return error.InvalidState;
+    const profile = if (textOf(spawn.profile)) |name| try alloc.dupe(u8, name) else null;
     errdefer if (profile) |name| alloc.free(name);
     // A purpose is one line that `purposeCut` keeps as it is; one fx would
     // not have written, such as a long one or one with a line break or an
@@ -1772,7 +1823,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .last_failure = if (finish.failure) |text| types.ModelFailureDiagnostic.init(text) else null,
         .last_report_owed = finish.report orelse false,
         .last_end = if (finish.report orelse false) endFactsOf(textOf(finish.by), textOf(finish.cause)) else .{},
-        .report_rule = if (spawn.report) |name| std.meta.stringToEnum(reports.Rule, name) orelse .final else .final,
+        .report_rule = if (textOf(spawn.report)) |name| std.meta.stringToEnum(reports.Rule, name) orelse .final else .final,
     };
 }
 
@@ -1784,7 +1835,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
 /// still loads, and a continuation never runs on evidence fx did not read
 /// whole.
 fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Admission {
-    const mode_name = spawn.permission_mode orelse return null;
+    const mode_name = textOf(spawn.permission_mode) orelse return null;
     const permission_mode = std.meta.stringToEnum(types.PermissionMode, mode_name) orelse {
         debug_trace.logf("subagent", "saved permission mode unknown child={s}", .{child_id});
         return null;
@@ -1794,7 +1845,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         debug_trace.logf("subagent", "saved admission left out child={s} root_requests={d} limit={d}", .{ child_id, messages.len, domain.max_admission_items });
         return null;
     }
-    const context = try alloc.dupe(u8, spawn.root_user_intent_context orelse "");
+    const context = try alloc.dupe(u8, textOf(spawn.root_user_intent_context) orelse "");
     errdefer alloc.free(context);
     const copies = try alloc.alloc([]u8, messages.len);
     var built: usize = 0;
@@ -1803,7 +1854,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         alloc.free(copies);
     }
     for (messages) |message| {
-        copies[built] = try alloc.dupe(u8, message);
+        copies[built] = try alloc.dupe(u8, message.text);
         built += 1;
     }
     return .{
@@ -2457,7 +2508,7 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try std.testing.expectEqualStrings("work-1", lines[0].spawned.work_id);
     const spawn = try std.json.parseFromSliceLeaky(SpawnData, a, lines[0].spawned.data.?, .{});
     try std.testing.expect(spawn.agent == null);
-    try std.testing.expectEqualStrings(text_utils.repeat("ab", 32), spawn.fingerprint);
+    try std.testing.expectEqualStrings(text_utils.repeat("ab", 32), spawn.fingerprint.text);
     advance(alloc, &old, next);
 
     // A change of phase alone writes nothing.
@@ -2776,18 +2827,68 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expect(!older.last_report_owed);
 }
 
+test "a spawn line's digest, names, tags, ids and admission read only from JSON strings" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zeros = text_utils.repeat("0", 64);
+    const saved = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ zeros ++ "\",\"profile\":\"main\",\"report\":\"final\",\"replaces\":\"work-1\",\"permission_mode\":\"ask\",\"root_user_intent_context\":\"ship it\",\"root_user_messages\":[\"build it\"],\"root_user_evidence_complete\":true}";
+    var entry: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0001"),
+        .work_id = try arena.dupe(u8, "work-2"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, saved),
+        .finish_data = null,
+        .seq = 1,
+    };
+    {
+        // As fx writes it.
+        var child = try childFromFolded(alloc, entry);
+        defer child.deinit(alloc);
+        try std.testing.expectEqualStrings("main", child.profile.?);
+        try std.testing.expectEqual(reports.Rule.final, child.report_rule);
+        const admission = child.last_admission.?;
+        try std.testing.expectEqual(types.PermissionMode.ask, admission.permission_mode);
+        try std.testing.expectEqualStrings("ship it", admission.root_user_intent_context);
+        try std.testing.expectEqualStrings("build it", admission.root_user_messages[0]);
+    }
+    try std.testing.expect(spawnNamesRule(saved));
+    try std.testing.expect(spawnReplaces(saved, "work-1"));
+    // Each as an array of numbers, which fx never writes: the line is one
+    // this fx can't read, and a mode such as "yolo" never reads as one.
+    for ([_][2][]const u8{
+        .{ "\"" ++ zeros ++ "\"", "[" ++ text_utils.repeat("48,", 63) ++ "48]" },
+        .{ "\"main\"", "[109,97,105,110]" },
+        .{ "\"final\"", "[102,105,110,97,108]" },
+        .{ "\"work-1\"", "[119,111,114,107,45,49]" },
+        .{ "\"ask\"", "[121,111,108,111]" },
+        .{ "\"ship it\"", "[115,104,105,112,32,105,116]" },
+        .{ "[\"build it\"]", "[[27,91,50,74]]" },
+    }) |swap| {
+        entry.spawn_data = try std.mem.replaceOwned(u8, arena, saved, swap[0], swap[1]);
+        try std.testing.expectError(error.InvalidState, childFromFolded(alloc, entry));
+    }
+    try std.testing.expect(!spawnNamesRule(try std.mem.replaceOwned(u8, arena, saved, "\"final\"", "[102,105,110,97,108]")));
+    try std.testing.expect(!spawnReplaces(try std.mem.replaceOwned(u8, arena, saved, "\"work-1\"", "[119,111,114,107,45,49]"), "work-1"));
+}
+
 test "a folded child reads its spawn's agent and by, and its finish's by and cause, only from JSON strings" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fingerprint = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
+    // A work with a permission mode saves an admission, which reads who
+    // started the work from the spawn's `by`.
+    const work: ActiveWork = .{ .id = @constCast("work"), .message = @constCast("m"), .permission_mode = .ask, .created_at_ms = 1 };
     var entry: session_adapter.Child = .{
         .id = try arena.dupe(u8, "1786460757753-0001"),
         .work_id = try arena.dupe(u8, "work"),
         .open = false,
         .outcome = .ok,
-        .spawn_data = try arena.dupe(u8, try spawnData(arena, "reviewer", &fingerprint, null, null, .user, null, null, null)),
+        .spawn_data = try arena.dupe(u8, try spawnData(arena, "reviewer", &fingerprint, null, null, .user, null, null, work)),
         .finish_data = try arena.dupe(u8, (try finishData(arena, null, true, .{ .started_by = .user, .cause = .fx_quit })).?),
         .seq = 1,
     };
@@ -2796,6 +2897,7 @@ test "a folded child reads its spawn's agent and by, and its finish's by and cau
         var child = try childFromFolded(alloc, entry);
         defer child.deinit(alloc);
         try std.testing.expectEqualStrings("reviewer", child.kind.persistent.agent);
+        try std.testing.expectEqual(reports.StartedBy.user, child.last_admission.?.started_by);
         try std.testing.expectEqual(reports.StartedBy.user, child.last_end.started_by);
         try std.testing.expectEqual(@as(?Cause, .fx_quit), child.last_end.cause);
     }

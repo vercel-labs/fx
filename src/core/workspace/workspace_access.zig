@@ -602,14 +602,18 @@ fn canonicalExistingDirectory(
     };
     errdefer alloc.free(canonical);
 
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), canonical, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    try statCanonicalDirectory(canonical);
+    if (std.mem.eql(u8, canonical, primary_directory)) return error.PrimaryDirectory;
+    return canonical;
+}
+
+fn statCanonicalDirectory(canonical: []const u8) Error!void {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), canonical, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return error.PathNotFound,
         error.NotDir => return error.NotDirectory,
         else => return error.InvalidPath,
     };
     if (stat.kind != .directory) return error.NotDirectory;
-    if (std.mem.eql(u8, canonical, primary_directory)) return error.PrimaryDirectory;
-    return canonical;
 }
 
 fn resolveObservedDirectory(
@@ -1486,4 +1490,41 @@ test "workspace access releases partial state across allocation failures" {
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "canonicalExistingDirectory and statCanonicalDirectory return NotDirectory when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "primary");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const other = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(other);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "child" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.PathNotFound, statCanonicalDirectory(missing));
+    try std.testing.expectError(error.PathNotFound, canonicalExistingDirectory(alloc, primary, missing));
+
+    try statCanonicalDirectory(other);
+    const resolved = try canonicalExistingDirectory(alloc, primary, other);
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(other, resolved);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "child" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDirectory, statCanonicalDirectory(parent_blocked));
+    try std.testing.expectError(error.NotDirectory, canonicalExistingDirectory(alloc, primary, parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "child" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDirectory, statCanonicalDirectory(ancestor_blocked));
+    try std.testing.expectError(error.NotDirectory, canonicalExistingDirectory(alloc, primary, ancestor_blocked));
 }

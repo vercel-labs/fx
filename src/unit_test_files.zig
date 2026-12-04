@@ -4,6 +4,7 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
+    _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
@@ -222,6 +223,7 @@ test {
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/segment.zig");
     _ = @import("core/flight_recorder/writer.zig");
+    _ = @import("core/gateway/catalog_failure_text.zig");
     _ = @import("core/gateway/credits_lookup.zig");
     _ = @import("core/gateway/gateway_provider.zig");
     _ = @import("core/gateway/model_catalog.zig");
