@@ -448,7 +448,8 @@ function paneLines(pane: string): string[] {
 /**
  * The steps each tool row names, in pane order: `● Ran <steps> ✓`, or
  * `● Exited <code> <steps> · <the shell's error>`. Which end a row has is the
- * shell's: macOS's /bin/bash 3.2 refuses some commands that bash 5 runs.
+ * login shell's: macOS's /bin/bash 3.2 and zsh refuse some commands that
+ * bash 5 runs.
  */
 function namedSteps(lines: string[]): string[] {
   return lines.flatMap((line) => {
@@ -1332,9 +1333,10 @@ test.skipIf(!tmuxAvailable())(
       finalText: "Both patterns are done.",
     });
     const expectSteps = (lines: string[]) => {
-      // Each `#` is part of its pattern's word, so it hides no `ls`.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
-      expect(lines.some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
+      // Each `#` is part of its pattern's word, so it hides no `ls`, and
+      // every row names echo, then ls, whether or not this shell runs it.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      expect(withoutShellErrors(lines).some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
@@ -1459,9 +1461,10 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // Each `#` after a function's `()` starts a comment, so each row names
-      // echo, then ls, and neither shows the command as written.
-      const rows = lines.filter((line) => line.startsWith("● "));
-      expect(rows.filter((line) => line.includes(" echo, ls"))).toHaveLength(2);
+      // echo, then ls, whether or not this shell runs it, and neither shows
+      // the command as written.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
       expect(rows.some((line) => line.includes("don't"))).toBe(false);
     };
     expectSteps(paneLines(pane));
@@ -1491,10 +1494,10 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // The arithmetic's quotes end no quotes around it, and `<\<newline><`
-      // opens the here-document, so its text never shows.
-      expect(lines).toContain("● Ran echo, ls ✓");
-      expect(lines).toContain("● Ran cat, wc ✓");
-      expect(lines.some((line) => line.includes("model's") || line.includes("wc -c"))).toBe(false);
+      // opens the here-document, so its text never shows, and the rows name
+      // their steps whether or not this shell runs them.
+      expect(namedSteps(lines)).toEqual(["echo, ls", "cat, wc"]);
+      expect(withoutShellErrors(lines).some((line) => line.includes("model's") || line.includes("wc -c"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
