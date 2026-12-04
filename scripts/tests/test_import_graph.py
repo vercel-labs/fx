@@ -23,6 +23,7 @@ FRONT_DOORS = {
     "src/libfx/agent": "agent.zig",
     "src/core/agents": "agents.zig",
     "src/libfx/session": "session.zig",
+    "src/libfx/host": "host.zig",
     "src/libfx/hooks": "hooks.zig",
     "src/libfx/permissions": "permissions.zig",
     "src/libfx/compactor": "compactor.zig",
