@@ -8,6 +8,7 @@ const gateway_provider = @import("gateway_provider.zig");
 const web_search_provider = @import("../tooling/web_search_provider.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const model_catalog = @import("model_catalog.zig");
+const http_pool = @import("../shared/http_pool.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -88,6 +89,14 @@ pub const Set = struct {
                 break :blk named(factory(self.configured_context, definition), definition.id);
             },
         };
+    }
+
+    /// Sends the gateway's chat stream through `pool`, a process-long pool of
+    /// keep-alive connections, which the stream reads back from its context
+    /// (`src/builtins/gateway.zig` streamAgentCompletion). The pool must
+    /// outlive every request made with this set.
+    pub fn useGatewayHttpPool(self: *Set, pool: *http_pool.HttpPool) void {
+        if (self.gateway.agent_stream) |*stream| stream.context = pool;
     }
 };
 
@@ -212,6 +221,22 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(only.select(.google).agent_stream == null);
     try std.testing.expect(only.select(.google).model_catalog == null);
     try std.testing.expect(only.select(.google).agent_stream_or_unavailable().stream_fn == stream_provider.unavailable_provider.stream_fn);
+}
+
+test "the gateway HTTP pool goes only to the gateway chat stream" {
+    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    var codex_tag: u8 = 0;
+    var providers = gateway_only(.{ .agent_stream = stream_provider.unavailable_provider });
+    providers.codex = .{ .agent_stream = .{ .context = &codex_tag, .stream_fn = stream_provider.unavailable_provider.stream_fn } };
+
+    providers.useGatewayHttpPool(&pool);
+    try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&pool)));
+    try std.testing.expect(providers.select(.codex).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
+
+    var streamless = gateway_only(.{});
+    streamless.useGatewayHttpPool(&pool);
+    try std.testing.expect(streamless.gateway.agent_stream == null);
 }
 
 test "a custom connection's stream carries its id for the trace" {

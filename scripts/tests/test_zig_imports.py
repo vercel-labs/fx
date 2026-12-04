@@ -1,6 +1,7 @@
-"""Checks scripts/zig_imports.py, the one reader of Zig imports that every
-repository script uses: it finds exactly the imports Zig compiles, with their
-paths decoded, and names the file each path leads to as Zig does. Also checks
+"""Checks how every repository script reads Zig imports: Zig's own parser
+(scripts/zig_facts.py) finds exactly the imports Zig compiles, with their
+paths decoded, and scripts/zig_imports.py names the file each path leads to
+as Zig does. Also checks
 two rules for every shell script and Python check in the repository: each cd
 clears CDPATH, and no check writes bytecode."""
 
@@ -15,7 +16,7 @@ import tempfile
 import time
 import unittest
 
-from scripts import check_boundaries, zig_imports
+from scripts import check_boundaries, zig_facts, zig_imports
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -75,7 +76,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "zig_imports.py", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "zig_imports.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -178,86 +179,86 @@ class ShellScriptTests(unittest.TestCase):
                 self.assertEqual([], shell_path_problems(line))
 
 
-class ReaderTests(unittest.TestCase):
-    """The reader itself, on Zig source text."""
+def zig_accepts(source: bytes) -> bool:
+    """Whether Zig itself, `zig ast-check`, accepts the file `source`."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = pathlib.Path(folder) / "source.zig"
+        path.write_bytes(source)
+        return subprocess.run(["zig", "ast-check", str(path)], capture_output=True).returncode == 0
 
-    def test_an_escape_out_of_unicode_range_reads_as_written_and_raises_nothing(self) -> None:
-        text = 'const a = @import("\\u{110000}.zig");\nconst n = @import("\\u{FFFFFFFFFF}");\nconst b = @import("b.zig");\n'
-        self.assertEqual(
-            [(1, "\\u{110000}.zig"), (2, "\\u{FFFFFFFFFF}"), (3, "b.zig")],
-            zig_imports.import_paths(text),
-        )
+
+class ReaderTests(unittest.TestCase):
+    """The imports Zig's own parser finds (scripts/zig_facts.py), on Zig
+    source text. Each case also asks Zig itself, with `zig ast-check`: an
+    error the reader reports is one Zig reports too. Zig also rejects files
+    the reader reads, such as one that names an unknown builtin."""
+
+    def read(self, source: str | bytes) -> list[tuple[int, str]] | str:
+        """The file's imports, or its error, which Zig must report too."""
+        data = source if isinstance(source, bytes) else source.encode("utf-8", "surrogateescape")
+        facts = zig_facts.read_text(data)
+        if facts.error is not None:
+            self.assertFalse(zig_accepts(data), f"Zig accepts a file the reader rejects: {facts.error}")
+            return facts.error
+        return list(facts.imports)
 
     def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
-        self.assertEqual([(1, "\u00e9.zig")], zig_imports.import_paths('const e = @import("\\xc3\\xa9.zig");\n'))
+        self.assertEqual([(1, "\u00e9.zig")], self.read('const e = @import("\\xc3\\xa9.zig");\n'))
 
-    def test_escapes_zig_rejects_read_as_written(self) -> None:
-        cases = {
-            '"\\xZZ.zig"': "\\xZZ.zig",
-            '"a\\x"': "a\\x",
-            '"\\u{D800}.zig"': "\\u{D800}.zig",
-            '"\\u{DFFF}.zig"': "\\u{DFFF}.zig",
-        }
-        for literal, path in cases.items():
+    def test_an_escape_zig_rejects_in_an_import_path_is_an_error(self) -> None:
+        # The regex reader read these as written, as a path Zig never reads.
+        for literal in ('"\\xZZ.zig"', '"a\\x"', '"\\u{D800}.zig"', '"\\u{DFFF}.zig"', '"\\u{110000}.zig"', '"\\u{FFFFFFFFFF}"'):
             with self.subTest(literal):
-                self.assertEqual([(1, path)], zig_imports.import_paths("const a = @import(" + literal + ");\n"))
+                self.assertEqual("Zig rejects the @import on line 1: its path has an escape that is not valid", self.read("const a = @import(" + literal + ");\n"))
+        # A backslash before a byte that is not UTF-8 is an escape Zig rejects.
+        self.assertEqual("Zig rejects the @import on line 1: its path has an escape that is not valid", self.read(b'const a = @import("\\\xff.zig");\n'))
+
+    def test_an_import_takes_one_string_literal(self) -> None:
+        for call in ('@import("a.zig", "b")', "@import(\\\\a.zig\n)", "@import(name)"):
+            with self.subTest(call):
+                self.assertEqual("Zig rejects the @import on line 1: it takes one string literal", self.read(f"const a = {call};\n"))
 
     def test_a_source_byte_that_is_not_utf8_stays_that_byte(self) -> None:
-        # Source read with surrogateescape holds such a byte as a surrogate;
-        # the decoder raised UnicodeEncodeError on it.
-        self.assertEqual("a\udcffb", zig_imports.string_value("a\udcffb"))
-        self.assertEqual([(1, "a\udcff.zig")], zig_imports.import_paths('const x = @import("a\udcff.zig");\n'))
+        # The deep review of #4220: this crashed the regex reader with a
+        # UnicodeEncodeError traceback.
+        self.assertEqual([(1, "a\udcff.zig")], self.read(b'const x = @import("a\xff.zig");\n'))
 
     def test_a_hex_escape_that_is_not_utf8_keeps_its_byte(self) -> None:
-        [(line, path)] = zig_imports.import_paths('const a = @import("\\xff.zig");\n')
+        [(line, path)] = self.read('const a = @import("\\xff.zig");\n')
         self.assertEqual((1, b"\xff.zig"), (line, os.fsencode(path)))
 
-    def test_an_unclosed_string_hides_no_import_on_a_later_line(self) -> None:
-        for opener in ('"abc\\', '"abc', "'\\", "@\"abc"):
+    def test_a_file_zig_cannot_parse_is_an_error_naming_its_line(self) -> None:
+        for opener in ('"abc\\', '"abc', "'\\", '@"abc'):
             with self.subTest(opener=opener):
-                text = "const s = " + opener + '\nconst b = @import("b.zig");\n'
-                self.assertEqual([(2, "b.zig")], zig_imports.import_paths(text))
+                error = self.read("const s = " + opener + '\nconst b = @import("b.zig");\n')
+                self.assertIsInstance(error, str)
+                self.assertTrue(error.startswith("Zig cannot parse it: line 1: "), error)
 
-    def test_reading_is_linear_on_unclosed_quotes(self) -> None:
-        # One line of 50,000 unclosed quote pairs. A pattern that retries from
-        # every quote in the line takes many seconds, so one generous bound
-        # catches that without flaking on a busy CI runner.
+    def test_reading_is_linear_on_hostile_text(self) -> None:
+        # Long runs that made a regex reader retry from every quote, or split
+        # one gap in every way. One generous bound catches a quadratic reader
+        # without flaking on a busy CI runner.
         cases = {
             "unclosed double quotes": '"\\' * 50_000 + "\n",
             "a single quote before each double quote": "'\"\\" * 50_000 + "\n",
             "quoted names": '@"' * 50_000 + "\n",
+            "spaces after an import path": 'const a = @import("a.zig"' + " " * 40_000 + "x\n",
+            "line comments after an import path": 'const a = @import("a.zig"' + "//\n" * 20_000 + "x\n",
+            "many imports": 'const a = @import("a.zig");\n' * 20_000,
         }
         for label, text in cases.items():
             with self.subTest(label):
                 start = time.perf_counter()
-                zig_imports.import_paths(text)
-                elapsed = time.perf_counter() - start
-                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
-
-    def test_reading_is_linear_on_a_long_gap_after_an_import_path(self) -> None:
-        # An import call that never closes, with a long gap after its path.
-        # Two gaps side by side, one before and one after an optional comma,
-        # can split that gap in every way, which is quadratic: many seconds at
-        # these sizes, and far under the bound when read in one pass.
-        cases = {
-            "spaces": '@import("a.zig"' + " " * 40_000 + "x\n",
-            "line comments": '@import("a.zig"' + "//\n" * 20_000 + "x\n",
-            "spaces after a comma": '@import("a.zig",' + " " * 20_000 + "x\n",
-        }
-        for label, text in cases.items():
-            with self.subTest(label):
-                start = time.perf_counter()
-                self.assertEqual([], zig_imports.import_paths(text))
+                zig_facts.read_text(text)
                 elapsed = time.perf_counter() - start
                 self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
 
     def test_only_the_white_space_zig_accepts_sits_between_the_tokens(self) -> None:
         for gap in ("\f", "\v", "\u00a0"):
             with self.subTest(gap=repr(gap)):
-                self.assertEqual([], zig_imports.import_paths("@import" + gap + '("a.zig");\n'))
-        # Zig's tokenizer reads a carriage return as white space, alone too.
-        self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r\n\t ("a.zig" ,\r\n);\n'))
-        self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r("a.zig"\r);\n'))
+                self.assertEqual("Zig cannot parse it: line 1: expected parameter list, found 'invalid token'", self.read("const a = @import" + gap + '("a.zig");\n'))
+        self.assertEqual([(1, "a.zig")], self.read('const a = @import\r\n\t ("a.zig" ,\r\n);\n'))
+        self.assertEqual([(1, "a.zig")], self.read('const a = @import\r("a.zig"\r);\n'))
 
     def test_a_control_character_in_a_path_is_shown_as_an_escape(self) -> None:
         self.assertEqual("a\\x07b", zig_imports.display("a\x07b"))
@@ -267,8 +268,7 @@ class ReaderTests(unittest.TestCase):
 
     def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
         text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
-        self.assertEqual([(1, "a.zig"), (6, "b.zig")], zig_imports.import_paths(text))
-
+        self.assertEqual([(1, "a.zig"), (6, "b.zig")], self.read(text))
 
     def test_every_form_zig_accepts_is_found_on_its_line(self) -> None:
         text = "\n".join(
@@ -287,14 +287,17 @@ class ReaderTests(unittest.TestCase):
                 "// see @import",
                 '// ("not_an_import.zig")',
                 'const h = @import("h.zig"); const i = @import("i.zig");',
-                'const j = @import("j.zig") // at the end',
+                'const j = @import("j.zig"); // at the end',
+                'test "k" { _ = @import("k.zig"); }',
+                'fn l() void { if (false) _ = @import("l.zig"); }',
+                "",
             )
         )
         self.assertEqual(
-            [(1, "a.zig"), (2, "b.zig"), (3, "c.zig"), (5, "d.zig"), (7, "e.zig"), (10, "f.zig"), (14, "h.zig"), (14, "i.zig"), (15, "j.zig")],
-            zig_imports.import_paths(text),
+            [(1, "a.zig"), (2, "b.zig"), (3, "c.zig"), (5, "d.zig"), (7, "e.zig"), (10, "f.zig"), (14, "h.zig"), (14, "i.zig"), (15, "j.zig"), (16, "k.zig"), (17, "l.zig")],
+            self.read(text),
         )
-        self.assertEqual([], zig_imports.import_paths(""))
+        self.assertEqual([], self.read(""))
 
     def test_an_import_in_a_comment_or_a_string_does_not_count_and_an_escaped_path_is_decoded(self) -> None:
         # FXC-2714: a regex over the whole text listed the first three, which
@@ -311,10 +314,10 @@ class ReaderTests(unittest.TestCase):
                 "",
             )
         )
-        self.assertEqual([(6, "../ui/escaped.zig")], zig_imports.import_paths(text))
+        self.assertEqual([(6, "../ui/escaped.zig")], self.read(text))
 
     def test_a_decoded_quote_backslash_or_line_break_is_whole_and_safe_where_shown(self) -> None:
-        [(line, target)] = zig_imports.import_paths(r'const a = @import("a\"b\\c\nd\x07.zig");' + "\n")
+        [(line, target)] = self.read(r'const a = @import("a\"b\\c\nd\x07.zig");' + "\n")
         self.assertEqual((1, 'a"b\\c\nd\x07.zig'), (line, target))
         self.assertEqual(r'a"b\c\x0ad\x07.zig', zig_imports.display(target))
 

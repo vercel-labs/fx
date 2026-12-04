@@ -608,6 +608,10 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  // The client port of each completion request. Requests on one TCP
+  // connection share its port, so the distinct ports count the connections
+  // that carried completions.
+  const completionPorts = new Set<number>();
   // The replies still out, each with a way to end it. `stop()` ends them, so a
   // reply the test held and never released does not stay parked (RULES.md R3.9).
   // A reply leaves the set as soon as it settles, so finished replies are not kept.
@@ -686,6 +690,8 @@ function serveFakeGateway(
       return fakeGatewayTitleDefault();
     }
     requests.push({ body, headers });
+    const port = server.requestIP(req)?.port;
+    if (port !== undefined) completionPorts.add(port);
     return nextCompletion(body);
   };
   const server = Bun.serve({
@@ -704,6 +710,10 @@ function serveFakeGateway(
     modelRequests,
     requestCount() {
       return requests.length;
+    },
+    // How many TCP connections carried the completion requests.
+    completionConnectionCount() {
+      return completionPorts.size;
     },
     // `server.stop(true)` closes every connection at once, so fx sees a closed
     // connection as before, and the replies ended here go nowhere.

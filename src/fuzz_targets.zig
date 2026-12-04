@@ -16,6 +16,8 @@ test {
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
     _ = @import("core/auth/google_session.zig");
+    _ = @import("core/slack/install.zig");
+    _ = @import("usage/cache.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/login_flow.zig");
