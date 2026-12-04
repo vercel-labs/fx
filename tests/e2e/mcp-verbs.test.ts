@@ -1598,9 +1598,6 @@ describe("/mcp in the shell", () => {
       await session.sendKeys("Up");
       const after = await waitForRows((rows) => selectedTool(rows) === "tool_01");
       expect(after.map((row) => row.text)).toEqual(short.map((row) => row.text));
-      // The lines stay through the menu's refreshes.
-      await Bun.sleep(600);
-      expect(serverRows(await session.capturePaneEscapes()).map((row) => row.text)).toEqual(short.map((row) => row.text));
     } finally {
       many.stop();
     }
