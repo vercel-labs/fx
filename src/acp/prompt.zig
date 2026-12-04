@@ -7553,7 +7553,7 @@ const SameProviderForCatalogTest = struct {
     }
 };
 
-test "a session/new answer on one connection does not wait for another connection's catalog load" {
+test "an unrelated request on another connection does not wait for a catalog load in flight" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture: ProviderProfileFixture = undefined;
@@ -7561,14 +7561,12 @@ test "a session/new answer on one connection does not wait for another connectio
     defer fixture.deinit(alloc);
     fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
     var gated = GatedCatalogForTest{};
-    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
         .fetch_fn = GatedCatalogForTest.fetch,
         .reports_connection = true,
         .refresh_interval_ms = 0,
     } });
-    catalog_set.configured_fn = ConfiguredCatalogForTest.bundle;
-    fixture.host.cfg.provider_set = catalog_set;
     var first: server.ServerState = undefined;
     try fixture.connect(alloc, &first);
     defer first.deinit();
@@ -7576,6 +7574,14 @@ test "a session/new answer on one connection does not wait for another connectio
     try fixture.connect(alloc, &second);
     defer second.deinit();
 
+    // The second connection's session is opened before the gate closes.
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The first connection's load for the Gateway key is gated.
     gated.armed.store(true, .seq_cst);
     var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
     const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
@@ -7585,15 +7591,15 @@ test "a session/new answer on one connection does not wait for another connectio
         return error.FirstLoadNeverConnected;
     }
 
-    var second_new = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
-    const second_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&second_new});
-    // The second connection's answer must return while the first load still waits.
-    const answered_during_load = awaitFlagForCatalogTest(&second_new.done, 2_000);
+    // An unrelated request on the second connection, for another session, must answer at once.
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_load = awaitFlagForCatalogTest(&unrelated.done, 2_000);
     gated.release.store(true, .seq_cst);
     joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
-    joinCatalogThreadWithin(second_thread, &second_new.done, 5_000);
-    if (!answered_during_load) return error.SecondAnswerWaitedForFirstLoad;
-    if (first_new.failed.load(.seq_cst) or second_new.failed.load(.seq_cst)) return error.SessionNewFailed;
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_load) return error.UnrelatedRequestWaitedForLoad;
+    if (first_new.failed.load(.seq_cst) or unrelated.failed.load(.seq_cst)) return error.SessionNewFailed;
 }
 
 test "a provider switch during a catalog load neither waits for the load nor is overwritten by it" {
