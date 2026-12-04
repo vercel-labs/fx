@@ -529,7 +529,7 @@ fn addWasmArtifact(
 /// The Node addon's mode, whatever `-Doptimize` says. It parses untrusted
 /// JavaScript and protocol input, so it keeps every safety check;
 /// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
-const napi_optimize: std.builtin.OptimizeMode = .safe;
+const napi_optimize: std.lang.Optimize = .safe;
 
 fn addNapiArtifact(
     b: *std.Build,
