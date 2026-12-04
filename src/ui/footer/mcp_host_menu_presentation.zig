@@ -17,6 +17,12 @@ const Row = std.ArrayList(u8);
 
 /// The title, the blank row under it, and the server window.
 pub const max_inline_rows: u16 = menu.server_window + 2;
+
+/// The lines a server's screen shows below its title in a panel of at most
+/// `row_budget` rows, the menu's `State.window`.
+pub fn serverWindow(row_budget: u16) usize {
+    return std.math.clamp(@as(usize, row_budget) -| 2, 1, menu.server_window);
+}
 /// Where a server's facts start: after `http`, `runs`, `file`, `status`,
 /// `protocol`, `error`.
 const fact_col: usize = 12;
@@ -514,8 +520,8 @@ fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, index: u16, 
 const Scrolled = struct { top: usize, lines: usize, below: usize };
 
 /// What a scrolled server screen shows in `window` rows: the menu's logic
-/// keeps the selection in view for the full panel, and a shorter panel
-/// moves the view itself.
+/// keeps the selection in view for its `State.window`, and a panel that
+/// shrank since the last move moves the view itself until the next one.
 fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     const shown = @max(window -| 1, 1);
     var top = @min(state.top, l.lines() - shown);
@@ -655,9 +661,13 @@ fn testStatus(name: []const u8, state: host_runtime.State) host_runtime.Status {
 }
 
 fn render(p: Projection, width: u16) ![]u8 {
+    return renderIn(p, width, max_inline_rows);
+}
+
+fn renderIn(p: Projection, width: u16, budget: u16) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
-    const rows = menuRowCount(p, width, max_inline_rows);
+    const rows = menuRowCount(p, width, budget);
     var i: u16 = 0;
     while (i < rows) : (i += 1) {
         var row = try composeRow(testing.allocator, p, i, width, rows);
@@ -1060,6 +1070,37 @@ test "a long tool list scrolls with the selection and counts what's below" {
     try testing.expect(std.mem.find(u8, text, " more\n") != null);
     try testing.expect(std.mem.find(u8, text, "  tool11") != null);
     try testing.expectEqual(@as(u16, max_inline_rows), menuRowCount(p, 60, max_inline_rows));
+}
+
+test "after the terminal shrinks, a move on a server's screen keeps the lines it draws" {
+    const gh = testStatus("github", .ready);
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    var tools: [30]menu.Tool = undefined;
+    var names: [30][8]u8 = undefined;
+    for (&tools, &names, 0..) |*t, *n, i| t.* = .{ .name = try std.mem.print(n, "tool{d:0>2}", .{i}), .description = "" };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    // From Remove down to tool02, with the full panel's first line on top.
+    for (0..3) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", p.tools, &.{}), .down);
+    try testing.expectEqual(@as(usize, 0), p.state.top);
+    // An 8-row panel draws the selection on its last line, below Tools.
+    const short = try renderIn(p, 60, 8);
+    defer testing.allocator.free(short);
+    try testing.expect(std.mem.find(u8, short, "  Tools") != null);
+    try testing.expect(std.mem.find(u8, short, "  tool02") != null);
+    try testing.expect(std.mem.find(u8, short, "Remove") == null);
+    try testing.expect(std.mem.find(u8, short, "↓ 27 more") != null);
+    // ↑ selects tool01 among the same lines; the window comes from the panel.
+    p.state.window = serverWindow(8);
+    _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", p.tools, &.{}), .up);
+    _ = menu.settle(&p.state, menu.viewOf(&p.state, &rows, "", p.tools, &.{}));
+    const moved = try renderIn(p, 60, 8);
+    defer testing.allocator.free(moved);
+    try testing.expectEqualStrings(short, moved);
+    try testing.expectEqual(@as(usize, 6), serverWindow(8));
+    try testing.expectEqual(menu.server_window, serverWindow(max_inline_rows + 5));
+    try testing.expectEqual(@as(usize, 1), serverWindow(0));
 }
 
 test "a confirmation names its target, and an approval shows everything it trusts" {

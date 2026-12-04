@@ -11981,6 +11981,8 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
             const McpState = struct {
                 host_menu: struct {
                     screen: enum { list, server, confirm } = .server,
+                    /// The arrow route sets the drawn window before each key.
+                    window: usize = 0,
                     confirm: ?struct {
                         pub fn asksOnRow(_: @This()) bool {
                             return false;
