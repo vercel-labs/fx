@@ -2,7 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
-const shared_theme = @import("../shared/theme.zig");
+const theme_loading = @import("../../host/theme/theme_loading.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -817,7 +817,7 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
     }
 
-    const theme_clashes = try shared_theme.findModClashesIn(alloc, user_themes, mods_dir);
+    const theme_clashes = try theme_loading.findModClashesIn(alloc, user_themes, mods_dir);
     defer {
         for (theme_clashes) |*c| c.deinit(alloc);
         alloc.free(theme_clashes);

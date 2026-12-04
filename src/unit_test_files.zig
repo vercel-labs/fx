@@ -504,6 +504,7 @@ test {
     _ = @import("core/shared/testing_threads.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/theme.zig");
+    _ = @import("host/theme/theme_loading.zig");
     _ = @import("core/shared/theme_retint.zig");
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/token_estimate.zig");
