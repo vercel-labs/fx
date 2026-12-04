@@ -917,7 +917,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {
             if (comptime !@hasField(App, "skills")) return;
-            if (app.skills.menu.active) return;
+            // A `$` mention can keep the menu open with nothing drawn; a
+            // pasted `$name` takes its place, as a typed one does.
+            if (app.skills.menuVisible()) return;
             // A pasted `$name` is part of a borrowed query, not a mention.
             if (composerBorrowedAsQuery(app)) return;
 
@@ -943,7 +945,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 if (query_end == query_start) continue;
 
                 const query = input[query_start..query_end];
-                if (skill_runtime.skillMenuFilterQueryCount(app.skills.items, .all, query) == 0) continue;
+                // A finished mention, such as `$alpha.`, opens no menu, so
+                // the scan goes on to the next `$`.
+                if (!skill_runtime.mentionMenuOpen(app.skills.items, query)) continue;
                 app.skills.openMenuWithQuery(.paste, .{ .start = index, .end = query_end }, query);
                 return;
             }

@@ -1546,8 +1546,8 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
 /// (`matchesSigilSkillAt`), so `$fx-commit.` is a finished mention and Enter
 /// must send it. A query holding such a byte keeps the menu open only for a
 /// skill whose name contains the query as typed, as `$my.sk` does for
-/// `my.skill`.
-fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
+/// `my.skill`. A pasted `$name` opens the menu by the same rule.
+pub fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
     for (query) |byte| {
         if (!isSkillNameContinuation(byte)) break;
     } else return skillMenuFilterQueryCount(skills, .all, query) > 0;

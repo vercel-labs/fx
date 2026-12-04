@@ -6036,6 +6036,32 @@ test "app_input_runtime at path dollars do not enter typed or pasted skill menus
     try std.testing.expect(control.skills.menu.active);
 }
 
+test "app_input_runtime a pasted skill opens its menu after a finished dollar mention" {
+    const alloc = std.testing.allocator;
+    // `$alpha.` is a finished mention: it draws no menu, though the
+    // description matches it.
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+        .{ .name = "beta-tool", .description = "", .path = "/tmp/beta-tool/SKILL.md", .source = .global_fx },
+    };
+    // Typed first, then pasted; and pasted together.
+    for ([_][2][]const u8{ .{ "$alpha.", " $beta" }, .{ "", "$alpha. $beta" } }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        if (case[0].len > 0) {
+            try feedRoutingBytes(&app, case[0]);
+            try std.testing.expect(app.skills.menu.active);
+            try std.testing.expect(!app.skills.menuVisible());
+        }
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), case[1], RoutingFakeApp.input_byte_limit);
+        try std.testing.expectEqualStrings("$alpha. $beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.skills.menuVisible());
+        try std.testing.expectEqual(skill_runtime.SkillMenuOrigin.paste, app.skills.menu.origin);
+        try std.testing.expectEqualStrings("beta", app.skills.menu.query());
+    }
+}
+
 test "app_input_runtime skills menu navigation remains interactive while streaming" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

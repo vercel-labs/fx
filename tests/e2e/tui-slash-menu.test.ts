@@ -6147,6 +6147,61 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "a pasted skill after a finished dollar mention opens its menu and is used",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const workspace = join(root, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      // `$alpha.` ends the mention, so it opens no menu, but this
+      // description still matches it.
+      for (const [name, description] of [["alpha-tool", "runs alpha. workflow"], ["beta-tool", "beta steps"]]) {
+        mkdirSync(join(home, ".fx", "skills", name), { recursive: true });
+        writeFileSync(
+          join(home, ".fx", "skills", name, "SKILL.md"),
+          `---\nname: ${name}\ndescription: ${description}\n---\n\n${name} body\n`,
+        );
+      }
+      const gateway = startFakeGateway([fakeGatewayFinalText("pasted mention prompt complete")]);
+      try {
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-pasted-mention-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 120,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.pasteText("$alpha. $beta");
+        await session.waitForPane((pane) => composerContains(pane, "$alpha. $beta") && pane.includes("beta-tool"), 5_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !pane.includes("beta steps"), 5_000);
+
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("pasted mention prompt complete", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("$alpha. $beta-tool");
+        expect(gateway.requests[0]!.body).toContain(join(home, ".fx", "skills", "beta-tool"));
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "selected duplicate skill binds one advertised location",
     async () => {
       const fixture = createExactSkillsMenuFixture();
