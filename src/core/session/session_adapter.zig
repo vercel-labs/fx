@@ -18397,6 +18397,12 @@ test "doctor told to stop counts the sessions it did not finish, and reports its
         }
     };
 
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ t.home, "doctor-stop.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
     var stopped: Watch = .{ .stop = true };
     var cut = try doctorWith(&t.store, alloc, .{
         .limit = 64,
@@ -18417,6 +18423,10 @@ test "doctor told to stop counts the sessions it did not finish, and reports its
     try testing.expectEqual(@as(usize, 0), cut.damaged.items.len);
     // Told before each session and once at the end.
     try testing.expectEqual(total + 1, stopped.len);
+    // The v2 loop says which session it skipped rather than dropping it silently.
+    const trace = try tracedStoreLog(alloc, trace_path);
+    defer alloc.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_doctor_skipped session=") != null);
     for (stopped.calls[0..stopped.len], 0..) |call, done| try testing.expectEqualSlices(usize, &.{ done, total }, &call);
 
     var running: Watch = .{ .stop = false };
@@ -21514,4 +21524,49 @@ test "FXC-2576: a display text above the inline limit saves with a new session's
     defer types.freeHistoryTurnSlice(testing.allocator, history);
     const restored = history[0].assistant.execution.tool_steps[0].tool_results[0];
     try testing.expectEqualStrings(plain, restored.display_output.?);
+}
+
+const CountingWatch = struct {
+    stop_after: usize,
+    calls: usize = 0,
+
+    fn requested(context: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return self.calls > self.stop_after;
+    }
+};
+
+fn tracedStoreLog(alloc: Allocator, path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}
+
+test "the doctor names the v1 session it stopped at" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    _ = try v1.fixture("plain", 2);
+
+    const path = try std.Io.Dir.path.join(alloc, &.{ t.home, "doctor-v1.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    var report: Doctor = .{};
+    defer report.deinit(alloc);
+    // The walk reads both folders, so the stop lands on the doctor's own loop.
+    var watch = CountingWatch{ .stop_after = 2 };
+    try doctorV1(&t.store, alloc, &report, 64, .{ .context = &watch, .requested = CountingWatch.requested });
+    try testing.expect(report.v1_incomplete);
+
+    const trace = try tracedStoreLog(alloc, path);
+    defer alloc.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=doctor_v1_stopped session=") != null);
 }
