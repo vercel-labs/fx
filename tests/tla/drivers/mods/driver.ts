@@ -1407,7 +1407,7 @@ function buildServeLab(
       `-Mbuild_options=${boPath}`,
       `-Mtest_paths=${tpPath}`,
       "--dep", "build_options=sm_bo",
-      `-Msession_manager=${join(stageSrc, "core", "session_manager", "api.zig")}`,
+      `-Msession_manager=${join(stageSrc, "libfx", "session_manager", "api.zig")}`,
       `-Msm_bo=${smBoPath}`,
       "--name", name,
       `-femit-bin=${bin}`,
