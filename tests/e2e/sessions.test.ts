@@ -6189,9 +6189,8 @@ test("fx session <id>/<agent> reads a subagent by the name its parent gave it", 
   }
 }, TIMEOUT * 3);
 
-test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice", async () => {
+test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";
-  const notice = "fx can't read what the session log saved for this subagent, so it was left out and takes no messages. Its own conversation is still saved.";
   // The reviewer's line as fx wrote it, and with the user's request and its
   // context as text that is not UTF-8, which `std.json` saves as bytes. Then
   // values fx never writes: a mode as a number, and the mode "yolo" and the
@@ -6245,17 +6244,18 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
       const reviewer = await command(fixture, gateway, ["session", `${id}/reviewer`, "--json"]);
       expect(reviewer.code).toBe(0);
       expect(JSON.parse(reviewer.stdout).history_len).toBe(kept ? 2 : 1);
-      // The parent hears of a reviewer left out, named, as lost. A notice
-      // taken inside a turn stays its latest user message for each request.
-      const notices = new Set(gateway.requests.flatMap((request: any) => {
-        if (isChildRequest(request.body)) return [];
+      // The user hears of a reviewer left out, by name and id, on stderr.
+      const notice = `fx ask: fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out. That subagent's own log is still saved.\n`;
+      expect(resumed.stderr.includes(notice)).toBe(!kept);
+      expect(resumed.stderr.includes("can't read what this session's log saved")).toBe(!kept);
+      // No model hears it: no report with no work reaches the parent.
+      const frames = gateway.requests.filter((request: any) => {
+        if (isChildRequest(request.body)) return false;
         const text = latestUserOf(request.body);
         const at = text.indexOf(header);
-        if (at < 0) return [];
-        const frame = JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!);
-        return frame.work_id === "" && frame.outcome === "lost" ? [JSON.stringify(frame)] : [];
-      }));
-      expect([...notices]).toEqual(kept ? [] : [JSON.stringify({ agent: "reviewer", child_id: reviewerId, work_id: "", outcome: "lost", output: notice })]);
+        return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
+      });
+      expect(frames).toHaveLength(0);
     } finally {
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
