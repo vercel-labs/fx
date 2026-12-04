@@ -1734,14 +1734,20 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect([bad.code, bad.stdout, bad.stderr]).toEqual([
           2,
           "",
-          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .)\n",
+          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
         ]);
         const tooLong = await runFx(["config", "set", "sandbox_project", "a".repeat(101)], { cwd, env });
         expect(tooLong.code).toBe(2);
         const dotTeam = await runFx(["config", "set", "sandbox_team", ".."], { cwd, env });
-        expect(dotTeam.code).toBe(2);
+        expect([dotTeam.code, dotTeam.stderr]).toEqual([
+          2,
+          "fx config: invalid value for sandbox_team: .. (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
+        ]);
         const dotProj = await runFx(["config", "set", "sandbox_project", "."], { cwd, env });
-        expect(dotProj.code).toBe(2);
+        expect([dotProj.code, dotProj.stderr]).toEqual([
+          2,
+          "fx config: invalid value for sandbox_project: . (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
+        ]);
         expect(settings()).toEqual({ sandbox_team: "acme" });
 
         const unset = await runFx(["config", "unset", "sandbox_team"], { cwd, env });
