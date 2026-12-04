@@ -59,6 +59,9 @@ pub const Extension = enum {
     /// `sh.fx/fxText` on an `agent_message_chunk` that carries text fx wrote, not the model, with
     /// that text's kind, so a client that lists it can tell it from the model's reply.
     fx_text,
+    /// `sh.fx/rawText` on a reply's `agent_message_chunk` whose text lost escape sequences, with
+    /// the chunk's raw text as the model sent it.
+    raw_text,
 
     pub fn capabilityName(self: Extension) []const u8 {
         return switch (self) {
@@ -80,6 +83,7 @@ pub const Extension = enum {
             .list_changes => "sh.fx/listChanges",
             .context_notice => "sh.fx/contextNotice",
             .fx_text => "sh.fx/fxText",
+            .raw_text => "sh.fx/rawText",
         };
     }
 };

@@ -9479,6 +9479,67 @@ test "two clients of a session get the same bytes for fx's own text, and only th
     ++ "\n", follower_bytes);
 }
 
+// Pins the bytes each client of a shared session gets for reply chunks that
+// carry escape bytes, one of them split inside a sequence. The owner lists
+// `sh.fx/rawText` and gets each changed chunk's raw text; the follower lists
+// nothing and gets the bytes fx sent before the key, with each chunk's escape
+// sequences taken out on its own.
+test "two clients of a session get the same bytes for a reply with escape bytes, and only the client that lists sh.fx/rawText gets the raw text" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.raw_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "Plain words, " });
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "then \x1b[31mred\x1b[0m words, " });
+    // A sequence the stream splits across two chunks.
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "a cut \x1b[3" });
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "1mred\x1b[0m end." });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const follower_bytes = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Plain words, "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"then red words, "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"a cut "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1mred end."}}}}
+    ++ "\n", follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Plain words, "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"then red words, "},"_meta":{"sh.fx/rawText":{"text":"then \u001b[31mred\u001b[0m words, "}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"a cut "},"_meta":{"sh.fx/rawText":{"text":"a cut \u001b[3"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1mred end."},"_meta":{"sh.fx/rawText":{"text":"1mred\u001b[0m end."}}}}}
+    ++ "\n", owner);
+}
+
 // Pins the bytes each client of a shared session gets for a command's output,
 // a file diff and a permission card, as the first test does for text, a tool
 // call and a notice. The expected bytes are the ones fx sent before the tool
