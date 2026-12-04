@@ -939,6 +939,12 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     const marker = toolStatusOmissionMarker(cols);
     const clipped_second = scanToolStatusLine(text, first.next, continuation_width - marker.len);
     try out.appendSlice(alloc, text[first.next..clipped_second.end]);
+    // A link that the cut leaves open would take in the marker and whatever
+    // the terminal draws after it, so it closes first.
+    var link: ?[]const u8 = null;
+    updateNoticeHyperlinkState(text[0..first.end], &link);
+    updateNoticeHyperlinkState(text[first.next..clipped_second.end], &link);
+    if (link != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.appendSlice(alloc, marker);
     if (std.mem.findScalar(u8, text, 0x1b) != null) try out.appendSlice(alloc, "\x1b[0m");
     return out.toOwnedSlice(alloc);
@@ -976,6 +982,11 @@ pub fn formatCompactCommandStatus(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, prefix);
+    // A link that the cut leaves open would take in the marker and whatever
+    // the terminal draws after it, so it closes first.
+    var link: ?[]const u8 = null;
+    updateNoticeHyperlinkState(prefix, &link);
+    if (link != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.appendSlice(alloc, "…");
     if (std.mem.findScalar(u8, prefix, 0x1b) != null) {
         try out.appendSlice(alloc, "\x1b[0m");
@@ -1898,6 +1909,17 @@ const NoticeLine = struct {
 
 const notice_osc8_prefix = "\x1b]8;";
 const notice_osc8_close = "\x1b]8;;\x1b\\";
+
+/// Whether an OSC 8 link is still open at the end of `text`. A cut that adds
+/// an omission marker after such text writes `link_close` first, so the
+/// marker and what the terminal draws after it stay out of the link.
+pub fn linkOpenAfter(text: []const u8) bool {
+    var link: ?[]const u8 = null;
+    updateNoticeHyperlinkState(text, &link);
+    return link != null;
+}
+
+pub const link_close = notice_osc8_close;
 const notice_link_underline = "\x1b[4m";
 const notice_link_underline_off = "\x1b[24m";
 
@@ -1930,20 +1952,22 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
     while (std.mem.findPos(u8, fragment, offset, notice_osc8_prefix)) |start| {
         const sequence_end = display_width.ansiSequenceEnd(fragment, start);
         if (sequence_end <= start or sequence_end > fragment.len) return;
+        offset = sequence_end;
         const sequence = fragment[start..sequence_end];
+        // A sequence that the terminal reads as no link, with no terminator
+        // or no second `;`, changes nothing, and the links after it still count.
         const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
             1
         else if (sequence.len >= 2 and sequence[sequence.len - 2] == 0x1b and sequence[sequence.len - 1] == '\\')
             2
         else
-            return;
+            continue;
         const payload = sequence[notice_osc8_prefix.len .. sequence.len - terminator_len];
-        const separator = std.mem.findScalar(u8, payload, ';') orelse return;
+        const separator = std.mem.findScalar(u8, payload, ';') orelse continue;
         active.* = if (separator + 1 == payload.len)
             null
         else
             sequence;
-        offset = sequence_end;
     }
 }
 
@@ -4351,6 +4375,117 @@ test "a tool status line ends at its last word when the next word is too long fo
         const line = scanToolStatusLine(case.text, 0, case.width);
         try std.testing.expectEqualStrings(case.first, case.text[0..line.end]);
         try std.testing.expectEqualStrings(case.rest, case.text[line.next..]);
+    }
+}
+
+test "tool status preview closes a link that its cut leaves open before the marker" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // The second row's cut comes inside the link.
+        .{
+            .text = "first\n\x1b]8;;https://example.com\x1b\\aaaaaaaaaaaaaaaaaaaa\x1b]8;;\x1b\\ done",
+            .cols = 11,
+            .want = "first\n  \x1b]8;;https://example.com\x1b\\aaaaaa\x1b]8;;\x1b\\...\x1b[0m",
+        },
+        // The link opens on the first row and is still open at the cut.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\aaaa bbbb cccc dddd eeee",
+            .cols = 11,
+            .want = "\x1b]8;;https://example.com\x1b\\aaaa bbbb\n  cccc\x1b]8;;\x1b\\...\x1b[0m",
+        },
+        // The text closes its link before the cut, so no second close.
+        .{
+            .text = "first\n\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbbbbbbbbbbbbbbb",
+            .cols = 11,
+            .want = "first\n  \x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbb...\x1b[0m",
+        },
+        // A link with parameters that ends in BEL instead of ST.
+        .{
+            .text = "first\n\x1b]8;id=1;https://example.com\x07aaaaaaaaaaaaaaaaaaaa\x1b]8;;\x07 done",
+            .cols = 11,
+            .want = "first\n  \x1b]8;id=1;https://example.com\x07aaaaaa\x1b]8;;\x1b\\...\x1b[0m",
+        },
+        // At 3 columns the marker takes the whole second row, so the link
+        // that the first row opens closes right before it.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\aaaaaaaaaa",
+            .cols = 3,
+            .want = "\x1b]8;;https://example.com\x1b\\aaa\n\x1b]8;;\x1b\\...\x1b[0m",
+        },
+    };
+    for (cases) |case| {
+        const out = try formatToolStatusPreview(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
+test "a malformed link escape does not stop the link tracker" {
+    // No second `;`: the terminal reads no link, and the link after it counts.
+    try std.testing.expect(linkOpenAfter("\x1b]8;https://bad\x1b\\aa\x1b]8;;https://example.com\x1b\\bb"));
+    // A link that closes after a malformed escape is closed.
+    try std.testing.expect(!linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x07bb\x1b]8;;\x1b\\cc"));
+    // The malformed escape itself opens and closes nothing.
+    try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\bb"));
+    try std.testing.expect(!linkOpenAfter("aa\x1b]8;bad\x1b\\bb"));
+    // An escape with no terminator runs to the end of the text and changes nothing.
+    try std.testing.expect(!linkOpenAfter("aa\x1b]8;bad"));
+    try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad"));
+    // An escape with an empty payload has no second `;` either.
+    try std.testing.expect(!linkOpenAfter("\x1b]8;\x07"));
+    try std.testing.expect(!linkOpenAfter("\x1b]8;\x1b\\"));
+    try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;\x07bb"));
+}
+
+test "tool status cuts read past a malformed link escape" {
+    const alloc = std.testing.allocator;
+    // The preview still closes the link that opens after a malformed escape.
+    const preview = try formatToolStatusPreview(
+        alloc,
+        "first\n\x1b]8;bad\x1b\\\x1b]8;;https://example.com\x1b\\aaaaaaaaaaaaaaaaaaaa done",
+        11,
+    );
+    defer alloc.free(preview);
+    try std.testing.expectEqualStrings(
+        "first\n  \x1b]8;bad\x1b\\\x1b]8;;https://example.com\x1b\\aaaaaa\x1b]8;;\x1b\\...\x1b[0m",
+        preview,
+    );
+    // The compact row does not close again a link that closed after one.
+    const compact = try formatCompactCommandStatus(
+        alloc,
+        "\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\\x1b]8;;\x1b\\ bbbbbbbbbb",
+        6,
+    );
+    defer alloc.free(compact);
+    try std.testing.expectEqualStrings(
+        "\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\\x1b]8;;\x1b\\ bb\u{2026}\x1b[0m",
+        compact,
+    );
+}
+
+test "compact tool status closes a link that its cut leaves open before the marker" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\aaaaaaaaaa\x1b]8;;\x1b\\ done",
+            .want = "\x1b]8;;https://example.com\x1b\\aaaaa\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
+        .{
+            .text = "\x1b]8;id=1;https://example.com\x07aaaaaaaaaa",
+            .want = "\x1b]8;id=1;https://example.com\x07aaaaa\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
+        // The text closes its link before the cut, so no second close.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbbbbbbbbb",
+            .want = "\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bb\u{2026}\x1b[0m",
+        },
+    };
+    for (cases) |case| {
+        const out = try formatCompactCommandStatus(alloc, case.text, 6);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
     }
 }
 

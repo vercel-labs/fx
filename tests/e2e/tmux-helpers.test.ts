@@ -1261,16 +1261,6 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       label: "⚠ Still too long after compacting · press Esc and shorten your message",
       shortLabel: "⚠ Still too long · Esc, then shorten it",
     },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
-    },
   ];
 
   const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];

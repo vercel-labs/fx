@@ -9,7 +9,7 @@ const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
 const env_settings = @import("core/config/env_settings.zig");
 
-pub const version = "0.0.18";
+pub const version = "0.0.19";
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
 /// default handler. Debug and test builds keep formatted safety-panic messages;
@@ -491,7 +491,7 @@ const App = struct {
     }
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
-        var registry = builtin_commands.slash_registry;
+        var registry = builtin_commands.slashRegistry();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
@@ -4474,7 +4474,7 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
     const parsed = try cli_surface.parseInteractiveLaunch(
         alloc,
         cli_args.items,
-        builtin_commands.top_level_registry,
+        builtin_commands.topLevelRegistry(),
     );
     var launch = switch (parsed) {
         .interactive => |value| value,
@@ -4652,9 +4652,11 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const style = topLevelHelpStyle(raw_env);
     var buffer: [builtin_commands.top_level_help_fast_buffer_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    // The registry reads the profile to know whether mods are on.
+    io_mod.setRawEnviron(raw_env);
     const text = try command_specs.renderTopLevelHelpWithStyle(
         fixed.allocator(),
-        builtin_commands.top_level_registry,
+        builtin_commands.topLevelRegistry(),
         columns,
         version,
         style,
@@ -5281,7 +5283,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
         .models_path = builtin_gateway.models_path,
@@ -5319,7 +5321,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
         .models_path = builtin_gateway.models_path,
@@ -5357,7 +5359,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = "",
         .default_agent_step_limit = 0,
         .models_path = "",
@@ -12445,6 +12447,45 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
+}
+
+test "a subagent's rebuilt view keeps its prepared history for the screen's width" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    app.shell.layout = .{
+        .rows = 24,
+        .cols = 70,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("EARLIER_TASK") },
+        .assistant = @constCast("EARLIER_ANSWER"),
+    } }};
+    const Body = struct {
+        fn run(turns: []const types.HistoryTurn, a: *App, agent: *agents.Agent) anyerror!void {
+            try App.SessionAppRuntime.rebuildChildView(a, agent, turns);
+        }
+    };
+    try App.AgentsAppRuntime.visit(&app, child, @as([]const types.HistoryTurn, &history), Body.run);
+
+    // The replay was prepared at the screen's width, so the view keeps it
+    // for its first frame instead of preparing the history again.
+    var cached_at_screen_width: usize = 0;
+    for (child.screen.transcript.notebook.compact_transcript_source_cache.entries) |entry| {
+        if (entry) |cached| {
+            if (cached.cols == 70) cached_at_screen_width += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), cached_at_screen_width);
 }
 
 /// Adds a child with one saved turn and main text in the transcript, then builds

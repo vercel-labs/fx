@@ -963,6 +963,9 @@ const EarlierRun = struct {
     checkpoint: ?session_codec.RecoveryCheckpoint,
     /// The record the turn's first request resumes from.
     resumed: ?types.RecoveryResume,
+    /// The turn's abrupt deaths so far. Steering takes the earlier run's
+    /// place, never its deaths, so the guard reads this count.
+    crashes: u8,
     /// The host shows the text already, or the turn showed it.
     shown: bool,
     /// Steering joined after the text.
@@ -977,7 +980,12 @@ const EarlierRun = struct {
             .{ .record = record.record, .crashes = record.crashes, .continues = job.resumed.stop == .yielded }
         else
             null;
-        return .{ .checkpoint = job.resumed.checkpoint, .resumed = resumed, .shown = job.resumed.source_presented };
+        return .{
+            .checkpoint = job.resumed.checkpoint,
+            .resumed = resumed,
+            .crashes = if (job.resumed.request) |record| record.crashes else 0,
+            .shown = job.resumed.source_presented,
+        };
     }
 
     /// The checkpoint the first step restores, unless steering took its
@@ -1065,35 +1073,69 @@ const EarlierRun = struct {
     }
 };
 
-/// Saves a turn that saw the cancel before its first step, with no steering
-/// to join, as interrupted, with the text `earlier_run` holds, as a cancel in
-/// a step does (`StepCancel.interrupt`).
-fn interruptBeforeFirstStep(
+/// How a turn ends before its first step.
+const FirstStepEnd = enum {
+    /// A cancel with no steering to join: saved as interrupted.
+    cancelled,
+    /// The crash-loop guard: saved as failed, with the notice, and the turn
+    /// returns `error.CrashLoop` (`tests/tla/recovery/Resume.tla` CrashLoopStops).
+    crash_loop,
+};
+
+/// Ends a turn before its first step, with the text `earlier_run` holds,
+/// shown first on a host that does not show it yet. A cancel and the
+/// crash-loop guard both end here, so both keep the earlier run's work.
+fn endBeforeFirstStep(
     deps: *const AgentRuntimeDeps,
+    semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
-    earlier_run: EarlierRun,
+    earlier_run: *EarlierRun,
     completed_tool_names: [][]u8,
     interrupted_persisted: *bool,
     within_turn_suffix: []const ChatMessage,
     finish_trace: *PromptFinishTrace,
+    end: FirstStepEnd,
 ) !void {
-    runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+    try earlier_run.show(deps, semantic_presentation, finish_trace.ctx.turn_id, 0);
     var terminal_materializing = false;
-    try persistCancelledTurn(
-        deps,
-        finalization,
-        job,
-        earlier_run.text(),
-        .turn,
-        completed_tool_names,
-        interrupted_persisted,
-        finish_trace.ctx,
-        within_turn_suffix,
-        null,
-        &terminal_materializing,
-    );
-    finish_trace.finish("interrupted");
+    switch (end) {
+        .cancelled => {
+            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+            try persistCancelledTurn(
+                deps,
+                finalization,
+                job,
+                earlier_run.text(),
+                .turn,
+                completed_tool_names,
+                interrupted_persisted,
+                finish_trace.ctx,
+                within_turn_suffix,
+                null,
+                &terminal_materializing,
+            );
+            finish_trace.finish("interrupted");
+        },
+        .crash_loop => {
+            // The notice starts on its own line after the text, as steering
+            // that joins after it does.
+            if (earlier_run.text().len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
+            try runtime_interruption.persistFailedTurnOnce(
+                deps,
+                finalization,
+                job,
+                earlier_run.text(),
+                interrupted_persisted,
+                finish_trace.ctx,
+                within_turn_suffix,
+                &terminal_materializing,
+            );
+            finish_trace.finish("crash_loop");
+            return error.CrashLoop;
+        },
+    }
 }
 
 /// Shows `text`, a resumed turn's text from its earlier run, on a host that
@@ -8384,6 +8426,12 @@ fn processQueuedPromptInner(
     defer completed_tool_names.deinit(arena);
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    // The crash-loop guard is a resumed turn's first decision: at it the turn
+    // takes no step, whatever waits, such as steering or a saved reply
+    // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
+    if (recovery_rules.stopsTurn(earlier_run.crashes)) {
+        return endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .crash_loop);
+    }
 
     // A resumed turn's images must still be the ones its earlier run sent.
     if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
@@ -8395,7 +8443,7 @@ fn processQueuedPromptInner(
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
                     if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :verify;
-                    try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                    try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
                 debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
@@ -8424,7 +8472,7 @@ fn processQueuedPromptInner(
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :resolve_capabilities;
-                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :resolve_capabilities;
@@ -8432,7 +8480,7 @@ fn processQueuedPromptInner(
     }
     if (config.cancel_flag.load(.seq_cst)) {
         if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
-            try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
     }
@@ -8445,7 +8493,7 @@ fn processQueuedPromptInner(
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
-                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :load_explicit prepared;
@@ -10492,25 +10540,9 @@ fn processQueuedPromptLoop(
         step_scope.request_recovery = &request_recovery;
         // The turn's first request resumes the one a previous fx process left
         // unfinished, unless steering took the earlier run's place.
+        // The turn passed the crash-loop guard as it started, so this start
+        // never stops for it.
         const first_send = try request_recovery.start(route_fast_mode, earlier_run.takeResume());
-        // A turn at the crash-loop guard sends nothing and is saved as failed
-        // before the error returns (`tests/tla/recovery/Resume.tla` CrashLoopStops),
-        // with the text its earlier run wrote, which the step restored.
-        if (request_recovery.stoppedByCrashLoop()) {
-            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
-            try runtime_interruption.persistFailedTurnOnce(
-                deps,
-                finalization,
-                job,
-                stream_ctx.interruption_source_or(""),
-                &interrupted_persisted,
-                step_ctx,
-                within_turn_suffix.items,
-                &stop_state.terminal_materializing,
-            );
-            finish_trace.finish("crash_loop");
-            return error.CrashLoop;
-        }
         if (first_send == null) {
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends

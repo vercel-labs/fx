@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
@@ -2288,7 +2289,7 @@ pub const PickerView = struct {
             else
                 4,
             .connections => connectionChoiceCount(),
-            .provider => provider_picker_catalog.visible_providers.len,
+            .provider => provider_picker_catalog.offeredProviders().len,
             .sign_in, .api_key => 0,
             .change_team => teamFilter(self.teams, self.team_query).count(),
             .switch_credential => gatewaySourceCount(self.available_sources) + 1,
@@ -2312,8 +2313,8 @@ pub const PickerView = struct {
                 else => null,
             },
             .connections => connectionChoiceAt(index),
-            .provider => if (index < provider_picker_catalog.visible_providers.len)
-                .{ .provider = provider_picker_catalog.visible_providers[index] }
+            .provider => if (index < provider_picker_catalog.offeredProviders().len)
+                .{ .provider = provider_picker_catalog.offeredProviders()[index] }
             else
                 null,
             .sign_in, .api_key => null,
@@ -2434,12 +2435,24 @@ const connection_actions: []const AcquisitionAction = blk: {
     break :blk actions ++ [_]AcquisitionAction{.setup};
 };
 
+/// `connection_actions` without Google's rows, while `experimental.google` is off.
+const connection_actions_without_google: []const AcquisitionAction = blk: {
+    var actions: []const AcquisitionAction = &.{};
+    for (provider_picker_catalog.visible_providers_without_google) |id| actions = actions ++ connectionActions(id);
+    break :blk actions ++ [_]AcquisitionAction{.setup};
+};
+
+fn offeredConnectionActions() []const AcquisitionAction {
+    return if (experiments.on(.google)) connection_actions else connection_actions_without_google;
+}
+
 fn connectionChoiceCount() usize {
-    return connection_actions.len;
+    return offeredConnectionActions().len;
 }
 
 fn connectionChoiceAt(index: usize) ?Choice {
-    return if (index < connection_actions.len) .{ .action = connection_actions[index] } else null;
+    const actions = offeredConnectionActions();
+    return if (index < actions.len) .{ .action = actions[index] } else null;
 }
 
 /// Teams match by name or slug, and keep their order, as every fx menu
@@ -7343,6 +7356,27 @@ test "reconcileAfterGoogleLogout clears active gemini_api_key credential" {
     const changed = try runtime.reconcileAfterGoogleLogout(alloc);
     try std.testing.expect(changed);
     try std.testing.expect(runtime.credentialSource() == null);
+}
+
+test "with experimental.google off, the provider stage and the connections list have no Google rows" {
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    var picker: Runtime = .{};
+    var view = picker.pickerView();
+    view.stage = .provider;
+    const expected = [_]model_provider.ProviderId{ .gateway, .codex, .grok };
+    try std.testing.expectEqual(expected.len, view.choiceCount());
+    for (expected, 0..) |id, index| {
+        try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
+    }
+    view.stage = .connections;
+    try std.testing.expect(view.choiceCount() > 0);
+    for (0..view.choiceCount()) |index| {
+        const choice = view.choiceAt(index).?;
+        try std.testing.expect(!choice.eql(.{ .action = .google_login }));
+        try std.testing.expect(!choice.eql(.{ .action = .gemini_api_key }));
+    }
+    try std.testing.expect(view.choiceAt(view.choiceCount()) == null);
 }
 
 test "auth provider stage lists Vercel, Google, Codex, then Grok" {

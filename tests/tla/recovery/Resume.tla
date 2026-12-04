@@ -51,7 +51,10 @@
 (*   reaches the log in the continuation's first write before any rerun or *)
 (*   send. A close-ended or yielded turn continues with its count          *)
 (*   unchanged. A question the record was already waiting on ("other":     *)
-(*   sign-in, quota, and the like) is still shown again on launch.         *)
+(*   sign-in, quota, and the like) is still shown again on launch. The     *)
+(*   guard is the first decision: a reply the earlier run saved is         *)
+(*   delivered, and a message the user sends joins as steering, only after *)
+(*   it, and steering keeps the turn's count (Steer).                      *)
 (*                                                                         *)
 (* A save and the send it goes with are one step: the record cannot tell a *)
 (* send that was saved but not yet sent from one on the wire, so a death   *)
@@ -74,7 +77,7 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "yield_unsaved", "note_turn", "cancel_strands",
          "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
          "guard_asks", "no_guard", "tool_death_uncounted",
-         "rerun_death_uncounted"}
+         "rerun_death_uncounted", "guard_late"}
 
 Procs == {1, 2}
 Reqs  == 1..MaxReq
@@ -227,6 +230,12 @@ Launch(p) ==
             \* Planted defect resume_answered: so does one whose final
             \* answer was saved.
             /\ t.work # "final" \/ Bug = "resume_answered"
+        \* A turn whose final answer was saved before a crash or a close
+        \* ended it delivers that answer and sends nothing
+        \* (orchestrator.zig deliversSavedResponse).
+        delivers ==
+            /\ ~resumable /\ t.req > 0 /\ t.work = "final"
+            /\ t.st \in {"crash", "closed"}
         \* A crash adds 1 unless the turn was yielded or closed. Planted
         \* defect tool_death_uncounted: only a death with a send in flight
         \* counts, as the old module did.
@@ -235,7 +244,10 @@ Launch(p) ==
             /\ ~t.yield
             /\ (Bug # "tool_death_uncounted" \/ (t.rec.ph = "sending" /\ ~t.rec.clean))
         c == Min(t.crashes + (IF isCrash THEN 1 ELSE 0), CrashLoopAfter)
-        atGuard == c >= CrashLoopAfter /\ Bug # "no_guard"
+        \* Planted defect guard_late: the guard is not the launch's first
+        \* decision; it looks only at the first send (Save), after a saved
+        \* answer was delivered or a steer took the earlier run's place.
+        atGuard == c >= CrashLoopAfter /\ Bug \notin {"no_guard", "guard_late"}
         \* A question the record was already waiting on ("other") is shown
         \* again on launch.
         ask(q) == /\ turn' = [req |-> t.req, st |-> "open", work |-> t.work,
@@ -248,7 +260,7 @@ Launch(p) ==
     /\ ps[p].pc = "off"
     /\ lock = {} \/ Bug = "no_lock"
     /\ lock' = lock \cup {p}
-    /\ IF ~resumable \/ Today
+    /\ IF (~resumable /\ ~delivers) \/ Today
           THEN /\ turn' = t
                /\ ps' = [ps EXCEPT ![p] = Idle(t.req)]
                /\ stranded' = (stranded \/ resumable)
@@ -257,6 +269,10 @@ Launch(p) ==
                     [] atGuard ->
                          /\ turn' = [t EXCEPT !.st = "stopped", !.rec = NoRec, !.crashes = c]
                          /\ ps' = [ps EXCEPT ![p] = Idle(t.req)]
+                    [] delivers ->
+                         /\ turn' = [t EXCEPT !.st = "open", !.crashes = c]
+                         /\ ps' = [ps EXCEPT ![p] = [pc |-> "final", req |-> t.req, cont |-> FALSE,
+                                       md |-> c, q |-> "none", auto |-> TRUE]]
                     [] t.rec.ph = "need" -> ask(t.rec.need)
                     [] OTHER ->
                          /\ turn' = t
@@ -296,6 +312,18 @@ UserContinue(p) ==
 Enter(p) ==
     /\ ps[p].pc \in {"ask", "need"}
     /\ ps' = [ps EXCEPT ![p].pc = "save", ![p].q = "none", ![p].auto = FALSE]
+    /\ UNCHANGED <<turn, lock, faults, fate, answered, deaths, stranded, up, split>>
+
+\* A message the user sends while a resumed turn waits for its first send
+\* joins it as steering, in the earlier run's place: the turn no longer
+\* resends that run's request on its own, and its count of deaths stays.
+\* Planted defect guard_late: the steer also hides the count from the
+\* guard at the first send, as the record that carried it did
+\* (orchestrator.zig EarlierRun.takeResume).
+Steer(p) ==
+    /\ Proposed /\ ps[p].pc = "save" /\ ps[p].auto /\ Holds(p) /\ ~up.pending
+    /\ ps' = [ps EXCEPT ![p].auto = FALSE,
+                        ![p].md = IF Bug = "guard_late" THEN 0 ELSE @]
     /\ UNCHANGED <<turn, lock, faults, fate, answered, deaths, stranded, up, split>>
 
 \* The request ends as cancelled: its turn, written now if it was not yet.
@@ -346,6 +374,8 @@ Quit(p) ==
 Rerun(p) ==
     /\ Proposed /\ ps[p].pc = "save" /\ ps[p].cont /\ Holds(p) /\ ~up.pending
     /\ turn.req = ps[p].req /\ turn.st \in {"crash", "closed"}
+    \* No rerun at the guard's count (prompt.zig rerun_step).
+    /\ ps[p].md < CrashLoopAfter
     /\ IF Bug = "rerun_death_uncounted"
           THEN /\ UNCHANGED <<turn, split>>
                /\ ps' = [ps EXCEPT ![p].pc = "rerun"]
@@ -365,10 +395,15 @@ RerunDone(p) ==
 Save(p) ==
     /\ ps[p].pc = "save" /\ Holds(p)
     /\ ~(up.pending /\ (~ps[p].cont \/ Bug = "yield_first"))
-    /\ IF Bug = "send_before_save"
-          THEN /\ ps' = [ps EXCEPT ![p].pc = "late"]
+    /\ CASE Bug = "guard_late" /\ ps[p].auto /\ ps[p].md >= CrashLoopAfter ->
+              /\ turn' = [turn EXCEPT !.st = "stopped", !.rec = NoRec, !.crashes = ps[p].md]
+              /\ ps' = [ps EXCEPT ![p] = Idle(ps[p].req)]
+              /\ UNCHANGED split
+         [] Bug = "send_before_save" ->
+               /\ ps' = [ps EXCEPT ![p].pc = "late"]
                /\ UNCHANGED <<turn, split>>
-          ELSE /\ ps' = [ps EXCEPT ![p].pc = "flight", ![p].cont = FALSE]
+         [] OTHER ->
+               /\ ps' = [ps EXCEPT ![p].pc = "flight", ![p].cont = FALSE]
                /\ turn' = Written(p, IF Today THEN NoRec ELSE
                                      [ph |-> "sending", clean |-> FALSE, need |-> "none"])
                /\ split' = (split \/ Splits(p))
@@ -588,7 +623,7 @@ Init ==
 
 Next ==
     \E p \in Procs :
-        \/ Launch(p) \/ Prompt(p) \/ UserContinue(p) \/ Enter(p) \/ Esc(p)
+        \/ Launch(p) \/ Prompt(p) \/ UserContinue(p) \/ Enter(p) \/ Steer(p) \/ Esc(p)
         \/ Quit(p) \/ Rerun(p) \/ RerunDone(p) \/ Save(p) \/ LateSave(p)
         \/ Respond(p) \/ Finish(p) \/ ToolsDone(p) \/ Fail(p) \/ Retry(p)
         \/ NeedFail(p) \/ EndFail(p) \/ Kill(p) \/ Close(p) \/ Upgrade(p)
@@ -615,12 +650,12 @@ NoFalseCrash ==
     /\ turn.req > 0 => turn.crashes <= deaths[turn.req]
 
 \* With the world's true count of abrupt deaths of a turn at CrashLoopAfter
-\* or more, no process sends or reruns for that turn, and the turn ended
-\* without a question.
+\* or more, no process sends, reruns, or delivers a saved answer for that
+\* turn, and the turn ended without a question.
 CrashLoopStops ==
     \A r \in Reqs : deaths[r] >= CrashLoopAfter =>
         \A p \in Procs : ps[p].req = r =>
-            /\ ps[p].pc \notin {"save", "rerun", "flight", "late"}
+            /\ ps[p].pc \notin {"save", "rerun", "flight", "late", "final"}
             /\ ps[p].q = "none"
 
 \* A request whose final answer was saved is never sent again on its own.

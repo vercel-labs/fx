@@ -85,6 +85,9 @@ const Extra = struct {
     children: []const []const u8 = &.{},
     /// What each of `children` does, in the same order.
     child_descriptions: []const []const u8 = &.{},
+    /// Child keys fx reads but no list, schema, or completion shows: the
+    /// features that ship dark in `experiments.zig`.
+    secret_children: []const []const u8 = &.{},
     /// The strings fx accepts for a string key, or for each value of a string
     /// map, with a fixed set.
     values: []const []const u8 = &.{},
@@ -144,6 +147,14 @@ pub const Key = struct {
         for (self.children()) |child| {
             if (std.mem.eql(u8, child, name)) return true;
         }
+        return self.hasSecretChild(name);
+    }
+
+    pub fn hasSecretChild(self: Key, name: []const u8) bool {
+        const extra = self.extra orelse return false;
+        for (extra.secret_children) |child| {
+            if (std.mem.eql(u8, child, name)) return true;
+        }
         return false;
     }
 
@@ -189,7 +200,7 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
-    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions }, .description = "Unfinished features, off by default" },
+    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "google", "mods" } }, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
@@ -476,6 +487,30 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 
     try std.testing.expect(unknownPart("statusLine.context.x") != null);
     try std.testing.expect(unknownPart("maxxing_mode") != null);
+}
+
+test "secret experiments are known settings that no list of children names" {
+    for ([_][]const u8{ "experimental.mods", "experimental.google" }) |path| {
+        try std.testing.expect(unknownPart(path) == null);
+    }
+    const experimental = find("experimental").?;
+    try std.testing.expect(experimental.hasChild("mods") and experimental.hasChild("google"));
+    for (experimental.children()) |child| {
+        try std.testing.expect(!experimental.hasSecretChild(child));
+    }
+
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"experimental":{"mods":true,"google":true,"mdos":true}}
+    , .{});
+    defer parsed.deinit();
+    const unknown = try findUnknown(alloc, parsed.value, .profile);
+    defer alloc.free(unknown);
+    try std.testing.expectEqual(@as(usize, 1), unknown.len);
+    try std.testing.expectEqualStrings("mdos", unknown[0].name);
+    for (unknown[0].known) |name| {
+        try std.testing.expect(!std.mem.eql(u8, name, "mods") and !std.mem.eql(u8, name, "google"));
+    }
 }
 
 test "a non-object file has no unknown keys" {

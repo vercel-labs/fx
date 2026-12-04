@@ -186,9 +186,9 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assert_reported_safely(output, b"non-root owner")
 
     def test_a_call_by_a_relative_path_from_a_subfolder_keeps_the_finding(self) -> None:
-        # The script changes to the repository root after it sources its
-        # helper, so the helper must find its own folder by an absolute path.
-        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+        # The script changes to the repository root, so it keeps its own path
+        # whole first, to find zig_imports.py next to it.
+        for name in ("check-public-surface.sh", "zig_imports.py"):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
         self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
@@ -201,7 +201,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
     def test_a_finding_leaves_no_python_bytecode(self) -> None:
         # report runs Python with -B, so a finding writes no scripts/__pycache__,
         # which would make a sandbox sync of the worktree refuse.
-        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+        for name in ("check-public-surface.sh", "zig_imports.py"):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
         self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
@@ -214,7 +214,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
     def test_a_script_name_that_starts_with_a_dash_still_runs(self) -> None:
         # dirname takes a leading - as an option unless -- comes first.
         self.write("scripts/-check-public-surface.sh", SCRIPT_PATH.read_bytes())
-        for name in ("zig-imports.sh", "zig_imports.py"):
+        for name in ("zig_imports.py",):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
         self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
@@ -227,7 +227,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
     def test_a_script_in_a_folder_whose_name_starts_with_a_dash_still_runs(self) -> None:
         # dirname -- gives -tree/scripts, which source reads as an option
         # unless -- comes first.
-        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+        for name in ("check-public-surface.sh", "zig_imports.py"):
             self.write(f"-tree/scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
         self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
@@ -239,7 +239,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
 
     def test_a_script_in_a_folder_named_dash_still_runs(self) -> None:
         # dirname gives -, and cd -- - goes to $OLDPWD instead.
-        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+        for name in ("check-public-surface.sh", "zig_imports.py"):
             self.write(f"-/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
         self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
         (self.root / "elsewhere").mkdir()
@@ -252,7 +252,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
 
     def test_a_finding_is_reported_with_cdpath_exported(self) -> None:
-        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+        for name in ("check-public-surface.sh", "zig_imports.py"):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
         self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
         elsewhere = self.root / "elsewhere"
@@ -304,8 +304,8 @@ class CheckPublicSurfaceTests(unittest.TestCase):
             )
 
     def test_no_temporary_folder_is_left_behind(self) -> None:
-        # zig-imports.sh makes a folder and a trap that removes it; the audit's
-        # own trap replaces that one, so it must remove both folders.
+        # The audit unpacks the render fixture into a folder of its own, and
+        # its trap removes it.
         tools = tempfile.TemporaryDirectory()
         self.addCleanup(tools.cleanup)
         if os.pathsep in tools.name:

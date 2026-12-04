@@ -27,7 +27,7 @@ from scripts.pgso.pipeline import (
     validate_archive_unchanged,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable
+from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable, llvm_profile_runtime
 
 TARGET = "aarch64-macos"
 DISPLAY_NAME = "macOS arm64"
@@ -101,6 +101,9 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     return sdk, version
 
 
+PROFILE_RUNTIME = "darwin/libclang_rt.profile_osx.a"
+
+
 def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, pathlib.Path]:
     """Apple's linker, signing, and inspection tools, and the LLVM profile runtime."""
     strip = _resolve_executable("strip", "strip")
@@ -137,18 +140,7 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
     if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", sdk_version) is None:
         raise PgsoError(f"invalid macOS SDK version: {sdk_version}")
 
-    resource_output = _capture(
-        (str(clang), "--print-resource-dir"),
-        "clang resource directory",
-    )
-    resource_dir = pathlib.Path(resource_output).expanduser().resolve()
-    profile_runtime = (
-        resource_dir / "lib" / "darwin" / "libclang_rt.profile_osx.a"
-    )
-    if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
-        raise PgsoError(
-            f"missing LLVM profile runtime: {profile_runtime}"
-        )
+    profile_runtime = llvm_profile_runtime(clang, PROFILE_RUNTIME)
 
     return (
         Tools(
