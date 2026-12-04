@@ -1180,6 +1180,8 @@ const App = struct {
         self.rex_rename.stopForProcessExit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
+        // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+        main_agent.mcp_call.end();
         main_agent.managed_executions.terminateForProcessExit();
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
@@ -1275,6 +1277,8 @@ const App = struct {
 
         main_agent.worker.requestShutdown();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
+        // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+        main_agent.mcp_call.end();
         main_agent.managed_executions.shutdown();
         self.terminal_client.closeOwnedTerminals();
         self.upgrader.stop();
@@ -1490,6 +1494,9 @@ const App = struct {
 
     pub fn run(self: *App) !void {
         const callbacks = RenderAppRuntime.eventLoopCallbacks(self);
+        // A command's `fx mcp call` asks the loop to build its context, so it
+        // wakes the loop instead of waiting for its idle poll.
+        agents.setMcpCallWake(shell_runtime.wakeLoop);
         while (true) {
             const exit_cause = try event_loop.run(
                 self.terminal,
@@ -4195,6 +4202,7 @@ const App = struct {
         SessionAppRuntime.ensureTranscriptWindow(self, agent);
         const was_paused_by_prompt = app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent);
         const handlers = app_callbacks.Bindings(App).workerEventHandlers(agent);
+        AgentAppRuntime.serviceMcpCallBuilds(self, agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
         try tickAgentWorkerOnce(self, agent, handlers);
         const now_paused_by_prompt = app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent);
         if (!was_paused_by_prompt and now_paused_by_prompt and agent.worker.hasPendingEvents()) {

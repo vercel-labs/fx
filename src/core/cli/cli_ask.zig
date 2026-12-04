@@ -99,6 +99,7 @@ const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -771,6 +772,12 @@ const AskContext = struct {
     deps: RunDeps,
     workspace_root: []const u8,
     workspace_access: workspace_access.WorkspaceAccess = .{},
+    /// This run's agent in the `fx mcp call` bridge (`mcpCallAgent`), given
+    /// on first use.
+    mcp_call_agent_id: std.atomic.Value(u32) = .init(0),
+    /// One permission prompt on the terminal at a time: a command's
+    /// `fx mcp call` can ask while the turn asks too.
+    cli_prompt_mutex: std.Io.Mutex = .init,
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
@@ -1322,7 +1329,38 @@ const AskContext = struct {
         };
         if (self.mcp_host) |h| h.catalog.wire(&tc);
         tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities, &self.mcp_terminal_hung_up);
+        tc.mcp_call_agent = self.mcpCallAgent();
         return tc;
+    }
+
+    /// What this run's agent lends its commands' `fx mcp call` for their whole
+    /// life: a check and a call built for each request from the run's state
+    /// then. A check that needs a person asks on the terminal when this run
+    /// may, as the run's own prompts do, and is refused as a direct call's is
+    /// when it may not (R5.2).
+    fn mcpCallAgent(self: *AskContext) mcp_call_capability.AgentCapability {
+        return .{ .context = @ptrCast(self), .id = self.mcpCallAgentId(), .open_fn = openMcpCall };
+    }
+
+    fn mcpCallAgentId(self: *AskContext) u32 {
+        const current = self.mcp_call_agent_id.load(.acquire);
+        if (current != 0) return current;
+        const fresh = mcp_call_capability.nextAgentId();
+        return self.mcp_call_agent_id.cmpxchgStrong(0, fresh, .acq_rel, .acquire) orelse fresh;
+    }
+
+    /// Runs on a bridge thread. The sign-in is read and copied under its lock,
+    /// since a refresh on the turn's thread replaces it.
+    fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+        const self: *AskContext = @ptrCast(@alignCast(raw));
+        self.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer self.credential_mutex.unlock(io_mod.getIo());
+        var ctx = cliAdmissionContext(self, &.{}, null);
+        ctx.api_key = try arena.dupe(u8, self.api_key);
+        ctx.gateway_team = if (self.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (self.account_id) |id| try arena.dupe(u8, id) else null;
+        ctx.cancel_flag = null;
+        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
     }
 
     fn modelVisibleProjectContext(self: *const AskContext) []const u8 {
@@ -3221,6 +3259,8 @@ fn promptCliPermissionApproval(
 ) !PermissionApprovalPromptResult {
     if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
+    ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);

@@ -1646,7 +1646,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's always approval given while main's command runs does not reach that command's fx mcp call, which asks, and main's next command's call does not",
+    "a subagent's always approval given while main's command runs reaches that command's later fx mcp call, which runs with no prompt, and main's next command's call too",
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
@@ -1668,10 +1668,11 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
         expect(existsSync(join(workspace, "mcp-exit-1.txt"))).toBe(false);
         writeFileSync(join(workspace, "go"), "");
-        // The command began before the approval, so its own call asks.
-        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the approval runs its call with no prompt.
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        // Main's next command starts after the approval, so its call does not.
+        expect(approvalOpen(await session.capturePane())).toBe(false);
+        // Main's next command's call does not ask either.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 0 });
         for (const n of [1, 2]) expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");
       });
@@ -1680,7 +1681,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "/permissions reset while main's command runs does not reach that command's fx mcp call, and main's next command's call asks",
+    "/permissions reset while main's command runs reaches that command's later fx mcp call, which asks, and main's next command's call asks too",
     async () => {
       const finished = new Set<string>();
       const gates = { later: held() };
@@ -1703,10 +1704,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(grants.before).toMatch(/Session grants +1$/);
         expect(grants.after).toMatch(/Session grants +none$/);
         writeFileSync(join(workspace, "go"), "");
-        // The command read the approvals when it started, so its call does not ask.
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the reset asks for its call.
+        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "mcp-exit-1.txt"), "utf8").trim()).toBe("exit=0");
-        // The next command starts after the reset, so its call asks.
+        // The next command's call asks too.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
       });

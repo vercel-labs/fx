@@ -7,9 +7,10 @@
 //! it without first inspecting it.
 //!
 //! The call meets the same permission rules, prompt, and review as a direct
-//! call of the tool by the agent that ran the command. It works while that
-//! command runs. When the shell call that started the command returns first,
-//! a call waits until a shell call follows the command with `interact`.
+//! call of the tool by the agent that ran the command, at the moment of the
+//! call. It works while that command runs, whether or not a shell call checks
+//! on it. A call that needs a person when no one can be asked waits up to 2
+//! minutes for a turn of that agent.
 //!
 //! `fx mcp call list SERVER`, `search QUERY`, and `help TOOL` print plain
 //! text about the tools that agent may use, so a command can find a tool and
@@ -37,7 +38,8 @@ pub const exit = struct {
     /// A usage mistake, as for every `fx mcp` verb.
     pub const usage: u8 = 2;
     /// No running fx shell command to reach: outside fx, after the command
-    /// ended, no shell call followed within 2 minutes, or another fx version.
+    /// ended, no turn of its agent within 2 minutes to ask a person, or
+    /// another fx version.
     pub const unavailable: u8 = 3;
     /// fx had no room for the call within its wait; nothing ran.
     pub const busy: u8 = 4;

@@ -843,6 +843,15 @@ pub const WorkerRuntime = struct {
     /// under `worker_mutex` and read with no lock (`userWait`), so a reader
     /// that holds other locks cannot deadlock with a wait that is ending.
     permission_waits: std.atomic.Value(u32) = .init(0),
+    /// Permission requests that wait for the one being asked to be answered.
+    /// The worker asks one at a time, and a command's `fx mcp call` can ask
+    /// while a turn asks too. Changed under `worker_mutex`.
+    permission_requests_in_line: std.atomic.Value(u32) = .init(0),
+    /// The request being asked is a command's `fx mcp call`, which a person
+    /// answers on screen whether or not a turn runs, so it is awaited while
+    /// the worker is idle too (`requestPermissionAnyTime`). Guarded by
+    /// `worker_mutex`.
+    pending_permission_any_time: bool = false,
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -4002,6 +4011,36 @@ pub const WorkerRuntime = struct {
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
     })!permission_request.OwnedPermissionResponse {
+        return self.requestPermissionWhen(alloc, request, review, observer, false);
+    }
+
+    /// `requestPermissionBlockingWithReview` for a command's `fx mcp call`: the
+    /// person is asked at once, whether or not a turn of this worker runs.
+    pub fn requestPermissionAnyTime(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
+    ) permission_request.RequestCloneError!permission_request.OwnedPermissionResponse {
+        return self.requestPermissionWhen(alloc, request, review, null, true) catch |err| switch (err) {
+            error.PermissionRegistrationFailed,
+            error.PermissionCapacityExceeded,
+            => unreachable,
+            else => |request_err| return request_err,
+        };
+    }
+
+    fn requestPermissionWhen(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
+        observer: ?PermissionRequestObserver,
+        any_time: bool,
+    ) (permission_request.RequestCloneError || error{
+        PermissionRegistrationFailed,
+        PermissionCapacityExceeded,
+    })!permission_request.OwnedPermissionResponse {
         var shared_request: ?permission_request.OwnedPermissionRequest =
             try permission_request.OwnedPermissionRequest.dupe(
                 alloc,
@@ -4011,6 +4050,19 @@ pub const WorkerRuntime = struct {
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+
+        // One request is asked at a time: a later one waits for the earlier
+        // one's answer, so no answer reaches the wrong asker.
+        _ = self.permission_requests_in_line.fetchAdd(1, .release);
+        while (self.pending_permission_waiting and !self.worker_stop_requested) {
+            self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch break;
+        }
+        _ = self.permission_requests_in_line.fetchSub(1, .release);
+        if (self.pending_permission_waiting or self.worker_stop_requested) {
+            shared_request.?.deinit(alloc);
+            shared_request = null;
+            return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
+        }
 
         shared_request.?.id = try self.allocatePermissionRequestIdLocked();
         if (self.pending_permission_request_shared) |*old| old.deinit(alloc);
@@ -4022,6 +4074,7 @@ pub const WorkerRuntime = struct {
         }
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
+        self.pending_permission_any_time = any_time;
 
         if (observer) |value| {
             value.observe_fn(
@@ -4030,9 +4083,11 @@ pub const WorkerRuntime = struct {
                 self.pending_permission_request_shared.?.view(),
             ) catch |err| {
                 self.pending_permission_waiting = false;
+                self.pending_permission_any_time = false;
                 self.pending_permission_request_shared.?.deinit(alloc);
                 self.pending_permission_request_shared = null;
                 self.pending_permission_review = null;
+                self.worker_cond.broadcast(io_mod.getIo());
                 return err;
             };
         }
@@ -4046,12 +4101,15 @@ pub const WorkerRuntime = struct {
         const response = self.pending_permission_response orelse
             permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
         self.pending_permission_waiting = false;
+        self.pending_permission_any_time = false;
         self.pending_permission_response = null;
         if (self.pending_permission_request_shared) |*old| {
             old.deinit(alloc);
             self.pending_permission_request_shared = null;
         }
         self.pending_permission_review = null;
+        // The next request in line may ask now.
+        self.worker_cond.broadcast(io_mod.getIo());
         return response;
     }
 
@@ -4147,7 +4205,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn permissionRequestAwaitedLocked(self: *const WorkerRuntime) bool {
-        return self.worker_processing and
+        return (self.worker_processing or self.pending_permission_any_time) and
             !self.worker_stop_requested and
             self.pending_permission_waiting and
             self.pending_permission_request_shared != null;
@@ -10105,6 +10163,35 @@ fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
     return error.TestExpectedEqual;
 }
 
+fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
+    defer state.returned.set(io_mod.getIo());
+    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null) catch |err| {
+        state.err = err;
+        return;
+    };
+    defer response.deinit();
+    state.decision = response.decision;
+}
+
+test "a command's fx mcp call asks at once while no turn runs, and its answer reaches it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    // No turn runs.
+    runtime.worker_processing = false;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fx mcp call?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow fx mcp call?");
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), state.decision);
+    var after = try runtime.snapshotState(alloc);
+    defer after.deinit(alloc);
+    try std.testing.expect(after.pending_permission_request == null);
+    try std.testing.expect(!runtime.pending_permission_any_time);
+}
+
 test "permission blocking handles submit and stop" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -10166,6 +10253,57 @@ test "permission blocking handles submit and stop" {
     var shutdown_snapshot = try shutdown_runtime.snapshotState(alloc);
     defer shutdown_snapshot.deinit(alloc);
     try std.testing.expect(shutdown_snapshot.pending_permission_request == null);
+}
+
+fn waitForPermissionsInLine(worker: *WorkerRuntime, expected: u32) !void {
+    var attempts: usize = 0;
+    while (attempts < 1000) : (attempts += 1) {
+        if (worker.permission_requests_in_line.load(.acquire) == expected) return;
+        io_mod.sleep(1 * std.time.ns_per_ms);
+    }
+    return error.TestExpectedEqual;
+}
+
+test "a second permission request waits for the first one's answer, so each asker gets its own" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    var first = PermissionThreadState{};
+    const first_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
+    const first_id = try waitForPermissionLabel(&runtime, "first");
+    // A command's `fx mcp call` asks while the turn's own request is open.
+    var second = PermissionThreadState{};
+    const second_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &second, &runtime, "second" });
+    try waitForPermissionsInLine(&runtime, 1);
+    try std.testing.expectEqual(first_id, try waitForPermissionLabel(&runtime, "first"));
+
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, first_id, .once));
+    first_thread.join();
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, first.decision.?);
+    const second_id = try waitForPermissionLabel(&runtime, "second");
+    try std.testing.expect(second_id != first_id);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, second_id, .deny));
+    second_thread.join();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, second.decision.?);
+    try std.testing.expectEqual(@as(u32, 0), runtime.permission_requests_in_line.load(.acquire));
+
+    // A stop answers a request that waits in line too.
+    var stop_runtime = WorkerRuntime{};
+    defer stop_runtime.deinit(alloc);
+    stop_runtime.worker_processing = true;
+    var asked = PermissionThreadState{};
+    const asked_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &asked, &stop_runtime, "asked" });
+    _ = try waitForPermissionLabel(&stop_runtime, "asked");
+    var waiting = PermissionThreadState{};
+    const waiting_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &waiting, &stop_runtime, "waiting" });
+    try waitForPermissionsInLine(&stop_runtime, 1);
+    stop_runtime.requestStop();
+    asked_thread.join();
+    waiting_thread.join();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, asked.decision.?);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, waiting.decision.?);
 }
 
 test "permission response accepts feedback ownership" {

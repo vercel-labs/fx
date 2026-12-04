@@ -349,15 +349,16 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  match QUERY, one per line: the name, a tab, and the description.
             \\  help prints the arguments TOOL takes and what it does.
             \\  Works only in a command that fx's shell tool runs, until that command
-            \\  ends. When the shell call returns first, the command's calls wait
-            \\  until a shell interact checks on it, for up to 2 minutes. Asks
-            \\  permission as a direct call of TOOL would; list, search, and help
-            \\  need none and show only the tools that agent may use.
+            \\  ends, also after its shell call returns. Asks permission as a
+            \\  direct call of TOOL would at that moment; in an editor that asks
+            \\  only during a prompt, a call that needs an answer waits up to 2
+            \\  minutes for the next one. list, search, and help need no permission
+            \\  and show only the tools that agent may use.
             \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a command fx's shell tool runs, after that command ends,
-            \\  after 2 minutes with no shell call checking on it, or against another
-            \\  fx version, 4 when too many calls are running, 5 when permission is
-            \\  not granted, and 6 when the tool returns an error.
+            \\  3 outside a command fx's shell tool runs, after that command or its
+            \\  agent ends, after 2 minutes with no prompt to ask in, or against
+            \\  another fx version, 4 when too many calls are running, 5 when
+            \\  permission is not granted, and 6 when the tool returns an error.
             \\
         , .{ p, p, p, p }),
     }

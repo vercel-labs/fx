@@ -55,6 +55,9 @@ const permission_auto_classifier = @import("../core/permissions/auto_classifier.
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
+const permission_prompter = @import("../core/permissions/permission_prompter.zig");
+const mcp_call_capability = @import("../core/tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
@@ -1161,6 +1164,10 @@ const AcpContext = struct {
         if (comptime !host_target.is_wasm) {
             if (self.mcpHost()) |h| h.catalog.wire(&tc);
         }
+        // Main's own calls: a subagent's run lends its commands its own
+        // agent (`subagent_agent_adapter`), and a bridge request's context,
+        // which has a route of its own, starts no command.
+        if (self.route == null and mcpCallServes(self.state)) tc.mcp_call_agent = mcpCallAgent(self.state);
         return tc;
     }
 
@@ -2088,8 +2095,12 @@ const PromptExitScope = struct {
     first_grants: ?[]types.PermissionGrant = null,
     dynamic_tool_arena: ?*std.heap.ArenaAllocator = null,
     complete_title_task: bool = false,
+    /// The prompter this turn lent its session's commands' `fx mcp call`.
+    mcp_call_turn: ?*BridgeTurnAsker = null,
 
     noinline fn release(self: *const PromptExitScope) void {
+        // First: a question of the turn uses the turn's context and observer.
+        if (self.mcp_call_turn) |asker| asker.end();
         if (self.complete_title_task and self.session.title_task != null) {
             completeAcpTitleTask(self.state, self.session);
         }
@@ -2278,6 +2289,14 @@ pub fn handlePromptWithInputId(
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
     scope.end_observer_turn = true;
+    // While this request runs, a person can answer the session's commands'
+    // `fx mcp call` prompts in this turn.
+    var mcp_call_turn: BridgeTurnAsker = undefined;
+    if (mcpCallServes(state)) {
+        mcp_call_turn = .{ .ctx = &ctx, .lease = &state.mcp_call_lease, .turn = ctx.user_turn_id, .agent = state.mcp_call_lease.agentId() };
+        mcp_call_turn.start();
+        scope.mcp_call_turn = &mcp_call_turn;
+    }
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
     scope.recovery_checkpoint = &recovery_checkpoint;
@@ -3955,14 +3974,146 @@ fn requestAcpPermission(
     _: ?*const diff_mod.FileReview,
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return askAcpPermission(ctx, alloc, request, call, null);
+}
+
+/// The prompter a prompt turn lends its session's commands' `fx mcp call`
+/// for the turn (`mcp_call_lease.zig`): it asks in this turn, as the turn's
+/// own prompts do, and the turn's end takes its question back.
+const BridgeTurnAsker = struct {
+    ctx: *AcpContext,
+    lease: *server.mcp_call_lease.TurnLease,
+    turn: u64,
+    /// The session's agent in the bridge, as the turn started.
+    agent: u32,
+
+    /// The turn starts: it lends its prompter first, so the requests that
+    /// waited for a turn find it when the bridge checks them again.
+    fn start(self: *BridgeTurnAsker) void {
+        self.lease.lend(self.prompter(), self.turn);
+        mcp_call_bridge.turnStarted(self.agent);
+    }
+
+    /// The turn ends: the bridge first learns that no turn runs, so a
+    /// question taken back waits for the next turn, and then the turn takes
+    /// its prompter and its open questions back.
+    fn end(self: *BridgeTurnAsker) void {
+        mcp_call_bridge.turnEnded(self.agent);
+        self.lease.revoke(withdrawMcpCallQuestions, @ptrCast(self.ctx.state));
+    }
+
+    fn prompter(self: *BridgeTurnAsker) permission_prompter.Prompter {
+        return .{
+            .observer = self.ctx.observer,
+            .context = @ptrCast(self),
+            .request_fn = requestAcpBridgePermission,
+            .retain_grant_fn = retainAcpBridgeGrant,
+            .person_answers = true,
+        };
+    }
+};
+
+fn withdrawMcpCallQuestions(raw: *anyopaque) void {
+    server.cancelBridgePermissionRequests(@ptrCast(@alignCast(raw)));
+}
+
+/// Whether the session's commands reach their MCP tools with `fx mcp call`:
+/// where the bridge exists, for a client that can be asked, with fx's own
+/// shell tool.
+fn mcpCallServes(state: *const server.ServerState) bool {
+    if (comptime !mcp_call_bridge.supported) return false;
+    return state.initialized and state.cfg.allowsNativeTools();
+}
+
+/// What the open session's agent lends its commands' `fx mcp call`.
+fn mcpCallAgent(state: *server.ServerState) mcp_call_capability.AgentCapability {
+    return .{ .context = @ptrCast(state), .id = state.mcp_call_lease.agentId(), .open_fn = openMcpCall };
+}
+
+/// Runs on a bridge thread: builds one request's check and call from the
+/// open session as it is now, with copies of what a switch of the model or
+/// the mode frees. Its prompts go to the running prompt turn, if one runs
+/// (`mcp_call_lease.zig`); between turns a check that needs a person waits
+/// for the next one. The session that started the command must still be
+/// the open one: a closed session's agent has ended.
+fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+    const state: *server.ServerState = @ptrCast(@alignCast(raw));
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    if (!state.mcp_call_lease.isAgent(opening.agent_id)) return error.AgentEnded;
+    const session = if (state.active_session) |*active| active else return error.AgentEnded;
+    const route = try arena.create(ModelRoute);
+    route.* = try ModelRoute.take(arena, state, session);
+    const ctx = try arena.create(AcpContext);
+    ctx.* = .{
+        .alloc = state.alloc,
+        .state = state,
+        .session_id = try arena.dupe(u8, session.session_id),
+        .captured_mode = try arena.dupe(u8, session.mode),
+        .captured_permission_mode = session.permission_mode,
+        .captured_mcp_host = .{ .host = session.mcp_host },
+        .route = route,
+    };
+    const sign_in = try ctx.toolSignInLocked(arena);
+    const grants = try types.dupePermissionGrantSlice(arena, session.session_grants);
+    var tc = ctx.toolContextWithSignIn(sign_in, grants);
+    tc.session_grants = grants;
+    tc.permission_prompter = try state.mcp_call_lease.prompter(arena);
+    // No turn's cancel, observer, or progress applies to the call.
+    tc.cancel_flag = null;
+    tc.observer = null;
+    tc.on_mcp_progress = null;
+    return tool_runtime.openBridgeRequest(arena, .{ .ctx = tc, .prompt_later = true }, opening);
+}
+
+fn requestAcpBridgePermission(
+    raw: *anyopaque,
+    alloc: Allocator,
+    request: permission_request.PermissionRequest,
+    call: ToolCall,
+    _: ?*const diff_mod.FileReview,
+    _: ?[]const PermissionGrant,
+) anyerror!permission_request.OwnedPermissionResponse {
+    const asker: *BridgeTurnAsker = @ptrCast(@alignCast(raw));
+    return askAcpPermission(asker.ctx, alloc, request, call, asker);
+}
+
+fn retainAcpBridgeGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+    const asker: *BridgeTurnAsker = @ptrCast(@alignCast(raw));
+    return retainAcpGrant(@ptrCast(asker.ctx), tool_name, target_path, shell_epoch);
+}
+
+/// Asks the client, in `ctx`'s turn, whether `call` may run. `bridge` is set
+/// for a command's `fx mcp call`: its question shows only while the turn
+/// that lent `bridge` runs, under a card of its own that this finishes with
+/// the answer, since no row of the call shows in ACP.
+fn askAcpPermission(
+    ctx: *AcpContext,
+    alloc: Allocator,
+    request: permission_request.PermissionRequest,
+    asked_call: ToolCall,
+    bridge: ?*BridgeTurnAsker,
+) anyerror!permission_request.OwnedPermissionResponse {
     var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
     defer validated_arguments.deinit();
-    try writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json);
+    try writeValidatedToolArguments(alloc, &validated_arguments.writer, asked_call.arguments_json);
 
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var pending_arena = std.heap.ArenaAllocator.init(alloc);
+    defer pending_arena.deinit();
+    // A request asks again in each turn until one answers, so each turn's
+    // card has its own id.
+    var call = asked_call;
+    if (bridge) |asker| call.id = try pending_arena.allocator().print("{s}-turn-{d}", .{ asked_call.id, asker.turn });
+
     prompt_test_controls.pauseBeforePermissionInsert();
     if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
-    const request_id = server.beginPermissionRequest(ctx.state) orelse
+    if (bridge) |asker| if (!asker.lease.startQuestion(asker.turn)) return error.PermissionPromptUnavailable;
+    // Until the client has the question, a turn end waits to take it back.
+    var question_started = bridge != null;
+    defer if (question_started) bridge.?.lease.questionShown();
+    const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
+    const request_id = begun orelse
         return if (server.outboundClosedOrCancelled(ctx.state))
             error.Cancelled
         else
@@ -3972,11 +4123,9 @@ fn requestAcpPermission(
         _ = server.awaitPermissionDecision(ctx.state, request_id);
     }
 
-    var pending_arena = std.heap.ArenaAllocator.init(alloc);
-    defer pending_arena.deinit();
-    // A card the call already has (a shell call's, for `fx mcp call`) is
-    // finished by that call's own transport; a card this check creates is
-    // finished here, with the answer.
+    // A card the call already has (a shell call's) is finished by that
+    // call's own transport; a card this check creates is finished here, with
+    // the answer.
     const had_card = ctx.hasPublishedToolCall(call.id);
     const for_subagent = subagentCardAgent(call.id) != null;
     const tool_call_id = try ctx.sendToolCallPending(pending_arena.allocator(), call);
@@ -4015,7 +4164,22 @@ fn requestAcpPermission(
         "session/request_permission",
         params.writer.buffered(),
     );
+    if (question_started) {
+        question_started = false;
+        bridge.?.lease.questionShown();
+    }
     const decision = server.awaitPermissionDecision(ctx.state, request_id);
+    if (bridge) |asker| if (!had_card) {
+        // A failed update costs only the card's status, as below.
+        const finished = switch (decision) {
+            .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "Allowed. The command's fx mcp call runs.", null),
+            else => ctx.sendToolCallError(tool_call_id, if (asker.lease.turnRuns(asker.turn))
+                "Refused. The command's fx mcp call runs nothing."
+            else
+                "The turn ended before an answer. The command's fx mcp call asks again in the next turn."),
+        };
+        finished catch |err| debug_trace.logf("acp", "fx mcp call approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
+    };
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
