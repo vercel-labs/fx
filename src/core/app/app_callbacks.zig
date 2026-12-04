@@ -336,7 +336,7 @@ pub fn Bindings(comptime App: type) type {
             var deps: agent_runtime.AgentRuntimeDeps = .{
                 .ctx = @ptrCast(agent),
                 .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
-                    app.agentStreamProvider()
+                    app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
                 .cooperative_transport_pulse = if (comptime @hasDecl(App, "cooperativeTransportPulse")) .{

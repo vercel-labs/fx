@@ -3056,7 +3056,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 45);
+      let grid = await waitForHelpMenu(session, 44);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -3072,7 +3072,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 45);
+      grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -3083,11 +3083,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 45);
+      await waitForHelpMenu(session, 44);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 45"),
+        (current) => hasEmptyComposer(current) && !current.includes("Commands 44"),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -3096,7 +3096,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 45);
+      await waitForHelpMenu(session, 44);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -3113,7 +3113,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 45);
+      await waitForHelpMenu(session, 44);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -3688,7 +3688,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 45);
+      grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -6082,6 +6082,126 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         await session.waitForReplyAndTurnEnd("mention space prompt complete", 10_000);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("$man now");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "Up on a finished dollar mention moves the cursor when only a skill description matches it",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx", "skills", "alpha-tool"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      // `$alpha.` ends the mention, so no menu is drawn, but this
+      // description still matches it.
+      writeFileSync(
+        join(home, ".fx", "skills", "alpha-tool", "SKILL.md"),
+        "---\nname: alpha-tool\ndescription: runs alpha. workflow\n---\n\nAlpha body\n",
+      );
+      const gateway = startFakeGateway([fakeGatewayFinalText("hidden mention prompt complete")]);
+      try {
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-hidden-mention-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 120,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("-l '$alpha.'");
+        await session.waitForPane((pane) => composerContains(pane, "$alpha.") && !pane.includes("alpha-tool"), 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("-l 'Z'");
+        await session.waitForPane((pane) => composerContains(pane, "Z$alpha."), 5_000);
+
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("hidden mention prompt complete", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("Z$alpha.");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  // The paste holds the finished mention, or finishes the one typed before.
+  for (const [label, typed, pasted] of [
+    ["after a finished dollar mention", "", "$alpha. $beta"],
+    ["that finishes the typed dollar mention", "$alpha", ". $beta"],
+  ] as const) test(
+    `a pasted skill ${label} opens its menu and is used`,
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const workspace = join(root, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      // `$alpha.` ends the mention, so it opens no menu, but this
+      // description still matches it.
+      for (const [name, description] of [["alpha-tool", "runs alpha. workflow"], ["beta-tool", "beta steps"]]) {
+        mkdirSync(join(home, ".fx", "skills", name), { recursive: true });
+        writeFileSync(
+          join(home, ".fx", "skills", name, "SKILL.md"),
+          `---\nname: ${name}\ndescription: ${description}\n---\n\n${name} body\n`,
+        );
+      }
+      const gateway = startFakeGateway([fakeGatewayFinalText("pasted mention prompt complete")]);
+      try {
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-pasted-mention-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 120,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+
+        if (typed) {
+          await session.sendKeys(`-l '${typed}'`);
+          await session.waitForPane((pane) => composerContains(pane, typed) && pane.includes("skills   < All >"), 5_000);
+        }
+        await session.pasteText(pasted);
+        // The menu draws its header and the pasted skill's row.
+        await session.waitForPane(
+          (pane) => composerContains(pane, "$alpha. $beta") && pane.includes("skills   < All >") && pane.includes("beta-tool"),
+          5_000,
+        );
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => composerContains(pane, "beta-tool") && !pane.includes("skills   < All >"), 5_000);
+
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("pasted mention prompt complete", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("$alpha. $beta-tool");
+        expect(gateway.requests[0]!.body).toContain(join(home, ".fx", "skills", "beta-tool"));
 
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

@@ -183,6 +183,14 @@ class UnitTestShardTests(unittest.TestCase):
             (src / "b.zig").write_text("test {}\nconst t = \"test\";\n", encoding="utf-8")
             self.assertEqual({"a": 3}, shards.test_files(src))
 
+    def test_only_the_white_space_zig_reads_separates_test_from_its_name(self) -> None:
+        # Python's \s also takes a form feed, a vertical tab, and a no-break
+        # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_text('test\x0c"ff" {}\ntest\x0b"vt" {}\ntest\u00a0"nbsp" {}\ntest\t"tab" {}\ntest\r\n"crlf" {}\n', encoding="utf-8")
+            self.assertEqual(["tab", "crlf"], shards._named_tests(path))
+
     def test_an_unclosed_test_name_ends_at_its_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "a.zig"

@@ -4,6 +4,7 @@ const agent_steps = @import("agent_steps.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
@@ -504,6 +505,7 @@ fn mergeProfileAndModProviders(
     var settings_reg = settings_providers;
     errdefer if (settings_reg) |*reg| reg.deinit(alloc);
 
+    if (!experiments.on(.mods)) return settings_reg;
     const root_path = mods_root_path orelse return settings_reg;
     // The merged registry keeps the settings definitions as they are, so they
     // must live in the arena it takes over. A registry without an arena owns
@@ -6213,6 +6215,55 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
     try std.testing.expect(hasDiagnosticContaining(detailed.diagnostics, "escape-mod"));
     try std.testing.expect(hasDiagnosticContaining(detailed.diagnostics, "must stay inside the mod"));
     try std.testing.expect(!hasDiagnosticContaining(detailed.diagnostics, "off-mod"));
+}
+
+test "with experimental.mods off, every loader keeps the settings providers and no mod provider or mod diagnostic" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const mods_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    try writeFixtureFile(
+        tmp.dir,
+        "home/.fx/settings.json",
+        "{\"providers\":{\"winner\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://settings.example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
+    );
+    try installFixtureMod(alloc, &tmp, mods_root, "mod-win",
+        \\{"name":"mod-win","version":"1","providers":{"from-mod":{"protocol":"openai-chat-completions","base_url":"https://mod.example.com/v1","auth":{"type":"none"}}}}
+    );
+    var mods_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx/mods", .{});
+    defer mods_dir.close(io_mod.getIo());
+    try mods_dir.symLink(io_mod.getIo(), ".store/dangling-0000000000000001", "broken-mod", .{ .is_directory = true });
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    var merged_settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    defer merged_settings.deinit(alloc);
+    var direct = try loadConfiguredProviders(alloc);
+    defer direct.deinit(alloc);
+
+    for ([_]configured_provider.Registry{ detailed.settings.providers.?, merged_settings.providers.?, direct }) |reg| {
+        try std.testing.expectEqual(@as(usize, 1), reg.definitions.len);
+        try std.testing.expectEqualStrings("https://settings.example.com/v1", reg.get("winner").?.base_url);
+        try std.testing.expect(reg.get("from-mod") == null);
+    }
+    try std.testing.expect(!hasDiagnosticContaining(detailed.diagnostics, "broken-mod"));
+    try std.testing.expect(!hasDiagnosticContaining(detailed.diagnostics, "mod-win"));
 }
 
 test "mod provider binding_identity stays stable across unchanged update and changes when provider changes" {

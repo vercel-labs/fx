@@ -230,7 +230,7 @@ jobs:
       - name: Build and load the native SDK addon
         if: needs.detect.outputs.sdk_native == 'true' && matrix.shard.native_sdk
         run: |
-          zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe
+          zig build libfx-napi -Dnapi-surface=core
           npm run --prefix sdk test:node-napi
 
   # Real fx processes take the MCP credential store's lock on the macOS

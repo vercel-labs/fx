@@ -26,6 +26,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const types = @import("../shared/types.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
 const visual_layout = @import("../../ui/input/visual_layout.zig");
 const input_presentation = @import("../../ui/footer/input_presentation.zig");
@@ -595,6 +596,10 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeSkillsMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasField(App, "skills")) return false;
+            // Each arrow key passes here, so a menu not drawn reads no
+            // footer, and its keys go to the composer: a `$` mention can
+            // keep the menu open with nothing drawn.
+            if (!app.skills.menuVisible()) return false;
             return app.skills.moveMenuSelectionVisibleRows(delta, try skillsMenuVisibleRows(app, agent));
         }
 
@@ -2677,6 +2682,69 @@ test "inline skill completion stays inactive when its suffix cannot render" {
         "aged-menu",
         rt.visibleInlineSkillCompletion(&app, (&app).agent()).?.suffix,
     );
+}
+
+/// An app with a skills menu and a footer that counts each read of its row
+/// budget, which copies the queued steering messages.
+const SkillsMoveTestApp = struct {
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    skills: skill_runtime.Runtime = .{},
+    shell: struct {
+        layout: struct { rows: u16 = 40, cols: u16 = 100, content_bottom: u16 = 30 } = .{},
+    } = .{},
+    main_agent: struct {
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        worker: struct {
+            snapshot_calls: usize = 0,
+
+            pub fn snapshotSteeringPresentation(self: *@This(), _: std.mem.Allocator) !worker_runtime.SteeringPresentationSnapshot {
+                self.snapshot_calls += 1;
+                return .{};
+            }
+        } = .{},
+    } = .{},
+};
+
+test "an arrow key reads no footer for the skills menu while it is closed" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(SkillsMoveTestApp);
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "skill-a", .description = "", .path = "/tmp/skill-a/SKILL.md", .source = .global_fx },
+        .{ .name = "skill-b", .description = "", .path = "/tmp/skill-b/SKILL.md", .source = .global_fx },
+    };
+    var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+    defer app.input_runtime.deinit(alloc);
+
+    try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
+
+    // Open, the move reads the footer's rows once and moves the selection.
+    app.skills.openMenu();
+    try std.testing.expect(try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
+    try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
+}
+
+test "an arrow key leaves a hidden $ mention menu alone and reads no footer" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(SkillsMoveTestApp);
+    // `$alpha.` is a finished mention, so no menu is drawn, but the
+    // description still matches it.
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+    };
+    var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+    defer app.input_runtime.deinit(alloc);
+
+    for ([_][]const u8{ "missing", "alpha." }) |query| {
+        app.skills.openMenuWithQuery(.dollar, null, query);
+        try std.testing.expect(app.skills.menu.active);
+        try std.testing.expect(!app.skills.menuVisible());
+        try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, -1));
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
+    }
+    try std.testing.expect(app.skills.menuItemCount() > 0);
 }
 
 test "model picker ownership suppresses inline skill completion" {

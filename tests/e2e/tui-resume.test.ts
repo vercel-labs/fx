@@ -17621,7 +17621,8 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
       permission: {},
       provider: "google",
       model: `google/${GEMINI_MODEL}`,
-      ...(workspaceCapture ? { experimental: { workspace_capture: true } } : {}),
+      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+      experimental: { google: true, ...(workspaceCapture ? { workspace_capture: true } : {}) },
     }),
   );
 }

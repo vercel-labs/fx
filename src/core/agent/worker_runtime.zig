@@ -158,6 +158,26 @@ pub const SteeringBoundaryResult = union(enum) {
     interrupt,
 };
 
+/// What a turn takes over from a turn that stopped, set as one value for the
+/// turn that resumes it (`QueuedPrompt.resumed`).
+pub const ResumedTurn = struct {
+    /// Present only when an explicit host action resumes a durable paused
+    /// model turn. The same ownership rules as the other queued fields apply.
+    checkpoint: ?session_codec.RecoveryCheckpoint = null,
+    /// The request a previous fx process left unfinished, which this turn's
+    /// first model request resumes.
+    request: ?types.RecoveryResume = null,
+    /// Continues a turn a previous fx process stopped, from `checkpoint`, as
+    /// the same turn: the user's own message and the turn's pieces, never a
+    /// note in place of the user's message. `request` still decides whether
+    /// the first request goes at once.
+    stop: ?continuation.Stop = null,
+    /// True when this output surface already contains the checkpoint's
+    /// assistant source. Recovery still restores the source for overlap and
+    /// persistence, but publishes only novel continuation text.
+    source_presented: bool = false,
+};
+
 pub const QueuedPrompt = struct {
     turn_id: u64 = 0,
     input_id: ?u64 = null,
@@ -206,21 +226,10 @@ pub const QueuedPrompt = struct {
     attached_files: context_contract.AttachedFiles = .{},
     agent_settings: AgentTurnSettings = .{},
     snapshot_file_ownerships: []types.SnapshotFileOwnership = &.{},
-    /// Present only when an explicit host action resumes a durable paused
-    /// model turn. The same ownership rules as the other queued fields apply.
-    recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null,
-    /// The request a previous fx process left unfinished, which this turn's
-    /// first model request resumes.
-    recovery_resume: ?types.RecoveryResume = null,
-    /// Continues a turn a previous fx process stopped, from
-    /// `recovery_checkpoint`, as the same turn: the user's own message and the
-    /// turn's pieces, never a note in place of the user's message. `recovery_resume`
-    /// still decides whether the first request goes at once.
-    continuation: ?continuation.Stop = null,
-    /// True when this output surface already contains the checkpoint's
-    /// assistant source. Recovery still restores the source for overlap and
-    /// persistence, but publishes only novel continuation text.
-    recovery_source_already_presented: bool = false,
+    /// What this turn resumes of a stopped one. Only the turn that resumes it
+    /// carries it: a turn copied from this one, as a report's turn is, starts
+    /// with none (`.{}`).
+    resumed: ResumedTurn = .{},
     /// The interactive transcript already contains this exact user turn.
     /// Worker begin publishes only its identity so the UI can consume the
     /// pending owner without painting a duplicate card.
@@ -1826,7 +1835,7 @@ pub const WorkerRuntime = struct {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.WorkerStopped;
         }
-        if (queued.recovery_checkpoint != null and
+        if (queued.resumed.checkpoint != null and
             !recoveryContinuationAdmission(
                 self.worker_processing,
                 self.queuedWorkCountLocked(),
@@ -1844,8 +1853,8 @@ pub const WorkerRuntime = struct {
             if (queued.input_id == null and
                 queued.author == .user and
                 queued.work_id == null and
-                queued.recovery_checkpoint == null and
-                queued.recovery_resume == null)
+                queued.resumed.checkpoint == null and
+                queued.resumed.request == null)
             {
                 if (accepted_hooks) |hooks| {
                     if (hooks.record_accepted(hooks.ctx, queued.prompt, queued.images)) |input_id| {
@@ -1886,7 +1895,7 @@ pub const WorkerRuntime = struct {
             withdrawUnadmittedInput(accepted_hooks, queued.input_id);
             return error.WorkerStopped;
         }
-        if (queued.recovery_checkpoint != null and
+        if (queued.resumed.checkpoint != null and
             !recoveryContinuationAdmission(
                 self.worker_processing,
                 self.queuedWorkCountLocked(),
@@ -1946,14 +1955,13 @@ pub const WorkerRuntime = struct {
     /// Every newly submitted user/parent prompt stays visible from admission
     /// until its turn paints it: as steering while it can join the running
     /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`), already-presented turns, recovery
-    /// checkpoints, resumed requests (`recovery_resume != null`), and continued
-    /// continued turns (`continuation`) are omitted so internal notes
+    /// reports/messages (`author == .child`), already-presented turns, and
+    /// turns that resume a stopped one (`resumed`) are omitted so internal notes
     /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
         if (prompt.author == .child) return false;
-        if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
-        if (prompt.recovery_resume != null or prompt.continuation != null) return false;
+        if (prompt.user_prompt_already_presented or prompt.resumed.checkpoint != null) return false;
+        if (prompt.resumed.request != null or prompt.resumed.stop != null) return false;
         return true;
     }
 
@@ -2139,7 +2147,7 @@ pub const WorkerRuntime = struct {
     /// though it carries main's work id: that turn is in its log, so the
     /// next launch continues it again (`tests/tla/recovery/ChildResume.tla`).
     fn fromAnotherAgent(prompt: QueuedPrompt) bool {
-        if (prompt.continuation != null) return false;
+        if (prompt.resumed.stop != null) return false;
         return switch (prompt.mail) {
             .message => true,
             .report => false,
@@ -2984,19 +2992,19 @@ pub const WorkerRuntime = struct {
         errdefer if (!transfer_history) {
             types.freeHistoryTurnSlice(alloc, job_history);
         };
-        if (queued.continuation == .yielded) {
+        if (queued.resumed.stop == .yielded) {
             try self.worker_events.append(alloc, .{
                 .begin_continued_prompt = .{ .turn_id = queued.turn_id, .author = queued.author },
             });
-        } else if (queued.recovery_resume != null) {
+        } else if (queued.resumed.request != null) {
             try self.worker_events.append(alloc, .{
                 .begin_resumed_prompt = .{ .turn_id = queued.turn_id, .author = queued.author },
             });
-        } else if (queued.recovery_checkpoint == null and queued.user_prompt_already_presented) {
+        } else if (queued.resumed.checkpoint == null and queued.user_prompt_already_presented) {
             try self.worker_events.append(alloc, .{
                 .begin_presented_prompt = queued.turn_id,
             });
-        } else if (queued.recovery_checkpoint == null) {
+        } else if (queued.resumed.checkpoint == null) {
             const begin_prompt = try types.dupeUserTurn(alloc, .{ .text = queued.prompt, .images = queued.images, .work_id = queued.work_id, .author = queued.author, .input_id = queued.input_id });
             errdefer types.freeUserTurn(alloc, begin_prompt);
             if (queued.skill_bindings.len > 0 or queued.skill_display_spans.len > 0) {
@@ -4576,7 +4584,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     if (prompt.snapshot_file_ownerships.len > 0) {
         alloc.free(prompt.snapshot_file_ownerships);
     }
-    if (prompt.recovery_checkpoint) |checkpoint| {
+    if (prompt.resumed.checkpoint) |checkpoint| {
         var owned = checkpoint;
         owned.deinit(alloc);
     }
@@ -4608,7 +4616,7 @@ fn discardQueuedPrompt(
     if (prompt.stale_shell_handles) {
         debug_trace.logf("worker", "stale shell handles note dropped with queued prompt turn_id={d}", .{prompt.turn_id});
     }
-    if (prompt.recovery_checkpoint == null) {
+    if (prompt.resumed.checkpoint == null) {
         image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
@@ -6422,7 +6430,7 @@ test "a subagent's continuation of a turn a restart stopped still queues while t
     // fx continues the subagent's stopped turn, which carries main's work id.
     var continued = try makePrompt(alloc, "work", "model");
     continued.work_id = try alloc.dupe(u8, "fxop:main-work");
-    continued.continuation = .yielded;
+    continued.resumed.stop = .yielded;
     try runtime.admitInteractivePrompt(alloc, continued);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
@@ -6843,8 +6851,8 @@ test "a turn that continues a yielded one begins as continued, not resumed" {
     defer runtime.deinit(alloc);
     var prompt = try makePrompt(alloc, "ok", "model");
     prompt.turn_id = 42;
-    prompt.recovery_resume = .{};
-    prompt.continuation = .yielded;
+    prompt.resumed.request = .{};
+    prompt.resumed.stop = .yielded;
     try runtime.enqueuePrompt(alloc, prompt);
     const next = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, next);
@@ -7674,9 +7682,9 @@ test "snapshotSteeringPresentation hides queued recovery_resume note" {
     var prompt = try makePrompt(alloc, session_runtime.resumed_request_prompt, "model");
     prompt.author = .user;
     prompt.delivery = .ordinary;
-    prompt.recovery_checkpoint = null;
+    prompt.resumed.checkpoint = null;
     prompt.user_prompt_already_presented = false;
-    prompt.recovery_resume = .{};
+    prompt.resumed.request = .{};
     try runtime.enqueuePrompt(alloc, prompt);
 
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
@@ -7696,9 +7704,9 @@ test "snapshotSteeringPresentation hides a queued continued turn's prompt" {
     var prompt = try makePrompt(alloc, "continued-prompt", "model");
     prompt.author = .user;
     prompt.delivery = .ordinary;
-    prompt.recovery_checkpoint = null;
+    prompt.resumed.checkpoint = null;
     prompt.user_prompt_already_presented = false;
-    prompt.continuation = .yielded;
+    prompt.resumed.stop = .yielded;
     try runtime.enqueuePrompt(alloc, prompt);
 
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
@@ -7745,15 +7753,15 @@ test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-b
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(presented));
 
     var with_checkpoint = base;
-    with_checkpoint.recovery_checkpoint = checkpoint;
+    with_checkpoint.resumed.checkpoint = checkpoint;
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_checkpoint));
 
     var with_resume = base;
-    with_resume.recovery_resume = .{};
+    with_resume.resumed.request = .{};
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_resume));
 
     var continued = base;
-    continued.continuation = .yielded;
+    continued.resumed.stop = .yielded;
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(continued));
 
     try std.testing.expectEqualStrings(
@@ -10924,7 +10932,7 @@ test "discarding queued recovery releases metadata without deleting saved images
     var owned = true;
     defer if (owned) freeQueuedPrompt(alloc, prompt);
     prompt.images = try types.dupeImageAttachmentSlice(alloc, &images);
-    prompt.recovery_checkpoint = try (session_codec.RecoveryCheckpoint{
+    prompt.resumed.checkpoint = try (session_codec.RecoveryCheckpoint{
         .turn_id = 1,
         .user = .{ .text = @constCast("recover"), .images = @constCast(&images) },
         .assistant_source = @constCast(""),
@@ -12659,7 +12667,7 @@ test "eb03: recovery_resume prompt never calls record_accepted and gets no input
 
     var resume_prompt = try makePrompt(alloc, "Resuming the interrupted request.", "model");
     resume_prompt.author = .user;
-    resume_prompt.recovery_resume = .{};
+    resume_prompt.resumed.request = .{};
     try runtime.enqueuePrompt(alloc, resume_prompt);
 
     try std.testing.expectEqual(@as(usize, 0), state.calls);
