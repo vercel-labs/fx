@@ -323,9 +323,11 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) !void {
     var saved: std.Io.Writer.Allocating = .init(alloc);
     try text_utils.writeJsonCompact(record, &saved.writer);
     _ = try json_decode.text_only.parseFromSliceLeaky(Installation, alloc, saved.written(), .{});
-    var again: std.Io.Writer.Allocating = .init(alloc);
-    try text_utils.writeJsonCompact(try decode(alloc, saved.written()), &again.writer);
-    try std.testing.expectEqualStrings(saved.written(), again.written());
+    const again = try decode(alloc, saved.written());
+    try std.testing.expectEqualDeep(record, again);
+    var resaved: std.Io.Writer.Allocating = .init(alloc);
+    try text_utils.writeJsonCompact(again, &resaved.writer);
+    try std.testing.expectEqualStrings(saved.written(), resaved.written());
 }
 
 test "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same" {

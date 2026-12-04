@@ -327,6 +327,7 @@ fn fuzzDecode(_: void, smith: *testing.Smith) !void {
     _ = try json_decode.text_only.parseFromSliceLeaky(Wire, scratch.allocator(), saved, .{});
     var again = decode(testing.allocator, id, saved) orelse return error.TestUnexpectedResult;
     defer again.deinit();
+    try testing.expectEqualDeep(decoded.entry, again.entry);
     const resaved = try encode(testing.allocator, id, again.entry);
     defer testing.allocator.free(resaved);
     try testing.expectEqualStrings(saved, resaved);
