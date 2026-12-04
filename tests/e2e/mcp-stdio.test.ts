@@ -6170,6 +6170,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   // A root whose server answers with a short result: at once, or, with
   // `hold`, only after the file `release` exists. Then it writes one line to
   // `started` for each call it gets, so a test sees how many run at once.
+  // The bridge's trace lines for a request that waits for room, and for one
+  // it lets go because its client left (`mcp_call_bridge.zig` `serve`).
+  const WAITS_FOR_ROOM_TRACE = "waits for room";
+  const CLIENT_LEFT_TRACE = "its client left while it waited; nothing ran";
   const queueRoot = (label: string, hold: boolean) => {
     const root = bridgeRoot(label);
     const profilePath = join(root.home, ".fx", "mcp.json");
@@ -6672,14 +6676,14 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
 
   test("fx exits while a command's calls run and one waits for room, and the waiting one never runs", async () => {
     const root = queueRoot("bridge-waiting-at-exit", true);
+    let waitedForRoom = false;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command: manyCalls(17), yield_time_ms: 0 }),
       async () => {
         // Sixteen run on the server and hold there; the seventeenth waits
-        // for room. A fixed window is the point: no event announces a call
-        // that does not start.
+        // for room, as the bridge's trace says.
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
-        await Bun.sleep(500);
+        waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         return fakeGatewayFinalText("BRIDGE_LEFT_WAITING");
       },
     ], {
@@ -6689,9 +6693,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const started = Date.now();
     const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: fixtureEnv(root, activeGateway),
+      env: { ...fixtureEnv(root, activeGateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
       timeoutMs: 40_000,
     });
+    expect(waitedForRoom).toBe(true);
     expect(result.code).toBe(0);
     expect(Date.now() - started).toBeLessThan(30_000);
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_LEFT_WAITING");
@@ -6714,14 +6719,16 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     ].join("; ");
     let killError = "";
     let codes: string[] = [];
+    let waitedForRoom = false;
+    let letGo = false;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
       async () => {
         await waitUntil(() => startedCalls(root) >= 16, 30_000);
         writeFileSync(join(root.workspace, "start"), "");
         const clientPid = Number(await waitForFileValue(join(root.workspace, "client.pid"), 5_000));
-        // The call is queued for room by now; no event says so.
-        await Bun.sleep(500);
+        // The bridge's trace says when the call waits for room.
+        waitedForRoom = await waitForFileText(root.traceLogPath, WAITS_FOR_ROOM_TRACE, 10_000);
         try {
           // Only the call's own pid: a pid below 1 would signal a whole process group.
           if (!Number.isInteger(clientPid) || clientPid < 1) throw new Error(`no client pid (got "${clientPid}")`);
@@ -6729,8 +6736,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         } catch (error) {
           killError = String(error);
         }
-        // The bridge notices the gone client within its poll interval.
-        await Bun.sleep(500);
+        // Room frees only once the bridge has let the gone client's call go.
+        letGo = await waitForFileText(root.traceLogPath, CLIENT_LEFT_TRACE, 10_000);
         writeFileSync(join(root.root, "release"), "");
         await waitUntil(() => exitCodes(root).length === 16, 30_000);
         codes = exitCodes(root);
@@ -6742,12 +6749,14 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
       cwd: root.workspace,
-      env: fixtureEnv(root, activeGateway),
+      env: { ...fixtureEnv(root, activeGateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
       timeoutMs: 60_000,
     });
     expect(result.code).toBe(0);
-    // The test killed a live client that waited for room.
+    // The test killed a live client that waited for room, and the bridge let it go.
+    expect(waitedForRoom).toBe(true);
     expect(killError).toBe("");
+    expect(letGo).toBe(true);
     expect(codes.every((code) => code === "0")).toBe(true);
     expect(toolCalls(root)).toHaveLength(16);
     expect(fileText(join(root.workspace, "waited.json"))).toBe("");

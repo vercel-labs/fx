@@ -1016,6 +1016,9 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     // A reply owed already came while the request waited for a turn.
     const waited_for: Wait = if (live.reply != null) .turn else .room;
     const queued_ms = io_mod.awakeMilliTimestamp();
+    if (live.reply == null and mcp_call.stageOf(&bridge_state, work.id) == .queued) {
+        debug_trace.logf("mcp-call", "request={d} waits for room", .{@backingInt(work.id)});
+    }
     // The core starts the call when it has room, first in first out, or owes
     // a reply, or drops the request when its client leaves (`applyLocked`).
     while (live.reply == null) {
@@ -1044,7 +1047,10 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             break;
         }
         // Gone: its client left while it waited, so nothing ran and nothing is owed.
-        if (mcp_call.stageOf(&bridge_state, work.id) == null) break;
+        if (mcp_call.stageOf(&bridge_state, work.id) == null) {
+            debug_trace.logf("mcp-call", "request={d} let go: its client left while it waited; nothing ran", .{@backingInt(work.id)});
+            break;
+        }
         const waited_ms = io_mod.awakeMilliTimestamp() - queued_ms;
         if (waited_ms >= wait_ms) {
             debug_trace.logf("mcp-call", "request={d} waited {d} ms for room; nothing ran", .{ @backingInt(work.id), waited_ms });
