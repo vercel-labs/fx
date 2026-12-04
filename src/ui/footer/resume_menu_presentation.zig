@@ -355,7 +355,7 @@ fn matchingColumns(projection: SessionMenuProjection) MetadataColumns {
         var turns_buf: [32]u8 = undefined;
         const turns = sessionTurnsText(&turns_buf, summary.history_len);
         cols.title = @max(cols.title, row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary)));
-        cols.workspace = @max(cols.workspace, display_width.visibleWidth(sessionWorkspaceLabel(summary)));
+        cols.workspace = @max(cols.workspace, row_text.terminalSafeSingleLineWidth(sessionWorkspaceLabel(summary)));
         cols.age = @max(cols.age, display_width.visibleWidth(age));
         cols.turns = @max(cols.turns, display_width.visibleWidth(turns));
     }
@@ -397,7 +397,7 @@ fn composeTitleRowOpening(
     const workspace = sessionWorkspaceLabel(summary);
     var turns_buf: [32]u8 = undefined;
     const turns = sessionTurnsText(&turns_buf, summary.history_len);
-    const workspace_col = @max(columns.workspace, display_width.visibleWidth(workspace));
+    const workspace_col = @max(columns.workspace, row_text.terminalSafeSingleLineWidth(workspace));
     const age_col = @max(columns.age, display_width.visibleWidth(age));
     const turns_col = @max(columns.turns, display_width.visibleWidth(turns));
     const cluster_width = workspace_col + MetadataColumns.separator_width + age_col + MetadataColumns.separator_width + turns_col;
@@ -452,8 +452,8 @@ fn composeTitleRowOpening(
         // Workspace and turn count left-aligned, age right-aligned: each column
         // keeps its own digits in line. The turn count closes the row, so it
         // needs no trailing padding.
-        try row.appendSlice(alloc, workspace);
-        try row.appendNTimes(alloc, ' ', workspace_col - display_width.visibleWidth(workspace));
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, workspace, workspace_col);
+        try row_text.appendSpacesToColumn(alloc, &row, metadata_start + workspace_col);
         try row.appendSlice(alloc, " · ");
         try row.appendNTimes(alloc, ' ', age_col - display_width.visibleWidth(age));
         try row.appendSlice(alloc, age);
@@ -1227,4 +1227,51 @@ test "resume menu escapes terminal control sequences in saved titles" {
     defer alloc.free(row_text_out);
     try std.testing.expect(std.mem.find(u8, row_text_out, "\\x1b[31m") != null);
     try std.testing.expect(std.mem.find(u8, row_text_out, "research · 1m · 1 turn") != null);
+}
+
+test "resume menu escapes terminal control sequences in saved workspace basenames and keeps metadata aligned" {
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{
+        .{
+            .id = @constCast("esc-ws"),
+            .workspace_root = @constCast("/Users/example/ws\x1b[31mred\nnext"),
+            .title = @constCast("Bad workspace"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 1,
+        },
+        .{
+            .id = @constCast("plain-ws"),
+            .workspace_root = @constCast("/Users/example/research"),
+            .title = @constCast("Plain workspace"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 2,
+        },
+    };
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .now_ms = 1_000 + std.time.ms_per_min,
+    };
+
+    var raw_bad = try composeSessionMenuRow(alloc, projection, 2, 120, 5);
+    defer raw_bad.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, raw_bad.items, "\x1b[31m") == null);
+
+    const bad_text = try menuRowText(alloc, projection, 2, 120);
+    defer alloc.free(bad_text);
+    const plain_text = try menuRowText(alloc, projection, 3, 120);
+    defer alloc.free(plain_text);
+
+    try std.testing.expect(std.mem.find(u8, bad_text, "ws\\x1b[31mred next · 1m · 1 turn") != null);
+    const bad_age = std.mem.find(u8, bad_text, " · 1m · ") orelse return error.MissingBadAge;
+    const plain_age = std.mem.find(u8, plain_text, " · 1m · ") orelse return error.MissingPlainAge;
+    try std.testing.expectEqual(
+        display_width.visibleWidth(bad_text[0..bad_age]),
+        display_width.visibleWidth(plain_text[0..plain_age]),
+    );
 }
