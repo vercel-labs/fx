@@ -612,6 +612,9 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
     var width: usize = 0;
     var last_wrap_end: ?usize = null;
     var last_wrap_next: usize = start;
+    // The width after the last space or tab that fits. When width is still
+    // this value, no cell of the word after the break is on the row.
+    var width_at_wrap: usize = 0;
     // The run of spaces and tabs the scan is in, and the width before it. An
     // escape or another control byte ends a run, so a space before it stays.
     const SpaceRun = struct { start: usize, width: usize };
@@ -646,6 +649,7 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
             last_wrap_end = end;
             last_wrap_next = next;
             width += cell_width;
+            width_at_wrap = width;
             index += 1;
             continue;
         }
@@ -659,7 +663,11 @@ fn scanToolStatusLine(text: []const u8, start: usize, max_width: usize) ToolStat
         const cell_width = unit.cell_width;
         if (width + cell_width > max_width) {
             if (last_wrap_end) |end| {
-                if (toolStatusTokenExceedsWidth(text, last_wrap_next, max_width)) {
+                // A word too long for any row fills the rest of this row, but
+                // only when part of it is already here. Otherwise the row would
+                // end in the spaces before it.
+                const word_on_row = width > width_at_wrap;
+                if (word_on_row and toolStatusTokenExceedsWidth(text, last_wrap_next, max_width)) {
                     return .{ .end = index, .next = index };
                 }
                 return .{ .end = end, .next = last_wrap_next };
@@ -4324,6 +4332,31 @@ test "a tool status line cut at a run of spaces ends at its last word" {
         try std.testing.expectEqualStrings(case.first, case.text[0..line.end]);
         try std.testing.expectEqualStrings(case.rest, case.text[line.next..]);
     }
+}
+
+test "a tool status line ends at its last word when the next word is too long for any row" {
+    const Case = struct { text: []const u8, width: usize, first: []const u8, rest: []const u8 };
+    const cases = [_]Case{
+        // The run fills the row, and no cell of the long word fits after it.
+        .{ .text = "aaaa  bbbbbbb", .width = 6, .first = "aaaa", .rest = "bbbbbbb" },
+        .{ .text = "aaaa  \t\tbbbbbbb", .width = 6, .first = "aaaa", .rest = "bbbbbbb" },
+        .{ .text = "aaaa  \x1b[1mbbbbbbb", .width = 6, .first = "aaaa", .rest = "\x1b[1mbbbbbbb" },
+        .{ .text = "aaaa  \u{754c}\u{754c}\u{754c}\u{754c}", .width = 7, .first = "aaaa", .rest = "\u{754c}\u{754c}\u{754c}\u{754c}" },
+        // When part of the long word fits, it still fills the rest of the row.
+        .{ .text = "aaaa  bbbbbbbb", .width = 7, .first = "aaaa  b", .rest = "bbbbbbb" },
+    };
+    for (cases) |case| {
+        const line = scanToolStatusLine(case.text, 0, case.width);
+        try std.testing.expectEqualStrings(case.first, case.text[0..line.end]);
+        try std.testing.expectEqualStrings(case.rest, case.text[line.next..]);
+    }
+}
+
+test "tool status preview puts its marker after the last word before a long word" {
+    const alloc = std.testing.allocator;
+    const out = try formatToolStatusPreview(alloc, "first\naaaa  bbbbbbb", 11);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("first\n  aaaa...", out);
 }
 
 test "a notice line cut at a run of spaces ends at its last word" {
