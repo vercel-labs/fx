@@ -17209,6 +17209,44 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note keeps a trailing backslash target, and a ( after &>, &>>, or <> runs nothing",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-redirect-target-note-");
+      // sh, dash, and bash take the last `\` as the target of `&>` or `>`, a file named `\`, and run the first
+      // two. sh, bash, and zsh reject a `(` right after `&>`, `&>>`, or `<>`, so the last three run nothing.
+      const commands = [
+        "su -c 'rm -rf /tmp/x &> \\'",
+        "su -c 'git reset --hard > \\'",
+        "su -c 'git reset &>(cat) --hard'",
+        "su -c 'git reset &>>(cat) --hard'",
+        "su -c 'git reset <>(cat) --hard'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_redirect_target_${index}`, command)),
+        finalText("all five commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the five commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, true, false, false, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an su -c script's removal note reads the line continuation after a process substitution's word",
     async () => {
       const root = createIsolatedRoot("fx-acp-procsub-risk-note-");
