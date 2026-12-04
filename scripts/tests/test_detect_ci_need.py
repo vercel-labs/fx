@@ -414,6 +414,19 @@ class DetectCiNeedTests(unittest.TestCase):
 
         self.assert_needs(libfx=False, mcp=False, acp=True)
 
+    def test_the_tui_message_shadow_needs_the_acp_check(self) -> None:
+        self.commit_each((
+            "src/core/app/app_callbacks.zig",
+            "src/core/app/tui_messages_test_controls.zig",
+        ), libfx=False, mcp=False, acp=True)
+
+    def test_other_tui_app_files_need_no_acp_check(self) -> None:
+        self.write("src/core/app/app_worker_runtime.zig", "pub fn run() void {}\n")
+        self.write("src/core/app/app_input_runtime.zig", "pub fn read() void {}\n")
+        self.commit("head")
+
+        self.assert_needs(libfx=False, mcp=False)
+
     def test_the_rest_of_the_transcript_needs_no_model_check(self) -> None:
         self.write("src/ui/transcript/runtime.zig", "pub fn run() void {}\n")
         self.commit("head")
