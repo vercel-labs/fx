@@ -474,6 +474,7 @@ pub const CapabilityResolver = struct {
                 load.cancel_requested.store(true, .seq_cst);
                 break;
             }
+            if (builtin.is_test) _ = test_load_waits_while_running.fetchAdd(1, .monotonic);
             waitLoadPoll(load);
         }
         lockOptional(lock);
@@ -1599,7 +1600,8 @@ test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
     try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
     try std.testing.expect(resolver.pending_load == null);
-    try std.testing.expect(resolver.abandoned_loads == null);
+    // The adopted load waits in `abandoned_loads` to be joined outside the catalog lock.
+    if (resolver.abandoned_loads) |load| try std.testing.expect(loadEndedForTest(load));
 }
 
 /// Loads `gated`'s catalog once through a provider with a refresh interval,
