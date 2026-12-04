@@ -57,6 +57,10 @@
 \*                                the frame still owed, which are on no screen.
 \*   "mutant_spin"                frames whenever any debt is left, even one no
 \*                                frame can move (busy loop).
+\*   "mutant_recover_holds"       a recovery frame after a live row landed
+\*                                paints the live view but keeps the receipt
+\*                                it started from, so it stays recovering and
+\*                                frames again with nothing changed (busy loop).
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
 \*   "mutant_stale_prepare"       a frame paints the live rows prepared by the
 \*                                frame before it, as a second frame source
@@ -102,11 +106,15 @@ VARIABLES
     idle,       \* frames in a row that published nothing
     phase,      \* "run" or "quit"
     key,        \* a key the person pressed waits to be read
-    keyWork     \* rows frames wrote while that key waited
+    keyWork,    \* rows frames wrote while that key waited
+    recovering, \* the last frame was cut; the next frame recovers from it
+    liveSincePartial \* the live view changed while fx recovers
 
 vars == <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
-          gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork>>
+          gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork,
+          recovering, liveSincePartial>>
 keyVars == <<key, keyWork>>
+recoveryVars == <<recovering, liveSincePartial>>
 
 Blank == <<"blank">>
 Min(a, b) == IF a < b THEN a ELSE b
@@ -188,6 +196,8 @@ Init ==
     /\ phase = "run"
     /\ key = FALSE
     /\ keyWork = 0
+    /\ recovering = FALSE
+    /\ liveSincePartial = FALSE
 
 \* A frame moves the debt: in the design whenever rows are owed; with the
 \* pacing flag only while the flag is set.
@@ -197,17 +207,34 @@ CanMoveDebt == Variant # "mutant_pacing_flag" \/ paced
 \* while a key waited, until the key is read.
 KeysRead == ~(key /\ keyWork > 0) \/ (Variant = "mutant_slice_ignores_keys" /\ Gap > 0)
 
+\* A recovery frame that keeps the receipt it started from: it paints the
+\* live view, writes nothing, and stays recovering.
+RecoverHolds ==
+    /\ Variant = "mutant_recover_holds" /\ recovering /\ liveSincePartial
+    /\ screen' = PaintFrom(screen, pres, ViewFlow)
+    /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
+    /\ keyWork' = IF key THEN keyWork ELSE 0
+    /\ idle' = idle + 1
+    /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
+                   changes, phase, key>> /\ UNCHANGED recoveryVars
+
 \* One frame. It publishes `pub` rows: it writes them and S more from fx's
-\* first owned row; the S rows left on screen are painted over.
+\* first owned row; the S rows left on screen are painted over. The frame
+\* after a cut one recovers from it and runs even with no change; rows that
+\* landed meanwhile are live rows like any other, so it ends the recovery
+\* (`recovery_tracks_semantic_progress` in `src/ui/transcript/runtime.zig`).
 Frame ==
     /\ phase = "run"
     /\ KeysRead
     /\ ~alt \/ Variant = "mutant_alt_write"
-    \* A frame runs for a change, or when it can move the debt.
+    \* A frame runs for a change, to recover from a cut frame, or when it can
+    \* move the debt.
     /\ \/ ~framed
+       \/ recovering
        \/ /\ Gap > 0 /\ CanMoveDebt
           /\ (Variant \in {"main", "mutant_spin", "mutant_publish_mutable"} \/ Min(K, RelGap) > 0)
-    /\ LET pub == CASE Variant = "main" -> Gap
+    /\ IF Variant = "mutant_recover_holds" /\ recovering /\ liveSincePartial THEN RecoverHolds ELSE
+       LET pub == CASE Variant = "main" -> Gap
                     [] Variant = "mutant_publish_mutable" -> Min(K, Gap)
                     [] ~CanMoveDebt -> 0
                     [] OTHER -> Min(K, RelGap)
@@ -235,7 +262,8 @@ Frame ==
                /\ screen' = IF Variant = "current" /\ Gap > 0
                             THEN HistoryWindow(res[1], p2, ledger + counted)
                             ELSE PaintFrom(res[1], p2, painted)
-    /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
+       /\ recovering' = FALSE /\ liveSincePartial' = FALSE
+       /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 \* A frame the terminal took only part of (a slow or full terminal): it
 \* wrote the slice's first c rows. fx's commit receipt reports the rows that
@@ -270,6 +298,7 @@ FramePartial ==
                /\ prepared' = PrepareCost(slice)
                /\ prepLive' = Len(live)
                /\ idle' = 0
+               /\ recovering' = TRUE /\ liveSincePartial' = FALSE
     /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 LiveChange(l2, f2, rebase) ==
@@ -280,7 +309,9 @@ LiveChange(l2, f2, rebase) ==
     /\ ledger' = IF Variant = "mutant_drop_debt" THEN ledger + Gap ELSE ledger
     /\ paced' = IF rebase /\ Variant = "mutant_pacing_flag" THEN FALSE ELSE paced
     /\ idle' = 0
-    /\ UNCHANGED <<screen, sb, pres, preLost, card, prepLive, gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
+    /\ liveSincePartial' = (liveSincePartial \/ recovering)
+    /\ UNCHANGED <<screen, sb, pres, preLost, card, prepLive, gen, alt, written, prepared, resets, phase>>
+    /\ UNCHANGED keyVars /\ UNCHANGED recovering
 
 \* A tool row, an assistant row, a subagent row, or steering.
 LiveAppend == Len(live) < MaxLive /\ LiveChange(Append(live, 1), liveFinal, FALSE)
@@ -295,19 +326,21 @@ LiveFinalize == liveFinal < Len(live) /\ LiveChange(live, liveFinal + 1, FALSE)
 Submit ==
     /\ phase = "run" /\ changes < MaxChanges /\ ~card /\ Len(live) < MaxLive
     /\ card' = TRUE /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
+    /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, prepLive, paced,
-                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
+                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED recovering
 \* The store adopts the prompt: its entry replaces the card.
 Adopt ==
     /\ phase = "run" /\ card
     /\ card' = FALSE /\ live' = Append(live, 1) /\ framed' = FALSE /\ idle' = 0
+    /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, liveFinal, prepLive, paced,
-                   gen, alt, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars
+                   gen, alt, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars /\ UNCHANGED recovering
 
 \* A theme change repaints the screen; the rows keep their identity.
 Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
-                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
+                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
 \* A resize keeps main's one-frame replay: it clears the scrollback and
 \* writes every releasable row above the live view, then the live view.
@@ -320,14 +353,17 @@ Resize ==
     /\ pres' = 0 /\ preLost' = TRUE
     /\ resets' = resets + 1 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
     /\ prepLive' = Len(live)
+    /\ recovering' = FALSE /\ liveSincePartial' = FALSE
     /\ UNCHANGED <<live, liveFinal, card, paced, gen, alt, changes, phase>> /\ UNCHANGED keyVars
 
 CtrlOOpen == phase = "run" /\ ~alt /\ alt' = TRUE /\ idle' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, framed, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars
+    /\ UNCHANGED recoveryVars
 CtrlOClose == alt /\ alt' = FALSE /\ framed' = FALSE /\ idle' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars
+    /\ UNCHANGED recoveryVars
 
 \* A session switch (or the relaunch after an update) clears the terminal and
 \* starts the new session's fill.
@@ -337,19 +373,23 @@ SessionSwitch ==
     /\ paced' = TRUE
     /\ sb' = <<>> /\ screen' = [i \in 1..S |-> Blank] /\ pres' = 0 /\ preLost' = TRUE
     /\ ledger' = 0 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
+    /\ recovering' = FALSE /\ liveSincePartial' = FALSE
     /\ UNCHANGED <<alt, resets, changes, phase>> /\ UNCHANGED keyVars
 
 \* The person presses a key, and fx reads it.
 KeyPressed == Keys /\ phase = "run" /\ ~key /\ key' = TRUE /\ keyWork' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, idle, phase>>
+    /\ UNCHANGED recoveryVars
 KeyHandled == key /\ key' = FALSE /\ keyWork' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, idle, phase>>
+    /\ UNCHANGED recoveryVars
 
 Quit == phase = "run" /\ phase' = "quit"
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, idle>> /\ UNCHANGED keyVars
+    /\ UNCHANGED recoveryVars
 
 Next == Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
@@ -400,4 +440,5 @@ KeyWaitsForOneSlice == key => keyWork <= K + S
 
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
           /\ key \in BOOLEAN /\ keyWork \in Nat
+          /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN
 =============================================================================

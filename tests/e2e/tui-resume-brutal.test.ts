@@ -605,12 +605,13 @@ async function runStress(config: Config): Promise<Paths> {
       () => session!.sendKeys("Enter"),
       () => session!.waitForText(FINAL_MARKER, TIMEOUT * 20),
     );
-    // The live view shows first; the history then fills scrollback behind it.
+    // The live view shows first; the history then fills scrollback behind it,
+    // oldest row first, so the last chat row lands after the first.
+    const lastChatMarker = `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`;
     await waitForScrollback(session, "RESUME_CHAT_000000", TIMEOUT * 4);
+    await waitForScrollback(session, lastChatMarker, TIMEOUT * 4);
     expect(await session.captureFullScrollback()).toContain("RESUME_CHAT_000000");
-    expect(await session.captureFullScrollback()).toContain(
-      `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`,
-    );
+    expect(await session.captureFullScrollback()).toContain(lastChatMarker);
     expect(await session.captureFullScrollback()).toContain("resume-tool-payload.txt");
 
     if (profiler) await profiler.exited;

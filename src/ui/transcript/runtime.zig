@@ -474,6 +474,16 @@ fn writtenAfterAcceptedRows(written: u32, accepted_rows: u32, total_visual_rows:
     return @min(total_visual_rows, written +| accepted_rows);
 }
 
+/// Whether the rows between scrollback and the view are owed after a
+/// recovery: the frame it recovers from owed them, or wrote behind the live
+/// view. A recovery from such a frame moves no view by scrolling, so rows
+/// the view moves past while fx recovers, as live rows land, never reach
+/// scrollback (`tests/tla/flow_ledger/FlowLedger.tla` LedgerExact, Completes).
+fn recoveryOwesRows(receipt: TranscriptRecoveryReceipt, history_visual_offset: u32, visual_offset: u32) bool {
+    return (receipt.history_catchup_pending or receipt.history_behind_live_view) and
+        history_visual_offset < visual_offset;
+}
+
 const TranscriptRecoveryReceipt = struct {
     accepted_visual_offset: u32 = 0,
     accepted_history_visual_offset: u32 = 0,
@@ -9572,8 +9582,13 @@ pub const TranscriptRuntime = struct {
 
     pub fn historyCatchupPending(self: *const TranscriptRuntime) bool {
         return switch (self.transcript_commit_state) {
-            .invalid, .recovering => false,
+            .invalid => false,
             .stable => |anchor| anchor.history_catchup_pending,
+            .recovering => |receipt| recoveryOwesRows(
+                receipt,
+                receipt.accepted_history_visual_offset,
+                receipt.accepted_visual_offset,
+            ),
         };
     }
 
@@ -10353,8 +10368,11 @@ pub const TranscriptRuntime = struct {
                     candidate_semantic_rows,
                     candidate_semantic_progress_rows,
                 };
-                const acknowledged_visual_offset =
-                    receipt.accepted_visual_offset + semantic_progress_rows;
+                const acknowledged_visual_offset = writtenAfterAcceptedRows(
+                    receipt.accepted_visual_offset,
+                    semantic_progress_rows,
+                    target_total_visual_rows,
+                );
                 const recovery_projection_deferred = recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     transcript_painter.preparedTranscriptProjectionExceedsArea(
@@ -10627,7 +10645,12 @@ pub const TranscriptRuntime = struct {
             .recovery_rebase = recovery_rebase,
             .finality_hold = finality_hold,
             .recovery_progress_compatible = !recovery_rebase,
-            .recovery_tracks_semantic_progress = source_compatible or geometry_rebase,
+            // Only a frame whose view moves tracks view progress. Rows written
+            // behind the live view move no view (`semantic_progress_rows` is
+            // 0), so a recovery from such a frame has no view to catch up:
+            // live rows that land meanwhile grow the debt, never a scroll
+            // (`tests/tla/flow_ledger/FlowLedger.tla` Recover).
+            .recovery_tracks_semantic_progress = !replay_behind_live_view and (source_compatible or geometry_rebase),
             .history_behind_live_view = replay_behind_live_view and semantic_rows > 0,
         };
     }
@@ -11038,7 +11061,11 @@ pub const TranscriptRuntime = struct {
                         self.layout,
                         prepared,
                         projection_area,
-                        scroll_facts.source_visual_offset + accepted_semantic_progress_rows,
+                        writtenAfterAcceptedRows(
+                            scroll_facts.source_visual_offset,
+                            accepted_semantic_progress_rows,
+                            target.total_visual_rows,
+                        ),
                     );
                 }
                 if (target.body_disposition == .paint and
@@ -11170,8 +11197,11 @@ pub const TranscriptRuntime = struct {
                 // never owed rows (an invalid origin) has nothing to flag.
                 // Rows the frame the receipt records owed above the view stay
                 // owed until scrollback reaches the view.
-                target.history_catchup_pending = receipt.history_catchup_pending and
-                    target.history_visual_offset < target.visual_offset;
+                target.history_catchup_pending = recoveryOwesRows(
+                    receipt,
+                    target.history_visual_offset,
+                    target.visual_offset,
+                );
                 if (receipt.remaining_semantic_rows +| receipt.dropped_semantic_rows >
                     accepted_semantic_rows and
                     receipt.remaining_resize_reflow_rows == 0 and
