@@ -12016,6 +12016,7 @@ test "a compaction whose write may have landed reports the save as uncertain, an
         defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_action, null);
         const saved_limit = try std.posix.getrlimit(.FSIZE);
         try std.posix.setrlimit(.FSIZE, .{ .cur = log_bytes + 512, .max = saved_limit.max });
+        // Safe: it only sets back the limit read above, which stays within the hard limit, so it cannot fail.
         defer std.posix.setrlimit(.FSIZE, saved_limit) catch {};
         try testing.expectError(error.SessionPersistenceUncertain, s.commitCompaction(.{ .summary = summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
     }
