@@ -57,7 +57,7 @@ async function loadScenarios(): Promise<Scenario[]> {
 /// copy's top. The engine imports its core and protocol from src/libfx/mcp/, and
 /// a module reaches only files under its root's folder, so the root names each
 /// public declaration of src/mcp/mcp.zig from there. Returns the root's path.
-function stageMcpModule(dir: string): string {
+export function stageMcpModule(dir: string): string {
   const src = join(dir, "src");
   cpSync(join(ROOT, "src"), src, { recursive: true });
   const door = readFileSync(join(src, "mcp", "mcp.zig"), "utf8");
