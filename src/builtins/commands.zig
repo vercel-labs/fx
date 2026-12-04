@@ -200,7 +200,7 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
     .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
     .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_options },
-    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks wait for trust again", .options = &hook_options },
+    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_options },
     .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_options },
     .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_options },
     .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },

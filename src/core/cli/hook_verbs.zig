@@ -779,10 +779,21 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
     return stat.kind == .file;
 }
 
-/// `fx hook untrust`: forgets this folder's trust and the approvals of its own hook files.
-fn runHookUntrust(alloc: Allocator, ctx: Context, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
+/// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,
+/// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
+/// that choice.
+fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
     const removed = folder_trust.untrust(alloc, home, ctx.workspace_root, ctx.agent_is_fx) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
-    const snapshot: output_contracts.HookUntrustSnapshot = .{ .folder = ctx.workspace_root, .removed = removed, .file = trust_file };
+    var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);
+    defer attempt.deinit(arena);
+    const mcp = switch (attempt) {
+        .failure => |failure| {
+            const message = try arena.print("took back the hooks' trust, but could not take back the servers in {s}: {s}", .{ project_mcp_file, @errorName(failure.err) });
+            return writeHookFailure(alloc, ctx, json, "hook_untrust", "McpTrustNotSaved", message);
+        },
+        .outcome => |outcome| outcome != .unchanged,
+    };
+    const snapshot: output_contracts.HookUntrustSnapshot = .{ .folder = ctx.workspace_root, .removed = removed or mcp, .mcp = mcp, .file = trust_file };
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
@@ -1058,7 +1069,7 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
             return writeRendered(alloc, ctx, snapshot, format);
         },
         .trust => return runHookTrust(alloc, ctx, arena, opts.json, home, trust_file, format),
-        .untrust => return runHookUntrust(alloc, ctx, opts.json, home, trust_file, format),
+        .untrust => return runHookUntrust(alloc, ctx, arena, opts.json, home, trust_file, format),
         .enable => |id| return runHookState(alloc, ctx, arena, id, false, opts.json, &loaded, ctx.workspace_root, trust_file, format),
         .disable => |id| return runHookState(alloc, ctx, arena, id, true, opts.json, &loaded, ctx.workspace_root, trust_file, format),
         .@"test" => |test_opts| return runHookTest(alloc, ctx, arena, opts.json, test_opts, home, ctx.workspace_root, loaded.trust_refused, format),

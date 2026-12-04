@@ -243,6 +243,37 @@ describe("fx hook", () => {
     expect(JSON.parse(again.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: false });
   });
 
+  test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
+    const root = createRoot();
+    const settingsFile = join(root.env.FX_HOME!, "settings.json");
+    const folderSettings = () => JSON.parse(readFileSync(settingsFile, "utf8")).workspaces?.[root.workspace] ?? {};
+    writeFileSync(
+      join(root.workspace, ".mcp.json"),
+      JSON.stringify({ mcpServers: { docs: { command: "true" }, other: { command: "true" } } }),
+    );
+    // The person turned one server off by itself before; that choice is theirs and stays.
+    writeFileSync(settingsFile, JSON.stringify({ workspaces: { [root.workspace]: { disabledMcpjsonServers: ["other"] } } }));
+
+    const trusted = await hook(root, ["hook", "trust"]);
+    expect(trusted.code).toBe(0);
+    expect(trusted.stdout).toContain("Trusted the servers in .mcp.json.");
+    expect(folderSettings().enableAllProjectMcpServers).toBe(true);
+
+    const untrusted = await hook(root, ["hook", "untrust"]);
+    expect(untrusted.code).toBe(0);
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
+    expect(folderSettings().disabledMcpjsonServers).toEqual(["other"]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "waits for trust"));
+
+    // Trusted again and taken back as JSON: the result says the servers were taken back too.
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    const json = await hook(root, ["hook", "untrust", "--json"]);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: true, mcp: true });
+    expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
+  });
+
   test("a hook file of the person's own stops when it changes, and its approval holds in every folder", async () => {
     const root = createRoot({ hooks: {} });
     const profileHooks = join(root.env.FX_HOME!, "hooks.json");
@@ -495,7 +526,7 @@ describe("fx hook", () => {
       ["list", "List the hooks for this workspace and whether each runs"],
       ["show ID", "Show one hook: its event, matcher, command, file, and trust"],
       ["trust", "Trust this folder's hooks and your own new or changed hook files, after a list of each hook"],
-      ["untrust", "Remove this folder's trust, so its hooks wait for trust again"],
+      ["untrust", "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again"],
       ["enable ID", "Let a disabled hook run again in this workspace"],
       ["disable ID", "Stop a hook from running in this workspace"],
       ["test EVENT", "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run"],

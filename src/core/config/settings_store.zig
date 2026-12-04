@@ -1008,7 +1008,7 @@ fn validateMutation(mutation: SettingsMutation) !void {
                         return error.InvalidDurableField;
                     }
                 },
-                .approve_all, .reset => {},
+                .approve_all, .revoke_all, .reset => {},
             }
         },
     }

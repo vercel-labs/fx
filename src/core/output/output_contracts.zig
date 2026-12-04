@@ -558,6 +558,8 @@ pub const HookTrustSnapshot = struct {
 pub const HookUntrustSnapshot = struct {
     folder: []const u8,
     removed: bool,
+    /// Whether the step also took back the trust of every server in the folder's .mcp.json.
+    mcp: bool = false,
     /// The trust file, as fx reads and writes it.
     file: []const u8,
 
@@ -573,7 +575,7 @@ pub const HookUntrustSnapshot = struct {
         defer out.deinit();
         try out.writer.writeAll("{\"kind\":\"hook_untrust\",\"folder\":");
         try text_utils.writeJsonCompact(self.folder, &out.writer);
-        try out.writer.print(",\"removed\":{},\"file\":", .{self.removed});
+        try out.writer.print(",\"removed\":{},\"mcp\":{},\"file\":", .{ self.removed, self.mcp });
         try text_utils.writeJsonCompact(self.file, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
@@ -586,6 +588,14 @@ pub const HookUntrustSnapshot = struct {
         if (!self.removed) {
             try w.writeAll("This folder was not trusted: ");
             try writeSafePath(alloc, w, self.folder);
+            try w.writeAll(".\n");
+            return try out.toOwnedSlice();
+        }
+        if (self.mcp) {
+            try w.writeAll("Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in ");
+            try writeSafePath(alloc, w, self.folder);
+            try w.writeAll(". Saved to ");
+            try writeSafePath(alloc, w, self.file);
             try w.writeAll(".\n");
             return try out.toOwnedSlice();
         }
@@ -6804,7 +6814,14 @@ test "hook trust, untrust, and state render text and JSON" {
     const kept: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = false, .file = file };
     const kept_json = try kept.render(alloc, .json);
     defer alloc.free(kept_json);
-    try std.testing.expectEqualStrings("{\"kind\":\"hook_untrust\",\"folder\":\"/work/app\",\"removed\":false,\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", kept_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"hook_untrust\",\"folder\":\"/work/app\",\"removed\":false,\"mcp\":false,\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", kept_json);
+    const with_servers: HookUntrustSnapshot = .{ .folder = "/work/app", .removed = true, .mcp = true, .file = file };
+    const with_servers_text = try with_servers.render(alloc, .text);
+    defer alloc.free(with_servers_text);
+    try std.testing.expectEqualStrings(
+        "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in /work/app. Saved to /home/visitor/.fx/hooks-trust.json.\n",
+        with_servers_text,
+    );
 
     const off: HookStateSnapshot = .{ .id = "lint", .disabled = true, .file = file };
     const off_text = try off.render(alloc, .text);

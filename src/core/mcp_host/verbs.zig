@@ -1134,7 +1134,7 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
         switch (action) {
             .approve, .reject => |name| if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s),
             .approve_all => if (s.held != .rejected) try targets.append(arena, s),
-            .reset => {},
+            .revoke_all, .reset => {},
         }
     }
     if (targets.items.len == 0) {
