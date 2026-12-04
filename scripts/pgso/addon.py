@@ -400,8 +400,10 @@ def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequ
     """Zig's Mach-O linker resolves each profile record's relative reference
     to its counters wrongly, so this links with Apple's linker, as the fx
     candidate's macOS build does, with its page-aligned profile sections."""
+    probe_output = paths.root / "zig-link-probe" / "libfx.node"
+    probe_output.parent.mkdir(parents=True, exist_ok=True)
     probe = run_checked(
-        link_argv(compile_argv, obj, paths.root / "zig-link-probe" / "libfx.node", flags=("--verbose-link",)),
+        link_argv(compile_argv, obj, probe_output, flags=("--verbose-link",)),
         cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "zig-link-probe.json",
     )
     minimum, compiler_runtime = darwin_link_facts(probe.stdout + "\n" + probe.stderr)
