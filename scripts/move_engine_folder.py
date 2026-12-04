@@ -329,6 +329,13 @@ def zig_sources(files: Iterable[str]) -> list[str]:
     return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path not in NOT_READ)
 
 
+def rewritten_sources(files: Iterable[str]) -> list[str]:
+    """The Zig files whose imports a move rewrites: every one under src/, the
+    fuzz root too, which the import graph does not read, but not the unit test
+    list, which `moved_unit_test_list` renames."""
+    return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path != UNIT_TEST_FILES)
+
+
 def graph_of(repo: pathlib.Path, files: Iterable[str], mapping: Mapping | None = None) -> tuple[set[str], set[Edge]]:
     """The Zig files of src/ and their import edges. With `mapping`, an import
     of an old path under a moved folder counts as an import of that file, so
@@ -518,7 +525,7 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     kept = [path for path in before_files if any(path.startswith(m.old + "/") for m in moves) and mapping.is_kept(path)]
 
     import_texts = {}
-    for source in zig_sources(before_files):
+    for source in rewritten_sources(before_files):
         text = read_text(repo, source)
         if text is None:
             continue

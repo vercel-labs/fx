@@ -96,6 +96,9 @@ pub const Journal = struct {
     /// The host stores every input before it hands it in, so a progress that
     /// places one, or a turn's first, need not wait for the host.
     inputs_durable: bool = false,
+    /// The host runs the inputs a turn ends with unplaced, as the durable layer does, so the turn's
+    /// end withdraws them for the host to run next. Otherwise the turn keeps them for its next turn.
+    host_runs_withdrawn: bool = false,
     /// The pending resume is a turn that yielded: it continues without being
     /// told it was interrupted.
     pending_resume_yielded: bool = false,
@@ -698,6 +701,7 @@ pub fn open(
     events_json: []const u8,
     snapshot: ?[]const u8,
     inputs_durable: bool,
+    host_runs_withdrawn: bool,
     images: *session_codec.ImageResolver,
     image_store: bool,
     window: session_codec.ImageWindow,
@@ -745,6 +749,7 @@ pub fn open(
         .open_turn_id = TurnId.of(folded.open_turn_id),
         .last_turn_id = TurnId.of(folded.last_turn_id),
         .inputs_durable = inputs_durable,
+        .host_runs_withdrawn = host_runs_withdrawn,
         .steers_waiting = folded.pending_inputs.len,
         .image_store = image_store,
         .image_window = window,
