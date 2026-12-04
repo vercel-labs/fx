@@ -1,4 +1,5 @@
-//! Screen state that `Agent` holds today (`src/core/agents/agent.zig:43`); it moves to `src/ui/agent/` when that field leaves `Agent` (X131).
+//! The wait card's screen state. The app holds one for each agent in
+//! `AgentPrompts` (`src/core/app/agent_prompts.zig`).
 //!
 //! The card a view shows for a subagent's wait that only the person can
 //! continue: a request out of credits, a provider's refusal or an expired

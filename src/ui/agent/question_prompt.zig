@@ -1,4 +1,5 @@
-//! Screen state that `Agent` holds today (`src/core/agents/agent.zig:40`); it moves to `src/ui/agent/` when that field leaves `Agent` (X131).
+//! The question prompt's screen state. The app holds one for each agent in
+//! `AgentPrompts` (`src/core/app/agent_prompts.zig`).
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");

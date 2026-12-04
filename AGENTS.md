@@ -86,7 +86,7 @@ Key rules:
 
 * `src/libfx/continuation/` decides how a turn that fx stopped goes on: how each tool call it left running is answered (its recorded result, or a note that it may have partly run) and whether the model reads the notice that the session was interrupted, once per turn. The CLI's session replay and resume and the libfx journal all call it. Like `src/libfx/recovery/`, it performs no I/O, reads no clock, never allocates, and imports only the standard library. `scripts/check-continuation-boundary.sh` enforces the boundary in CI.
 
-* `src/libfx/agent/` is the agent loop: the turn, its worker, its runtime steps and its stream provider. Outside code imports only its front door, `agent.zig`, and the import rules driver rejects an import past it (`FrontDoorOnly`). The screen files that the engine still reaches live in `src/host/agent/` until L18g and X131 move them to the front end.
+* `src/libfx/agent/` is the agent loop: the turn, its worker, its runtime steps and its stream provider. Outside code imports only its front door, `agent.zig`, and the import rules driver rejects an import past it (`FrontDoorOnly`). The screen files that the engine still reaches live in `src/host/agent/` until L18g moves them to the front end. The question prompt and the wait card, which only the terminal app reads, live in `src/ui/agent/`.
 
 * `src/libfx/session/` is the session: its store, log, replay, catalog and SessionRuntime. Outside code imports only its front door, `session.zig`, and the import rules driver rejects an import past it (`FrontDoorOnly`). The prompt history's store and host adapter live in `src/host/session/`, and the usage menu in `src/ui/session/`.
 
@@ -189,7 +189,7 @@ Runtime state lives under `~/.fx/sessions/<session-id>/` (`session.json`, `backg
 
 ## Permissions
 
-Security is permission-first. All sensitive tool behavior must integrate with `src/libfx/permissions/permissions.zig`. It is the front door of `src/libfx/permissions/`: outside code imports only it, and the import rules driver rejects an import past it (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`). The auto reviewer and the approval prompt are host code in `src/host/permissions/`.
+Security is permission-first. All sensitive tool behavior must integrate with `src/libfx/permissions/permissions.zig`. It is the front door of `src/libfx/permissions/`: outside code imports only it, and the import rules driver rejects an import past it (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`). The auto reviewer is host code in `src/host/permissions/`, and the approval prompt is screen code in `src/ui/permissions/`.
 
 * `permission_mode` controls baseline (`ask`, `auto`, or `full-access`; `yolo` remains an alias). Full access bypasses fx permission policy
 
