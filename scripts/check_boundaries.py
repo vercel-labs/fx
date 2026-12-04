@@ -13,16 +13,19 @@ as written (`import_path`), and as the file it really is when it is a link
 so `my_recovery/plan.zig` is not in `recovery/`, and a name with a line break
 or a byte that is not UTF-8 is matched and shown whole.
 
-The check reads every Zig file git lists under the rule's folders, tracked or
-untracked but not ignored. It prints each finding with every byte that could
-drive a terminal written as \\xNN, and exits 1 when a rule finds any, or 2
-when it cannot read a file or git, or an import path holds a NUL byte.
+The check reads every Zig file git lists for a rule, tracked or untracked but
+not ignored: for a front door, every one in the repository outside the
+module. It prints each finding with every byte that could drive a terminal
+written as \\xNN, and exits 1 when a rule finds any, or 2 when it cannot read
+a file or git, when a folder or a file a rule names is not in the tree, or
+when an import path holds a NUL byte.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -82,13 +85,15 @@ class Scan:
     skip_comments: bool = True
 
 
+# A container-level variable: mutable global state, per thread or not.
+MUTABLE_GLOBAL = r"^(?:pub )?(?:export |extern )?(?:threadlocal )?var "
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals.
 ACTS = (
     r"std\.(?:Io|fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
     r"std\.debug\.print",
     r"Allocator",
-    r"^(?:pub )?var ",
+    MUTABLE_GLOBAL,
 )
 
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
@@ -123,7 +128,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
         Scan(
             "src/hooks",
             (
-                r"^(?:pub )?var ",
+                MUTABLE_GLOBAL,
                 # The engine writes through a writer its host hands in.
                 r"std\.Io(?!\.Writer)",
                 r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
@@ -224,7 +229,7 @@ class Tree:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.resolved = root.resolve()
-        self.texts: dict[str, str | None] = {}
+        self.parsed: dict[str, list[Import]] = {}
         self.reals: dict[str, str | None] = {}
         self.listed: dict[tuple[str, ...], list[str]] = {}
 
@@ -242,8 +247,28 @@ class Tree:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
         names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
-        self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.text(name) is not None})
+        self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
+
+    def is_file(self, path: str) -> bool:
+        """Whether `path` names a file, through any link. A name git lists that
+        is gone, such as a file deleted but not yet staged, and a link to
+        nothing name none; a link loop or a folder that cannot be searched
+        fails the check."""
+        try:
+            info = os.stat(self.root / path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as error:
+            raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
+        return stat.S_ISREG(info.st_mode)
+
+    def need(self, path: str, folder: bool = False) -> None:
+        """Fails the check unless `path` is in the tree, as a folder or a file:
+        a rule about a module that moved would check nothing."""
+        there = (self.root / path).is_dir() if folder else self.is_file(path)
+        if not there:
+            raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
 
     def real(self, path: str) -> str | None:
         """The real path of `path` (`real_path`), found once for each path."""
@@ -253,44 +278,45 @@ class Tree:
 
     def sources(self, sources: str | tuple[str, ...]) -> list[str]:
         """The files of a folder, or the files a rule lists by name, each of
-        which must be there: a rule about a file that moved checks nothing."""
+        which must be there."""
         if isinstance(sources, str):
+            self.need(sources, folder=True)
             return self.files(sources)
         for name in sources:
-            if self.text(name) is None:
-                raise CheckError(f"{name} is named in a boundary rule but is not in the tree")
+            self.need(name)
         return list(sources)
 
-    def text(self, path: str) -> str | None:
-        """The text of `path` with its line breaks as written, bytes that are
-        not UTF-8 kept as they are, or None when there is no such file."""
-        if path not in self.texts:
-            try:
-                data = (self.root / path).read_bytes()
-            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
-                self.texts[path] = None
-            except OSError as error:
-                raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
-            else:
-                self.texts[path] = data.decode("utf-8", "surrogateescape")
-        return self.texts[path]
+    def text(self, path: str) -> str:
+        """The text of the file `path` with its line breaks as written, and
+        bytes that are not UTF-8 kept as they are. It is read when asked, so
+        the check never holds the whole tree's text at once."""
+        try:
+            return (self.root / path).read_bytes().decode("utf-8", "surrogateescape")
+        except OSError as error:
+            raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
     def imports(self, path: str) -> list[Import]:
+        """Each @import of the file `path`, read once."""
+        if path in self.parsed:
+            return self.parsed[path]
         found = []
-        for line, target in import_paths(self.text(path) or ""):
+        for line, target in import_paths(self.text(path)):
             try:
                 named = import_path(path, target)
             except ImportPathError as error:
                 raise CheckError(f"{path}:{line}: {error}") from None
             real = None if named is None else self.real(named)
             found.append(Import(path, line, target, named, real))
+        self.parsed[path] = found
         return found
 
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
+    tree.need(rule.folder, folder=True)
+    tree.need(door)
     found = []
-    for source in tree.files("src", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}"):
+    for source in tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}"):
         for imported in tree.imports(source):
             crossing = next((p for p in imported.paths() if inside(p, rule.folder) and p != door), None)
             if crossing is not None:
@@ -311,7 +337,9 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
             if imported.path is None:
                 ok = imported.target in rule.names
             else:
-                ok = all(allowed(p) for p in imported.paths())
+                # A file outside the repository, as written or through a
+                # link, is never the module's own.
+                ok = imported.real is not None and all(allowed(p) for p in imported.paths())
             if not ok:
                 found.append(imported.shown())
     return found
@@ -319,7 +347,7 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
     direct, one_step = [], []
-    for source in tree.files(rule.folder):
+    for source in tree.sources(rule.folder):
         for imported in tree.imports(source):
             paths = imported.paths()
             if any(inside(p, place) for p in paths for place in rule.banned):
@@ -327,7 +355,7 @@ def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
                 continue
             # A module, a file of the folder itself, a path out of the
             # repository, or a file that is not there leads nowhere.
-            if imported.real is None or any(inside(p, rule.folder) for p in paths) or tree.text(imported.path) is None:
+            if imported.real is None or any(inside(p, rule.folder) for p in paths) or not tree.is_file(imported.path):
                 continue
             for step in tree.imports(imported.path):
                 if any(inside(p, place) for p in step.paths() for place in rule.step_banned):
@@ -339,7 +367,7 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
     for source in tree.sources(rule.sources):
-        for number, line in enumerate((tree.text(source) or "").split("\n"), start=1):
+        for number, line in enumerate(tree.text(source).split("\n"), start=1):
             if rule.until_test and TEST_START.match(line):
                 break
             if rule.skip_comments and COMMENT_LINE.match(line):

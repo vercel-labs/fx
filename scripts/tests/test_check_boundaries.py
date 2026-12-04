@@ -201,6 +201,28 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
 
+    def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
+        # The test-review of #4220: a rule about a module that moved checked
+        # nothing and passed.
+        for name, (folder, door) in FRONT_DOORS.items():
+            for gone in (folder, f"{folder}/{door}"):
+                with self.subTest(name, gone=gone):
+                    repo = Repo(self)
+                    target = repo.path / gone
+                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                    result = repo.check(name)
+                    self.assertEqual(2, result.returncode, result.stderr)
+                    self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
+
+    def test_a_link_loop_fails_the_check(self) -> None:
+        try:
+            (self.repo.path / "src" / "loop.zig").symlink_to("loop.zig")
+        except OSError:
+            self.skipTest("this file system makes no links")
+        result = self.repo.check("recovery")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"boundary check: cannot read src/loop.zig", result.stderr)
+
     def test_an_import_path_with_a_nul_byte_fails_the_check(self) -> None:
         for name, (folder, _) in FRONT_DOORS.items():
             with self.subTest(name):
@@ -261,6 +283,17 @@ class FrontDoorTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'src/app.zig:1:@import("alias.zig"), a link to {folder}/inner.zig'.encode(), result.stderr)
 
+    def test_code_outside_src_reaches_only_the_front_door_too(self) -> None:
+        # The test-review of #4220: the rule read only src/.
+        for name, (folder, door) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/inner.zig": "", "build.zig": f'const door = @import("{folder}/{door}");\nconst inner = @import("{folder}/inner.zig");\n'})
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'\nbuild.zig:2:@import("{folder}/inner.zig")\n'.encode(), result.stderr)
+                self.assertNotIn(b"build.zig:1:", result.stderr)
+
     def test_a_folder_name_that_holds_an_import_of_an_inner_file_is_no_crossing(self) -> None:
         for name, (folder, _) in FRONT_DOORS.items():
             last = folder.rsplit("/", 1)[1]
@@ -316,6 +349,26 @@ class OwnImportsTests(unittest.TestCase):
                 result = repo.check(name)
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'{folder}/a.zig:1:@import("screen.zig")'.encode(), result.stderr)
+
+    def test_a_link_to_a_file_outside_the_repository_is_an_import_from_outside(self) -> None:
+        # The test-review of #4220: a link whose file is outside the
+        # repository has no repository path, and it passed as the module's own.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (pathlib.Path(outside.name) / "outside.zig").write_text("")
+        for name in (*OWN_ONLY, "mods-store"):
+            folder = FRONT_DOORS[name][0] if name in FRONT_DOORS else "src/core/mods"
+            source = "src/core/mods/store.zig" if name == "mods-store" else f"{folder}/a.zig"
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({source: 'const out = @import("out.zig");\n'})
+                try:
+                    (repo.path / folder / "out.zig").symlink_to(pathlib.Path(outside.name) / "outside.zig")
+                except OSError:
+                    self.skipTest("this file system makes no links")
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'{source}:1:@import("out.zig")'.encode(), result.stderr)
 
     def test_the_mod_store_check_reads_each_target_whole(self) -> None:
         repo = Repo(self)
@@ -398,6 +451,18 @@ class ScanTests(unittest.TestCase):
                 result = repo.check(name)
                 self.assertEqual(1, result.returncode, result.stderr[-2000:])
                 self.assertIn(f"\n{folder}/big.zig:60000: var a: u8 = 0;\n".encode(), result.stderr)
+
+    def test_a_thread_local_exported_or_extern_global_is_mutable_state(self) -> None:
+        # The test-review of #4220: only `var` and `pub var` counted.
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            for line in ("pub threadlocal var g: u8 = 0;", "threadlocal var g: u8 = 0;", "export var g: u8 = 0;", "pub extern var g: u8;"):
+                with self.subTest(name, line=line):
+                    repo = Repo(self)
+                    repo.write({f"{folder}/state.zig": line + "\n"})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"{folder}/state.zig:1: {line}".encode(), result.stderr)
 
     def test_the_scan_stops_at_the_first_test_and_skips_comments(self) -> None:
         for name in ACTING:
