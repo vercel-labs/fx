@@ -2360,18 +2360,19 @@ pub fn pickRow(alloc: Allocator, heading: []const u8, rows: []const []const u8, 
     try writeStdout(heading);
 
     var selected = @min(default_index, rows.len - 1);
-    var first_render = true;
-    try renderPickerRows(alloc, rows, selected, &first_render);
+    // The terminal's width when the rows were last drawn, if they were.
+    var drawn_cols: ?usize = null;
+    try renderPickerRows(alloc, rows, selected, &drawn_cols);
 
     while (true) {
         switch (try readTeamPickerKey()) {
             .up => {
                 selected = if (selected == 0) rows.len - 1 else selected - 1;
-                try renderPickerRows(alloc, rows, selected, &first_render);
+                try renderPickerRows(alloc, rows, selected, &drawn_cols);
             },
             .down => {
                 selected = if (selected + 1 == rows.len) 0 else selected + 1;
-                try renderPickerRows(alloc, rows, selected, &first_render);
+                try renderPickerRows(alloc, rows, selected, &drawn_cols);
             },
             .enter => return selected,
             .cancel => return null,
@@ -2387,36 +2388,75 @@ fn renderPickerRows(
     alloc: Allocator,
     rows: []const []const u8,
     selected: usize,
-    first_render: *bool,
+    drawn_cols: *?usize,
 ) !void {
     const cols = terminal_env.stdoutColumns() orelse 80;
-    const frame = try pickerFrame(alloc, rows, selected, first_render.*, cols);
+    const frame = try pickerFrame(alloc, rows, selected, drawn_cols.*, cols);
     defer alloc.free(frame);
     try writeStdout(frame);
-    first_render.* = false;
+    drawn_cols.* = cols;
 }
 
-/// The picker's numbered rows, with `selected` marked. After the first
-/// frame, it starts by moving the cursor back up over the rows. The terminal
-/// counts that move in lines, so each row is cut with "…" to fit on one line
-/// of `cols` columns, such as a team's long or wide name. The caller owns
-/// the returned text.
-fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, first_render: bool, cols: usize) Allocator.Error![]u8 {
+/// The picker's numbered rows, with `selected` marked, each on one line of
+/// `cols` columns (`pickerLine`). After the first frame, whose width
+/// `drawn_cols` names, it starts by moving the cursor up over the rows drawn
+/// and clearing them. The terminal counts that move in lines: rows drawn
+/// wider than `cols` now take more lines each, because a terminal made
+/// narrower wraps its lines again, as tmux, iTerm2, Ghostty, and
+/// Terminal.app do. The caller owns the returned text.
+fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, drawn_cols: ?usize, cols: usize) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    if (!first_render) out.writer.print("\x1b[{d}A\r", .{rows.len}) catch return error.OutOfMemory;
-    // The last column stays empty: a line that fills it leaves the cursor
-    // waiting to wrap on some terminals.
-    const line_width = cols -| 1;
+    if (drawn_cols) |old_cols| {
+        var lines: usize = 0;
+        for (rows, 0..) |row, i| {
+            var head_buf: [32]u8 = undefined;
+            const drawn = pickerLine(&head_buf, row, i, false, old_cols);
+            lines += @max(1, @divCeil(drawn.width(), @max(cols, 1)));
+        }
+        out.writer.print("\x1b[{d}A\r\x1b[J", .{lines}) catch return error.OutOfMemory;
+    }
     for (rows, 0..) |row, i| {
         var head_buf: [32]u8 = undefined;
-        var head: std.Io.Writer = .fixed(&head_buf);
-        head.print("{s}{d}. ", .{ if (i == selected) "  › " else "    ", i + 1 }) catch unreachable;
-        const row_width = line_width -| display_width.visibleWidth(head.buffered());
-        const shown = if (display_width.visibleWidth(row) <= row_width) row else display_width.prefixByWidth(row, row_width -| 1);
-        out.writer.print("\x1b[2K{s}{s}{s}\n", .{ head.buffered(), shown, if (shown.len < row.len) "…" else "" }) catch return error.OutOfMemory;
+        const line = pickerLine(&head_buf, row, i, i == selected, cols);
+        out.writer.print("\x1b[2K{s}{s}{s}\n", .{ line.head, line.row, if (line.cut) "…" else "" }) catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
+}
+
+/// One picker row as drawn on a line: its number, with "›" on the row
+/// picked, then the row's text.
+const PickerLine = struct {
+    head: []const u8,
+    row: []const u8,
+    /// Whether the line is cut, and "…" follows it.
+    cut: bool,
+
+    fn width(self: PickerLine) usize {
+        return display_width.visibleWidth(self.head) + display_width.visibleWidth(self.row) + @intFromBool(self.cut);
+    }
+};
+
+/// Row `index` of the picker on a line of `cols` columns, with its number
+/// written to `head_buf`. A line too wide is cut, the number too on a
+/// terminal only a few columns wide, and "…" ends it. The last column stays
+/// empty: a line that fills it leaves the cursor waiting to wrap on some
+/// terminals.
+fn pickerLine(head_buf: *[32]u8, row: []const u8, index: usize, selected: bool, cols: usize) PickerLine {
+    var head: std.Io.Writer = .fixed(head_buf);
+    head.print("{s}{d}. ", .{ if (selected) "  › " else "    ", index + 1 }) catch unreachable;
+    const full = head.buffered();
+    const line_width = cols -| 1;
+    if (display_width.visibleWidth(full) + display_width.visibleWidth(row) <= line_width) return .{ .head = full, .row = row, .cut = false };
+    if (line_width == 0) return .{ .head = "", .row = "", .cut = false };
+    // "…" takes the line's last column.
+    const room = line_width - 1;
+    const shown_head = display_width.prefixByWidth(full, room);
+    return .{
+        .head = shown_head,
+        .row = display_width.prefixByWidth(row, room - display_width.visibleWidth(shown_head)),
+        .cut = true,
+    };
 }
 
 /// Feeds `frame` to `grid` as a terminal gets it: the tty turns each "\n"
@@ -2443,7 +2483,7 @@ test "the row picker keeps each row on one line, so Down and Up draw it again in
         .{ .selected = 0, .first = false },
         .{ .selected = 2, .first = false },
     }) |step| {
-        const frame = try pickerFrame(alloc, &rows, step.selected, step.first, 80);
+        const frame = try pickerFrame(alloc, &rows, step.selected, if (step.first) null else 80, 80);
         defer alloc.free(frame);
         try feedPickerFrameForTest(alloc, &grid, frame);
 
@@ -2465,9 +2505,82 @@ test "the row picker keeps each row on one line, so Down and Up draw it again in
     }
 
     // A terminal wide enough shows the whole row, past 512 bytes.
-    const whole = try pickerFrame(alloc, &rows, 0, true, 1000);
+    const whole = try pickerFrame(alloc, &rows, 0, null, 1000);
     defer alloc.free(whole);
     try std.testing.expect(std.mem.startsWith(u8, whole, "\x1b[2K  › 1. " ++ long ++ "\n"));
+}
+
+test "the row picker shows a row that fits whole and cuts a row one column longer" {
+    const alloc = std.testing.allocator;
+    // 20 columns leave 19 for a line, and 12 for a row after "    2. ".
+    const rows = [_][]const u8{ "first", "abcdefghijkl", "abcdefghijklm" };
+    const frame = try pickerFrame(alloc, &rows, 0, null, 20);
+    defer alloc.free(frame);
+    try std.testing.expectEqualStrings("\x1b[2K  › 1. first\n\x1b[2K    2. abcdefghijkl\n\x1b[2K    3. abcdefghijk…\n", frame);
+}
+
+test "the row picker keeps each row on one line on a terminal of 2 to 12 columns" {
+    const alloc = std.testing.allocator;
+    // Twelve rows, so the numbers reach two digits.
+    const rows: [12][]const u8 = @splat("Team (team)");
+    var cols: u16 = 2;
+    while (cols <= 12) : (cols += 1) {
+        var grid = try test_vt.Grid.init(alloc, cols, 20);
+        defer grid.deinit();
+        // The first frame, then Down.
+        for ([_]?usize{ null, cols }, 0..) |drawn, selected| {
+            const frame = try pickerFrame(alloc, &rows, selected, drawn, cols);
+            defer alloc.free(frame);
+            try feedPickerFrameForTest(alloc, &grid, frame);
+            try std.testing.expectEqual(@as(u16, rows.len + 1), grid.cursor_row);
+            for (1..rows.len + 1) |row| {
+                var line: std.ArrayList(u8) = .empty;
+                defer line.deinit(alloc);
+                try grid.rowTextTrimmed(@intCast(row), &line);
+                try std.testing.expect(display_width.visibleWidth(line.items) <= cols - 1);
+            }
+        }
+    }
+}
+
+test "the row picker draws again in place after the terminal gets narrower and wraps its rows again" {
+    const alloc = std.testing.allocator;
+    const rows = [_][]const u8{ text_utils.repeat("A", 120), "Beta (beta)", "Other (other-team)" };
+    var wide = try test_vt.Grid.init(alloc, 120, 10);
+    defer wide.deinit();
+    try wide.feed("Heading\r\n");
+    const first = try pickerFrame(alloc, &rows, 0, null, 120);
+    defer alloc.free(first);
+    try feedPickerFrameForTest(alloc, &wide, first);
+
+    // At 50 columns the terminal wraps the 119-column first row onto three
+    // lines; the cursor stays after the rows.
+    var narrow = try test_vt.Grid.init(alloc, 50, 10);
+    defer narrow.deinit();
+    for (1..rows.len + 2) |row| {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        try wide.rowTextTrimmed(@intCast(row), &line);
+        try narrow.feed(line.items);
+        try narrow.feed("\r\n");
+    }
+    try std.testing.expectEqual(@as(u16, 7), narrow.cursor_row);
+
+    // Down draws the rows again where they were, at 50 columns.
+    const down = try pickerFrame(alloc, &rows, 1, 120, 50);
+    defer alloc.free(down);
+    try feedPickerFrameForTest(alloc, &narrow, down);
+    var lines: [5]std.ArrayList(u8) = @splat(.empty);
+    defer {
+        for (&lines) |*line| line.deinit(alloc);
+    }
+    for (&lines, 1..) |*line, row| try narrow.rowTextTrimmed(@intCast(row), line);
+    try std.testing.expectEqualStrings("Heading", lines[0].items);
+    try std.testing.expectEqualStrings("    1. " ++ text_utils.repeat("A", 41) ++ "…", lines[1].items);
+    try std.testing.expectEqualStrings("  › 2. Beta (beta)", lines[2].items);
+    try std.testing.expectEqualStrings("    3. Other (other-team)", lines[3].items);
+    try std.testing.expectEqualStrings("", lines[4].items);
+    try std.testing.expectEqual(@as(u16, 5), narrow.cursor_row);
 }
 
 const TeamPickerKey = union(enum) {

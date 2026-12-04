@@ -2972,6 +2972,48 @@ tmuxTest(
 );
 
 tmuxTest(
+  "fx login draws the team picker again in place after the terminal gets narrower",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-narrower-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
+      { id: "team_123", slug: "long-team", name: `Long ${"n".repeat(600)} Team` },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ] });
+    // The lines after the picker's heading, which ends "API setup.".
+    const pickerLines = (pane: string) =>
+      pane
+        .slice(pane.lastIndexOf("API setup."))
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0);
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    }, undefined, undefined, ["login"]);
+    await chooseVercelLogin(session);
+    await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
+    await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 1. Long nnnn")), TIMEOUT);
+    // The terminal wraps the 99-column first row onto two lines.
+    await session.resizeWindow(50, 30);
+    await session.sendKeys("Down");
+    const lines = pickerLines(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^ {4}1\. Long n+…$/);
+    expect(lines[0]!.length).toBeLessThanOrEqual(49);
+    expect(lines[1]).toBe("  › 2. Other Team (other-team)");
+    await session.sendKeys("Enter");
+    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    expect(saved.team_id).toBe("team_456");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "fx login in a terminal asks which provider and signs in to none when the question is left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-question-"));
