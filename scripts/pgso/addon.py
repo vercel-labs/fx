@@ -26,6 +26,7 @@ import platform
 import re
 import shlex
 import shutil
+import statistics
 import struct
 import sys
 from collections.abc import Mapping, Sequence
@@ -600,22 +601,49 @@ def runtime_samples(report: Mapping[str, object]) -> dict[str, list[float]]:
     return samples
 
 
-def speed_regressions(control: Mapping[str, Sequence[float]], candidate: Mapping[str, Sequence[float]]) -> list[str]:
-    """Each metric whose candidate p50 or p95 is more than the limit above the control's."""
-    regressions = []
-    for metric in sorted(control):
-        for label, fraction in (("p50", 0.5), ("p95", 0.95)):
-            base = percentile(control[metric], fraction)
-            value = percentile(candidate[metric], fraction)
-            if value > base * SPEED_LIMIT_RATIO:
-                regressions.append(f"{metric} {label} {value:.3f} > {SPEED_LIMIT_RATIO:.2f} x {base:.3f}")
-    return regressions
+# One addon's samples in one round, by metric.
+Round = dict[str, list[float]]
+PERCENTILES = (("p50", 0.5), ("p95", 0.95))
 
 
-def summarize(samples: Mapping[str, Sequence[float]]) -> dict[str, dict[str, float]]:
+def median_round_ratios(control: Sequence[Round], candidate: Sequence[Round]) -> dict[str, dict[str, float]]:
+    """For each metric and percentile, the median over rounds of the candidate's
+    value over the control's in the same round. A slow moment of a shared
+    runner lands in a few rounds and can move a p95 over all samples by 20%;
+    a slower addon is slower in every round."""
+    if not control or len(control) != len(candidate):
+        raise PgsoError("the control and the candidate need the same rounds")
+    ratios: dict[str, dict[str, float]] = {}
+    for metric in sorted(control[0]):
+        ratios[metric] = {
+            label: round(statistics.median(
+                percentile(ours[metric], fraction) / percentile(theirs[metric], fraction)
+                for theirs, ours in zip(control, candidate)
+            ), 4)
+            for label, fraction in PERCENTILES
+        }
+    return ratios
+
+
+def speed_regressions(ratios: Mapping[str, Mapping[str, float]]) -> list[str]:
+    """Each metric whose median round is more than the limit slower at p50 or p95."""
+    return [
+        f"{metric} {label}: the median round is {ratio:.3f} x the control"
+        for metric, by_percentile in sorted(ratios.items())
+        for label, ratio in sorted(by_percentile.items())
+        if ratio > SPEED_LIMIT_RATIO
+    ]
+
+
+def summarize(rounds: Sequence[Round]) -> dict[str, dict[str, float]]:
+    """p50 and p95 over every sample of every round."""
+    pooled: dict[str, list[float]] = {}
+    for samples in rounds:
+        for metric, values in samples.items():
+            pooled.setdefault(metric, []).extend(values)
     return {
-        metric: {"samples": len(values), "p50": round(percentile(values, 0.5), 4), "p95": round(percentile(values, 0.95), 4)}
-        for metric, values in sorted(samples.items())
+        metric: {"samples": len(values), **{label: round(percentile(values, fraction), 4) for label, fraction in PERCENTILES}}
+        for metric, values in sorted(pooled.items())
     }
 
 
@@ -626,46 +654,39 @@ def _bench(paths: AddonPaths, argv: Sequence[str], name: str) -> tuple[dict, flo
     return json.loads(result.stdout), result.elapsed_seconds * 1000
 
 
-def measure_once(
-    paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: int, label: str,
-) -> tuple[dict[str, dict[str, list[float]]], list[dict[str, float]]]:
-    """Time each addon in alternating order, so a slow moment of the machine
-    lands on both. Also returns each round's warm-prompt p95, which shows such
-    a moment when it lands on one."""
-    samples: dict[str, dict[str, list[float]]] = {name: {} for name in addons}
-    round_tails: list[dict[str, float]] = []
+def measure_round(paths: AddonPaths, addon: pathlib.Path, name: str) -> Round:
+    with InstalledAddon(addon):
+        report, _ = _bench(
+            paths,
+            ("node", "benchmarks/libfx/bench-runtime.mjs", "--backend", "native",
+             "--warm-samples", str(WARM_SAMPLES), "--stream-samples", str(STREAM_SAMPLES)),
+            f"{name}-runtime",
+        )
+        capacity, elapsed_ms = _bench(
+            paths,
+            ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", str(CAPACITY_AGENTS)),
+            f"{name}-capacity",
+        )
+    if capacity["failures"]:
+        raise PgsoError(f"bench-capacity failed for {name}: {capacity['failures']}")
+    return {**runtime_samples(report), "capacity_run_ms": [elapsed_ms]}
+
+
+def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: int, label: str) -> dict[str, list[Round]]:
+    """Time each addon once a round, in alternating order."""
+    measured: dict[str, list[Round]] = {name: [] for name in addons}
     names = list(addons)
     for round_index in range(rounds):
         order = names if round_index % 2 == 0 else names[::-1]
-        tails: dict[str, float] = {}
         for name in order:
-            bucket = samples[name]
-            with InstalledAddon(addons[name]):
-                report, _ = _bench(
-                    paths,
-                    ("node", "benchmarks/libfx/bench-runtime.mjs", "--backend", "native",
-                     "--warm-samples", str(WARM_SAMPLES), "--stream-samples", str(STREAM_SAMPLES)),
-                    f"{label}-runtime-{name}-{round_index}",
-                )
-                round_samples = runtime_samples(report)
-                for metric, values in round_samples.items():
-                    bucket.setdefault(metric, []).extend(values)
-                tails[name] = round(percentile(round_samples["warm_first_text_ms"], 0.95), 4)
-                capacity, elapsed_ms = _bench(
-                    paths,
-                    ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", str(CAPACITY_AGENTS)),
-                    f"{label}-capacity-{name}-{round_index}",
-                )
-                if capacity["failures"]:
-                    raise PgsoError(f"bench-capacity failed for the {name}: {capacity['failures']}")
-                bucket.setdefault("capacity_run_ms", []).append(elapsed_ms)
-        round_tails.append(tails)
+            measured[name].append(measure_round(paths, addons[name], f"{label}-{name}-{round_index}"))
         emit_progress(f"{label}: round {round_index + 1} of {rounds}")
-    return samples, round_tails
+    return measured
 
 
 def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, rounds: int) -> dict[str, object]:
-    """Fail when the candidate is more than the limit slower on any p50 or p95.
+    """Fail when the candidate's median round is more than the limit slower on
+    any p50 or p95.
 
     Only a speed failure is measured once more, and the second measurement
     decides, as the fx candidate's gate does (scripts/pgso/README.md)."""
@@ -673,14 +694,15 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
     addons = {"control": control, "candidate": candidate}
     attempts = []
     for label in ("first", "retry"):
-        samples, round_tails = measure_once(paths, addons, rounds, label)
-        regressions = speed_regressions(samples["control"], samples["candidate"])
+        measured = measure_once(paths, addons, rounds, label)
+        ratios = median_round_ratios(measured["control"], measured["candidate"])
+        regressions = speed_regressions(ratios)
         attempts.append({
             "label": label,
-            "control": summarize(samples["control"]),
-            "candidate": summarize(samples["candidate"]),
+            "median_round_ratios": ratios,
+            "control": summarize(measured["control"]),
+            "candidate": summarize(measured["candidate"]),
             "regressions": regressions,
-            "warm_first_text_p95_by_round": round_tails,
         })
         if not regressions:
             return {"passed": True, "limit_ratio": SPEED_LIMIT_RATIO, "rounds": rounds, "attempts": attempts}

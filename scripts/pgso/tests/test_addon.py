@@ -212,15 +212,31 @@ class SpeedGateTests(unittest.TestCase):
         )
 
     def test_a_candidate_up_to_the_limit_passes(self) -> None:
-        control = {"warm_first_text_ms": [1.0] * 20}
-        self.assertEqual([], addon.speed_regressions(control, {"warm_first_text_ms": [1.1] * 20}))
+        control = [{"warm_first_text_ms": [1.0] * 20}] * 5
+        candidate = [{"warm_first_text_ms": [1.1] * 20}] * 5
+        ratios = addon.median_round_ratios(control, candidate)
+        self.assertEqual({"warm_first_text_ms": {"p50": 1.1, "p95": 1.1}}, ratios)
+        self.assertEqual([], addon.speed_regressions(ratios))
 
-    def test_a_slow_tail_alone_fails(self) -> None:
-        control = {"warm_first_text_ms": [1.0] * 20}
-        candidate = {"warm_first_text_ms": [1.0] * 18 + [2.0] * 2}
-        regressions = addon.speed_regressions(control, candidate)
+    def test_a_tail_slower_in_every_round_fails(self) -> None:
+        control = [{"warm_first_text_ms": [1.0] * 20}] * 5
+        candidate = [{"warm_first_text_ms": [1.0] * 18 + [2.0] * 2}] * 5
+        regressions = addon.speed_regressions(addon.median_round_ratios(control, candidate))
         self.assertEqual(1, len(regressions))
         self.assertIn("warm_first_text_ms p95", regressions[0])
+
+    def test_a_slow_moment_in_one_round_passes(self) -> None:
+        control = [{"warm_first_text_ms": [1.0] * 20}] * 5
+        candidate = [{"warm_first_text_ms": [9.0] * 20}] + [{"warm_first_text_ms": [1.0] * 20}] * 4
+        self.assertEqual([], addon.speed_regressions(addon.median_round_ratios(control, candidate)))
+
+    def test_rounds_must_pair(self) -> None:
+        with self.assertRaises(PgsoError):
+            addon.median_round_ratios([{"m": [1.0]}] * 2, [{"m": [1.0]}])
+
+    def test_the_summary_pools_every_round(self) -> None:
+        rounds = [{"capacity_run_ms": [900.0]}, {"capacity_run_ms": [1000.0]}, {"capacity_run_ms": [1100.0]}]
+        self.assertEqual({"capacity_run_ms": {"samples": 3, "p50": 1000.0, "p95": 1090.0}}, addon.summarize(rounds))
 
     def test_percentiles_interpolate_between_samples(self) -> None:
         self.assertEqual(2.5, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.5))
