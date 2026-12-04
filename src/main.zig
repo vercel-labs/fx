@@ -1896,8 +1896,8 @@ const App = struct {
         // auto mode's review (R4.4).
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
-        queued.recovery_resume = resumed;
-        queued.continuation = kind;
+        queued.resumed.request = resumed;
+        queued.resumed.stop = kind;
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
             self,
@@ -2194,8 +2194,10 @@ const App = struct {
             .skill_bindings = skill_bindings,
             .skill_display_spans = skill_display_spans,
             .context_snapshot = context_snapshot_copy,
-            .recovery_checkpoint = recovery_checkpoint_copy,
-            .recovery_source_already_presented = recovery_checkpoint != null,
+            .resumed = .{
+                .checkpoint = recovery_checkpoint_copy,
+                .source_presented = recovery_checkpoint != null,
+            },
             .user_prompt_already_presented = user_prompt_already_presented,
             .stale_shell_handles = agent.session.takeStaleShellHandles(),
         };

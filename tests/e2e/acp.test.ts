@@ -4861,6 +4861,86 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  test(
+    "ACP continueRecovery that messages a subagent runs the report's turn as a new turn, with nothing of the resume",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-report-fresh-");
+      const prompt = "ACP stopped turn that a report follows";
+      const notice = "Resuming from unexpected session interruption.";
+      const callId = "acp_continued_child";
+      let stoppedSends = 0;
+      let reportTurns = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Report follows");
+        if (acpLatestUserIsReport(body)) {
+          reportTurns += 1;
+          return finalText("ACP_REPORT_TURN_DONE");
+        }
+        if (body.includes(callId)) return finalText("ACP_CONTINUED_DONE");
+        if (body.includes(notice)) {
+          return fakeGatewayToolCall(callId, "subagent", {
+            request: { action: "message", agent: "worker", message: "Say hi." },
+          });
+        }
+        // The stopped turn: fx dies while its first request is out.
+        if (body.includes(prompt)) {
+          stoppedSends += 1;
+          return new Promise<Response>(() => {});
+        }
+        return finalText("ACP_CHILD_DONE");
+      });
+      let client: AcpClient | null = null;
+      try {
+        // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
+        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+          cwd: root.workspace,
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        const askExited = new Promise<void>((resolve) => ask.once("exit", () => resolve()));
+        await waitForCondition("the first send", () => stoppedSends === 1, TIMEOUT);
+        ask.kill("SIGKILL");
+        await askExited;
+        const sessionId = savedSessionIds(root.home)[0]!;
+        client = await loadAcpSession(root, gateway, sessionId);
+        await client.request("session/set_mode", { modeId: "auto" }, 12);
+        client.send({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "session/prompt",
+          params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+        });
+        const messages: any[] = [];
+        let response: any = null;
+        while (!response) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 13) response = message;
+          else messages.push(message);
+        }
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("end_turn");
+        expect(reportTurns).toBe(1);
+
+        // The report's turn starts once fx shows the report on the call.
+        const reportShown = messages.findLastIndex((message) =>
+          message.params?.update?.sessionUpdate === "tool_call_update" && message.params.update.toolCallId === callId
+        );
+        expect(reportShown).toBeGreaterThan(0);
+        const reportTurn = messages.slice(reportShown + 1);
+        expect(reportTurn.some((message) => JSON.stringify(message).includes("ACP_REPORT_TURN_DONE"))).toBe(true);
+        // A new turn resumes nothing: no recovery status and no resume text.
+        expect(reportTurn.filter((message) => message.params?.update?._meta?.fx?.modelResponseRecovery)).toEqual([]);
+        expect(reportTurn.filter((message) => JSON.stringify(message).includes("Resuming"))).toEqual([]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   // Starts an fx session over ACP, sends `prompt`, and kills fx with SIGKILL
   // once the gateway has `requests` more requests, as a crash stops the turn.
   async function crashAcpTurn(
@@ -4904,6 +4984,52 @@ describe("acp: model-independent", () => {
       params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
     });
     return readResponse(client, id, TIMEOUT);
+  }
+
+  // Loads the session, continues its stopped turn, and kills fx with
+  // SIGKILL once `ready()` holds, as a crash stops the continuation too.
+  async function crashAcpContinuation(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    sessionId: string,
+    ready: () => boolean,
+  ): Promise<void> {
+    const client = await loadAcpSession(root, gateway, sessionId);
+    client.send({
+      jsonrpc: "2.0",
+      id: 41,
+      method: "session/prompt",
+      params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+    });
+    await waitForCondition("the continuation's requests", ready, TIMEOUT);
+    const exited = client.waitForExit();
+    client.kill("SIGKILL");
+    await exited;
+    expect(client.signalCode).toBe("SIGKILL");
+  }
+
+  // Sends one prompt in the same process and one after a reload, and returns
+  // both request bodies: the history fx keeps and the one a reload reads.
+  async function liveAndReloadedBodies(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    sessionId: string,
+    client: AcpClient,
+  ): Promise<{ live: string; reloaded: string }> {
+    sendPrompt(client, 30, "ACP follow-up in the same process");
+    expect(((await readResponse(client, 30, TIMEOUT)) as any).result.stopReason).toBe("end_turn");
+    const live = gateway.requests.at(-1)!.body;
+    expect(client.stderr).toBe("");
+    await client.close();
+    const reloaded = await loadAcpSession(root, gateway, sessionId);
+    try {
+      sendPrompt(reloaded, 31, "ACP follow-up after the reload");
+      expect(((await readResponse(reloaded, 31, TIMEOUT)) as any).result.stopReason).toBe("end_turn");
+      expect(reloaded.stderr).toBe("");
+      return { live, reloaded: gateway.requests.at(-1)!.body };
+    } finally {
+      await reloaded.close();
+    }
   }
 
   for (const steps of ["no finished step", "a finished step"]) {
@@ -5146,6 +5272,165 @@ describe("acp: model-independent", () => {
       TIMEOUT * 3,
     );
   }
+
+  test(
+    "ACP continueRecovery of a turn that crashed twice, which compacts and then fails to save, keeps both runs' steps live and after a reload",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-two-crashes-");
+      writeFileSync(join(root.workspace, "first.txt"), "ACP_FIRST_RUN_STEP " + "pad ".repeat(400));
+      writeFileSync(join(root.workspace, "second.txt"), "ACP_SECOND_RUN_STEP " + "pad ".repeat(400));
+      const prompt = "ACP stopped turn that crashes twice";
+      let run = 1;
+      let requests = 0;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Crashed twice");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+        if (!raw.includes(prompt)) return finalText("ACP_FIRST_OK");
+        requests += 1;
+        if (run < 3) {
+          if (requests > 1) return new Promise<Response>(() => {});
+          return fakeGatewayToolCall(`call_run_${run}`, "read_file", { path: run === 1 ? "first.txt" : "second.txt" });
+        }
+        // The third run's first request overflows the context, so it compacts.
+        if (requests === 1) {
+          return Response.json({ error: { message: "AI_APICallError: Your input exceeds the context window of this model." } }, { status: 400 });
+        }
+        return finalText("ACP_CONTINUED_OK");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const sessionId = await crashAcpTurn(root, gateway, prompt, 2, "ACP turn before the stopped one");
+        run = 2;
+        requests = 0;
+        await crashAcpContinuation(root, gateway, sessionId, () => requests >= 2);
+        run = 3;
+        requests = 0;
+        client = await loadAcpSession(root, gateway, sessionId, { FX_TEST_ACP_COMMIT_FAIL: "1" });
+        const failed = await continueRecovery(client, 12);
+        expect(failed.error?.message).toContain("Session could not be saved");
+        const log = parseCompleteJsonlLines<{ kind?: string }>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"));
+        expect(log.some((line) => line.kind === "compacted")).toBe(true);
+        const bodies = await liveAndReloadedBodies(root, gateway, sessionId, client);
+        client = null;
+        // Both runs' steps stay in the stopped turn, and a reload reads them as fx kept them.
+        expect(occurrenceCount(bodies.live, "ACP_FIRST_RUN_STEP")).toBe(1);
+        expect(occurrenceCount(bodies.live, "ACP_SECOND_RUN_STEP")).toBe(1);
+        for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "ACP_FIRST_RUN_STEP", "ACP_SECOND_RUN_STEP"]) {
+          expect(occurrenceCount(bodies.reloaded, text), text).toBe(occurrenceCount(bodies.live, text));
+        }
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP continueRecovery of a turn that compacted before it crashed, which compacts again and then fails to save, keeps the earlier cut live and after a reload",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-cut-before-");
+      for (const [name, marker] of [["one.txt", "ACP_CUT_STEP_ONE"], ["two.txt", "ACP_CUT_STEP_TWO"], ["three.txt", "ACP_CUT_STEP_THREE"]]) {
+        writeFileSync(join(root.workspace, name!), `${marker} ` + "pad ".repeat(600));
+      }
+      const prompt = "ACP stopped turn that compacted before it crashed";
+      const notice = "Resuming from unexpected session interruption.";
+      let stoppedRequests = 0;
+      let continued = 0;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Cut before");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+        const overflow = () => Response.json({ error: { message: "AI_APICallError: Your input exceeds the context window of this model." } }, { status: 400 });
+        if (raw.includes(notice)) {
+          continued += 1;
+          // The continuation's first request overflows the context, so it compacts again.
+          return continued === 1 ? overflow() : finalText("ACP_CONTINUED_OK");
+        }
+        if (!raw.includes(prompt)) return finalText("ACP_FIRST_OK");
+        stoppedRequests += 1;
+        if (stoppedRequests <= 3) {
+          const name = ["one.txt", "two.txt", "three.txt"][stoppedRequests - 1]!;
+          return fakeGatewayToolCall(`call_cut_${stoppedRequests}`, "read_file", { path: name });
+        }
+        // The fourth request overflows, so the turn compacts before it crashes.
+        if (stoppedRequests === 4) return overflow();
+        return new Promise<Response>(() => {});
+      });
+      let client: AcpClient | null = null;
+      try {
+        const sessionId = await crashAcpTurn(root, gateway, prompt, 6, "ACP turn before the stopped one");
+        expect(stoppedRequests).toBe(5);
+        client = await loadAcpSession(root, gateway, sessionId, { FX_TEST_ACP_COMMIT_FAIL: "1" });
+        const failed = await continueRecovery(client, 12);
+        expect(failed.error?.message).toContain("Session could not be saved");
+        expect(continued).toBe(2);
+        const bodies = await liveAndReloadedBodies(root, gateway, sessionId, client);
+        client = null;
+        // A reload reads the stopped turn with the cut fx's history had, not whole.
+        for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "ACP_CUT_STEP_ONE", "ACP_CUT_STEP_TWO", "ACP_CUT_STEP_THREE"]) {
+          expect(occurrenceCount(bodies.reloaded, text), text).toBe(occurrenceCount(bodies.live, text));
+        }
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP continueRecovery after a new prompt fails at its first request continues the stopped turn as one turn, live and after a reload",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-after-dropped-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_STOPPED_TOOL_EVIDENCE");
+      const prompt = "ACP stopped turn before a failed prompt";
+      const failing = "ACP prompt whose request fails";
+      const notice = "Resuming from unexpected session interruption.";
+      let stoppedRequests = 0;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Failed prompt between");
+        if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+        if (raw.includes(notice)) return finalText("ACP_CONTINUED_OK");
+        // The provider rejects the new prompt's first request, so fx drops that turn.
+        if (raw.includes(failing)) {
+          return fakeGatewaySse([
+            { type: "error", error: { code: "invalid_request_error", message: "rejected" } },
+            { type: "finish", finishReason: { unified: "error" } },
+          ]);
+        }
+        stoppedRequests += 1;
+        if (stoppedRequests === 1) return fakeGatewayToolCall("call_notes_1", "read_file", { path: "notes.txt" });
+        return new Promise<Response>(() => {});
+      });
+      let client: AcpClient | null = null;
+      try {
+        const sessionId = await crashAcpTurn(root, gateway, prompt, 2);
+        client = await loadAcpSession(root, gateway, sessionId);
+        sendPrompt(client, 12, failing);
+        const failed = await readResponse(client, 12, TIMEOUT) as any;
+        expect(failed.error).toBeDefined();
+        const resumed = await continueRecovery(client, 13);
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        const bodies = await liveAndReloadedBodies(root, gateway, sessionId, client);
+        client = null;
+        // The model reads the stopped prompt once, with its step and the continued reply.
+        expect(occurrenceCount(bodies.live, prompt)).toBe(1);
+        for (const text of [prompt, "ACP_STOPPED_TOOL_EVIDENCE", "ACP_CONTINUED_OK", failing]) {
+          expect(occurrenceCount(bodies.reloaded, text), text).toBe(occurrenceCount(bodies.live, text));
+        }
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
 
   test(
     "ACP loads a session whose continued turn compacted inside and finished",
