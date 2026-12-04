@@ -294,7 +294,7 @@ pub const CapabilityResolver = struct {
     }
 
     /// `resolve` for a caller that must not wait out a first load that cannot
-    /// reach the catalog. The load runs as `loadWithin` describes; when it is
+    /// reach the catalog. The load runs as `completeRefresh` describes; when it is
     /// given up on, the catalog counts as failed and `fallback` answers, as
     /// after any failed load.
     pub fn resolveWithin(
@@ -311,7 +311,7 @@ pub const CapabilityResolver = struct {
 
     /// Starts the load that `resolveWithin` or `refreshWithin` would run, on
     /// its own thread, and returns at once. Their next call waits on it, from
-    /// its start, as `loadWithin` describes. It starts nothing when the
+    /// its start, as `completeRefresh` describes. It starts nothing when the
     /// catalog needs no load, a load already runs, or the provider loads only
     /// on the caller's thread; the next call then loads as before.
     pub fn startLoad(
@@ -336,7 +336,7 @@ pub const CapabilityResolver = struct {
     }
 
     /// `refreshIfDue` for a caller that must not wait out a refresh that
-    /// cannot reach the catalog. A due load runs as `loadWithin` describes;
+    /// cannot reach the catalog. A due load runs as `completeRefresh` describes;
     /// one given up on fails as any failed refresh does, so the catalog
     /// already loaded for the same access stays in use until the next
     /// refresh is due.
@@ -667,15 +667,15 @@ fn failedTransport(requested: model_catalog.AccessMetadata) model_catalog.FetchR
 /// go on.
 pub const catalog_connect_wait_ms: i64 = 2_000;
 
-/// How often `CapabilityResolver.loadWithin` checks its cancel flag and connect
+/// How often `CapabilityResolver.completeRefresh` checks its cancel flag and connect
 /// wait while a load runs.
 const load_poll_ns = 2 * std.time.ns_per_ms;
 var test_load_poll_ns: ?u64 = null;
-/// Waits `CapabilityResolver.loadWithin` began while its load still ran.
+/// Waits `CapabilityResolver.completeRefresh` began while its load still ran.
 var test_load_waits_while_running: std.atomic.Value(u32) = .init(0);
 /// Set when a wait in `CapabilityResolver.waitLoadPoll` returned `Canceled`.
 var test_load_wait_cancelled: std.Io.Event = .unset;
-/// How long a test waits for `CapabilityResolver.loadWithin` to wait, or for
+/// How long a test waits for `CapabilityResolver.completeRefresh` to wait, or for
 /// its wait to be cancelled, before it fails.
 const test_load_wait_limit_ms: i64 = 3_000;
 /// How long a `GatedCatalog` fetch waits for its release before it fails.
@@ -694,7 +694,7 @@ fn loadEndedForTest(load: *CatalogLoad) bool {
     return load.finished.load(.acquire);
 }
 
-/// Yields until `CapabilityResolver.loadWithin` began a wait, for at most
+/// Yields until `CapabilityResolver.completeRefresh` began a wait, for at most
 /// `test_load_wait_limit_ms`. Returns whether it began one.
 fn loadWaitBeganForTest() bool {
     const zio = io_mod.getIo();
@@ -725,7 +725,7 @@ const CatalogLoad = struct {
     /// Set by the provider once the load's request has a connection.
     connected: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
-    /// Set after `finished`, to wake `CapabilityResolver.loadWithin`.
+    /// Set after `finished`, to wake `CapabilityResolver.completeRefresh`.
     done: std.Io.Event = .unset,
     /// Set before `finished`; owns any loaded catalog.
     result: model_catalog.FetchResult = undefined,
@@ -768,14 +768,6 @@ const CatalogLoad = struct {
     fn serves(self: *const CatalogLoad, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
         return std.meta.eql(self.provider.provider_id, provider.provider_id) and
             std.meta.eql(model_catalog.AccessMetadata.init(self.input.access), model_catalog.AccessMetadata.init(access));
-    }
-
-    /// Joins a finished load, frees it, and returns its result.
-    fn finish(self: *CatalogLoad, alloc: Allocator) model_catalog.FetchResult {
-        self.thread.join();
-        const result = self.result;
-        self.destroy(alloc);
-        return result;
     }
 
     /// Cancels the load, waits for it, and frees it with anything it loaded.
@@ -1525,7 +1517,7 @@ test "a cancelled wait for a first catalog load leaves the load for the next loo
     try std.testing.expect(!gated.saw_cancel.isSet());
 }
 
-test "loadWithin returns when the catalog load finishes, not at the next poll" {
+test "completeRefresh returns when the catalog load finishes, not at the next poll" {
     const alloc = std.testing.allocator;
     const zio = io_mod.getIo();
     test_load_poll_ns = 60 * std.time.ns_per_s;
@@ -1550,7 +1542,7 @@ test "loadWithin returns when the catalog load finishes, not at the next poll" {
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
 }
 
-test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
+test "completeRefresh in a cancelled task sleeps one poll, then adopts the load" {
     const alloc = std.testing.allocator;
     const zio = io_mod.getIo();
     const poll_ms = 300;

@@ -3551,7 +3551,7 @@ const acp_session_test_bundle = bundle: {
     var catalog = test_builtin_gateway.model_catalog_provider;
     catalog.fetch_fn = OfflineTestCatalog.fetch;
     // A catalog that reports no connection loads on the caller's thread
-    // (`CapabilityResolver.loadWithin`).
+    // (`CapabilityResolver.completeRefresh`).
     catalog.reports_connection = false;
     var gateway_bundle = test_builtin_gateway.provider_bundle;
     gateway_bundle.model_catalog = catalog;
