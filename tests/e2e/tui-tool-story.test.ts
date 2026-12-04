@@ -182,12 +182,15 @@ const PATTERN_WORDS: StoryStep[] = [
 
 // Commands whose `(` opens an array's words or a function's empty `( )` in
 // arithmetic's `$( )`, where a `#` that starts a word starts a comment, and an
-// extglob pattern with a `#` in it, which starts none. bash runs echo, then ls.
+// extglob pattern with a `#` in it, which starts none. A line continuation
+// before an array's `=` or `+=` joins its name. bash runs echo, then ls.
 const ARRAY_AND_PATTERN_WORDS: StoryStep[] = [
   { at: 0, calls: [sh("echo $(( $(a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
   { at: 1, text: "Case 2 next.", calls: [sh("echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la")] },
   { at: 2, text: "Case 3 next.", calls: [sh("shopt -s extglob\necho @(#a|b)#2; ls -la")] },
-  { at: 3, text: "All three are done." },
+  { at: 3, text: "Case 4 next.", calls: [sh("echo $(( $(a+\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
+  { at: 4, text: "Case 5 next.", calls: [sh("a\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")] },
+  { at: 5, text: "All five are done." },
 ];
 
 // A `(` after a comment that ends in `\`, which opens a subshell in
@@ -1315,12 +1318,12 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const { root, gateway, session, pane } = await runStory(ARRAY_AND_PATTERN_WORDS, {
       prompt: "print the words",
-      finalText: "All three are done.",
+      finalText: "All five are done.",
     });
     const expectSteps = (lines: string[]) => {
       // Each comment ends at its line, and the pattern's `#` starts none, so
       // every row names echo, then ls.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(3);
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(5);
       expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
@@ -1335,7 +1338,7 @@ test.skipIf(!tmuxAvailable())(
       height: 60,
     });
     sessions.push(resumed);
-    await resumed.waitForText("All three are done.", TIMEOUT);
+    await resumed.waitForText("All five are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,
