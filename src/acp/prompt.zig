@@ -34,7 +34,7 @@ else
     struct {};
 const io_mod = @import("shared").io;
 const select_watch = @import("shared").select_watch;
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const image_data = @import("../core/images/image_data.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
