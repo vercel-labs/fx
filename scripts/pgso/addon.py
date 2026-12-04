@@ -479,7 +479,7 @@ def scenario_environment(paths: AddonPaths, scenario: Scenario, profile_pattern:
 def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
     paths.home.mkdir(parents=True, exist_ok=True)
     evidence: dict[str, object] = {}
-    with repository_copy(REPO_ROOT, paths.root / "repository-instrumented", {ADDON_IN_REPOSITORY: paths.instrumented}, LINKED_OUTPUTS) as copy:
+    with repository_copy(REPO_ROOT, "instrumented", {ADDON_IN_REPOSITORY: paths.instrumented}, LINKED_OUTPUTS) as copy:
         for scenario in TRAINING:
             folder = paths.raw_profiles / scenario.name
             folder.mkdir(parents=True, exist_ok=True)
@@ -675,7 +675,7 @@ def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: 
     names = list(addons)
     with contextlib.ExitStack() as copies:
         repositories = {
-            name: copies.enter_context(repository_copy(REPO_ROOT, paths.root / f"repository-{label}-{name}", {ADDON_IN_REPOSITORY: addon}, LINKED_OUTPUTS))
+            name: copies.enter_context(repository_copy(REPO_ROOT, f"{label}-{name}", {ADDON_IN_REPOSITORY: addon}, LINKED_OUTPUTS))
             for name, addon in addons.items()
         }
         for round_index in range(rounds):

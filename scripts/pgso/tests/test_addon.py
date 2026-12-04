@@ -399,11 +399,16 @@ def git_repository(root: pathlib.Path, files: dict[str, bytes]) -> None:
         path.write_bytes(content)
     subprocess.run(("git", "init", "-q", str(root)), check=True)
     subprocess.run(("git", "-C", str(root), "add", "--", *files), check=True)
+    commit(root)
+
+
+def commit(root: pathlib.Path) -> None:
+    subprocess.run(("git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--no-verify", "-m", "tree"), check=True)
 
 
 class RepositoryCopyTests(unittest.TestCase):
-    """A candidate runs from a copy of the repository; the repository's own
-    installed addon is never touched (scripts/pgso/README.md)."""
+    """A candidate runs from a snapshot of the repository's HEAD; the
+    repository's own installed addon is never touched (scripts/pgso/README.md)."""
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -413,37 +418,65 @@ class RepositoryCopyTests(unittest.TestCase):
         git_repository(self.repo, {"sdk/tests/a.mjs": b"tracked\n", "benchmarks/libfx/b.mjs": b"bench\n"})
         os.symlink("sdk", self.repo / "linked")
         subprocess.run(("git", "-C", str(self.repo), "add", "linked"), check=True)
+        commit(self.repo)
         (self.repo / "untracked.txt").write_bytes(b"not copied\n")
         self.installed = self.repo / "zig-out" / "lib" / "libfx.node"
         self.installed.parent.mkdir(parents=True)
         self.installed.write_bytes(b"INSTALLED")
         self.candidate = self.root / "candidate.node"
         self.candidate.write_bytes(b"CANDIDATE")
+        # Every snapshot is made in this folder, so a test sees each one.
+        self.temp = self.root / "tmp"
+        self.temp.mkdir()
+        patcher = mock.patch.object(tempfile, "tempdir", str(self.temp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def installed_state(self) -> tuple[bytes, int]:
         return self.installed.read_bytes(), self.installed.stat().st_ino
 
-    def test_a_copy_holds_the_tracked_files_and_the_addon_and_leaves_the_repository_as_it_was(self) -> None:
+    def snapshot(self, placed: dict[str, pathlib.Path] | None = None, linked: tuple[str, ...] = addon.LINKED_OUTPUTS, repo: pathlib.Path | None = None):
+        return repository_copy(repo or self.repo, "test", {addon.ADDON_IN_REPOSITORY: self.candidate} if placed is None else placed, linked)
+
+    def test_a_snapshot_holds_the_committed_files_and_the_addon_and_leaves_the_repository_as_it_was(self) -> None:
         before = self.installed_state()
-        folder = self.root / "copy"
-        with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: self.candidate}) as copy:
-            self.assertEqual(folder, copy)
+        with self.snapshot(linked=()) as copy:
+            self.assertEqual(self.temp, copy.parent)
             self.assertEqual(b"CANDIDATE", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
             self.assertEqual(b"tracked\n", (copy / "sdk/tests/a.mjs").read_bytes())
             self.assertEqual(b"bench\n", (copy / "benchmarks/libfx/b.mjs").read_bytes())
-            self.assertTrue((copy / "linked").is_symlink())
             self.assertEqual("sdk", os.readlink(copy / "linked"))
             self.assertFalse((copy / "untracked.txt").exists())
             self.assertEqual(before, self.installed_state())
-        self.assertFalse(folder.exists())
+        self.assertEqual([], list(self.temp.iterdir()))
         self.assertEqual(before, self.installed_state())
+
+    def test_a_tracked_file_changed_but_not_committed_is_refused_by_name(self) -> None:
+        # A snapshot of HEAD would measure the commit and not the files on
+        # disk, so a run with such a change is refused before anything is made.
+        (self.repo / "sdk/tests/a.mjs").write_bytes(b"changed, not committed\n")
+        with self.assertRaisesRegex(PgsoError, r"not committed: sdk/tests/a\.mjs; commit or stash them; the pipeline runs on HEAD"):
+            with self.snapshot():
+                self.fail("the block ran")
+        self.assertEqual([], list(self.temp.iterdir()))
+
+    def test_a_staged_rename_is_refused_by_both_names(self) -> None:
+        # The test-review of #4267: the old name lost its first three letters.
+        subprocess.run(("git", "-C", str(self.repo), "mv", "sdk/tests/a.mjs", "sdk/tests/renamed.mjs"), check=True)
+        with self.assertRaisesRegex(PgsoError, r"not committed: sdk/tests/renamed\.mjs, sdk/tests/a\.mjs; commit"):
+            with self.snapshot():
+                self.fail("the block ran")
+
+    def test_a_placed_file_at_a_linked_folder_s_own_path_takes_its_place(self) -> None:
+        # The test-review of #4267: this raised IndexError.
+        with self.snapshot({"zig-out": self.candidate}) as copy:
+            self.assertEqual(b"CANDIDATE", (copy / "zig-out").read_bytes())
 
     def test_the_other_build_outputs_are_links_to_the_repository_s_and_the_addon_its_own_file(self) -> None:
         core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
         core.parent.mkdir(parents=True)
         core.write_bytes(b"CORE")
-        with repository_copy(self.repo, self.root / "copy", {addon.ADDON_IN_REPOSITORY: self.candidate}, addon.LINKED_OUTPUTS) as copy:
-            self.assertTrue((copy / "zig-out/bin/fx-core.wasm").is_symlink())
+        with self.snapshot() as copy:
             self.assertEqual(b"CORE", (copy / "zig-out/bin/fx-core.wasm").read_bytes())
             placed = copy / addon.ADDON_IN_REPOSITORY
             self.assertFalse(placed.is_symlink())
@@ -451,47 +484,76 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual(b"INSTALLED", self.installed.read_bytes())
         self.assertEqual(b"CORE", core.read_bytes())
 
-    def test_the_copy_is_removed_when_its_run_fails(self) -> None:
-        folder = self.root / "copy"
+    def test_a_relative_repository_root_gives_links_that_lead_to_the_files(self) -> None:
+        # The deep review of #4255: links made from a relative root led nowhere.
+        core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
+        core.parent.mkdir(parents=True)
+        core.write_bytes(b"CORE")
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        with self.snapshot(repo=pathlib.Path("repo")) as copy:
+            self.assertEqual(b"CORE", (copy / "zig-out/bin/fx-core.wasm").read_bytes())
+
+    def test_a_linked_folder_and_a_tracked_file_under_the_outputs_are_kept(self) -> None:
+        # The deep review of #4255: a linked folder under zig-out was left out,
+        # and a tracked file there raised FileExistsError.
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "x.js").write_bytes(b"X")
+        os.symlink(elsewhere, self.repo / "zig-out" / "linkdir")
+        (self.repo / "zig-out" / "tracked.txt").write_bytes(b"TRACKED")
+        subprocess.run(("git", "-C", str(self.repo), "add", "-f", "zig-out/tracked.txt"), check=True)
+        commit(self.repo)
+        with self.snapshot() as copy:
+            self.assertEqual(b"X", (copy / "zig-out/linkdir/x.js").read_bytes())
+            self.assertEqual(b"TRACKED", (copy / "zig-out/tracked.txt").read_bytes())
+
+    def test_the_snapshot_is_removed_when_its_run_fails(self) -> None:
         with self.assertRaises(RuntimeError):
-            with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: self.candidate}):
+            with self.snapshot():
                 raise RuntimeError("the run failed")
-        self.assertFalse(folder.exists())
+        self.assertEqual([], list(self.temp.iterdir()))
         self.assertEqual(b"INSTALLED", self.installed.read_bytes())
 
-    def test_a_missing_or_empty_addon_fails_before_anything_is_copied(self) -> None:
+    def test_a_missing_or_empty_addon_fails_before_anything_is_made(self) -> None:
         empty = self.root / "empty.node"
         empty.write_bytes(b"")
         for source in (self.root / "missing.node", empty, self.root):
             with self.subTest(source=source.name):
-                folder = self.root / "copy"
                 with self.assertRaisesRegex(PgsoError, "missing or empty"):
-                    with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: source}):
+                    with self.snapshot({addon.ADDON_IN_REPOSITORY: source}):
                         self.fail("the block ran")
-                self.assertFalse(folder.exists())
+                self.assertEqual([], list(self.temp.iterdir()))
                 self.assertEqual(b"INSTALLED", self.installed.read_bytes())
 
     def test_the_installed_addon_itself_can_be_the_addon_under_test(self) -> None:
         before = self.installed_state()
-        with repository_copy(self.repo, self.root / "copy", {addon.ADDON_IN_REPOSITORY: self.installed}) as copy:
+        with self.snapshot({addon.ADDON_IN_REPOSITORY: self.installed}) as copy:
             self.assertEqual(b"INSTALLED", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
         self.assertEqual(before, self.installed_state())
 
-    def test_a_folder_an_earlier_run_left_is_refused(self) -> None:
-        folder = self.root / "copy"
-        folder.mkdir()
-        (folder / "stale").write_bytes(b"STALE")
-        with self.assertRaisesRegex(PgsoError, "already exists"):
-            with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: self.candidate}):
-                self.fail("the block ran")
-        self.assertEqual(b"STALE", (folder / "stale").read_bytes())
-
-    def test_a_placed_path_outside_the_copy_is_refused(self) -> None:
-        for relative in ("/etc/libfx.node", "../libfx.node", "zig-out/../../libfx.node"):
+    def test_a_placed_path_that_is_not_plain_and_inside_the_snapshot_is_refused(self) -> None:
+        # The deep review of #4255: "" and "." crashed with IsADirectoryError.
+        for relative in ("", ".", "/etc/libfx.node", "../libfx.node", "zig-out/../../libfx.node", "zig-out//lib/libfx.node", "./libfx.node"):
             with self.subTest(relative=relative):
-                with self.assertRaisesRegex(PgsoError, "inside the copy"):
-                    with repository_copy(self.repo, self.root / "copy", {relative: self.candidate}):
+                with self.assertRaisesRegex(PgsoError, "plain relative path"):
+                    with self.snapshot({relative: self.candidate}):
                         self.fail("the block ran")
+
+    def test_a_placed_path_through_a_tracked_link_is_refused_and_writes_nothing_outside(self) -> None:
+        # The deep review of #4255: a placed file under a tracked link to a
+        # folder outside was written outside the copy.
+        outside = self.root / "outside"
+        outside.mkdir()
+        os.symlink(outside, self.repo / "escape")
+        subprocess.run(("git", "-C", str(self.repo), "add", "escape"), check=True)
+        commit(self.repo)
+        with self.assertRaisesRegex(PgsoError, "not a folder of the snapshot"):
+            with self.snapshot({"escape/pwned.node": self.candidate}, linked=()):
+                self.fail("the block ran")
+        self.assertEqual([], list(outside.iterdir()))
+        self.assertEqual([], list(self.temp.iterdir()))
 
 
 FAKE_NODE = """#!{python}
@@ -556,7 +618,10 @@ class AddonRunTests(unittest.TestCase):
         node = bin_dir / "node"
         node.write_text(FAKE_NODE.format(python=sys.executable, log=str(self.log), block=str(self.block), pid=str(self.pid), started=str(self.started)))
         node.chmod(node.stat().st_mode | stat.S_IXUSR)
-        self.environment = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
+        # The run makes its snapshots here, so a test sees each one.
+        self.temp = self.root / "tmp"
+        self.temp.mkdir()
+        self.environment = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(self.temp)}
 
     def start(self, control: pathlib.Path, candidate: pathlib.Path) -> subprocess.Popen[bytes]:
         argv = (sys.executable, "-m", "scripts.pgso.addon", "measure", "--control", str(control), "--candidate", str(candidate),
@@ -582,7 +647,7 @@ class AddonRunTests(unittest.TestCase):
         else:
             self.assertEqual(expected, self.installed.read_bytes())
         self.assertEqual([], sorted(self.installed.parent.glob("*.pgso-saved")))
-        self.assertEqual([], sorted(self.output.glob("repository-*")))
+        self.assertEqual([], sorted(self.temp.glob("fx-pgso-*")))
 
     def test_each_benchmark_loads_the_addon_under_test_and_the_installed_one_stays(self) -> None:
         self.assert_measured(*self.run_measure(self.control, self.candidate))
@@ -590,6 +655,18 @@ class AddonRunTests(unittest.TestCase):
             sorted(["bench-runtime.mjs CONTROL", "bench-capacity.mjs CONTROL", "bench-runtime.mjs CANDIDATE", "bench-capacity.mjs CANDIDATE"]),
             sorted(self.log.read_text().splitlines()),
         )
+        self.assert_left_alone(b"INSTALLED")
+
+    def test_an_output_folder_under_zig_out_is_measured_and_names_each_snapshot(self) -> None:
+        # The deep review of #4255: the copies sat in the output folder, so one
+        # under zig-out made the links reach into themselves without end.
+        core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
+        core.parent.mkdir(parents=True)
+        core.write_bytes(b"CORE")
+        self.output = self.repo / "zig-out" / "speed"
+        code, output = self.run_measure(self.control, self.candidate)
+        self.assert_measured(code, output)
+        self.assertIn(": running from a snapshot of ", output)
         self.assert_left_alone(b"INSTALLED")
 
     def test_the_installed_addon_as_the_control_is_measured_and_left_in_place(self) -> None:
