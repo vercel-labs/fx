@@ -616,44 +616,58 @@ pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[
 }
 
 /// Whether a value of `T` holds text: a byte slice or a byte array, at any
-/// depth of slices, arrays, pointers, optionals, structs and tagged unions,
-/// the shapes the full parse reads. A type with its own `jsonParse` reads
-/// its text its own way, which `textFromStrings` can't follow, so it does
-/// not compile here.
+/// depth of slices, arrays, vectors, pointers, optionals, structs, tuples
+/// and tagged unions, the shapes the full parse reads. A type with its own
+/// `jsonParse`, at any depth, reads its text its own way, which
+/// `textFromStrings` can't follow, so it does not compile here.
 fn holdsText(comptime T: type) bool {
-    return comptime holdsTextBeyond(T, &.{});
+    const walk = comptime walkText(T, &.{});
+    if (walk.self_parser) |parser| @compileError(@typeName(parser) ++ " parses itself, so Fields.opt can't check that its text came from JSON strings");
+    return walk.text;
 }
 
-/// `holdsText` for a `T` that the walk reached through the types in
-/// `outer`. A type that refers to itself, such as a list node with a
-/// pointer to the next, comes back to a type in `outer`: its text, if any,
-/// counts where the walk first reached it, so the walk ends there.
-fn holdsTextBeyond(comptime T: type, comptime outer: []const type) bool {
-    inline for (outer) |seen| if (seen == T) return false;
-    const path: []const type = outer ++ &[1]type{T};
+/// What the walk of a type finds in it: whether it holds text, and the
+/// first type in it that has its own `jsonParse`.
+const TextWalk = struct { text: bool = false, self_parser: ?type = null };
+
+/// The walk of a `T` that the walk reached through the types in `outer`.
+/// It walks every field, since a type that parses itself can come after
+/// text. A type that refers to itself, such as a list node with a pointer
+/// to the next, comes back to a type in `outer`: what it holds counts where
+/// the walk first reached it, so the walk ends there.
+fn walkText(comptime T: type, comptime outer: []const type) TextWalk {
+    inline for (outer) |seen| if (seen == T) return .{};
     switch (@typeInfo(T)) {
-        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "jsonParse"))
-            @compileError(@typeName(T) ++ " parses itself, so Fields.opt can't check that its text came from JSON strings"),
+        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "jsonParse")) return .{ .self_parser = T },
         else => {},
     }
+    const path: []const type = outer ++ &[1]type{T};
     switch (@typeInfo(T)) {
-        .pointer => |ptr| return switch (ptr.size) {
-            .slice => ptr.child == u8 or holdsTextBeyond(ptr.child, path),
-            .one => holdsTextBeyond(ptr.child, path),
-            else => false,
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => return if (ptr.child == u8) .{ .text = true } else walkText(ptr.child, path),
+            .one => return walkText(ptr.child, path),
+            else => return .{},
         },
-        .array => |array| return array.child == u8 or holdsTextBeyond(array.child, path),
-        .optional => |optional| return holdsTextBeyond(optional.child, path),
-        .@"struct" => |info| {
-            inline for (info.field_types) |field_type| if (holdsTextBeyond(field_type, path)) return true;
-            return false;
-        },
-        .@"union" => |info| {
-            inline for (info.field_types) |field_type| if (holdsTextBeyond(field_type, path)) return true;
-            return false;
-        },
-        else => return false,
+        .array => |array| return if (array.child == u8) .{ .text = true } else walkText(array.child, path),
+        // The full parse reads a vector only from an array, so a vector of
+        // bytes holds numbers, not text.
+        .vector => |vector| return walkText(vector.child, path),
+        .optional => |optional| return walkText(optional.child, path),
+        .@"struct" => |info| return walkFields(info.field_types, path),
+        .@"union" => |info| return walkFields(info.field_types, path),
+        else => return .{},
     }
+}
+
+/// The walks of a struct's or a union's field types, joined.
+fn walkFields(comptime field_types: []const type, comptime path: []const type) TextWalk {
+    comptime var joined: TextWalk = .{};
+    inline for (field_types) |field_type| {
+        const walk = comptime walkText(field_type, path);
+        joined.text = joined.text or walk.text;
+        joined.self_parser = joined.self_parser orelse walk.self_parser;
+    }
+    return joined;
 }
 
 /// Whether every text in a `T` that the full parse read from `tree` came
@@ -669,7 +683,18 @@ fn textFromStrings(comptime T: type, tree: std.json.Value) bool {
         },
         .array => |array| return itemsFromStrings(array.child, tree),
         .optional => |optional| return tree == .null or textFromStrings(optional.child, tree),
+        .vector => |vector| {
+            if (tree != .array) return false;
+            for (tree.array.items) |item| if (!textFromStrings(vector.child, item)) return false;
+            return true;
+        },
         .@"struct" => |info| {
+            // A tuple is an array with one item for each field, in order.
+            if (info.is_tuple) {
+                if (tree != .array or tree.array.items.len != info.field_types.len) return false;
+                inline for (info.field_types, 0..) |field_type, i| if (!textFromStrings(field_type, tree.array.items[i])) return false;
+                return true;
+            }
             if (tree != .object) return false;
             inline for (info.field_names, info.field_types) |name, field_type| {
                 if (tree.object.get(name)) |field| if (!textFromStrings(field_type, field)) return false;
@@ -1440,6 +1465,77 @@ test "a type that refers to itself is checked at every depth it reaches" {
     try std.testing.expectError(error.BadBody, f.opt(Named, "names_bytes"));
     try std.testing.expectEqualStrings("b", (try f.opt(Tree, "tree")).?.branch[1].branch[0].leaf);
     try std.testing.expectError(error.BadBody, f.opt(Tree, "tree_bytes"));
+}
+
+test "the walk of a type finds a type that parses itself after text, in every shape that holds fields or items" {
+    const Custom = struct {
+        raw: []const u8,
+        pub fn jsonParse(_: std.mem.Allocator, _: anytype, _: std.json.ParseOptions) !@This() {
+            return error.UnexpectedToken;
+        }
+    };
+    // Each pairs a type with the type in it that parses itself, `void` for none.
+    inline for (.{
+        .{ struct { name: []const u8, custom: Custom }, Custom },
+        .{ struct { custom: Custom, name: []const u8 }, Custom },
+        .{ union(enum) { name: []const u8, custom: Custom }, Custom },
+        .{ struct { []const u8, Custom }, Custom },
+        .{ struct { name: []const u8, extra: std.json.Value }, std.json.Value },
+        .{ @Vector(2, *const Custom), Custom },
+        .{ struct { name: []const u8, count: u64 }, void },
+    }) |case| {
+        const walk = comptime walkText(case[0], &.{});
+        try std.testing.expect(comptime (walk.self_parser orelse void) == case[1]);
+    }
+    try std.testing.expect(comptime walkText(struct { name: []const u8, count: u64 }, &.{}).text);
+    try std.testing.expect(!comptime walkText(struct { count: u64, rgb: @Vector(3, u8) }, &.{}).text);
+}
+
+test "a text in a tuple or a vector reads only from a JSON string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Pair = struct { []const u8, u64 };
+    const Boxes = @Vector(2, *const []const u8);
+    // A vector of bytes is read from numbers, also beside a text.
+    const Swatch = struct { name: []const u8, rgb: @Vector(3, u8) };
+    // Each as fx writes it, then with a text as an array of numbers, then a tuple of the wrong length.
+    const f = try Fields.parseObject(arena, "{\"pair\":[\"hello\",42],\"pair_bytes\":[[104],42],\"pair_long\":[\"hello\",42,1],\"boxes\":[\"a\",\"b\"],\"boxes_bytes\":[[255],\"b\"],\"swatch\":{\"name\":\"x\",\"rgb\":[1,2,3]}}");
+    const pair = (try f.opt(Pair, "pair")).?;
+    try std.testing.expectEqualStrings("hello", pair[0]);
+    try std.testing.expectEqual(@as(u64, 42), pair[1]);
+    try std.testing.expectError(error.BadBody, f.opt(Pair, "pair_bytes"));
+    try std.testing.expectError(error.BadBody, f.opt(Pair, "pair_long"));
+    const boxes = (try f.opt(Boxes, "boxes")).?;
+    try std.testing.expectEqualStrings("b", boxes[1].*);
+    try std.testing.expectError(error.BadBody, f.opt(Boxes, "boxes_bytes"));
+    const swatch = (try f.opt(Swatch, "swatch")).?;
+    try std.testing.expectEqualStrings("x", swatch.name);
+    try std.testing.expectEqual(@as(u8, 3), swatch.rgb[2]);
+}
+
+const MutualText = struct {
+    const A = struct { name: []const u8, b: ?*const B = null };
+    const B = struct { tag: []const u8, a: ?*const A = null };
+};
+
+test "a text reads only from a JSON string beside a tag with no value, in an empty byte array, a sentinel slice, two types that refer to each other and under an escaped key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Maybe = union(enum) { none: void, name: []const u8 };
+    const Named = struct { name: []const u8 };
+    const f = try Fields.parseObject(arena, "{\"none\":{\"none\":{}},\"maybe_bytes\":{\"name\":[120]},\"empty\":\"\",\"empty_list\":[],\"zero\":\"ab\",\"zero_bytes\":[97,98],\"chain\":{\"name\":\"a\",\"b\":{\"tag\":\"t\",\"a\":{\"name\":\"c\"}}},\"chain_bytes\":{\"name\":\"a\",\"b\":{\"tag\":\"t\",\"a\":{\"name\":[99]}}},\"escaped\":{\"\\u006eame\":\"x\"},\"escaped_bytes\":{\"\\u006eame\":[120]}}");
+    try std.testing.expect((try f.opt(Maybe, "none")).? == .none);
+    try std.testing.expectError(error.BadBody, f.opt(Maybe, "maybe_bytes"));
+    try std.testing.expectEqual(@as(usize, 0), (try f.opt([0]u8, "empty")).?.len);
+    try std.testing.expectError(error.BadBody, f.opt([0]u8, "empty_list"));
+    try std.testing.expectEqualStrings("ab", (try f.opt([:0]const u8, "zero")).?);
+    try std.testing.expectError(error.BadBody, f.opt([:0]const u8, "zero_bytes"));
+    try std.testing.expectEqualStrings("c", (try f.opt(MutualText.A, "chain")).?.b.?.a.?.name);
+    try std.testing.expectError(error.BadBody, f.opt(MutualText.A, "chain_bytes"));
+    try std.testing.expectEqualStrings("x", (try f.opt(Named, "escaped")).?.name);
+    try std.testing.expectError(error.BadBody, f.opt(Named, "escaped_bytes"));
 }
 
 test "jsonText reads one whole JSON string, and nothing else" {
