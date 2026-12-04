@@ -19,7 +19,10 @@
 //! std, std.mem, or std.mem.eql, with each value its arguments name: every
 //! name, field, string, and import inside them, resolved through the
 //! constants and variables in scope at that point, as
-//! ["import", PATH, FIELD...], ["str", BYTES], or ["other"].
+//! ["import", PATH, FIELD...], ["str", BYTES], or ["other"]. A name reads
+//! as the value it is declared with: a var given a value later, a value from
+//! a labeled block or a function call, or a chain of more than 64 names
+//! reads as ["other"].
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.

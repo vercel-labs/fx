@@ -200,7 +200,8 @@ class BoundaryCheckTests(unittest.TestCase):
         finally:
             locked.chmod(0o644)
         self.assertEqual(2, result.returncode, result.stderr)
-        self.assertIn(b"boundary check: cannot read src/locked.zig", result.stderr)
+        # Zig's parser reads each file first, and names the error as Zig does.
+        self.assertIn(b"boundary check: src/locked.zig: cannot be read: AccessDenied", result.stderr)
 
     def test_a_check_outside_a_repository_fails(self) -> None:
         # The callers found the root with git rev-parse, which exited 128.
