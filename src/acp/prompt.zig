@@ -7314,7 +7314,7 @@ test "another client's initialize starts the catalog's first load under the cata
     const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
     while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
         // Each refresh is due, so each one adopts a new catalog under the catalog lock.
-        try server.refreshModelCatalogForOptions(&first, session);
+        try server.loadCatalogForSession(&first, session);
     }
     thread.join();
     defer loop.deinit();
@@ -7857,7 +7857,7 @@ const InitializeLoop = struct {
         const thread = try std.Thread.spawn(.{}, InitializeLoop.run, .{self});
         defer thread.join();
         while (self.done.load(.seq_cst) < self.states.len) {
-            try server.refreshModelCatalogForOptions(first, session);
+            try server.loadCatalogForSession(first, session);
         }
     }
 };

@@ -7719,18 +7719,19 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     });
     var active: ActiveSessionState = undefined;
     active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
+    active.settings_mutex = .init;
     active.provider = .gateway;
     active.providers = null;
     active.subagent_host = null;
 
-    try refreshModelCatalogForOptions(&state, &active);
+    try loadCatalogForSession(&state, &active);
     try std.testing.expectEqual(@as(usize, 1), state.host.capability_resolver.catalogEntries().?.len);
 
     // The refresh interval passes while the network is down.
     state.host.capability_resolver.last_attempt_ms -= 60_000;
     catalog.answers.store(false, .seq_cst);
     const started_ms = model_catalog.clockMs();
-    try refreshModelCatalogForOptions(&state, &active);
+    try loadCatalogForSession(&state, &active);
     const elapsed_ms = model_catalog.clockMs() - started_ms;
 
     // The refresh fails as on any catalog outage, after the wait for its
@@ -8075,7 +8076,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     const model_available = available: {
                         lockCatalog(state.host);
                         defer unlockCatalog(state.host);
-                        try refreshModelCatalogForOptionsLocked(state, session);
+                        try startModelCatalogRefreshLocked(state, session);
                         const entries = state.host.capability_resolver.catalogEntries() orelse break :available false;
                         for (entries) |entry| {
                             if (std.mem.eql(u8, entry.id, value)) break :available true;
@@ -8370,7 +8371,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
-    try refreshModelCatalogForOptionsLocked(state, target_session);
+    try startModelCatalogRefreshLocked(state, target_session);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -8408,37 +8409,33 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 
 /// Loads the catalog when it is due, before a reply that lists its models. A
 /// due load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx
-/// already has (`CapabilityResolver.refreshWithin`), so a dead network does
-/// not hold up the reply, or the prompt sent after it, for the 20 to 30
-/// seconds its DNS lookup or connect takes to fail.
-pub fn refreshModelCatalogForOptions(state: *ServerState, active: *const ActiveSessionState) !void {
-    lockCatalog(state.host);
-    defer unlockCatalog(state.host);
-    return refreshModelCatalogForOptionsLocked(state, active);
-}
-
-/// `refreshModelCatalogForOptions` with `catalog_mutex` held.
-pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const ActiveSessionState) !void {
+/// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx already
+/// has. The wait runs with no lock held, so call this before a request takes
+/// the session's settings lock.
+pub fn loadCatalogForSession(state: *ServerState, active: *ActiveSessionState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
-    // A refresh replaces the catalog's entries. A working subagent reads its
-    // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
-    // nothing it reads. The refresh is skipped while the session's subagents
-    // work, so that a reload and a model option leave the catalog as it is for
-    // their run. It is not run again when they end: a refresh that was due
-    // stays due, and the next call that finds no subagent of its session
-    // working makes it. A switch of the provider, which must replace the
-    // catalog, does it under `subagent_authority_mutex` in
-    // `handleSetConfigOption`.
-    if (active.subagent_host) |subagents| if (!subagents.quiet()) {
-        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
-        return;
-    };
-    // Restoring the same session can leave its previous cancellation flag set.
+    if (active.subagent_host) |subagents| if (!subagents.quiet()) return;
     var cancel_flag = std.atomic.Value(bool).init(false);
-    try state.host.capability_resolver.refreshWithin(state.alloc, provider, .{
+    var ticket = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        break :blk (try state.host.capability_resolver.beginRefresh(
+            state.alloc,
+            null,
+            provider,
+            catalogFetchInput(state, active, &cancel_flag),
+            gateway_provider.catalog_connect_wait_ms,
+        )) orelse return;
+    };
+    try state.host.capability_resolver.completeRefresh(state.alloc, &state.host.catalog_mutex, &ticket);
+}
+
+fn catalogFetchInput(state: *const ServerState, active: *const ActiveSessionState, cancel_flag: *std.atomic.Value(bool)) model_catalog.FetchInput {
+    return .{
         .access = if (state.host.cfg.auth_mode == .host_managed)
             .host_managed
         else
@@ -8449,8 +8446,26 @@ pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const A
                 active.account_id,
             ),
         .endpoint = state.host.cfg.gateway_models_path,
-        .cancel_flag = &cancel_flag,
-    }, gateway_provider.catalog_connect_wait_ms);
+        .cancel_flag = cancel_flag,
+    };
+}
+
+/// Starts the due catalog load for `active` without waiting for it. The caller
+/// holds `catalog_mutex`. A reply made from the catalog as it stands uses this;
+/// `loadCatalogForSession` before it has already waited for the load.
+pub fn startModelCatalogRefreshLocked(state: *ServerState, active: *const ActiveSessionState) !void {
+    if (comptime host_target.is_wasm) return;
+    if (state.host.cfg.minimalKernel()) return;
+    const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
+    // A working subagent reads its own copy of the catalog (`ModelRoute` in
+    // prompt.zig), so a refresh frees nothing it reads. The refresh is skipped
+    // while the session's subagents work, and it is due again when they end.
+    if (active.subagent_host) |subagents| if (!subagents.quiet()) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+        return;
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try state.host.capability_resolver.startDueRefresh(state.alloc, provider, catalogFetchInput(state, active, &cancel_flag));
 }
 
 /// Takes `catalog_mutex`, which every use of the shared capability resolver

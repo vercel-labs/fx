@@ -417,7 +417,7 @@ pub const CapabilityResolver = struct {
     /// Starts the due refresh, or joins the load in flight for the same provider
     /// and access, and returns the caller's ticket. Null when nothing is due. The
     /// caller holds `lock` only while this runs (null when it holds it already).
-    fn beginRefresh(
+    pub fn beginRefresh(
         self: *CapabilityResolver,
         alloc: Allocator,
         lock: ?*std.Io.Mutex,
@@ -450,7 +450,7 @@ pub const CapabilityResolver = struct {
     /// under `lock` if it is still the pending load. A load not started (or not
     /// finished in time) is a transport failure, as before; a cancelled wait
     /// leaves the load running for the next call.
-    fn completeRefresh(
+    pub fn completeRefresh(
         self: *CapabilityResolver,
         alloc: Allocator,
         lock: ?*std.Io.Mutex,
