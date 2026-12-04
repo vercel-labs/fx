@@ -27,11 +27,11 @@
     "unpacked": 6515000
   },
   "@libfx/libfx-linux-arm64-gnu": {
-    "packed": 2741000,
-    "unpacked": 5604000
+    "packed": 2007000,
+    "unpacked": 3523000
   },
   "@libfx/libfx-linux-x64-gnu": {
-    "packed": 2815000,
-    "unpacked": 6482000
+    "packed": 2141000,
+    "unpacked": 4284000
   }
 }
