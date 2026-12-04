@@ -5,7 +5,10 @@
 //! the same hook points, and each message is written to that file as one
 //! JSON line, `{"method":...,"params":...}`, in the order the turn sends it.
 //! The TUI still draws from its own worker events and reads nothing back
-//! (`tests/tla/acp/AcpTuiClient.tla` Mode "shadow"). Unset, nothing runs.
+//! (`tests/tla/acp/AcpTuiClient.tla` Mode "shadow"). The one thing the
+//! control puts on the TUI's turn is a file edit's deferred completion, so
+//! the loop reaches the point where fx acp sends that edit's completed
+//! update (`ReachesDeferred`). Unset, nothing runs.
 //! Only tests set the control, so the libfx artifacts leave it out.
 //!
 //! The client the messages are for lists every `sh.fx` extension that
@@ -285,12 +288,26 @@ pub fn startCall(reads: Reads, call: ToolCall) ?[]const u8 {
     return (updates.publishedCallId(call.id) catch null) orelse id;
 }
 
-/// A call's result. The TUI's own result is not changed: an edit's result
-/// that the messages mark as waiting for its hand-off stays the shadow's.
-pub fn completeCall(call: ToolCall, id: ?[]const u8, result: agent_runtime.ToolExecutionResult) void {
-    const self = active() orelse return;
-    const updates = self.updates orelse return;
-    _ = updates.completeToolCall(call, id orelse return, result);
+/// A call's result. A file edit's completed update waits for its hand-off:
+/// this returns what `TurnUpdates.completeToolCall` marks for it, which the
+/// TUI puts on the call's result so the loop reaches
+/// `publishDeferredCompletion`, as fx acp's does. Null for every other call.
+pub fn completeCall(call: ToolCall, id: ?[]const u8, result: agent_runtime.ToolExecutionResult) ?agent_runtime.DeferredToolCompletion {
+    const self = active() orelse return null;
+    const updates = self.updates orelse return null;
+    return updates.completeToolCall(call, id orelse return null, result).deferred_tool_completion;
+}
+
+/// A file edit's completed update, with the diff `keepCommittedDiff` kept
+/// (`turn_messages.publishDeferredCompletion`): the loop's
+/// `publish_deferred_tool_completion` hook, after the file's hand-off.
+pub fn publishDeferredCompletion(completion: agent_runtime.DeferredToolCompletion) agent_runtime.TransportPublicationOutcome {
+    const self = active() orelse return .published;
+    const updates = self.updates orelse {
+        debug_trace.logf("tui_messages", "event=message_dropped hook=deferred_completion err=NoTurn call_id={s}", .{completion.transport_id});
+        return .failed;
+    };
+    return turn_messages.publishDeferredCompletion(updates, completion);
 }
 
 /// A call that failed to run, with the error the model reads.

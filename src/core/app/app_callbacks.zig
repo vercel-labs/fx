@@ -453,6 +453,7 @@ pub fn Bindings(comptime App: type) type {
                     else
                         null,
                 },
+                .host_tools = if (comptime shows_messages) agentPublishDeferredToolCompletion else null,
                 .terminals = if (comptime @hasDecl(App, "releaseAgentTerminalLease")) agentReleaseTerminalLease else null,
                 .reports = .{
                     .record_tool_call_rejected = agentRecordToolCallRejected,
@@ -1250,8 +1251,16 @@ pub fn Bindings(comptime App: type) type {
                 tui_messages.failCall(request.call.name, message_id, err);
                 return err;
             };
-            tui_messages.completeCall(request.call, message_id, result);
-            return result;
+            var completed = result;
+            if (tui_messages.completeCall(request.call, message_id, result)) |deferred| completed.deferred_tool_completion = deferred;
+            return completed;
+        }
+
+        /// A file edit's completed update for the message shadow, after the
+        /// file's hand-off: only a call that `tui_messages.completeCall`
+        /// marked reaches it.
+        fn agentPublishDeferredToolCompletion(_: *anyopaque, completion: agent_runtime.DeferredToolCompletion) agent_runtime.TransportPublicationOutcome {
+            return tui_messages.publishDeferredCompletion(completion);
         }
 
         fn agentRecordToolCallRejected(

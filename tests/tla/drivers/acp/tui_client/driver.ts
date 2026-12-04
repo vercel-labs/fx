@@ -172,12 +172,17 @@ async function acpMessages(folder: Folder): Promise<any[]> {
 }
 
 /// The turn messages the TUI's shadow writes for the same story, in order.
-async function tuiMessages(folder: Folder): Promise<any[]> {
+/// The loop's warning when a host could not report all of a file edit,
+/// which the TUI would show if the shadow's deferred completion failed.
+const UNREPORTED_EDIT = "could not report all of it";
+
+async function tuiMessages(folder: Folder): Promise<{ messages: any[]; screen: string }> {
   folder.reset();
   const helpers = await targetHelpers();
   const gateway = await startGateway();
   const path = join(folder.root, "tui-messages.jsonl");
   rmSync(path, { force: true });
+  let screen = "";
   const session = await helpers.TmuxSession.create({
     cmd: shellQuote(binary),
     cwd: folder.workspace,
@@ -191,12 +196,13 @@ async function tuiMessages(folder: Folder): Promise<any[]> {
     await session.waitForReplyAndTurnEnd(LARGE_END, 120_000);
     await session.sendText(PROMPTS[1]);
     await session.waitForReplyAndTurnEnd(FINAL, 120_000);
+    screen = await session.captureFullScrollback();
   } finally {
     await session.kill();
     gateway.stop();
   }
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8").split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line));
+  if (!existsSync(path)) return { messages: [], screen };
+  return { messages: readFileSync(path, "utf8").split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line)), screen };
 }
 
 const TIME_KEY = /(^|_)(at|ms|time|timestamp|duration|elapsed|started|ended|seconds)$|At$|Ms$|Time$|Seconds$|Duration$/i;
@@ -324,7 +330,13 @@ try {
   const acpWalk = normalizer();
   const tuiWalk = normalizer();
   const acp = sent.filter((message) => !fromSessionCode(message)).map((message) => acpWalk(message));
-  const tui = (await tuiMessages(folder)).map((message) => tuiWalk(message));
+  const built = await tuiMessages(folder);
+  const tui = built.messages.map((message) => tuiWalk(message));
+  // The shadow changes nothing the TUI shows: no warning for an edit it could not report.
+  if (built.screen.includes(UNREPORTED_EDIT)) {
+    failed = true;
+    console.log(`the TUI's screen says "${UNREPORTED_EDIT}": the shadow changed what the TUI shows`);
+  }
   console.log(`fx acp sent ${acp.length} turn messages and ${session.length} from its session code; the TUI built ${tui.length}`);
   for (const message of session) console.log(`  session code, not compared: ${brief(message.params?.update ?? message.params)}`);
   const found = differences(acp.map((m) => JSON.stringify(m)), tui.map((m) => JSON.stringify(m)));

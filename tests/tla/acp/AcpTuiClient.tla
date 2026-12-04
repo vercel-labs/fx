@@ -48,12 +48,12 @@
 (*    events.                                                              *)
 (*                                                                         *)
 (* ReachesDeferred says whether the TUI's loop reaches the deferred       *)
-(* completion point. Today it does not (X150): the TUI sets no             *)
-(* `publish_deferred_tool_completion` hook, so its messages lack the       *)
-(* edit's completion, and its turn's end closes that card as failed.       *)
-(* AcpTuiClientToday (shadow mode, ReachesDeferred FALSE) violates         *)
-(* SameMessages on that card alone, and AcpTuiClientBefore (Mode "none",  *)
-(* the TUI before S14c-1) violates it with no messages.                    *)
+(* completion point. Before S14c-2(a) it did not (X150): the TUI set no    *)
+(* `publish_deferred_tool_completion` hook, so its messages lacked the     *)
+(* edit's completion, and its turn's end closed that card as failed.       *)
+(* AcpTuiClientToday (shadow mode, ReachesDeferred FALSE) is that TUI and *)
+(* violates SameMessages on that card alone, and AcpTuiClientBefore (Mode  *)
+(* "none", the TUI before S14c-1) violates it with no messages.            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 

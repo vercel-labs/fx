@@ -50,8 +50,9 @@
 # in-memory queue and on a joiner's socket, so both read the same messages in the same
 # order; a local host event reaches only the TUI; and the TUI draws each event once,
 # from its worker events in shadow mode and from the messages in protocol mode. Its
-# Today config is the TUI now (X150): it never reaches an edit's deferred completion,
-# and its turn's end closes that card as failed, which SameMessages alone catches. Its
+# Today config is the TUI before S14c-2(a) (X150): it never reached an edit's deferred
+# completion, and its turn's end closed that card as failed, which SameMessages alone
+# catches. Its
 # Before config shows the TUI before S14c-1, which builds no messages. Each planted bug
 # has a config that must violate the rule it names, and an -others config where every
 # other rule holds. ../drivers/acp/tui_client/driver.ts runs the real TUI and fx acp.
@@ -188,7 +189,7 @@
 #   bun ../drivers/acp/leader/check-spec.ts
 #   bun ../drivers/acp/leader/driver.ts   # the real fx acp against AcpLeader
 #   bun ../drivers/acp/tui_leader/check-spec.ts   # AcpTuiLeader: the design, today, planted bugs, witnesses
-#   bun ../drivers/acp/tui_client/driver.ts   # the real TUI and fx acp, the same turn messages; today (X150) rejected by --model rules, accepted by --model today
+#   bun ../drivers/acp/tui_client/driver.ts   # the real TUI and fx acp, the same turn messages; accepted by --model rules, rejected by --model today (X150)
 #   bun ../drivers/acp/takeover/check-spec.ts   # AcpTakeover: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/takeover/driver.ts   # the real fx acp through the takeover plans, against AcpTakeoverTrace
 #   bun ../drivers/acp/join/check-spec.ts
