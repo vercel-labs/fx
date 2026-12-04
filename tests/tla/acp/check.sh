@@ -342,6 +342,13 @@ MCAcpTuiLeader AcpTuiLeader-copy-outside-lock-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
+AcpCatalogLoad AcpCatalogLoad -
+AcpCatalogLoad AcpCatalogLoadToday NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-wait-under-lock NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-wait-under-lock-others -
+AcpCatalogLoad AcpCatalogLoad-install-stale NoStaleInstall
+AcpCatalogLoad AcpCatalogLoad-install-stale-others -
+AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
 AcpTakeover AcpTakeover -
 AcpTakeover AcpTakeover-today temporal
 AcpTakeover AcpTakeover-today-rest -
