@@ -1976,11 +1976,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
             scope.gateway_pool = pool;
-            if (cfg.provider_set.gateway.agent_stream) |stream| {
-                var stamped = stream;
-                stamped.context = pool;
-                cfg.provider_set.gateway.agent_stream = stamped;
-            }
+            cfg.provider_set.useGatewayHttpPool(pool);
             pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }

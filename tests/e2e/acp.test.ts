@@ -3741,6 +3741,94 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // fx acp lives as long as its client, so its gateway chat requests share one
+  // pool of keep-alive connections, as the TUI's do. Title calls are off: one
+  // runs beside the first turn's request and could open a second connection.
+  function createPooledGatewayRoot(prefix: string) {
+    const root = createIsolatedRoot(prefix);
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    return root;
+  }
+
+  test(
+    "fx acp sends a session's prompts over one gateway connection",
+    async () => {
+      const root = createPooledGatewayRoot("fx-acp-pool-turns-");
+      const gateway = startFakeGateway([finalText("first answer"), finalText("second answer")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        for (const text of ["First prompt.", "Second prompt."]) {
+          expect((await runPrompt(client, text, TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        }
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.completionConnectionCount()).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp keeps one gateway connection across sessions",
+    async () => {
+      const root = createPooledGatewayRoot("fx-acp-pool-sessions-");
+      const gateway = startFakeGateway([finalText("first session"), finalText("second session")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const firstSession = await startAutoSession(client);
+        expect((await runPrompt(client, "First session.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const second = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(second.error).toBeUndefined();
+        expect(second.result.sessionId).not.toBe(firstSession);
+        expect((await runPrompt(client, "Second session.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.completionConnectionCount()).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp retries a gateway 503 on its pooled connection and completes the turn",
+    async () => {
+      const root = createPooledGatewayRoot("fx-acp-pool-retry-");
+      const gateway = startFakeGateway([
+        finalText("first answer"),
+        retryAfterUnavailable(0),
+        finalText("ACP_POOLED_RETRY_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "First prompt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        // The second prompt's first send goes out on the pooled connection
+        // and gets a 503; the retry answers.
+        const retried = await runPrompt(client, "Second prompt.", TIMEOUT);
+        expect(retried.promptResult.error).toBeUndefined();
+        expect(retried.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(retried.messages)).toContain("ACP_POOLED_RETRY_DONE");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.completionConnectionCount()).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP cancellation preserves earlier preview while replacement language is rejected",
     async () => {

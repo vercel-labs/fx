@@ -171,6 +171,7 @@ const question_prompt = @import("core/agent/question_prompt.zig");
 const wait_card = @import("core/agent/wait_card.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
 const gateway_client = @import("gateway/client.zig");
+const http_pool = @import("core/shared/http_pool.zig");
 const js_host_stream_provider = @import("gateway/js_host_stream_provider.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const url_opener = @import("core/hosts/url_opener.zig");
@@ -2674,15 +2675,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| {
-            // Rebind the gateway stream provider to the process-long pooled
-            // client so chat requests reuse warm keep-alive connections.
-            if (providers.gateway.agent_stream) |stream| {
-                var stamped = stream;
-                stamped.context = pool;
-                providers.gateway.agent_stream = stamped;
-            }
-        }
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -5400,7 +5393,15 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // Before the signals go back: a server that ends after fx took a close signal, even before the
     // save, waits for the closer to end fx by that signal (`closer.claimExit`).
     defer closer.claimExit();
-    return acp_server.run(alloc, cfg);
+    // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
+    // keep-alive connections across turns and sessions. The server returns only after its prompts,
+    // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
+    const pool = try alloc.create(http_pool.HttpPool);
+    pool.* = http_pool.HttpPool.init(alloc);
+    defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
+    var pooled = cfg;
+    pooled.provider_set.useGatewayHttpPool(pool);
+    return acp_server.run(alloc, pooled);
 }
 
 fn handleSigWinchNative(_: std.posix.SIG) callconv(.c) void {
