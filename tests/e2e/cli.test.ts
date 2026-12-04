@@ -5093,6 +5093,37 @@ describe("cli: sessions", () => {
   );
 
   test(
+    "fx session last draws escape bytes in the saved language as text",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-language-"));
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(join(home, ".fx", "sessions"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        const workspaceRoot = realpathSync(workspace);
+        // A saved file's language can hold a C1 CSI and a BiDi override:
+        // only ASCII control bytes are refused when it loads.
+        writeConversationSession(home, workspaceRoot, "language-session", {
+          conversationLanguage: "es\u009b31m\u202ex",
+        });
+        const shown = await runFx(["session", "last"], {
+          cwd: workspaceRoot,
+          env: { HOME: home, ...NO_GATEWAY_AUTH },
+          timeoutMs: TIMEOUT,
+        });
+        expect(shown.code, `stdout: ${shown.stdout}\nstderr: ${shown.stderr}`).toBe(0);
+        expect(shown.stdout).toContain("[session] language-session\n");
+        expect(shown.stdout).toContain("\nlanguage: es\\u{009b}31m\\u{202e}x\n");
+        for (const raw of ["\u009b", "\u202e"]) expect(shown.stdout).not.toContain(raw);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx sessions text applies daylight saving time for each session's own date",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-dst-"));
