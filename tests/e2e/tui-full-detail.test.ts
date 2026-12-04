@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { stdoutFrames } from "./render-lab/tape";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -489,6 +490,40 @@ describe("Ctrl+O full detail", () => {
         [MODEL, "in 7", "out 2", "no gen ID"],
         ["Turn ·"],
       ]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a detail row cut before a word too long for any row ends at its last word", async () => {
+    const env = setup([anonymousReply("Answered without an ID.")]);
+    const tapePath = join(env.home, "detail.fxtape");
+    let session: Session | undefined;
+    try {
+      // With color the detail rows are gray, so fx writes their spaces too;
+      // without it, a space at a row's end is never written on any build.
+      session = await start(shellQuote(binary), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
+      await ask(session, "Answer without an ID", "Answered without an ID.");
+      // At 11 columns a detail row has 7 columns after its 4-column indent.
+      // "gen ID " fills them, and "returned" is longer than any row, so the
+      // row must end at "ID", not in the space before the long word.
+      await session.resizeWindow(11, 70);
+      await session.sendHexBytes(["0f"]);
+      await session.waitForPane((pane) => pane.includes("gen ID") && pane.includes("returne"), TIMEOUT);
+      await session.sendHexBytes(["1b"]);
+      await session.resizeWindow(120, 70);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+      // The tape is whole only after fx exits. fx draws the row from its
+      // indent, with spaces or a move to column 5, and each time the byte
+      // after "gen ID" starts an escape, not a space.
+      const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)gen ID(.)/gs)].map((match) => match[1]);
+      expect(after.length).toBeGreaterThan(0);
+      expect(after.filter((next) => next !== "\x1b")).toEqual([]);
     } finally {
       await session?.kill();
       env.cleanup();
