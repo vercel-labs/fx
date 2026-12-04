@@ -1095,6 +1095,7 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
+            .reviewer_model = self.state.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
@@ -1102,6 +1103,8 @@ const AcpContext = struct {
             .fast_mode = route.fast_mode,
             .ultrafast_mode = route.ultrafast_mode,
             .effort = route.effort,
+            .provider_order = if (route.provider == .gateway) self.state.provider_order else &.{},
+            .provider_strict = route.provider == .gateway and self.state.provider_strict,
             .first_call_tool_choice = session.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
@@ -2897,6 +2900,8 @@ fn buildAgentConfig(
         .fast_mode = session.fast_mode,
         .ultrafast_mode = session.ultrafast_mode,
         .effort = session.effort,
+        .provider_order = if (session.provider == .gateway) state.provider_order else &.{},
+        .provider_strict = session.provider == .gateway and state.provider_strict,
         .first_call_tool_choice = session.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
@@ -7476,6 +7481,39 @@ test "a subagent's tool context borrows the sign-in its run already owns" {
     const tool_ctx = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualStrings("route-key", tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == sign_in.api_key.ptr);
+}
+
+test "a gateway turn's request and tool context carry the server's provider routing, and every tool context its review model" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .auto);
+    defer state.deinit();
+    const slugs = [_][]const u8{ "azure", "anthropic" };
+    state.provider_order = try alloc.alloc([]const u8, slugs.len);
+    @memset(state.provider_order, "");
+    for (state.provider_order, slugs) |*slot, slug| slot.* = try alloc.dupe(u8, slug);
+    state.provider_strict = true;
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
+    const session = &state.active_session.?;
+
+    const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.provider_order);
+    try std.testing.expect(gateway_config.provider_strict);
+    const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.provider_order);
+    try std.testing.expect(gateway_tools.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
+
+    // Another provider has no gateway routing, as in the terminal and `fx ask`.
+    session.provider = .codex;
+    const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+    try std.testing.expectEqual(@as(usize, 0), codex_config.provider_order.len);
+    try std.testing.expect(!codex_config.provider_strict);
+    const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
+    try std.testing.expectEqual(@as(usize, 0), codex_tools.provider_order.len);
+    try std.testing.expect(!codex_tools.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
 }
 
 test "a refresh and a tool call share the server's sign-in" {

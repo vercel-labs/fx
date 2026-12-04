@@ -29,8 +29,8 @@ test "a URL the elicitation rule shows is one the old engine rule showed" {
     });
 }
 
-test "every saved input of the elicitation URL target starts with the length of the URL it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_url);
+test "every saved input of the elicitation URL target starts with the length of the URL it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_elicitation_url, elicitation_url_buffer_bytes);
 }
 
 const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
@@ -49,13 +49,16 @@ const url_bracket_afters = [_][]const u8{
 };
 const url_tails = [_][]const u8{ "", "/x", ":8080/x", " ", "\xc2\xa0", "\\x", "?q", "#f", "/\xc3\xa9", "@evil.test/x", "x" };
 
+/// The most bytes of an elicitation URL `fuzzElicitationUrl` reads. A longer one reads as empty.
+const elicitation_url_buffer_bytes = 512;
+
 /// The engine used to show a URL question only when `discovery.parseUrl` read the URL and `secureOrLoopback` held. The
 /// rule it shares with core now (`mcp.elicitation_url.classify`) may show fewer URLs and must never show another one.
 /// Bytes given are the URL as written. With none, it is built from a scheme, a host and a tail that fuzzed bytes
 /// almost never spell: percent-encoded hosts, an IPv6 literal with junk after it or none inside it, and bytes outside
 /// printable ASCII.
 fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [elicitation_url_buffer_bytes]u8 = undefined;
     const given = buffer[0..smith.sliceWeightedBytes(&buffer, &.{
         .rangeAtMost(u8, 0x21, 0x7e, 8),
         .rangeAtMost(u8, 0x00, 0xff, 2),
@@ -131,8 +134,8 @@ test "the engine reads an object's field names as std.json decodes them" {
     });
 }
 
-test "every saved input of the mcp_object_fields fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_object_fields);
+test "every saved input of the mcp_object_fields fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_object_fields, member_names_buffer_bytes);
 }
 
 test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
@@ -145,8 +148,8 @@ test "a round the engine read gets the answer the text form gets, with its keys 
     });
 }
 
-test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_input_round);
+test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_input_round, max_fuzz_round_bytes);
 }
 
 /// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
@@ -492,8 +495,11 @@ const MemberFields = struct {
     requestState: ?std.json.Value = null,
 };
 
+/// The most bytes of a member script `fuzzMemberNames` reads. A longer one reads as empty.
+const member_names_buffer_bytes = 512;
+
 fn fuzzMemberNames(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [member_names_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: MemberScript = .{ .bytes = buffer[0..len] };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -854,8 +860,11 @@ fn decodedByStdJson(arena: Allocator, token: []const u8) ![]const u8 {
     return std.json.parseFromSliceLeaky([]const u8, arena, token, .{});
 }
 
+/// The most bytes of an escape script `fuzzEscapedStrings` reads. A longer one reads as empty.
+const escaped_strings_buffer_bytes = 512;
+
 fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [escaped_strings_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: EscapeScript = .{ .bytes = buffer[0..len] };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -981,8 +990,8 @@ test "the engine's equality and length limits of a form's strings and an answer'
     });
 }
 
-test "every saved input of the mcp_elicitation_escapes fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_escapes);
+test "every saved input of the mcp_elicitation_escapes fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_elicitation_escapes, escaped_strings_buffer_bytes);
 }
 
 // ---- the grace for a refused line that names no request ----
@@ -995,9 +1004,12 @@ test "a fuzzed run of requests, lines that name no request, replies, progress an
     });
 }
 
-test "every saved input of the mcp_request_grace fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_request_grace);
+test "every saved input of the mcp_request_grace fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_request_grace, grace_script_buffer_bytes);
 }
+
+/// The most bytes of a script `fuzzGrace` reads. A longer one reads as empty.
+const grace_script_buffer_bytes = 160;
 
 /// Each byte is one step: its last decimal digit picks the step and the rest picks a request, so a
 /// saved input reads as a short script. 0 to 2 send a normal request, initialize or a listen; 3 is a
@@ -1009,7 +1021,7 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     var slots: [4]request.Slot = undefined;
     var table: request.Table = .init(&slots, .{ .refused_ms = 30_000 });
     var out: request.Output = .{};
-    var raw: [160]u8 = undefined;
+    var raw: [grace_script_buffer_bytes]u8 = undefined;
     const len = smith.slice(&raw);
     // What the rules say each request holds, by id: a grace, or an ending already delivered.
     var armed: [256]bool = @splat(false);
@@ -1096,11 +1108,11 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     }
 }
 
-/// A saved credential of any shape: `restore` takes it or returns false, and
-/// a false keeps the credential in use.
 /// The most bytes of a saved credential `fuzzAuthRestore` reads. A longer one reads as empty.
 const auth_restore_buffer_bytes = 1024;
 
+/// A saved credential of any shape: `restore` takes it or returns false, and
+/// a false keeps the credential in use.
 fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
     var client: mcp.http.Client = undefined;
     try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
@@ -1297,15 +1309,15 @@ test "every saved input of the mcp_challenge fuzz target starts with the length 
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_challenge, challenge_buffer_bytes);
 }
 
+/// The most bytes of a challenge header `fuzzChallenge` reads. A longer one reads as empty.
+const challenge_buffer_bytes = 2048;
+
 /// What a server's challenge can make the engine keep, whatever its bytes:
 /// every value lies inside the header, the error and its description stay
 /// under their bounds, a step-up is named only when the header says so, and
 /// reading the same header twice gives the same answer. The words shown to
 /// the person are made terminal-safe at the place they are printed
 /// (`login_words.zig`), not here.
-/// The most bytes of a challenge header `fuzzChallenge` reads. A longer one reads as empty.
-const challenge_buffer_bytes = 2048;
-
 fn fuzzChallenge(_: void, smith: *testing.Smith) anyerror!void {
     const discovery = mcp.auth.discovery;
     var buffer: [challenge_buffer_bytes]u8 = undefined;
