@@ -211,6 +211,11 @@ pub const SlashPresentationCategory = enum {
     }
 };
 
+/// What `/compact` does, as the slash command menu says it. ACP clients and
+/// `fx status --json` show it with a capital letter
+/// (`output_contracts.StatusSnapshot.native_acp_commands`).
+pub const compact_description = "summarize context into a fresh window";
+
 pub const SlashSpec = struct {
     kind: SlashKind,
     command: []const u8,

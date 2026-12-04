@@ -58,6 +58,8 @@ const permission_request = @import("../core/permissions/permission_request.zig")
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const compaction_activity = @import("../core/output/compaction_activity.zig");
+const activity_status = @import("../core/output/activity_status.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
@@ -1862,16 +1864,15 @@ fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
     };
 }
 
+/// The terminal app's text for the same failure. Almost every failure here
+/// comes after the compactor chose turns to summarize, so it counts as one
+/// in the summary.
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
-    if (err == error.SessionPersistenceUncertain or session_adapter.writeMayHaveLanded(err)) {
-        return "Compaction could not confirm saved context. Reopen the session before retrying.";
-    }
-    return switch (err) {
-        error.ContextCapacityExceeded => "Context is too large to compact. Choose a model with a larger context window.",
-        error.ContextCompactionUnavailable => "Compaction was not started. Check authentication.",
-        error.NothingToCompact => "No context to compact.",
-        else => "Compaction failed.",
-    };
+    if (err == error.NothingToCompact) return activity_status.compactionFeedbackLabel(.{ .outcome = .no_op });
+    var feedback = compaction_activity.failure(err, .summary, false);
+    // A session write that failed with an I/O fault may still have landed.
+    if (session_adapter.writeMayHaveLanded(err)) feedback.publication = .uncertain;
+    return activity_status.compactionFeedbackLabel(feedback);
 }
 
 /// What `/compact` does once the compactor has found turns to compact, before
@@ -10074,6 +10075,19 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .max_tool_result_bytes = 64 * 1024,
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+}
+
+test "ACP /compact failure text is the terminal app's for the same failure" {
+    const cases = [_]struct { err: anyerror, text: []const u8 }{
+        .{ .err = error.ContextCompactionUnavailable, .text = "Compaction was not started. Check authentication and try /compact again." },
+        .{ .err = error.Timeout, .text = "Compaction failed. Try /compact again." },
+        .{ .err = error.ContextCapacityExceeded, .text = "Context is too large to compact. Choose a model with a larger context window." },
+        .{ .err = error.NothingToCompact, .text = "No context to compact." },
+        .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
+        // A session write that failed with an I/O fault may still have landed.
+        .{ .err = error.NoSpaceLeft, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.text, manualCompactFailureMessage(case.err));
 }
 
 test "ACP isManualCompactParams matches only bare text /compact on native non-journaled sessions" {
