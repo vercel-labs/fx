@@ -1988,7 +1988,9 @@ async function startAutoSession(client: AcpClient, hooks = false) {
   const created = await client.request("session/new", { mcpServers: [], ...(hooks ? { _meta: { fx: { hooks: { captureContent: true } } } } : {}) }, 2) as any;
   await client.readLine(); // consume session/update notification
   await client.request("session/set_mode", { modeId: "auto" }, 3);
-  return created.result.sessionId as string;
+  const sessionId = created.result?.sessionId as string;
+  expect(sessionId).toBeTruthy();
+  return sessionId;
 }
 
 async function runPrompt(client: AcpClient, text: string, timeoutMs = LIVE_TIMEOUT) {

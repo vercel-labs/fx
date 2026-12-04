@@ -477,11 +477,25 @@ function writeHostSwitchSkill(home: string, name: string) {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
 }
 
+// The releases of every held reply not yet released. `withFx` releases them
+// when its test ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 // A reply the test holds back until it calls `release`.
 function held() {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // The seconds a "worker" row in the agent list shows after "working", or -1
@@ -687,6 +701,7 @@ async function withFx(
   } finally {
     await runTeardown(
       [
+        ["releaseOpenHolds", () => releaseOpenHolds()],
         ["gateway.stop", () => gateway.stop()],
         ...sessions.map((session) => ["session.kill", () => session.kill()] as const),
         ["cleanupIsolatedTestHome", () => { if (home) cleanupIsolatedTestHome(home); }],
