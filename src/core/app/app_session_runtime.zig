@@ -4177,9 +4177,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "auth")) return;
             if (comptime !@hasDecl(App, "agentStreamProvider")) return;
             if (comptime !@hasDecl(App, "sessionTitleModel")) return;
+            if (comptime !provider_runtime.supported(App)) return;
 
             const excerpt = session_title_generation.promptExcerpt(prompt) orelse return;
-            const title_model = titleModelFor(app, agent, app.sessionTitleModel());
+            const title_model = titleModelFor(app, agent, app.sessionTitleModel(agent));
             const session_id = activeSessionId(agent) orelse return;
             const gate: session_title_generation.Gate = .{
                 .setting_enabled = app.session_title_generation,
@@ -4199,7 +4200,14 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
+            // The app holds one sign-in for all its instances, so a title
+            // goes out only with a sign-in that `agent`'s provider takes (R4.8).
             const credential = app.auth.gatewayCredential() orelse return;
+            const provider = provider_runtime.providerOf(app, agent);
+            if (!model_provider.authorizesCredential(provider, credential.source)) {
+                debug_trace.logf("session", "event=title_generation_skipped reason=sign_in_not_for_provider provider={t} source={t} session={s}", .{ provider, credential.source, session_id });
+                return;
+            }
 
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
@@ -4210,7 +4218,7 @@ pub fn Runtime(comptime App: type) type {
                 .account_id = app.auth.accountId(),
                 .credential_source = credential.source,
                 .reads_shared_sign_in = true,
-                .stream_provider = app.agentStreamProvider(),
+                .stream_provider = app.agentStreamProvider(agent),
             }) catch |err| {
                 agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err);
                 return;
@@ -14112,6 +14120,7 @@ const TitleGenerationFakeApp = struct {
     session_title_generation: bool = true,
     auth: TitleTestAuth = .{},
     selected_model: std.ArrayList(u8) = .empty,
+    selected_provider: model_provider.ProviderId = .gateway,
     stream_content: []const u8 = "Refactor the renderer loop",
     stream_error: ?anyerror = null,
 
@@ -14140,11 +14149,11 @@ const TitleGenerationFakeApp = struct {
         self.alloc.free(self.workspace_root);
     }
 
-    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../agent/stream_provider.zig").Provider {
+    pub fn agentStreamProvider(self: *TitleGenerationFakeApp, _: anytype) @import("../agent/stream_provider.zig").Provider {
         return .{ .context = self, .stream_fn = titleStream };
     }
 
-    pub fn sessionTitleModel(_: *TitleGenerationFakeApp) ?[]const u8 {
+    pub fn sessionTitleModel(_: *TitleGenerationFakeApp, _: anytype) ?[]const u8 {
         return "test/title-model";
     }
 
@@ -14298,6 +14307,33 @@ test "session title generation gates on setting, history, and prompt text" {
     } });
     Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
     try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+}
+
+test "session title generation never sends a sign-in its agent's provider does not take" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initTitleTestSession(&app, alloc, paths.workspace);
+
+    // The agent runs on Codex while the app holds an AI Gateway key.
+    app.selected_provider = .codex;
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+
+    // On AI Gateway the same key titles the session.
+    app.selected_provider = .gateway;
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    try std.testing.expect(app.agent().session_persistence.title_generation.task != null);
+    try awaitTitleTask(&app);
 }
 
 test "session title generation starts once per session, even before a stopped turn reaches the history" {
