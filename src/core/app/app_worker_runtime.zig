@@ -32,6 +32,8 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
+const title_status = @import("../../ui/terminal/title_status.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
@@ -939,11 +941,12 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.compactionActivitySnapshot()
             else
                 .{};
-            activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), io_mod.milliTimestamp());
+            const now_ms = io_mod.milliTimestamp();
+            activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), now_ms);
 
             if (comptime @hasField(App, "program_status")) {
                 reportProgramStatus(app, agent, !cancellation_stops_turn and
-                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction);
+                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction, now_ms);
             }
         }
 
@@ -974,7 +977,13 @@ pub fn Runtime(comptime App: type) type {
 
         /// Tells the terminal what the user would see: a decision prompt,
         /// running work, or the result of the last turn.
-        fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool, compaction: compaction_activity.Snapshot) void {
+        fn reportProgramStatus(
+            app: *App,
+            agent: *AppAgent,
+            busy: bool,
+            compaction: compaction_activity.Snapshot,
+            now_ms: i64,
+        ) void {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
@@ -986,12 +995,32 @@ pub fn Runtime(comptime App: type) type {
                 .working
             else
                 .settled;
-            const report = app.program_status.update(activity) orelse return;
-            debug_trace.logf("program_status", "report activity={s} settled={s}", .{
-                @tagName(activity),
-                @tagName(app.program_status.settled),
-            });
-            app.writeProgramStatus(report);
+            if (app.program_status.update(activity)) |report| {
+                debug_trace.logf("program_status", "report activity={s} settled={s}", .{
+                    @tagName(activity),
+                    @tagName(app.program_status.settled),
+                });
+                app.writeProgramStatus(report);
+            }
+            const settled_error = app.program_status.settled == .@"error";
+            if (comptime @hasField(App, "terminal_progress")) {
+                const progress_state: terminal_progress.State = switch (activity) {
+                    .working => .working,
+                    .blocked => .blocked,
+                    .settled => if (settled_error) .@"error" else .clear,
+                };
+                if (app.terminal_progress.update(progress_state, now_ms)) |report| {
+                    app.writeTerminalProgress(report);
+                }
+            }
+            if (comptime @hasField(App, "title_status")) {
+                const title_state: title_status.Status = switch (activity) {
+                    .working => .working,
+                    .blocked => .blocked,
+                    .settled => if (settled_error) .@"error" else .idle,
+                };
+                app_session_runtime.Runtime(App).updateTerminalTitleStatus(app, title_state, now_ms);
+            }
         }
 
         fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
@@ -2515,6 +2544,12 @@ const FakeApp = struct {
     program_status: program_status.Reporter = .{},
     program_status_reports: std.ArrayList(u8) = .empty,
     program_status_capture_failed: bool = false,
+    terminal_progress: terminal_progress.Reporter = .{},
+    terminal_progress_reports: std.ArrayList(u8) = .empty,
+    terminal_progress_capture_failed: bool = false,
+    title_status: title_status.Tracker = .{},
+    terminal_title_label: [160]u8 = undefined,
+    terminal_title_label_len: usize = 0,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
@@ -2524,6 +2559,7 @@ const FakeApp = struct {
         for (self.persisted_finishes.items) |finished| types.freeFinishedPrompt(self.alloc, finished);
         self.persisted_finishes.deinit(self.alloc);
         self.program_status_reports.deinit(self.alloc);
+        self.terminal_progress_reports.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit();
         self.agent().approval_prompt.deinit(self.alloc);
@@ -2613,6 +2649,36 @@ const FakeApp = struct {
         };
     }
 
+    fn writeTerminalProgress(self: *FakeApp, report: []const u8) void {
+        self.terminal_progress_reports.appendSlice(self.alloc, report) catch {
+            self.terminal_progress_capture_failed = true;
+        };
+    }
+
+    pub fn terminalTitle(self: *FakeApp) @import("../hosts/host.zig").TerminalTitle {
+        return .{
+            .context = self,
+            .set_fn = setTerminalTitleForTest,
+            .clear_fn = clearTerminalTitleForTest,
+        };
+    }
+
+    fn setTerminalTitleForTest(raw: ?*anyopaque, label: []const u8) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        const len = @min(label.len, self.terminal_title_label.len);
+        @memcpy(self.terminal_title_label[0..len], label[0..len]);
+        self.terminal_title_label_len = len;
+    }
+
+    fn clearTerminalTitleForTest(raw: ?*anyopaque) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        self.terminal_title_label_len = 0;
+    }
+
+    fn terminalTitleText(self: *const FakeApp) []const u8 {
+        return self.terminal_title_label[0..self.terminal_title_label_len];
+    }
+
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
@@ -2621,6 +2687,13 @@ const FakeApp = struct {
 fn expectProgramStatusReports(app: *FakeApp, expected: []const u8) !void {
     try std.testing.expect(!app.program_status_capture_failed);
     const reports = try app.program_status_reports.toOwnedSlice(app.alloc);
+    defer app.alloc.free(reports);
+    try std.testing.expectEqualStrings(expected, reports);
+}
+
+fn expectTerminalProgressReports(app: *FakeApp, expected: []const u8) !void {
+    try std.testing.expect(!app.terminal_progress_capture_failed);
+    const reports = try app.terminal_progress_reports.toOwnedSlice(app.alloc);
     defer app.alloc.free(reports);
     try std.testing.expectEqualStrings(expected, reports);
 }
@@ -2717,6 +2790,59 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
         "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
+}
+
+test "core.app_worker_runtime drives OSC 9;4 progress and OSC 0 title status across turn lifecycle" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.terminal_progress.enabled = true;
+    if (app.title_status.setBase("fix auth bug")) |initial| {
+        app.terminalTitle().set(initial);
+    }
+
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("fix it") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("⠋ fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.pending_permission_request = .{ .label = "shell.run git push" };
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;4;100\x1b\\");
+    try std.testing.expectEqualStrings("? fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.pending_permission_request = null;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("⠋ fix auth bug", app.terminalTitleText());
+
+    try queueTurnFinished(&app, 1, .completed);
+    app.agent().worker.processing = false;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;0;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("try again") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+
+    try queueTurnFinished(&app, 2, .failed);
+    app.agent().worker.processing = false;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;2;100\x1b\\");
+    try std.testing.expectEqualStrings("✗ fix auth bug", app.terminalTitleText());
+
+    // Starting the next turn clears the error indicator and returns to working.
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("retry") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("⠋ fix auth bug", app.terminalTitleText());
 }
 
 const NoopBridge = struct {
