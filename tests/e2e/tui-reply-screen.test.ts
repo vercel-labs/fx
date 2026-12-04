@@ -2,7 +2,9 @@
 // reply can hold, streamed in chunks that split words and block markers, at
 // two widths and across a resize, and the places where the TUI's text meets
 // something else: a tool call after text with no final newline, a steer that
-// cuts a reply short, a reply that is restarted, a saved reply ("Done."),
+// cuts a reply short, a reply that is restarted, a saved reply ("Done."), a
+// tool with no registry entry, a permission prompt before a call's card, a
+// steer before any text,
 // and the same turns after a resume; and a reply that carries escape bytes. The TUI is moving from the text its
 // engine renders to text it renders itself from the protocol messages
 // (`docs/fx-architect-build/slices.md` S14c), and these screens must not
@@ -294,6 +296,120 @@ function boundaryPrompt(body: string): string | undefined {
   }
   return found;
 }
+
+const UNKNOWN_PROMPT = "PIN_UNKNOWN call the tool";
+const ASK_PROMPT = "PIN_ASK run the build";
+const EMPTY_PROMPT = "PIN_EMPTY wait for it";
+const EMPTY_STEER = "PIN_EMPTY_STEER answer now";
+
+/** Which of the edge prompts a request answers: the one the body names last. */
+function edgePrompt(body: string): string | undefined {
+  let found: string | undefined;
+  let at = -1;
+  for (const prompt of [UNKNOWN_PROMPT, ASK_PROMPT, EMPTY_PROMPT, EMPTY_STEER]) {
+    const index = body.lastIndexOf(prompt);
+    if (index > at) {
+      at = index;
+      found = prompt;
+    }
+  }
+  return found;
+}
+
+/** The pane once two captures 300 ms apart are the same. */
+async function settledPane(session: TmuxSession): Promise<string> {
+  let previous = await session.capturePane();
+  const deadline = Date.now() + TIMEOUT;
+  while (Date.now() < deadline) {
+    await Bun.sleep(300);
+    const pane = await session.capturePane();
+    if (pane === previous) return pane;
+    previous = pane;
+  }
+  return previous;
+}
+
+/** A stream that sends nothing and waits, until the client goes or `release` runs. */
+function heldEmptyStream(): { response: Response; release(): void } {
+  let close = () => {};
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      close = () => {
+        try {
+          controller.close();
+        } catch {}
+      };
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  return { response, release: () => close() };
+}
+
+// Where a reply meets a tool with no registry entry after text with no final
+// newline, a command whose permission prompt shows before its card, and a
+// steer while the reply has sent nothing yet.
+test.skipIf(!tmuxAvailable())(
+  "the TUI draws where a reply meets an unknown tool, a permission prompt and a steer before any text the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    let held: { response: Response; release(): void } | null = null;
+    let emptyStarted = false;
+    const asked = new Map<string, number>();
+    const gateway = startDynamicFakeGateway((body) => {
+      const prompt = edgePrompt(body);
+      const count = (asked.get(prompt ?? "") ?? 0) + 1;
+      asked.set(prompt ?? "", count);
+      switch (prompt) {
+        case UNKNOWN_PROMPT:
+          if (count === 1) return storyReply({ text: "I will call a tool that is not there", calls: [{ name: "no_such_tool", input: {} }] });
+          return fakeGatewayFinalText("The tool was not there. PIN_UNKNOWN_DONE");
+        case ASK_PROMPT:
+          if (lastUserTurn(body).toolResults === 0) return storyReply({ text: "I will run the build", calls: [sh("sh build.sh")] });
+          return fakeGatewayFinalText("The build ran. PIN_ASK_DONE");
+        case EMPTY_PROMPT:
+          emptyStarted = true;
+          held = heldEmptyStream();
+          return held.response;
+        case EMPTY_STEER:
+          return fakeGatewayFinalText("Answered now. PIN_EMPTY_DONE");
+        default:
+          return new Response(`no scripted reply for ${JSON.stringify(body.slice(0, 80))}`, { status: 500 });
+      }
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...pinEnv(root, gateway), FX_PERMISSION_MODE: "ask" },
+      width: 100,
+      height: 80,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+
+    await session.sendText(UNKNOWN_PROMPT);
+    await session.waitForReplyAndTurnEnd("PIN_UNKNOWN_DONE", TIMEOUT);
+
+    await session.sendText(ASK_PROMPT);
+    await session.waitForText("Would you like to run the following command?", TIMEOUT);
+    expectGolden("edges-permission-prompt", normalizeScreen(await settledPane(session), root.root));
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("PIN_ASK_DONE", TIMEOUT);
+
+    await session.sendText(EMPTY_PROMPT);
+    const deadline = Date.now() + TIMEOUT;
+    while (!emptyStarted && Date.now() < deadline) await Bun.sleep(50);
+    expect(emptyStarted).toBe(true);
+    await Bun.sleep(300);
+    await session.sendText(EMPTY_STEER);
+    await session.waitForReplyAndTurnEnd("PIN_EMPTY_DONE", TIMEOUT);
+    (held as { release(): void } | null)?.release();
+    const screen = await session.waitForComposer(TIMEOUT);
+
+    expectGolden("edges-screen", normalizeScreen(screen, root.root));
+    expectGolden("edges-full-transcript", normalizeScreen(await fullTranscript(session), root.root));
+  },
+  TIMEOUT * 4,
+);
 
 test.skipIf(!tmuxAvailable())(
   "the TUI draws where a reply meets a tool call, a steer, a restart and a saved reply the same way, also after a resume",
