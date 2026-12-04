@@ -4318,6 +4318,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);
       expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · \\x1b[31mred\\x1b]0;owned\\x07");
+
+      // /effort says the model has no levels, with the id as text.
+      await session.sendText("/effort");
+      await session.waitForText(`${shown} has no levels to choose from`, 5_000);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
