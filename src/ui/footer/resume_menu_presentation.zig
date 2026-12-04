@@ -19,6 +19,10 @@ const title_rows: u16 = 1;
 pub const max_visible_items: u16 = 20;
 pub const max_inline_rows: u16 = header_rows + roomy_top_gap_rows + max_visible_items;
 const minimum_title_column_width: usize = 12;
+/// A title never takes more than this share of its row. Without a cap a
+/// pasted URL owns a wide terminal and carries the age and turns to the
+/// edge, where they are far from what they describe.
+const title_column_share_percent: usize = 60;
 // Each session is a single line now: the workspace, age, and turn count live
 // in the title row's right cluster, so there is no separate path row or gap.
 const path_rows: u16 = 0;
@@ -361,6 +365,13 @@ fn matchingColumns(projection: SessionMenuProjection) MetadataColumns {
     return cols;
 }
 
+/// The most a title column may take from a row of `width`, so the columns
+/// after it stay near the row they belong to whatever a title holds.
+fn titleColumnLimit(width: u16) usize {
+    const content_width: usize = @as(usize, width) -| 1;
+    return @max(minimum_title_column_width, (content_width * title_column_share_percent) / 100);
+}
+
 fn composeTitleRow(
     alloc: Allocator,
     summary: session_store.SessionSummary,
@@ -410,7 +421,7 @@ fn composeTitleRowOpening(
     const show_metadata = metadata_width > 0 and available_title_width >= minimum_title_column_width;
     const measured_title_width = @max(columns.title, display_width.visibleWidth(session_catalog.displayTitle(summary)));
     const title_col = if (show_metadata)
-        @min(measured_title_width, available_title_width)
+        @min(measured_title_width, available_title_width, titleColumnLimit(width))
     else
         @as(usize, width) -| prefix_width;
     const metadata_start = prefix_width + title_col + picker_presentation.inline_picker_column_gap_width;
@@ -1147,4 +1158,44 @@ test "resume menu says sessions still load when a search has no match in the fir
     var done = try composeSessionMenuRow(alloc, projection, 2, 80, 3);
     defer done.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, done.items, "No sessions found.") != null);
+}
+
+test "a pasted URL title cannot carry the age and turns to the edge" {
+    const alloc = std.testing.allocator;
+    // A title a person pastes by accident: a long URL with no spaces.
+    var title_buf: [300]u8 = undefined;
+    @memset(&title_buf, 'a');
+    @memcpy(title_buf[0.."https://example.com/".len], "https://example.com/");
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("long"),
+        .workspace_root = @constCast("/Users/example/Developer/Fx/worktrees/resume-catalog"),
+        .title = &title_buf,
+        .created_at_ms = 1,
+        .updated_at_ms = 1_000,
+        .conversation_language = .literal("en"),
+        .history_len = 3,
+    }};
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .scope = .current_workspace,
+        .now_ms = 1_000 + 8 * std.time.ms_per_min,
+    };
+
+    for ([_]u16{ 80, 120, 200, 320 }) |width| {
+        var row = try composeSessionMenuRow(alloc, projection, 2, width, 5);
+        defer row.deinit(alloc);
+        const cluster = std.mem.find(u8, row.items, sessionWorkspaceLabel(summaries[0])) orelse
+            return error.TestMissingMetadata;
+        const cluster_column = display_width.visibleWidthIgnoringAnsi(row.items[0..cluster]);
+        // A fair share and no more: three quarters is more than any title
+        // should own, and the bound is fixed here so the test cannot follow a
+        // change to the share it is meant to measure.
+        try std.testing.expect(cluster_column <= (@as(usize, width) * 3) / 4);
+        // The row is still one line, and its age and turns are there.
+        try std.testing.expect(std.mem.find(u8, row.items, "8m") != null);
+        try std.testing.expect(std.mem.find(u8, row.items, "3 turns") != null);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+    }
 }
