@@ -1,0 +1,54 @@
+𝒇x vX.Y.Z · Run /help for commands
+
+  HH:MM:SS · session: provider: gateway · model: openai/gpt-5 · effort: auto
+    system prompt: ready · N bytes
+    tools: 12 advertised (read_file, glob_files, grep_files, edit_file, write_file, shell, monitor, subagent, +4 more)
+    skills: ...
+    mcp: none
+
+┃ PIN_REPLY write the build report
+  HH:MM:SS
+
+  Build report
+
+  The desktop build passes now, and the window opens with createWindow({ url }).
+  See the release notes for the rest.[1]
+
+  What changed
+
+  • One call takes an options object.
+  • The old three-argument form is gone:
+    • width and height moved into the object.
+    1. Run sh build.sh.
+    2. Open the window.
+
+  │ The window keeps its size between runs.
+
+  ┌───────────────────────┬────────────────────────────────────────────┬───────┐
+  │ File                  │ Change                                     │ Lines │
+  ├───────────────────────┼────────────────────────────────────────────┼───────┤
+  │ desktop/src/main.ts   │ one call                                   │     1 │
+  ├───────────────────────┼────────────────────────────────────────────┼───────┤
+  │ desktop/src/window.ts │ new options type with a longer description │    12 │
+  └───────────────────────┴────────────────────────────────────────────┴───────┘
+
+  ─ ts ───────────────────────────────────────────────────────
+  const win = createWindow({ url, width: 1280, height: 800 });
+  win.show();
+  ────────────────────────────────────────────────────────────
+
+  ────────────────────────────
+  indented code stays as it is
+
+  ────────────────────────────
+
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  PIN_REPLY_DONE
+
+  [1] The notes list every change.
+  HH:MM:SS · gpt-5 · N s · no gen ID returned
+
+  Turn · HH:MM:SS · Ns (↑N ↓N)
+
+  esc close · pgup/pgdn scroll
