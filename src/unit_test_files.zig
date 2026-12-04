@@ -205,7 +205,7 @@ test {
     _ = @import("core/execution/process_identity.zig");
     _ = @import("core/execution/process_provider.zig");
     _ = @import("core/execution/process_tree.zig");
-    _ = @import("core/execution/quiet_notice.zig");
+    _ = @import("core/shared/quiet_notice.zig");
     _ = @import("core/execution/router.zig");
     _ = @import("core/execution/yield_test_controls.zig");
     _ = @import("core/feedback/runtime.zig");

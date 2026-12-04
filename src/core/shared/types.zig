@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const recovery = @import("../../libfx/recovery/recovery.zig");
-const quiet_notice = @import("../execution/quiet_notice.zig");
+const quiet_notice = @import("quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
 const tls_roots = @import("tls_roots.zig");
@@ -1633,7 +1633,7 @@ pub const ToolResultMemory = struct {
     command_process_presentation: ?CommandProcessPresentation = null,
     terminal_action_presentation: ?TerminalActionPresentation = null,
     /// Set on a running shell result whose wait ended past the quiet limit
-    /// after seeing the command under it (`src/core/execution/quiet_notice.zig`),
+    /// after seeing the command under it (`src/core/shared/quiet_notice.zig`),
     /// for the note fx relays to a subagent's parent. Only the tool's end event
     /// reads it; the session never saves it.
     quiet_crossing: ?QuietCrossing = null,
