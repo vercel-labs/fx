@@ -7170,11 +7170,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
         if (startupChecksReadCatalog(state)) {
-            {
-                lockCatalog(state.host);
-                defer unlockCatalog(state.host);
-                _ = try resolveSelectedModelCapabilities(state, startup_catalog);
-            }
+            try loadOverrideCatalog(state);
             if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
         }
     }
@@ -7286,24 +7282,24 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
     return set;
 }
 
-/// The selected model's capabilities from `provider`'s catalog, loading it
-/// first if needed. A first load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
-/// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
-/// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
-/// The caller holds the catalog lock: other connections' sessions load and
-/// read the catalog meanwhile.
-fn resolveSelectedModelCapabilities(
-    state: *ServerState,
-    provider: model_catalog.Provider,
-) model_capabilities.ResolveError!model_capabilities.Capabilities {
+/// Waits for the selected model's catalog first load when none has run, as a
+/// start override's check needs it. The wait holds no lock. A first load whose
+/// request cannot connect gives up after `gateway_provider.catalog_connect_wait_ms`,
+/// as `fx ask`'s does, so a dead network doesn't hold up the reply for the 20
+/// to 30 seconds its DNS lookup or connect takes to fail. The check that
+/// follows reads the catalog as it stands, under the catalog lock.
+fn loadOverrideCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+    const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
+    lockCatalog(state.host);
+    const idle = state.host.capability_resolver.state == .idle;
+    unlockCatalog(state.host);
+    if (!idle) return;
     var cancel_flag = std.atomic.Value(bool).init(false);
-    return state.host.capability_resolver.resolveWithin(
+    try state.host.capability_resolver.refreshWithinLocked(
         state.alloc,
+        &state.host.catalog_mutex,
         provider,
         serverCatalogInput(state, &cancel_flag),
-        state.selected_model,
-        state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
 }
@@ -7336,40 +7332,38 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 
 /// Takes the catalog's first load once it ends, or loads the catalog when
 /// none ran, for the connection's own provider and credential, as `initialize`
-/// did before it stopped waiting. Bounded as
-/// `resolveSelectedModelCapabilities` says. Replies that list models wait on
-/// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
+/// did before it stopped waiting. Bounded as `loadOverrideCatalog` says. The
+/// wait holds no lock. Replies that list models wait on the same load through
+/// `loadCatalogForSession`. A libfx core loads no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
     lockCatalog(state.host);
-    defer unlockCatalog(state.host);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
-    if (state.host.capability_resolver.holdsCatalogFor(provider, input.access)) return;
-    try state.host.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    const held = state.host.capability_resolver.holdsCatalogFor(provider, input.access);
+    unlockCatalog(state.host);
+    if (held) return;
+    try state.host.capability_resolver.refreshWithinLocked(
+        state.alloc,
+        &state.host.catalog_mutex,
+        provider,
+        input,
+        gateway_provider.catalog_connect_wait_ms,
+    );
 }
 
 /// The selected model's capabilities for a start override's check, or null
 /// when the catalog cannot say: there is no catalog for its first load, or the
 /// lookup failed, and the turn-time check is the backstop. The caller holds
 /// the catalog lock, and reads the borrowed effort list under it.
-fn overrideCapabilitiesLocked(state: *ServerState) model_capabilities.ResolveError!?model_capabilities.Capabilities {
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return null;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    if (state.host.capability_resolver.state == .failed) return null;
-    return capabilities;
+fn overrideCapabilitiesLocked(state: *ServerState) ?model_capabilities.Capabilities {
+    // `loadOverrideCatalog` has waited for the first load before this runs, so
+    // a catalog still idle or failed cannot name the supported set.
+    if (state.host.capability_resolver.state != .ready) return null;
+    const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
+    return state.host.capability_resolver.available(state.selected_model, fallback);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -7381,11 +7375,12 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
+    try loadOverrideCatalog(state);
     const checked: Allocator.Error!?[]u8 = checked: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
         // A failed catalog lookup cannot name the supported set.
-        const capabilities = (try overrideCapabilitiesLocked(state)) orelse return true;
+        const capabilities = overrideCapabilitiesLocked(state) orelse return true;
         break :checked effortOverrideRejection(alloc, capabilities, effort, state.selected_model);
     };
     const rejection = checked catch {
@@ -7481,13 +7476,15 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
 
     // Shares the effort override's one-shot catalog resolve: creation is
     // the only point that can reject before any turn runs.
-    const capabilities = capabilities: {
+    try loadOverrideCatalog(state);
+    const checked: Allocator.Error!?[]u8 = checked: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
         // A failed catalog lookup cannot confirm a fast path.
-        break :capabilities (try overrideCapabilitiesLocked(state)) orelse return true;
+        const capabilities = overrideCapabilitiesLocked(state) orelse return true;
+        break :checked fastOverrideRejection(alloc, capabilities, state.selected_model);
     };
-    const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
+    const rejection = checked catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate fast mode",
@@ -7547,15 +7544,18 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
-    const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
+    if (catalogProviderFor(state.providerSet(), state.provider) == null) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
+    }
+    try loadOverrideCatalog(state);
     var verified = true;
     const rejection = rejection: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
-        const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-        verified = state.host.capability_resolver.state != .failed;
-        if (!verified) break :rejection null;
+        const capabilities = overrideCapabilitiesLocked(state) orelse {
+            verified = false;
+            break :rejection null;
+        };
         break :rejection try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
     };
     if (!verified) {
