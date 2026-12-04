@@ -4298,12 +4298,15 @@ describe("vision: agent trace headers", () => {
         height: 40,
       });
       await session.waitForPane(hasEmptyComposer, TIMEOUT);
-      await session.sendText("TUI_VISION_MAIN describe logo.png");
+      // No file name in the prompt: the composer would attach a named image, and
+      // this turn reads the image through Vision's paths.
+      await session.sendText("TUI_VISION_MAIN describe the workspace image");
       await session.waitForReplyAndTurnEnd("TUI_MAIN_VISION_DONE", TIMEOUT);
       await session.sendText("TUI_VISION_DELEGATE now");
       await session.waitForReplyAndTurnEnd("TUI_WAITING_FOR_CHILD", TIMEOUT);
       releaseChild();
       await session.waitForReplyAndTurnEnd("TUI_DELEGATE_DONE", TIMEOUT * 2);
+      expect(await session.captureFullScrollback()).not.toContain("Request failed");
 
       const mainTurn = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK));
       const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
