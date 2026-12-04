@@ -5,6 +5,7 @@ const io_mod = @import("../core/shared/io.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
+const toolbox = @import("../core/tooling/toolbox.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const command_replay_store = @import("../core/session/command_replay_store.zig");
 const result_store = @import("../core/session/result_store.zig");
@@ -1205,6 +1206,47 @@ test "full projection keeps arguments that appear only past the first status lin
     // The heading shows only the first status line, so the argument keeps
     // its own row even though the raw status mentions it later.
     try std.testing.expect(std.mem.find(u8, painted, "path: SECOND_LINE_ARGUMENT") != null);
+}
+
+test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
+    const alloc = std.testing.allocator;
+    const url = "https://example.com/p?a&token=tok_test_123&b=1#x&y";
+    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: ?[]const u8 }{
+        // The heading names the URL, so it gets no row of its own.
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"" ++ url ++ "\"}", .row = null },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"}}", .row = "arguments: {\"url\":\"" ++ shown ++ "\"}" },
+    };
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    for (cases) |case| {
+        // Core's status names the URL without the token
+        // (`tool_presentation.statusLabelValue`); the record keeps the
+        // call's own arguments.
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .bytes = @constCast("⊘ Denied " ++ shown ++ "\n"),
+            .class = .tool_status,
+        } }};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = try alloc.dupe(u8, case.arguments_json),
+            .outcome = .denied,
+        }};
+        defer details[0].deinit(alloc);
+        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+        defer projection.deinit(alloc);
+        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+        defer alloc.free(painted);
+        errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool_name, painted });
+        try std.testing.expect(std.mem.find(u8, painted, "tok_test_123") == null);
+        try std.testing.expect(std.mem.find(u8, painted, "Denied " ++ shown) != null);
+        if (case.row) |row| try std.testing.expect(std.mem.find(u8, painted, row) != null);
+        try std.testing.expect(std.mem.find(u8, painted, "url: ") == null);
+        // The record still holds the call's own arguments.
+        try std.testing.expect(std.mem.find(u8, details[0].arguments_json.?, url) != null);
+    }
 }
 
 test "full projection shows a call's arguments once it starts, not while it streams in" {
@@ -7167,6 +7209,32 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
+/// Puts the URL a fetch names in `arguments`, the call's own or the ones its
+/// toolbox run carries, as the call's status line names it: with no password
+/// or credential-like query value (`tool_presentation.statusLabelValue`,
+/// RULES.md R4.8). The record keeps the call's own arguments. `scratch` owns
+/// what it puts there.
+fn redactFetchUrl(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
+    if (std.mem.eql(u8, detail.tool_name, "web_fetch")) return redactUrlField(scratch, arguments);
+    const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
+    if (!std.mem.eql(u8, run.name, "web_fetch")) return;
+    const carried = arguments.getPtr("arguments") orelse return;
+    const run_arguments = std.json.parseFromSliceLeaky(std.json.Value, scratch, run.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // carriedCall wrote these arguments as a JSON object, so they parse.
+        else => return,
+    };
+    if (run_arguments != .object) return;
+    try redactUrlField(scratch, run_arguments.object);
+    carried.* = run_arguments;
+}
+
+fn redactUrlField(scratch: Allocator, arguments: std.json.ObjectMap) Allocator.Error!void {
+    const url = arguments.getPtr("url") orelse return;
+    if (url.* != .string) return;
+    url.* = .{ .string = try text_utils.redactUncheckedUrl(scratch, url.string) };
+}
+
 fn appendFullSemanticArguments(
     writer: *std.Io.Writer,
     alloc: Allocator,
@@ -7215,6 +7283,9 @@ fn appendFullSemanticArguments(
         },
     };
 
+    var shown_state = std.heap.ArenaAllocator.init(alloc);
+    defer shown_state.deinit();
+    try redactFetchUrl(shown_state.allocator(), detail, object);
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
     var appended = false;

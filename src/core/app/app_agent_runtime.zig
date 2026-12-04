@@ -2099,7 +2099,7 @@ fn formatToolAction(
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
     const value = display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try tool_presentation.statusLabelValue(arena, presentation, args) orelse
         presentation.label_arg_default;
     return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
 }
@@ -3409,6 +3409,49 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };
     try std.testing.expectEqualStrings("● Running\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolAction(app.agent(), arena, unknown));
     try std.testing.expectEqualStrings("● Failed\x1b[0m \x1b[38;5;245mno_such_tool\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unknown, "Failed"));
+}
+
+test "a fetch's status names its URL without a password or a credential's value in every state, live and on resume" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    app.tool_registry = test_builtin_tools.registry;
+
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        // The '/' ends the authority before the '@', so "user" reads as a
+        // host and "tok" as its port.
+        .{ .url = "https://user:tok/test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        // An '@' after the host is the path's, and the host still shows.
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    };
+    const labels = [_][]const u8{ "Fetching", "Fetched", "Denied", "Failed", "Cancelled" };
+    for (cases) |case| {
+        const arguments = try arena.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        const calls = [_]ToolCall{
+            .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+            .{ .id = "run", .name = "toolbox", .arguments_json = try arena.print("{{\"run\":\"web_fetch\",\"arguments\":{s}}}", .{arguments}) },
+        };
+        for (calls) |call| {
+            // A resumed session writes each saved call's line with these too.
+            const lines = [_][]const u8{
+                try app.describeToolAction(app.agent(), arena, call),
+                try app.describeToolActionCompleted(app.agent(), arena, call),
+                try app.describeToolActionDenied(app.agent(), arena, call, "Denied"),
+                try app.describeToolActionDenied(app.agent(), arena, call, "Failed"),
+                try app.describeToolActionDenied(app.agent(), arena, call, "Cancelled"),
+            };
+            for (lines, labels) |line, label| {
+                errdefer std.debug.print("{s} {s} =>\n{f}\n", .{ call.name, case.url, text_utils.terminalSafe(line) });
+                try std.testing.expectEqualStrings(try arena.print("● {s}\x1b[0m \x1b[38;5;245m{s}\x1b[0m", .{ label, case.shown }), line);
+            }
+        }
+    }
 }
 
 test "app agent runtime bounds a large multiline run command activity" {

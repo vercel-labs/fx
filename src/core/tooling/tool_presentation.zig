@@ -1931,6 +1931,17 @@ fn formatTerminalDisplayTarget(
 pub const mcp_running_label = "Running MCP";
 pub const mcp_ran_label = "Ran MCP";
 
+/// What a call's status line names after its label, from its arguments: a URL
+/// with no password or credential-like query value in it, since a resumed
+/// session, Ctrl+O, and `fx ask` show the line (RULES.md R4.8), and any other
+/// value as the call names it. Null when the arguments name none. A URL lives
+/// in `alloc`; any other value borrows `args`.
+pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    if (presentation.label_arg_kind != .url) return value;
+    return try text_utils.redactUncheckedUrl(alloc, value);
+}
+
 /// A tool row's status line: a bold label, then the value in tool text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
     return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
@@ -2006,7 +2017,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
@@ -2734,6 +2745,34 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
         const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = .{ .id = "run", .name = "toolbox", .arguments_json = case.arguments_json } });
         defer alloc.free(label);
         try std.testing.expectEqualStrings(case.expected, label);
+    }
+}
+
+test "a fetch's plain action names its URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, label: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
+        // The '/' ends the authority before the '@', so "user" reads as a
+        // host and "tok" as its port.
+        .{ .url = "https://user:tok/test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
+        // An '@' after the host is the path's, and the host still shows.
+        .{ .url = "https://medium.com/@writer/post", .label = "Fetching https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        const run = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{s}}}", .{arguments});
+        defer alloc.free(run);
+        const calls = [_]ToolCall{
+            .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+            .{ .id = "run", .name = "toolbox", .arguments_json = run },
+        };
+        for (calls) |call| {
+            const label = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call });
+            defer alloc.free(label);
+            try std.testing.expectEqualStrings(case.label, label);
+        }
     }
 }
 

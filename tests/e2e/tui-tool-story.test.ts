@@ -3158,3 +3158,57 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-3015: a denied or failed fetch's row and Ctrl+O line never show a credential in its URL, live and after a resume",
+  async () => {
+    const token = "tok_test_123";
+    const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
+    roots.push(root);
+    const deniedUrl = `https://example.com/p?a&token=${token}&b=1#x&y`;
+    // web_fetch refuses a URL with a password before it sends anything.
+    const failedUrl = `https://user:${token}@docs.example.org/p`;
+    const finalText = "FXC3015_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "fetch_denied", toolName: "web_fetch", input: { url: deniedUrl } },
+        { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "auto" },
+      width: 120,
+      height: 60,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the two pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // Each line keeps the rest of its URL, query and fragment included.
+    const deniedLine = "Denied https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const failedLine = "Failed https://[redacted]@docs.example.org/p";
+    const expectNoToken = (screen: string, lines: string[]) => {
+      if (screen.includes(token)) throw new Error(`the screen shows ${token}:\n${screen}`);
+      for (const line of lines) expect(screen).toContain(line);
+    };
+    expectNoToken(await session.captureFullScrollback(), ["Denied p · example.com", "Couldn't fetch p · docs.example.org"]);
+    await session.sendKeys("C-o");
+    expectNoToken(await session.waitForText("esc close", TIMEOUT), [deniedLine, failedLine]);
+    // The model gets its own calls back as it sent them.
+    expect(gateway.requests[1]!.body).toContain(deniedUrl);
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3015_DONE/, width: 120 });
+    expectNoToken(lines.join("\n"), ["Denied p · example.com", "Couldn't fetch p · docs.example.org"]);
+    await resumed.sendKeys("C-o");
+    expectNoToken(await resumed.waitForText("esc close", TIMEOUT), [deniedLine, failedLine]);
+  },
+  TIMEOUT * 2,
+);

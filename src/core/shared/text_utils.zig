@@ -2627,6 +2627,25 @@ pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{
     return redactUrlForDisplay(alloc, hidden);
 }
 
+/// A URL no fetch has checked, such as the one a model's call names:
+/// `redactUrlForDisplay` when its authority ends in a host and a port of
+/// digits or none, so an '@' later in its path keeps the host it follows, and
+/// `redactUrlWithNoHost` otherwise, so a '/', '?', or '#' in a password shows
+/// none of it. Caller owns the result.
+pub fn redactUncheckedUrl(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
+    const authority = urlAuthority(raw_url) orelse return redactUrlWithNoHost(alloc, raw_url);
+    if (!isHostWithPort(raw_url[authority.host_start..authority.end])) return redactUrlWithNoHost(alloc, raw_url);
+    return redactUrlForDisplay(alloc, raw_url);
+}
+
+/// "example.com", "example.com:8443", or "[::1]:8080": a name, then a port
+/// of digits or none.
+fn isHostWithPort(host_port: []const u8) bool {
+    const ipv6_end = ipv6HostEnd(host_port);
+    const name_end = if (ipv6_end > 0) ipv6_end else std.mem.findScalar(u8, host_port, ':') orelse host_port.len;
+    return name_end > 0 and nonNumericPortColon(host_port) == null;
+}
+
 /// Hides the password of a URL and the values of credential-like query keys.
 /// A port that is not a number is hidden too, since it may be a password, and
 /// the host is never moved. Caller owns the result.
@@ -4488,6 +4507,32 @@ test "redactUrlWithNoHost cuts a user name and password before a query key hides
         defer alloc.free(shown);
         try std.testing.expectEqualStrings(case.shown, shown);
         try std.testing.expect(std.mem.find(u8, shown, "pass") == null);
+    }
+}
+
+test "redactUncheckedUrl keeps the host an '@' in the path follows and shows no part of a password" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+        .{ .url = "https://example.com:8443/p?email=a@b.example&token=tok_test_123", .shown = "https://example.com:8443/p?email=a@b.example&token=[redacted]" },
+        .{ .url = "https://[::1]:8080/@writer?token=tok_test_123", .shown = "https://[::1]:8080/@writer?token=[redacted]" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://user:p@ss@127.0.0.1/x?token=tok_test_123", .shown = "https://[redacted]@127.0.0.1/x?token=[redacted]" },
+        // A '/', '?', or '#' ends the authority before the '@', so the text
+        // before it reads as a host with a port that is not a number.
+        .{ .url = "https://user:tok/test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://user:tok?test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://user:tok#test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://:tok/test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://example.com:tok/p", .shown = "https://example.com:[redacted]/p" },
+        .{ .url = "user:tok_test_123@example.com/docs", .shown = "[redacted]@example.com/docs" },
+        .{ .url = "file://srv/share/x", .shown = "file://srv/share/x" },
+    };
+    for (cases) |case| {
+        const shown = try redactUncheckedUrl(alloc, case.url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
     }
 }
 
