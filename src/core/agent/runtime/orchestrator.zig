@@ -16893,3 +16893,72 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
 }
+
+test "a live-authority call whose arguments give no permission target is refused, not an error that ends the turn" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        targets: std.ArrayList([]const u8) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            target: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.targets.append(self.hooks.alloc, target);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"web_fetch"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.targets.deinit(alloc);
+    probe.hooks.resolve_permission_target = true;
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.web_fetch} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const padded = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-padded",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\" https://example.com/x \"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expect(padded == .resolved);
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+    try std.testing.expectEqualStrings("domain:example.com", probe.targets.items[0]);
+
+    const unsupported = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-ftp",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"ftp://example.com/x\"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expectEqualStrings(
+        "The tool arguments are not valid for this call.",
+        switch (unsupported) {
+            .tool_failure => |failure| failure.model,
+            .resolved => return error.TestExpectedToolFailure,
+        },
+    );
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+}
