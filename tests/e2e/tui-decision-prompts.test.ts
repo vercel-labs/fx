@@ -4873,6 +4873,7 @@ describe("terminal status signals on a direct PTY", () => {
         expect(titles[0]).toContain("fx v");
         expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
         expect(titles.some((title) => title.startsWith("? "))).toBe(true);
+        expect(titles.some((title) => title.startsWith("fx / "))).toBe(true);
         expect(titles.at(-1)).toBe("");
 
         const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);

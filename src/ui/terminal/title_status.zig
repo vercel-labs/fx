@@ -8,27 +8,23 @@
 const std = @import("std");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
-/// Braille spinner frames in U+2800..U+28FF so both human eyes in a tab strip
-/// and agent-tab watchers can tell at a glance that fx is actively working.
+/// Quarter-turn braille spinner frames in U+2800..U+28FF so both human eyes in
+/// a tab strip and agent-tab watchers can tell at a glance that fx is actively
+/// working while keeping host title-bar relayouts at 1 Hz.
 const working_frames = [_][]const u8{
     "⠋ ",
-    "⠙ ",
-    "⠹ ",
     "⠸ ",
-    "⠼ ",
     "⠴ ",
-    "⠦ ",
-    "⠧ ",
     "⠇ ",
-    "⠏ ",
 };
 
 const blocked_prefix = "? ";
 const error_prefix = "✗ ";
 
-/// Advance the title spinner at 2 Hz while working; idle, blocked, and error
-/// states never tick.
-pub const spinner_interval_ms: i64 = 500;
+/// Advance the title spinner at 1 Hz while working to avoid unnecessary
+/// WindowServer/Electron/tmux title relayouts; idle, blocked, and error states
+/// never tick.
+pub const spinner_interval_ms: i64 = 1_000;
 
 /// Matches `terminal_title_max_content_bytes` in `src/ui/render.zig`; any
 /// longer base title would be clipped there anyway.
@@ -132,11 +128,11 @@ test "Tracker prefixes base title with status and advances working spinner on ca
 
     // Spinner stays steady until `spinner_interval_ms` elapses.
     try std.testing.expect(tracker.updateStatus(.working, 1_000 + spinner_interval_ms - 1) == null);
-    try std.testing.expectEqualStrings("⠙ fix login bug", tracker.updateStatus(.working, 1_000 + spinner_interval_ms).?);
-    try std.testing.expectEqualStrings("⠹ fix login bug", tracker.updateStatus(.working, 1_000 + 2 * spinner_interval_ms).?);
+    try std.testing.expectEqualStrings("⠸ fix login bug", tracker.updateStatus(.working, 1_000 + spinner_interval_ms).?);
+    try std.testing.expectEqualStrings("⠴ fix login bug", tracker.updateStatus(.working, 1_000 + 2 * spinner_interval_ms).?);
 
     // Updating the base title mid-turn preserves the current spinner frame.
-    try std.testing.expectEqualStrings("⠹ refactor auth", tracker.setBase("refactor auth").?);
+    try std.testing.expectEqualStrings("⠴ refactor auth", tracker.setBase("refactor auth").?);
 
     // Blocked stops spinning and marks attention.
     try std.testing.expectEqualStrings("? refactor auth", tracker.updateStatus(.blocked, 3_000).?);

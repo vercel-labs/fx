@@ -4124,7 +4124,13 @@ pub fn Runtime(comptime App: type) type {
         ) void {
             if (comptime !provider_runtime.supported(App)) return;
             if (cachedSessionTitle(agent)) |title| {
-                applyTerminalTitleBase(app, provider, title);
+                const session_prefix = "fx / ";
+                var session_buf: [session_prefix.len + 256]u8 = undefined;
+                const label = std.mem.print(&session_buf, "{s}{s}", .{ session_prefix, title }) catch {
+                    applyTerminalTitleBase(app, provider, title);
+                    return;
+                };
+                applyTerminalTitleBase(app, provider, label);
                 return;
             }
             const basename = if (comptime @hasField(App, "workspace_root"))
@@ -14077,7 +14083,7 @@ test "renameActiveSession saves the title with the session" {
     );
 
     // The tab shows the renamed title.
-    try std.testing.expectEqualStrings("deploy pipeline fix", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("fx / deploy pipeline fix", app.terminalTitleLabelText());
 
     var saved = try reopenSaved(&app);
     defer saved.deinit(alloc);
@@ -14466,12 +14472,12 @@ test "terminal title shows the session title once cached and falls back to build
         "wire the release notes generator",
         Runtime(TestApp).cachedSessionTitle((&app).agent()).?,
     );
-    try std.testing.expectEqualStrings("wire the release notes generator", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("fx / wire the release notes generator", app.terminalTitleLabelText());
 
     app.selected_model.clearRetainingCapacity();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-5");
     Runtime(TestApp).syncTerminalTitle(&app, (&app).agent());
-    try std.testing.expectEqualStrings("wire the release notes generator", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("fx / wire the release notes generator", app.terminalTitleLabelText());
 
     Runtime(TestApp).clearCachedSessionTitle(&app, (&app).agent());
     try std.testing.expect(Runtime(TestApp).cachedSessionTitle((&app).agent()) == null);
@@ -14497,7 +14503,7 @@ test "cached session title drops control bytes before they reach the terminal" {
         "safe]2;ownedtail",
         Runtime(TestApp).cachedSessionTitle((&app).agent()).?,
     );
-    try std.testing.expectEqualStrings("safe]2;ownedtail", app.terminalTitleLabelText());
+    try std.testing.expectEqualStrings("fx / safe]2;ownedtail", app.terminalTitleLabelText());
 }
 
 test "terminal title uses the workspace basename and handles unnamed roots" {
@@ -14534,7 +14540,7 @@ test "terminal title shows the session title once cached and keeps model context
     try app.selected_model.appendSlice(alloc, "provider/" ++ text_utils.repeat("model", 20));
     try Runtime(TestApp).setCachedSessionTitle(&app, (&app).agent(), "session-" ++ text_utils.repeat("title", 20));
 
-    const expected = "session-" ++ text_utils.repeat("title", 20);
+    const expected = "fx / session-" ++ text_utils.repeat("title", 20);
     try std.testing.expectEqualStrings(expected, app.terminalTitleLabelText());
     try std.testing.expect(std.mem.find(u8, app.terminalTitleLabelText(), "model") == null);
 }
@@ -14586,17 +14592,17 @@ test "syncTerminalTitle preserves the active status prefix when title changes mi
     try std.testing.expectEqualStrings("⠋ fx v" ++ build_options.app_version ++ " | fx", app.labelText());
 
     Runtime(StatusApp).updateTerminalTitleStatus(&app, .working, title_status.spinner_interval_ms);
-    try std.testing.expectEqualStrings("⠙ fx v" ++ build_options.app_version ++ " | fx", app.labelText());
+    try std.testing.expectEqualStrings("⠸ fx v" ++ build_options.app_version ++ " | fx", app.labelText());
 
     // Mid-turn title update keeps the live spinner frame instead of overwriting it.
     try Runtime(StatusApp).setCachedSessionTitle(&app, &app.main_agent, "add OSC 9;4 progress");
-    try std.testing.expectEqualStrings("⠙ add OSC 9;4 progress", app.labelText());
+    try std.testing.expectEqualStrings("⠸ fx / add OSC 9;4 progress", app.labelText());
 
     Runtime(StatusApp).updateTerminalTitleStatus(&app, .blocked, title_status.spinner_interval_ms + 100);
-    try std.testing.expectEqualStrings("? add OSC 9;4 progress", app.labelText());
+    try std.testing.expectEqualStrings("? fx / add OSC 9;4 progress", app.labelText());
 
     Runtime(StatusApp).updateTerminalTitleStatus(&app, .idle, title_status.spinner_interval_ms + 200);
-    try std.testing.expectEqualStrings("add OSC 9;4 progress", app.labelText());
+    try std.testing.expectEqualStrings("fx / add OSC 9;4 progress", app.labelText());
 }
 
 test "a failed history delivery is kept for shutdown, and later turns still save" {
