@@ -8,6 +8,73 @@ import { wholeEnvTmuxLines } from "./whole-env-scan";
 
 const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
 
+// The --shard-count a workflow gives ci-shards.ts, as written in its step.
+const JOB_TOTAL = '"${{ strategy.job-total }}"';
+
+// The words of each command in the shell script `script`, as the shell splits
+// them, each word as written, quotes included. A comment is left out, a line
+// that ends with `\` goes on in the next one, and a command ends at a line
+// break, `;`, `&`, or `|`.
+function shellCommands(script: string): string[][] {
+  const commands: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let quote: string | undefined;
+  const endWord = () => {
+    if (word !== "") words.push(word);
+    word = "";
+  };
+  const endCommand = () => {
+    endWord();
+    if (words.length > 0) commands.push(words);
+    words = [];
+  };
+  for (let i = 0; i < script.length; i += 1) {
+    const c = script[i]!;
+    if (quote !== undefined) {
+      word += c;
+      if (c === "\\" && quote === '"') {
+        word += script[i + 1] ?? "";
+        i += 1;
+      } else if (c === quote) {
+        quote = undefined;
+      }
+    } else if (c === "\\" && script[i + 1] === "\n") {
+      endWord();
+      i += 1;
+    } else if (c === "\\") {
+      word += c + (script[i + 1] ?? "");
+      i += 1;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      word += c;
+    } else if (c === "#" && word === "") {
+      while (i + 1 < script.length && script[i + 1] !== "\n") i += 1;
+    } else if ("\n;&|".includes(c)) {
+      endCommand();
+    } else if (c === " " || c === "\t") {
+      endWord();
+    } else {
+      word += c;
+    }
+  }
+  endCommand();
+  return commands;
+}
+
+// For each command in the shell script `run` that runs ci-shards.ts, the word
+// it passes after --shard-count, or null when it passes none.
+function plannerShardCounts(run: string): Array<string | null> {
+  const counts: Array<string | null> = [];
+  for (const words of shellCommands(run)) {
+    const planner = words.findIndex((word) => word.includes("ci-shards.ts"));
+    if (planner < 0) continue;
+    const flag = words.indexOf("--shard-count", planner + 1);
+    counts.push(flag < 0 ? null : words[flag + 1] ?? null);
+  }
+  return counts;
+}
+
 describe("CI shard planner", () => {
   test("assigns descending weights to the lightest shard deterministically", () => {
     const manifest = [
@@ -145,16 +212,48 @@ describe("CI shard planner", () => {
         if (setsCount(job.env)) problems.push(`${file} ${id}: env sets SHARD_COUNT`);
         for (const step of job.steps ?? []) {
           if (setsCount(step.env)) problems.push(`${file} ${id} "${step.name}": env sets SHARD_COUNT`);
-          if (!step.run?.includes("ci-shards.ts")) continue;
-          planners += 1;
-          if (!step.run.includes('--shard-count "${{ strategy.job-total }}"')) {
-            problems.push(`${file} ${id} "${step.name}": ci-shards.ts gets no --shard-count "\${{ strategy.job-total }}"`);
+          for (const count of plannerShardCounts(step.run ?? "")) {
+            planners += 1;
+            if (count !== JOB_TOTAL) {
+              problems.push(`${file} ${id} "${step.name}": ci-shards.ts gets --shard-count ${count ?? "(none)"}, not ${JOB_TOTAL}`);
+            }
           }
         }
       }
     }
     expect(planners).toBeGreaterThanOrEqual(2);
     expect(problems).toEqual([]);
+  });
+
+  // The check above reads the command that runs ci-shards.ts, so the right
+  // text in a comment or in another command does not hide a wrong count.
+  test("the shard-count check reads each ci-shards.ts command as the shell runs it", () => {
+    const shapes = {
+      macosStep: `bun ci-shards.ts --shard-count ${JOB_TOTAL} --shard-index "$SHARD_INDEX" \\\n  --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"`,
+      linuxStep: [
+        `selected=()`,
+        `bun ci-shards.ts \\`,
+        `  --shard-count ${JOB_TOTAL} \\`,
+        `  --shard-index "$SHARD_INDEX" > "$selection_file"`,
+        `printf 'Running E2E shard %s/%s (%s files):\\n' "$((SHARD_INDEX + 1))" ${JOB_TOTAL} "\${#selected[@]}"`,
+      ].join("\n"),
+      commentBeside: `# --shard-count ${JOB_TOTAL}\nbun ci-shards.ts --shard-count 8 --shard-index "$SHARD_INDEX"`,
+      commentAfter: `bun ci-shards.ts --shard-count 8 --shard-index "$SHARD_INDEX"  # --shard-count ${JOB_TOTAL}`,
+      otherCommand: `echo --shard-count ${JOB_TOTAL}; bun ci-shards.ts --shard-count "$SHARD_COUNT" --shard-index 0`,
+      noCount: `bun ci-shards.ts --shard-index "$SHARD_INDEX"`,
+      onlyInComment: `# bun ci-shards.ts --shard-count ${JOB_TOTAL}`,
+      hashInQuotes: `printf '%s # text\\n' x; bun ci-shards.ts --shard-count ${JOB_TOTAL} --shard-index 0`,
+    };
+    expect(Object.fromEntries(Object.entries(shapes).map(([name, run]) => [name, plannerShardCounts(run)]))).toEqual({
+      macosStep: [JOB_TOTAL],
+      linuxStep: [JOB_TOTAL],
+      commentBeside: ["8"],
+      commentAfter: ["8"],
+      otherCommand: ['"$SHARD_COUNT"'],
+      noCount: [null],
+      onlyInComment: [],
+      hashInQuotes: [JOB_TOTAL],
+    });
   });
 
   test("an exact relative path does not select a colliding Bun test basename", () => {
@@ -275,8 +374,8 @@ describe("macOS platform E2E list", () => {
     const job = workflow.jobs.e2e;
     const shards = job.strategy.matrix.shard;
     expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
-    const runStep = job.steps.find((step) => step.run?.includes("bun ci-shards.ts"));
-    expect(runStep?.run).toContain('--shard-count "${{ strategy.job-total }}"');
+    const runStep = job.steps.find((step) => plannerShardCounts(step.run ?? "").length > 0);
+    expect(plannerShardCounts(runStep?.run ?? "")).toEqual([JOB_TOTAL]);
     const limitSeconds = job["timeout-minutes"] * 60;
 
     const weights = JSON.parse(
