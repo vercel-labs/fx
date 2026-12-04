@@ -14,8 +14,8 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 spec=$1
-here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-trace=$(CDPATH='' cd -- "$(dirname -- "$2")" && pwd)/$(basename -- "$2")
+here=$(CDPATH='' cd -- "$(dirname -- "$0")/." && pwd)
+trace=$(CDPATH='' cd -- "$(dirname -- "$2")/." && pwd)/$(basename -- "$2")
 
 for f in "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$trace"; do
     if [ ! -f "$f" ]; then

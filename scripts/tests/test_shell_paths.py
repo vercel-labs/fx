@@ -90,6 +90,38 @@ class ShellPathTests(unittest.TestCase):
         self.assertIn("ACCEPTED: all 1 steps are a behavior of Spec", result.stdout)
         self.assertIn("TraceData.tla", self.log.read_text())
 
+    def test_run_tlc_in_a_folder_named_dash_finds_its_own_folder(self) -> None:
+        # dirname gives -, and cd -- - goes to $OLDPWD instead.
+        for name in ("run-tlc.sh", "tlc.sh"):
+            self.write(f"-/{name}", (TLA / "lib" / name).read_text())
+        self.write("model/Spec.tla", "---- MODULE Spec ----\n====\n")
+        self.write("model/Spec.cfg", "INIT Init\n")
+        (self.root / "elsewhere").mkdir()
+        result = subprocess.run(
+            ["sh", "--", "-/run-tlc.sh", "model/Spec.tla", "model/Spec.cfg"],
+            cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")}, capture_output=True, text=True,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("Spec.tla", self.log.read_text().splitlines()[-1])
+
+    def test_the_trace_check_reads_a_trace_in_a_folder_named_dash(self) -> None:
+        trace = TLA / "session_manager" / "trace"
+        self.write("tla/lib/tlc.sh", (TLA / "lib" / "tlc.sh").read_text())
+        for name in ("validate.sh", "to_tla.py"):
+            self.write(f"tla/sm/trace/{name}", (trace / name).read_text())
+        self.write("tla/sm/Spec.tla")
+        self.write("tla/sm/trace/SpecTrace.tla")
+        self.write("tla/sm/trace/SpecTrace.cfg")
+        self.write("-/trace.ndjson", '{"step": 1}\n')
+        (self.root / "elsewhere").mkdir()
+        env = {**self.env, "FAKE_JAVA_SAYS": "Error: Invariant TraceIncomplete is violated.", "OLDPWD": str(self.root / "elsewhere")}
+        result = subprocess.run(
+            ["sh", "tla/sm/trace/validate.sh", "Spec", "-/trace.ndjson"],
+            cwd=self.root, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("ACCEPTED: all 1 steps are a behavior of Spec", result.stdout)
+
     def test_crash_reports_are_copied_into_a_folder_whose_name_starts_with_a_dash(self) -> None:
         reports = self.root / "home" / "Library" / "Logs" / "DiagnosticReports"
         reports.mkdir(parents=True)
