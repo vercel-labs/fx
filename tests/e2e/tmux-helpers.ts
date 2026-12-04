@@ -607,85 +607,90 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  // Settles when the test stops the gateway. A reply the test held and never
+  // released then ends with the server instead of staying parked (RULES.md R3.9).
+  let markStopped!: () => void;
+  const stopped = new Promise<void>((resolve) => (markStopped = resolve));
+  const handle = async (req: Request): Promise<Response> => {
+    if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+      modelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      const models = typeof options.models === "function"
+        ? await options.models(req)
+        : options.models;
+      if (models instanceof Response) return models;
+      return Response.json({
+        data: models ?? [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+        }],
+      });
+    }
+    if (req.method === "GET" && options.usage) {
+      const answer = await options.usage(new URL(req.url), req);
+      if (answer) return answer;
+    }
+    if (
+      req.method === "POST" &&
+      new URL(req.url).pathname === "/v4/ai/evaluation-model"
+    ) {
+      evaluationRequests.push({
+        body: await req.text(),
+        headers: new Headers(req.headers),
+      });
+      // Mirrors the real AI Gateway evaluation-model envelope: camelCase
+      // usage and confidence under providerMetadata.typesafe.
+      const evaluationResponse = options.evaluationResponse ??
+        Response.json({
+          answers: {
+            decision: {
+              type: "choice",
+              choice: "clear",
+              probabilities: { clear: 0.99, caution: 0.01 },
+            },
+          },
+          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+          usage: { inputTokens: 100, outputTokens: 10 },
+          warnings: [],
+          providerMetadata: {
+            typesafe: { confidence: { decision: 0.97 } },
+          },
+        });
+      return typeof evaluationResponse === "function"
+        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
+        : evaluationResponse;
+    }
+    if (req.method !== "POST") return new Response("not found", { status: 404 });
+    const body = await req.text();
+    const headers = new Headers(req.headers);
+    if (body.includes("\"permission_decision\"")) {
+      const confirmation = confirmations.replay(body);
+      if (confirmation) {
+        confirmationRequests.push({ body, headers });
+        return confirmation;
+      }
+      classifierRequests.push({ body, headers });
+      const next = classifierResponses.shift();
+      const response = next
+        ? typeof next === "function" ? await next(body) : next
+        : options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : fakeGatewayPermissionDecision("clear");
+      return confirmations.record(body, response);
+    }
+    if (body.includes(TITLE_GENERATION_MARKER)) {
+      titleRequests.push({ body, headers });
+      const next = titleResponses.shift();
+      if (next) return typeof next === "function" ? await next(body, headers) : next;
+      return fakeGatewayTitleDefault();
+    }
+    requests.push({ body, headers });
+    return nextCompletion(body);
+  };
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
-    async fetch(req) {
-      if (new URL(req.url).pathname === "/coding-agent/v1/models") {
-        modelRequests.push({ headers: new Headers(req.headers), url: req.url });
-        const models = typeof options.models === "function"
-          ? await options.models(req)
-          : options.models;
-        if (models instanceof Response) return models;
-        return Response.json({
-          data: models ?? [{
-            id: FAKE_GATEWAY_MODEL,
-            type: "language",
-            tags: ["tool-use"],
-          }],
-        });
-      }
-      if (req.method === "GET" && options.usage) {
-        const answer = await options.usage(new URL(req.url), req);
-        if (answer) return answer;
-      }
-      if (
-        req.method === "POST" &&
-        new URL(req.url).pathname === "/v4/ai/evaluation-model"
-      ) {
-        evaluationRequests.push({
-          body: await req.text(),
-          headers: new Headers(req.headers),
-        });
-        // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-        // usage and confidence under providerMetadata.typesafe.
-        const evaluationResponse = options.evaluationResponse ??
-          Response.json({
-            answers: {
-              decision: {
-                type: "choice",
-                choice: "clear",
-                probabilities: { clear: 0.99, caution: 0.01 },
-              },
-            },
-            rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-            usage: { inputTokens: 100, outputTokens: 10 },
-            warnings: [],
-            providerMetadata: {
-              typesafe: { confidence: { decision: 0.97 } },
-            },
-          });
-        return typeof evaluationResponse === "function"
-          ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-          : evaluationResponse;
-      }
-      if (req.method !== "POST") return new Response("not found", { status: 404 });
-      const body = await req.text();
-      const headers = new Headers(req.headers);
-      if (body.includes("\"permission_decision\"")) {
-        const confirmation = confirmations.replay(body);
-        if (confirmation) {
-          confirmationRequests.push({ body, headers });
-          return confirmation;
-        }
-        classifierRequests.push({ body, headers });
-        const next = classifierResponses.shift();
-        const response = next
-          ? typeof next === "function" ? await next(body) : next
-          : options.classifierDecision === "caution"
-            ? fakeGatewayHeldDecision()(body)
-            : fakeGatewayPermissionDecision("clear");
-        return confirmations.record(body, response);
-      }
-      if (body.includes(TITLE_GENERATION_MARKER)) {
-        titleRequests.push({ body, headers });
-        const next = titleResponses.shift();
-        if (next) return typeof next === "function" ? await next(body, headers) : next;
-        return fakeGatewayTitleDefault();
-      }
-      requests.push({ body, headers });
-      return nextCompletion(body);
-    },
+    fetch: (req) => Promise.race([handle(req), stopped.then(() => new Response("fake gateway stopped", { status: 503 }))]),
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -699,8 +704,11 @@ function serveFakeGateway(
     requestCount() {
       return requests.length;
     },
+    // The server closes first, so fx sees a closed connection as before;
+    // the held replies settle after it, into requests that are gone.
     stop() {
       server.stop(true);
+      markStopped();
     },
   };
 }

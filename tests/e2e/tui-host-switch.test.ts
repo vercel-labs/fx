@@ -6313,20 +6313,21 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       let subagentSends = 0;
       // Held for the whole test; withFx releases it when the test ends.
       const unanswered = held();
-      const never = unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
+      // Each waiting request gets its own response: a body can be read once.
+      const never = () => unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // A short command first, so the subagent's next request starts
           // after main's.
           if (!body.includes('"solo_sleep"')) return toolCall("solo_sleep", "shell", { action: "run", command: "sleep 1" });
           subagentSends += 1;
-          return never;
+          return never();
         }
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
         }
         mainSends += 1;
-        return never;
+        return never();
       }, async (session, context) => {
         await session.sendText("SWITCH_USER go");
         await until("main's request", () => mainSends === 1, 30_000);

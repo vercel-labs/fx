@@ -53,16 +53,20 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
     mkdirSync(workspace);
     mkdirSync(join(home, ".fx"), { mode: 0o700 });
     const requests: Array<{ path: string; method: string; authorization: string | null; headers: Record<string, string>; at: number; body: any }> = [];
+    // Settles when the fixture closes, so a held reply ends with the server.
+    let markStopped!: () => void;
+    const stopped = new Promise<void>((resolve) => (markStopped = resolve));
+    const handle = async (request: Request): Promise<Response> => {
+      const path = new URL(request.url).pathname;
+      const body = request.method === "POST" ? await request.json() : null;
+      requests.push({ path, method: request.method, authorization: request.headers.get("authorization"), headers: Object.fromEntries(request.headers), at: performance.now(), body });
+      if (routes[path]) return routes[path](body);
+      if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
+      return respond ? respond(body) : completion((body as any).model);
+    };
     const activeServer = Bun.serve({
       hostname: "127.0.0.1", port: 0,
-      async fetch(request) {
-        const path = new URL(request.url).pathname;
-        const body = request.method === "POST" ? await request.json() : null;
-        requests.push({ path, method: request.method, authorization: request.headers.get("authorization"), headers: Object.fromEntries(request.headers), at: performance.now(), body });
-        if (routes[path]) return routes[path](body);
-        if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
-        return respond ? respond(body) : completion((body as any).model);
-      },
+      fetch: (request) => Promise.race([handle(request), stopped.then(() => new Response("fixture closed", { status: 503 }))]),
     });
     server = activeServer;
     const settingsPath = join(home, ".fx", "settings.json");
@@ -94,6 +98,7 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
       close() {
         runTeardownSync([
           ["server.stop", () => activeServer.stop(true)],
+          ["release held replies", () => markStopped()],
           ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
         ]);
       },
