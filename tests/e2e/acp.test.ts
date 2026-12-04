@@ -4853,7 +4853,7 @@ describe("acp: model-independent", () => {
         const compact = await runPrompt(client, "/compact", TIMEOUT);
         expect(compact.promptResult.result).toBeUndefined();
         expect(compact.promptResult.error?.code).toBe(-32603);
-        expect(compact.promptResult.error?.message).toBe("Compaction failed.");
+        expect(compact.promptResult.error?.message).toBe("Compaction failed. Try /compact again.");
         // The summary went to the session's model, then once to another
         // model family (`src/core/compactor/model.zig`), and both got the 400.
         const summaries = gateway.requests.slice(3);
