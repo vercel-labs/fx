@@ -12,6 +12,14 @@ const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const turn_sink = @import("../protocol/libfx/sink.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const session_info = @import("../protocol/libfx/session_info.zig");
+const host_target = @import("../core/hosts/target.zig");
+const types = @import("../core/shared/types.zig");
+const model_provider = @import("../core/config/model_provider.zig");
+const configured_provider = @import("../core/config/configured_provider.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_catalog = @import("../core/gateway/model_catalog.zig");
+const mode_registry = @import("../core/modes/mode_registry.zig");
 
 const Allocator = std.mem.Allocator;
 const ConnectionId = connection.ConnectionId;
@@ -27,6 +35,8 @@ pub const Joiner = struct {
     extensions: sh_fx.Set,
     client_notices: bool,
     client_compaction: bool,
+    /// The record that a join's ops act on, set only on a joiner the join made. Not read by the replay.
+    handle: ?*anyopaque = null,
 
     pub fn sendsSteerInput(self: Joiner) bool {
         return sendsSteerInputFor(self.extensions);
@@ -315,4 +325,164 @@ fn writePartialCopyNotice(joiner: Joiner, alloc: Allocator, session_id: []const 
     defer params.deinit();
     try acp_types.writeSessionUpdate(&params.writer, session_id, update.writer.buffered());
     try joiner.writer.writeNotification(alloc, "session/update", params.writer.buffered());
+}
+
+/// How a load or resume asks: a load replays the session's history, a resume does not.
+pub const RestoreKind = enum {
+    load,
+    reconnect,
+
+    pub fn replaysHistory(self: RestoreKind) bool {
+        return self == .load;
+    }
+};
+
+pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
+    return jsonrpc.sessionNotFound("Session is closing; load it again", session_id);
+}
+
+/// The session a join serves, and the connection that asks. The ACP server fills it: its ops act on
+/// the session's locks, its member list, and its connection records, which this file never names.
+pub const View = struct {
+    context: *anyopaque,
+    ops: *const Ops,
+    session_id: []const u8,
+    running_copy: *RunningCopy,
+    /// The asking connection's writer: its answer and its refusals go here.
+    writer: *frame_writer.Writer,
+    /// The allocator that owns member records.
+    member_alloc: Allocator,
+
+    pub const Ops = struct {
+        lock_write: *const fn (ctx: *anyopaque) void,
+        unlock_write: *const fn (ctx: *anyopaque) void,
+        lock_audience: *const fn (ctx: *anyopaque) void,
+        unlock_audience: *const fn (ctx: *anyopaque) void,
+        close_decided: *const fn (ctx: *anyopaque) bool,
+        reserve_member: *const fn (ctx: *anyopaque) Allocator.Error!void,
+        make_joiner: *const fn (ctx: *anyopaque, alloc: Allocator) anyerror!Joiner,
+        destroy_joiner: *const fn (ctx: *anyopaque, joiner: Joiner) void,
+        list_joiner: *const fn (ctx: *anyopaque, joiner: Joiner) bool,
+        unlist_joiner: *const fn (ctx: *anyopaque, connection_id: ConnectionId) void,
+        add_membership: *const fn (ctx: *anyopaque, joiner: Joiner) void,
+        drop_open_permission: *const fn (ctx: *anyopaque, connection_id: ConnectionId) void,
+        offer_open_permission: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!void,
+        write_state: *const fn (ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void,
+        flush_clients_list: *const fn (ctx: *anyopaque) void,
+        send_saved_history: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!void,
+        send_session_info: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!void,
+    };
+};
+
+/// Joins the session of `view` for the connection `view.writer` belongs to. The caller holds
+/// nothing. A load replays what it needs first: the saved turns, the session info, then the running
+/// copy. Then the state for the opener, the open permission question, and the listing; the answer is
+/// written after the replay and before the first live update, and the clients list goes out before it.
+pub fn joinSession(
+    view: View,
+    alloc: Allocator,
+    request_id: ?jsonrpc.RequestId,
+    kind: RestoreKind,
+    answer: []const u8,
+) !void {
+    // A join exists only where `follow_supported` holds.
+    if (comptime !follow_supported) return;
+    const ops = view.ops;
+    const ctx = view.context;
+    if (kind.replaysHistory()) ops.lock_write(ctx);
+    defer if (kind.replaysHistory()) ops.unlock_write(ctx);
+    ops.lock_audience(ctx);
+    defer ops.unlock_audience(ctx);
+    // The decision to close is made in a hold of the audience lock, so a join either comes before it,
+    // and the closer sees this member, or sees the mark and is refused.
+    if (ops.close_decided(ctx)) return view.writer.writeError(alloc, request_id, closingSessionRefused(view.session_id));
+    // The joiner's record is made first: the replay writes through it while the audience lock is held.
+    try ops.reserve_member(ctx);
+    const joiner = try ops.make_joiner(ctx, view.member_alloc);
+    var listed = false;
+    errdefer if (!listed) ops.destroy_joiner(ctx, joiner);
+    if (kind.replaysHistory()) {
+        try ops.send_saved_history(ctx, joiner, alloc);
+        try ops.send_session_info(ctx, joiner, alloc);
+        try replayRunningCopy(joiner, alloc, view.session_id, view.running_copy);
+    }
+    // The current state, after the replay and before an open permission request and the answer.
+    try ops.write_state(ctx, joiner.writer, joiner.extensions, alloc);
+    try ops.offer_open_permission(ctx, joiner, alloc);
+    errdefer ops.drop_open_permission(ctx, joiner.connection_id);
+    if (!ops.list_joiner(ctx, joiner)) {
+        // A connection that is already listed gets its answer and no second membership.
+        ops.drop_open_permission(ctx, joiner.connection_id);
+        try view.writer.writeResponse(alloc, request_id, answer);
+        ops.destroy_joiner(ctx, joiner);
+        return;
+    }
+    listed = true;
+    errdefer {
+        ops.unlist_joiner(ctx, joiner.connection_id);
+        ops.flush_clients_list(ctx);
+    }
+    // The joiner is listed before its answer, so the list that names it goes out first.
+    ops.flush_clients_list(ctx);
+    try view.writer.writeResponse(alloc, request_id, answer);
+    ops.add_membership(ctx, joiner);
+}
+
+/// The configuration values that a session's answer shows. The host reads them under its locks.
+pub const EffortConfigState = struct {
+    efforts: model_capabilities.ReasoningEffortOptions,
+    current: types.ReasoningEffort,
+};
+
+pub const AnswerValues = struct {
+    mode_id: []const u8,
+    provider: model_provider.ProviderId,
+    /// Null on a target without the custom provider option.
+    provider_definitions: ?[]const configured_provider.Definition,
+    model: []const u8,
+    model_catalog: ?[]const model_catalog.ModelCatalogEntry,
+    mode_registry: mode_registry.Registry,
+    permission_mode: bool,
+    effort: ?EffortConfigState,
+    fast: ?bool,
+    ultrafast: ?bool,
+};
+
+/// The `session/load` and `session/new` answer: the config options, the modes, and the folder.
+/// The caller frees the bytes.
+pub fn writeAnswer(alloc: Allocator, values: AnswerValues, folder: ?[]const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"configOptions\":[");
+    if (values.provider_definitions) |definitions| {
+        try session_info.writeProviderConfigOption(&out.writer, values.provider, definitions);
+        try out.writer.writeAll(",");
+    }
+    try session_info.writeModelConfigOption(&out.writer, values.model, values.model_catalog);
+    try out.writer.writeAll(",");
+    try session_info.writeModeConfigOption(&out.writer, values.mode_registry, values.mode_id, values.permission_mode);
+    if (values.effort) |config| {
+        try out.writer.writeAll(",");
+        try session_info.writeEffortConfigOption(&out.writer, config.efforts, config.current);
+    }
+    if (values.fast) |current| {
+        try out.writer.writeAll(",");
+        try session_info.writeFastConfigOption(&out.writer, current);
+    }
+    if (values.ultrafast) |current| {
+        try out.writer.writeAll(",");
+        try session_info.writeUltrafastConfigOption(&out.writer, current);
+    }
+    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
+    try jsonrpc.writeJsonStr(values.mode_id, &out.writer);
+    try out.writer.writeAll(",\"availableModes\":");
+    try session_info.writeModesArray(&out.writer, values.mode_registry);
+    try out.writer.writeByte('}');
+    if (folder) |path| {
+        try out.writer.writeAll(",\"_meta\":{\"sh.fx/cwd\":");
+        try jsonrpc.writeJsonStr(path, &out.writer);
+        try out.writer.writeByte('}');
+    }
+    try out.writer.writeByte('}');
+    return out.toOwnedSlice();
 }

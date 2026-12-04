@@ -7804,7 +7804,7 @@ pub fn closeDecided(session: *ActiveSessionState) bool {
 /// The error a client gets when it joins a session whose close has begun. Once the close ends, a load
 /// opens the session from its log.
 pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
-    return jsonrpc.sessionNotFound("Session is closing; load it again", session_id);
+    return session_join.closingSessionRefused(session_id);
 }
 
 /// Whether the session's close has begun (`beginClose`). Takes the line lock.

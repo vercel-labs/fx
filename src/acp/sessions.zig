@@ -16,6 +16,7 @@ const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const session_info = @import("../protocol/libfx/session_info.zig");
+const session_join = @import("session_join.zig");
 const sessionInfoParams = session_info.sessionInfoParams;
 const usageUpdateParams = session_info.usageUpdateParams;
 const writeModelConfigOption = session_info.writeModelConfigOption;
@@ -872,14 +873,7 @@ pub fn handleDeleteWasmSession(state: *server.ServerState, alloc: Allocator, msg
     try state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
-const RestoreKind = enum {
-    load,
-    reconnect,
-
-    fn replaysHistory(self: RestoreKind) bool {
-        return self == .load;
-    }
-};
+const RestoreKind = session_join.RestoreKind;
 
 pub fn handleLoadSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     return handleRestoreSession(state, alloc, msg, .load);
@@ -941,7 +935,8 @@ fn followSharedSession(
     // Built before the join takes `session_write_mutex`: building takes `settings_mutex`, which comes first in the lock order.
     const answer = try buildSessionAnswer(state, alloc, session, session.workspace_root);
     defer alloc.free(answer);
-    try joinSession(state, alloc, msg, session, kind, answer);
+    var join_context = JoinContext{ .state = state, .session = session };
+    try session_join.joinSession(joinViewFor(&join_context), alloc, msg.id, kind, answer);
     return true;
 }
 
@@ -951,65 +946,128 @@ fn traceIgnoredFollowerHooks(session: *server.ActiveSessionState, observer_hooks
     if (observer_hooks != null) debug_trace.logf("acp", "event=follower_change_ignored session={s} field=hooks", .{session.session_id});
 }
 
-/// Joins `session` for `state`. The caller holds `shared.mutex`. A load replays
-/// what it needs first: the saved turns, the saved title, then the running copy.
-/// A resume replays nothing. Then the answer is written, and only then is `state`
-/// listed as a follower, so no live update reaches it before its answer. The
-/// session's `audience_mutex` is held from the replay to the listing, so no
-/// update is sent in between. A load also holds `session_write_mutex`, so the
-/// saved turns and the copy do not change during the replay.
-fn joinSession(
+/// What a join reads of the server's state. `join_ops` acts on it through the view that `joinViewFor`
+/// builds, so the join's order stays in `session_join.zig`.
+const JoinContext = struct {
     state: *server.ServerState,
-    alloc: Allocator,
-    msg: *jsonrpc.Message,
     session: *server.ActiveSessionState,
-    kind: RestoreKind,
-    answer: []const u8,
-) !void {
-    // A join exists only where `server.follow_supported` holds.
-    if (comptime !server.follow_supported) return;
-    if (kind.replaysHistory()) session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer if (kind.replaysHistory()) session.session_write_mutex.unlock(io_mod.getIo());
-    session.audience_mutex.lockUncancelable(io_mod.getIo());
-    defer session.audience_mutex.unlock(io_mod.getIo());
-    // The decision to close is made in a hold of this lock, so a join either comes before it, and the
-    // closer sees this member, or sees the mark (`close_decided`) and is refused.
-    if (session.close_decided) return state.writer.writeError(alloc, msg.id, server.closingSessionRefused(session.session_id));
-    // The joiner's record is made first: the replay writes through it while the audience lock is held.
-    try server.reserveMemberLocked(session, state.host.alloc);
-    try state.memberships.ensureUnusedCapacity(state.alloc, 1);
-    const joiner = try server.newMember(state.host.alloc, state);
-    var listed = false;
-    errdefer if (!listed) joiner.destroy();
-    if (kind.replaysHistory()) {
-        var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-        defer sources.deinit(alloc);
-        try sendActiveHistoryUpdates(joiner, session, alloc, &sources);
-        // The running turn owns the history a title may be derived from, so only a saved title goes out here.
-        try sendSessionInfoUpdate(joiner, session, alloc, false);
-        try server.replayRunningCopy(joiner, alloc, session);
-    }
-    // The current state, after the replay and before an open permission request and the answer.
-    try server.writeStateToOpenerLocked(session, joiner.writer, joiner.extensions, alloc);
-    try server.offerOpenPermissionQuestion(session, joiner, alloc);
-    errdefer server.dropOpenPermissionCopies(session, joiner.connection_id);
-    if (!server.listMemberLocked(session, joiner)) {
-        // A connection that is already listed gets its answer and no second membership.
-        server.dropOpenPermissionCopies(session, joiner.connection_id);
-        try state.writer.writeResponse(alloc, msg.id, answer);
-        joiner.destroy();
-        return;
-    }
-    listed = true;
-    errdefer {
-        _ = server.removeMemberLocked(session, joiner.connection_id);
-        server.flushClientsListLocked(session);
-    }
-    // The joiner is listed before its answer, so the list that names it goes out first.
-    server.flushClientsListLocked(session);
-    try state.writer.writeResponse(alloc, msg.id, answer);
-    server.addMembershipLocked(state, session, joiner);
+};
+
+fn joinContextOf(ctx: *anyopaque) *JoinContext {
+    return @ptrCast(@alignCast(ctx));
 }
+
+fn joinerMember(joiner: session_join.Joiner) *server.Member {
+    return @ptrCast(@alignCast(joiner.handle.?));
+}
+
+fn joinViewFor(join_context: *JoinContext) session_join.View {
+    return .{
+        .context = join_context,
+        .ops = &join_ops,
+        .session_id = join_context.session.session_id,
+        .running_copy = &join_context.session.turn.running_copy,
+        .writer = &join_context.state.writer,
+        .member_alloc = join_context.state.host.alloc,
+    };
+}
+
+fn joinLockWrite(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.session_write_mutex.lockUncancelable(io_mod.getIo());
+}
+
+fn joinUnlockWrite(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.session_write_mutex.unlock(io_mod.getIo());
+}
+
+fn joinLockAudience(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.audience_mutex.lockUncancelable(io_mod.getIo());
+}
+
+fn joinUnlockAudience(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.audience_mutex.unlock(io_mod.getIo());
+}
+
+fn joinCloseDecided(ctx: *anyopaque) bool {
+    return joinContextOf(ctx).session.close_decided;
+}
+
+fn joinReserveMember(ctx: *anyopaque) Allocator.Error!void {
+    const jc = joinContextOf(ctx);
+    return server.reserveMemberLocked(jc.session, jc.state.host.alloc);
+}
+
+fn joinMakeJoiner(ctx: *anyopaque, alloc: Allocator) anyerror!session_join.Joiner {
+    const jc = joinContextOf(ctx);
+    try jc.state.memberships.ensureUnusedCapacity(jc.state.alloc, 1);
+    const member = try server.newMember(alloc, jc.state);
+    var joiner = member.joiner();
+    joiner.handle = member;
+    return joiner;
+}
+
+fn joinDestroyJoiner(_: *anyopaque, joiner: session_join.Joiner) void {
+    joinerMember(joiner).destroy();
+}
+
+fn joinListJoiner(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+    return server.listMemberLocked(joinContextOf(ctx).session, joinerMember(joiner));
+}
+
+fn joinUnlistJoiner(ctx: *anyopaque, connection_id: server.ConnectionId) void {
+    _ = server.removeMemberLocked(joinContextOf(ctx).session, connection_id);
+}
+
+fn joinAddMembership(ctx: *anyopaque, joiner: session_join.Joiner) void {
+    const jc = joinContextOf(ctx);
+    server.addMembershipLocked(jc.state, jc.session, joinerMember(joiner));
+}
+
+fn joinDropOpenPermission(ctx: *anyopaque, connection_id: server.ConnectionId) void {
+    server.dropOpenPermissionCopies(joinContextOf(ctx).session, connection_id);
+}
+
+fn joinOfferOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    try server.offerOpenPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc);
+}
+
+fn joinWriteState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
+    try server.writeStateToOpenerLocked(joinContextOf(ctx).session, writer, extensions, alloc);
+}
+
+fn joinFlushClientsList(ctx: *anyopaque) void {
+    server.flushClientsListLocked(joinContextOf(ctx).session);
+}
+
+fn joinSendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    try sendActiveHistoryUpdates(joinerMember(joiner), joinContextOf(ctx).session, alloc, &sources);
+}
+
+fn joinSendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    try sendSessionInfoUpdate(joinerMember(joiner), joinContextOf(ctx).session, alloc, false);
+}
+
+const join_ops: session_join.View.Ops = .{
+    .lock_write = joinLockWrite,
+    .unlock_write = joinUnlockWrite,
+    .lock_audience = joinLockAudience,
+    .unlock_audience = joinUnlockAudience,
+    .close_decided = joinCloseDecided,
+    .reserve_member = joinReserveMember,
+    .make_joiner = joinMakeJoiner,
+    .destroy_joiner = joinDestroyJoiner,
+    .list_joiner = joinListJoiner,
+    .unlist_joiner = joinUnlistJoiner,
+    .add_membership = joinAddMembership,
+    .drop_open_permission = joinDropOpenPermission,
+    .offer_open_permission = joinOfferOpenPermission,
+    .write_state = joinWriteState,
+    .flush_clients_list = joinFlushClientsList,
+    .send_saved_history = joinSendSavedHistory,
+    .send_session_info = joinSendSessionInfo,
+};
 
 fn handleRestoreSession(
     state: *server.ServerState,
@@ -1604,58 +1662,24 @@ fn buildSessionAnswer(
 ) ![]u8 {
     // Read before `settings_mutex` and the catalog lock, so the mode's lock is not taken under the catalog's.
     const mode_id = server.liveSessionModeId(state.host, session);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    {
-        // A running turn may pick or renew its credential; settings_mutex
-        // orders this read against those writes.
-        session.settings_mutex.lockUncancelable(io_mod.getIo());
-        defer session.settings_mutex.unlock(io_mod.getIo());
-        server.lockCatalog(state.host);
-        defer server.unlockCatalog(state.host);
-        try server.refreshModelCatalogForOptionsLocked(state, session);
-        try out.writer.writeAll("{\"configOptions\":[");
-        if (comptime !host_target.is_wasm) {
-            try writeProviderConfigOption(&out.writer, session.provider, state.configuredProviders().definitions);
-            try out.writer.writeAll(",");
-        }
-        try writeModelConfigOption(
-            &out.writer,
-            session.model,
-            state.host.capability_resolver.catalogEntries(),
-        );
-        try out.writer.writeAll(",");
-        try writeModeConfigOption(
-            &out.writer,
-            state.host.cfg.mode_registry,
-            mode_id,
-            state.extensions.contains(.permission_mode),
-        );
-        if (effortConfigState(state, session)) |config| {
-            try out.writer.writeAll(",");
-            try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-        }
-        if (fastConfigState(state, session)) |current| {
-            try out.writer.writeAll(",");
-            try writeFastConfigOption(&out.writer, current);
-        }
-        if (ultrafastConfigState(state, session)) |current| {
-            try out.writer.writeAll(",");
-            try writeUltrafastConfigOption(&out.writer, current);
-        }
-    }
-    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(mode_id, &out.writer);
-    try out.writer.writeAll(",\"availableModes\":");
-    try writeModesArray(&out.writer, state.host.cfg.mode_registry);
-    try out.writer.writeByte('}');
-    if (folder) |path| {
-        try out.writer.writeAll(",\"_meta\":{\"sh.fx/cwd\":");
-        try writeJsonStr(path, &out.writer);
-        try out.writer.writeByte('}');
-    }
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+    // A running turn may pick or renew its credential; settings_mutex orders this read against those writes.
+    session.settings_mutex.lockUncancelable(io_mod.getIo());
+    defer session.settings_mutex.unlock(io_mod.getIo());
+    server.lockCatalog(state.host);
+    defer server.unlockCatalog(state.host);
+    try server.refreshModelCatalogForOptionsLocked(state, session);
+    return session_join.writeAnswer(alloc, .{
+        .mode_id = mode_id,
+        .provider = session.provider,
+        .provider_definitions = if (comptime host_target.is_wasm) null else state.configuredProviders().definitions,
+        .model = session.model,
+        .model_catalog = state.host.capability_resolver.catalogEntries(),
+        .mode_registry = state.host.cfg.mode_registry,
+        .permission_mode = state.extensions.contains(.permission_mode),
+        .effort = effortConfigState(state, session),
+        .fast = fastConfigState(state, session),
+        .ultrafast = ultrafastConfigState(state, session),
+    }, folder);
 }
 
 fn freshAcpState(
@@ -2671,10 +2695,7 @@ fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []
 
 const formatIso8601 = fx_messages.formatIso8601;
 
-pub const EffortConfigState = struct {
-    efforts: model_capabilities.ReasoningEffortOptions,
-    current: types.ReasoningEffort,
-};
+pub const EffortConfigState = session_join.EffortConfigState;
 
 /// Reasoning-effort selector state for a session, or null when its model
 /// advertises no effort options (matching the TUI, which hides
