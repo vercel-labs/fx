@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -970,20 +971,6 @@ test "tool output classification preserves structured and legacy categories" {
     }
 }
 
-/// Makes `std.testing.allocator` refuse every allocation until
-/// `restoreTestingAllocator`. A parse on `tool_dispatch.presentation_scratch_allocator`
-/// then fails, which shows that the leak check after each test covers it; a
-/// parse on `std.heap.c_allocator`, which no leak check covers, still succeeds.
-fn refuseTestingAllocator() std.heap.SafeAllocator {
-    const saved = std.testing.allocator_instance;
-    std.testing.allocator_instance = .init(std.testing.failing_allocator, .{});
-    return saved;
-}
-
-fn restoreTestingAllocator(saved: std.heap.SafeAllocator) void {
-    std.testing.allocator_instance = saved;
-}
-
 test "the permission denial reason is parsed on the leak-checked scratch allocator" {
     const payload = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
     try std.testing.expectEqual(
@@ -991,9 +978,9 @@ test "the permission denial reason is parsed on the leak-checked scratch allocat
         toolPermissionDenialReason(payload),
     );
 
-    const saved = refuseTestingAllocator();
+    const saved = testing_allocator.refuse();
     const reason = toolPermissionDenialReason(payload);
-    restoreTestingAllocator(saved);
+    testing_allocator.restore(saved);
     try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, null), reason);
 }
 
@@ -1001,9 +988,9 @@ test "the tool error type is parsed on the leak-checked scratch allocator" {
     const payload = "{\"error\":{\"type\":\"tool_execution_failed\"}}";
     try std.testing.expect(isToolExecutionFailedOutput(payload));
 
-    const saved = refuseTestingAllocator();
+    const saved = testing_allocator.refuse();
     const failed = isToolExecutionFailedOutput(payload);
-    restoreTestingAllocator(saved);
+    testing_allocator.restore(saved);
     try std.testing.expect(!failed);
 }
 
