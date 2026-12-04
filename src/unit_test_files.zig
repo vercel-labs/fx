@@ -222,7 +222,7 @@ test {
     _ = @import("core/gateway/model_catalog.zig");
     _ = @import("core/gateway/model_catalog_metadata.zig");
     _ = @import("core/gateway/provider_set.zig");
-    _ = @import("core/gateway/token_pass.zig");
+    _ = @import("core/shared/token_pass.zig");
     _ = @import("core/gateway/token_pass_check.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/gateway/token_pass_team.zig");

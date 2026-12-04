@@ -7,7 +7,7 @@ const stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
-const token_pass = @import("../../core/gateway/token_pass.zig");
+const token_pass = @import("../../core/shared/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;

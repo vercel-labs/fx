@@ -14,7 +14,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 const host_module = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
 const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
-const token_pass = @import("../core/gateway/token_pass.zig");
+const token_pass = @import("../core/shared/token_pass.zig");
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")

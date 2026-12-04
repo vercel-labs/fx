@@ -9,7 +9,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const token_pass = @import("token_pass.zig");
+const token_pass = @import("../shared/token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 
