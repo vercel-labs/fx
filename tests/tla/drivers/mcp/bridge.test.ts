@@ -4,10 +4,11 @@
 //   bun test ./tests/tla/drivers/mcp/bridge.test.ts
 
 import { beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkTrace, type TraceResult } from "./bridge";
+import { stageMcpModule } from "./driver";
 
 const ROOT = resolve(import.meta.dir, "../../../..");
 const SPEC_DIR = join(ROOT, "tests/tla/mcp/selftest");
@@ -20,10 +21,12 @@ let counter = 0;
 beforeAll(() => {
   work = mkdtempSync(join(tmpdir(), "mcpv2-bridge-test-"));
   demo = join(work, "trace_demo");
+  const stage = join(work, "stage");
   const build = Bun.spawnSync(
-    ["zig", "build-exe", "--dep", "mcp", "-Mroot=tests/tla/drivers/mcp/labs/trace_demo.zig", "-Mmcp=src/mcp/mcp.zig", "--name", "trace_demo", `-femit-bin=${demo}`],
+    ["zig", "build-exe", "--dep", "mcp", "-Mroot=tests/tla/drivers/mcp/labs/trace_demo.zig", `-Mmcp=${stageMcpModule(stage)}`, "--name", "trace_demo", `-femit-bin=${demo}`],
     { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
   );
+  rmSync(stage, { recursive: true, force: true });
   if (build.exitCode !== 0) throw new Error(`zig build-exe failed: ${build.stderr.toString()}`);
 });
 
