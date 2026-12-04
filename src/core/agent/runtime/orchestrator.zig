@@ -1119,7 +1119,9 @@ fn endBeforeFirstStep(
         },
         .crash_loop => {
             // The notice starts on its own line after the text, as steering
-            // that joins after it does.
+            // that joins after it does. ACP drops this line break: a client
+            // without notices gets the notice as its own paragraph of text
+            // (`src/acp/prompt.zig` pushSystemNotice).
             if (earlier_run.text().len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
             try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
             try runtime_interruption.persistFailedTurnOnce(
@@ -8678,7 +8680,7 @@ fn processQueuedPromptInner(
             runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
             // Before the first step restores a resumed turn's earlier text,
             // only `earlier_run` holds it, so the turn keeps it as a cancel
-            // before that step does (`interruptBeforeFirstStep`).
+            // before that step does (`endBeforeFirstStep`).
             try earlier_run.show(deps, semantic_presentation, turn_id, 0);
             try persistCancelledTurn(deps, finalization, job, earlier_run.text(), .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");

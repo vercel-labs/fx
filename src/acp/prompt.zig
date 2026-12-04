@@ -386,6 +386,33 @@ const AgentMessageKind = enum {
     operational,
 };
 
+/// How the agent text a request sent so far ends. A client without notices
+/// reads fx's notice as agent text, and many join every message into one
+/// text, so a notice is its own paragraph between the text before it and the
+/// text after it (`pushSystemNotice`).
+const AgentTextEnd = enum {
+    none,
+    open_line,
+    line_break,
+    blank_line,
+    notice,
+
+    fn of(text: []const u8) AgentTextEnd {
+        if (std.mem.endsWith(u8, text, "\n\n")) return .blank_line;
+        if (std.mem.endsWith(u8, text, "\n")) return .line_break;
+        return .open_line;
+    }
+
+    /// What goes before the next text so that it starts a new paragraph.
+    fn paragraphBreak(end: AgentTextEnd) []const u8 {
+        return switch (end) {
+            .none, .blank_line => "",
+            .line_break => "\n",
+            .open_line, .notice => "\n\n",
+        };
+    }
+};
+
 /// What a turn reads of the session's model route.
 const RouteView = struct {
     provider: model_provider.ProviderId,
@@ -498,6 +525,7 @@ const AcpContext = struct {
     on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
+    text_end: AgentTextEnd = .none,
     stop_reason: acp_types.StopReason = .end_turn,
     /// The request ended on fx's content-filter status: the filter blocked
     /// the reply and every resend of it.
@@ -651,12 +679,26 @@ const AcpContext = struct {
     }
 
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        try self.sendAgentTextPart(message_id, text, .text);
+    }
+
+    /// fx's notice as agent text, for a client without notices.
+    fn sendNoticeAsText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        try self.sendAgentTextPart(message_id, text, .notice);
+    }
+
+    fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        const apart = plain.len > 0 and (part == .notice or self.text_end == .notice);
+        const lead = if (apart) self.text_end.paragraphBreak() else "";
+        const body = if (lead.len == 0) plain else try std.mem.concat(self.alloc, u8, &.{ lead, plain });
+        defer if (lead.len > 0) self.alloc.free(body);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeAgentMessageChunk(&out.writer, message_id, plain);
+        try acp_types.writeAgentMessageChunk(&out.writer, message_id, body);
         try self.sendUpdate(out.writer.buffered());
+        if (plain.len > 0) self.text_end = if (part == .notice) .notice else .of(plain);
     }
 
     /// A hook's notice as an ACP v1 Session Notice, with the tone as its severity.
@@ -2391,8 +2433,7 @@ pub fn handlePromptWithInputId(
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        // A host that stores inputs first already holds the prompt.
-        journal.barrier_next_progress = !journal.inputs_durable;
+        journal.startTurn();
         journal.startYieldClock(prompt_input.yield_at_ms);
         // A new turn's first progress records the host's id for it; a
         // resumed turn keeps the id it started with.
@@ -4758,7 +4799,7 @@ fn runReportTurns(
         if (session.journal) |*journal| {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            journal.barrier_next_progress = !journal.inputs_durable;
+            journal.startTurn();
             journal.nameNextTurn(null);
         }
         if (session.v2) |v2| {
@@ -5290,7 +5331,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
         debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
-    ctx.sendAgentText(message_id, text) catch |err| {
+    ctx.sendNoticeAsText(message_id, text) catch |err| {
         debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
@@ -7068,6 +7109,64 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
 test "a hook's tone is the ACP notice severity" {
     try std.testing.expectEqualStrings("info", hookNoticeSeverity(.neutral));
     try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
+}
+
+/// Joins the agent text an ACP client gets, as a client that ignores message
+/// ids does, and counts the notices, for the notice paragraph test.
+const AgentTextCapture = struct {
+    text: std.ArrayList(u8) = .empty,
+    notices: usize = 0,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        const self: *AgentTextCapture = @ptrCast(@alignCast(raw.?));
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?.object;
+        const kind = update.get("sessionUpdate").?.string;
+        if (std.mem.eql(u8, kind, "notice")) self.notices += 1;
+        if (!std.mem.eql(u8, kind, "agent_message_chunk")) return;
+        try self.text.appendSlice(std.testing.allocator, update.get("content").?.object.get("text").?.string);
+    }
+};
+
+test "a system notice that a client without notices reads as text is its own paragraph" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const notice = recovery_rules.crash_loop_notice;
+    const Case = struct { before: []const u8, after: []const u8, joined: []const u8 };
+    const cases = [_]Case{
+        // The text a resumed turn's earlier run wrote, then the crash-loop
+        // guard's notice (`sdk/tests/test-journal.mjs`).
+        .{ .before = "answer to remember plums", .after = "", .joined = "answer to remember plums\n\n" ++ notice },
+        .{ .before = "a line\n", .after = "", .joined = "a line\n\n" ++ notice },
+        .{ .before = "a paragraph\n\n", .after = "", .joined = "a paragraph\n\n" ++ notice },
+        .{ .before = "", .after = "", .joined = notice },
+        .{ .before = "", .after = "the reply", .joined = notice ++ "\n\nthe reply" },
+    };
+    state.client_notices = false;
+    for (cases) |case| {
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        if (case.before.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.before });
+        try pushSystemNotice(@ptrCast(&ctx), notice);
+        if (case.after.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.after });
+        try std.testing.expectEqualStrings(case.joined, capture.text.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.notices);
+
+    // A client that shows notices gets the notice apart and the text as sent.
+    state.client_notices = true;
+    capture.text.clearRetainingCapacity();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "the answer" });
+    try pushSystemNotice(@ptrCast(&ctx), notice);
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
+    try std.testing.expectEqualStrings("the answer goes on", capture.text.items);
+    try std.testing.expectEqual(@as(usize, 1), capture.notices);
 }
 
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
