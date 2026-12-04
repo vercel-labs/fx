@@ -47,8 +47,10 @@ LIBFX_ROOTS = tuple(sorted(ROOTS))
 CLI_DIRECTORIES = BANNED
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards. It is a generated, test-only list that only src/main.zig imports, so
-# it is no dependency, and the boundary scripts skip it too.
-NOT_READ = (f"src/{IMPORTS_FILE}",)
+# it is no dependency, and the boundary scripts skip it too. src/fuzz_targets.zig
+# is the same kind of list for the fuzz binary: it imports each fuzz target's
+# own file, which a front door does not stand for (X147).
+NOT_READ = (f"src/{IMPORTS_FILE}", "src/fuzz_targets.zig")
 # Each module folder and its front door: outside code imports only the door.
 DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",

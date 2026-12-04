@@ -173,7 +173,10 @@ pub fn build(b: *std.Build) void {
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
     {
         // Lets ThreadSanitizer see pages that `mremap` releases (see the
-        // file). fx and its tests reach it through the session manager.
+        // file). fx and its tests reach it through the session manager. Only
+        // the session manager modules carry it: each storage module imports
+        // its session manager, and each session manager test module imports
+        // its storage module, so a second copy would link `mremap` twice.
         const tsan_mremap = b.addObject(.{
             .name = "tsan_mremap",
             .root_module = b.createModule(.{
@@ -186,9 +189,7 @@ pub fn build(b: *std.Build) void {
         });
         session_manager.addObject(tsan_mremap);
         session_manager_tests.root_module.addObject(tsan_mremap);
-        session_storage_tests.root_module.addObject(tsan_mremap);
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
-        session_storage_hook_tests.root_module.addObject(tsan_mremap);
     }
     const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
     const run_session_storage_hook_tests = b.addRunArtifact(session_storage_hook_tests);
