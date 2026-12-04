@@ -237,6 +237,9 @@ function lines(path: string): string[] {
   return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [];
 }
 
+// Resolves true once `ready()` is true, or false after `ms`. fx writes the
+// trace and marker files this waits for and gives no other sign, so it looks
+// again every 10 ms.
 async function eventually(ready: () => boolean, ms: number): Promise<boolean> {
   const start = Date.now();
   while (!ready()) {
@@ -373,6 +376,113 @@ for (const hooked of [false, true]) {
     }
   }, TIMEOUT * 3);
 }
+
+function straceAvailable(): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    execFileSync("strace", ["-V"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// NoStepAfterClose for a running tool's own requests. web_fetch resolves and
+// connects past net_proxy.open, so it can pin the addresses it checked. The
+// close saves while the fetch waits at its lookup, and the lookup goes on
+// only after the save: it must hold, and on Linux strace shows that no
+// query or connection leaves fx after the save.
+test("fx ask sends no web_fetch lookup or connect once its close saved", async () => {
+  const helpers = await targetHelpers();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-headless-fetch-after-close-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {} }));
+  const prompt = "Fetch a page across the close.";
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    idleTimeout: 0,
+    async fetch(req) {
+      const body = req.method === "POST" ? await req.text() : "";
+      if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+        return Response.json({ data: [{ id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+      }
+      if (body.includes(helpers.TITLE_GENERATION_MARKER)) return helpers.fakeGatewayTitleDefault();
+      if (req.method === "POST" && body.includes(prompt) && !body.includes("call_fetch_after_close")) {
+        return helpers.fakeGatewayToolCall("call_fetch_after_close", "web_fetch", { url: "https://example.com/" });
+      }
+      return helpers.fakeGatewayFinalText("MUST_NOT_SEND");
+    },
+  });
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  const held = join(root, "closer-held");
+  const release = join(root, "closer-release");
+  const dnsReady = join(root, "dns-ready");
+  const dnsRelease = join(root, "dns-release");
+  const trace = join(root, "trace.log");
+  const straceLog = join(root, "strace.log");
+  const useStrace = straceAvailable();
+  const args = ["ask", "--permission-mode", "full-access", prompt];
+  const child = spawn(
+    useStrace ? "strace" : binary,
+    useStrace ? ["-f", "-ttt", "-e", "trace=connect,sendto,sendmsg", "-o", straceLog, binary, ...args] : args,
+    {
+      cwd: workspace,
+      env: testEnvironment({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-headless-fetch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: baseUrl,
+        FX_GATEWAY_CHAT_URL: `${baseUrl}/v4/ai/language-model`,
+        FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        NO_COLOR: "1",
+        FX_TRACE_LOG: trace,
+        FX_TEST_CLOSER_FINISH_HELD: held,
+        FX_TEST_CLOSER_FINISH_RELEASE: release,
+        FX_TEST_WEB_FETCH_DNS_READY: dnsReady,
+        FX_TEST_WEB_FETCH_DNS_RELEASE: dnsRelease,
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let stderr = "";
+  child.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+  const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) =>
+    child.on("exit", (code, sig) => resolve({ code, signal: sig })),
+  );
+  try {
+    await within(eventually(() => existsSync(dnsReady), TIMEOUT), "web_fetch at its lookup");
+    // Under strace, fx is strace's only child.
+    const fxPid = useStrace ? Number(execFileSync("pgrep", ["-P", String(child.pid)]).toString().trim()) : child.pid!;
+    process.kill(fxPid, "SIGTERM");
+    await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save");
+    const closedAt = Date.now() / 1000;
+    writeFileSync(dnsRelease, "");
+    const holds = () => lines(trace).some((line) => line.includes("event=close_hold step=web_fetch_lookup"));
+    await eventually(holds, 10_000);
+    writeFileSync(release, "");
+    const end = await within(exited, "the closer to end fx");
+    // Each connect, sendto, or sendmsg after the save that leaves the machine.
+    const outbound = lines(straceLog).filter((line) => {
+      const at = Number(line.split(/\s+/)[1]);
+      return at > closedAt && /\b(connect|sendto|sendmsg)\(/.test(line) && !/127\.0\.0\.1|AF_UNIX|AF_NETLINK|sun_path/.test(line);
+    });
+    expect({ rule: "NoStepAfterClose", holds: holds(), outbound }).toEqual({ rule: "NoStepAfterClose", holds: true, outbound: [] });
+    // strace ends as its child did: by SIGTERM, or with the status it gives.
+    expect(end.signal === "SIGTERM" || end.code === 128 + 15).toBe(true);
+    expect(stderr).not.toContain("panic");
+  } finally {
+    if (!existsSync(dnsRelease)) writeFileSync(dnsRelease, "");
+    if (!existsSync(release)) writeFileSync(release, "");
+    server.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
 
 test("fx ask cancels on SIGINT: the turn ends and nothing resumes it", async () => {
   const run = await startRun("sigint");

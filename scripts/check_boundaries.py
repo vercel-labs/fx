@@ -205,12 +205,23 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
                 # opens through it.
                 r"\.request\((?:\.[A-Z]+|[A-Za-z_.]*method)\s*,",
                 r"\.fetch\(\.\{",
+                # A raw connect(2) or a DNS lookup of fx's own.
+                r"(?:system|std\.c)\.connect\(",
+                r"HostName\.lookup\(",
+                r"getaddrinfo\(",
             ),
-            "Every request fx sends opens through net_proxy.open, which holds it once a close saved the turns "
-            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose); open requests there, not with std.http.Client:",
+            "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
+            "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
+            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests there, not with std.http.Client or a raw socket:",
             allowed=(
                 "src/core/shared/net_proxy.zig",
                 "src/core/shared/ipv6_loopback.zig",
+                # fx's connect for the process std.Io, which std.http's
+                # connects reach only under net_proxy.open.
+                "src/core/shared/net_connect.zig",
+                # web_fetch's pinned client, which holds before each lookup
+                # and each connect.
+                "src/tools/web/http_fetch.zig",
                 # The MCP engine imports only std. Its host hands in how a
                 # request opens, and fx's hands in net_proxy.open; this is
                 # the default for the engine's own lab.

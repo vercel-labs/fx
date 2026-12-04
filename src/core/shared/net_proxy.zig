@@ -334,6 +334,9 @@ pub const ConnectError = std.http.Client.ConnectError || TunnelError;
 /// direct for a host that bypasses the proxy, and otherwise with the
 /// client's own `connect`.
 pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Protocol) ConnectError!*Connection {
+    // A connection opened ahead of its request, as the pool warms one, holds
+    // as a request does (`open`).
+    close_latch.holdWhileClosing("connection");
     switch (protocol) {
         .plain => if (plainNeedsDirect(client, host.bytes)) return connectPlainDirect(client, host, port),
         .tls => if (tunnelRoute(host.bytes)) |route| return tunnel(client, route, host, port),

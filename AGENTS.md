@@ -102,7 +102,7 @@ Key rules:
 
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.
 
-* Every request fx sends opens through `net_proxy.open` in `src/core/shared/net_proxy.zig`: each model request of every agent and provider, the safety reviewer's, and the requests around them. Once a close saved the turns, it holds every request until the closer ends fx, as the hooks host holds every hook (`tests/tla/recovery/HeadlessClose.tla` `NoStepAfterClose`). `scripts/check-request-door-boundary.sh` enforces in CI that no other production code opens a request with `std.http.Client`.
+* Every request fx sends opens through `net_proxy.open` in `src/core/shared/net_proxy.zig`: each model request of every agent and provider, the safety reviewer's, and the requests around them. web_fetch resolves and connects on its own in `src/tools/web/http_fetch.zig`, so that it can pin the addresses it checked. Once a close saved the turns, both hold every request until the closer ends fx, as the hooks host holds every hook and the session holds the end of every turn that did not complete (`tests/tla/recovery/HeadlessClose.tla` `NoStepAfterClose`). `scripts/check-request-door-boundary.sh` enforces in CI that no other production code opens a request with `std.http.Client`, calls `connect(2)`, or looks up a host name.
 
 * `src/acp/` owns the ACP (Agent Client Protocol) JSON-RPC 2.0 server.
 

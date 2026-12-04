@@ -48,6 +48,8 @@ pub fn holdWhileClosing(what: []const u8) void {
     std.debug.assert(!runs_close);
     debug_trace.logf("app", "event=close_hold step={s}", .{what});
     if (builtin.is_test) _ = held_for_test.fetchAdd(1, .seq_cst);
+    // Outside tests nothing clears the latch, so this waits until the closer
+    // ends fx. It polls only so a test's reset can end it.
     while (closing.load(.seq_cst)) io_mod.sleep(hold_poll_ms * std.time.ns_per_ms);
 }
 

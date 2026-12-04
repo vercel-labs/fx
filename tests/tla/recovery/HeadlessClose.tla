@@ -19,7 +19,9 @@
 (* sent again once a refresh got a new sign-in after the gateway refused   *)
 (* the first (the auth replay), and the safety review of a reply's tools.  *)
 (* Every hook runs at one place too (`hooks_host` `Runtime.dispatchOn`),   *)
-(* so one action runs the hooks before each send and before the tools.     *)
+(* so one action runs the hooks before each send and before the tools. A   *)
+(* running tool can send on its own, as web_fetch does, and a turn ends    *)
+(* where every host saves its end (`session_adapter` `Session.commitTurn`).*)
 (* The process ends in one of these ways:                                  *)
 (* - Interrupt: SIGINT. In `fx ask` a Ctrl+C cancels the turn, as Esc      *)
 (*   does. `fx acp` has no terminal of its own, so a SIGINT comes from     *)
@@ -68,7 +70,7 @@ CONSTANTS
 Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "no_latch", "latch_skips_record_only", "replay_skips_hold",
          "exit_checks_latch_only", "eof_skips_claim", "review_skips_hold",
-         "hook_skips_hold"}
+         "hook_skips_hold", "tool_send_skips_hold", "late_end_skips_hold"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -259,6 +261,33 @@ StartTools ==
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
                    ended, endedIn>>
 
+\* A running tool sends a request of its own: web_fetch resolves and
+\* connects past `net_proxy.open`, and each lookup and connect holds.
+\* tool_send_skips_hold plants fx before they held.
+ToolSend ==
+    /\ ended = "no"
+    /\ phase = "tool"
+    /\ ~(Held /\ Bug # "tool_send_skips_hold")
+    /\ stepped' = (stepped \/ Closing)
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, ended, endedIn, beside>>
+
+\* After the close's save, a cancel can still reach the turn, a client's
+\* `session/cancel` or Esc, or the turn can fail, as an open that walked
+\* away at its deadline does. The turn's end holds where every host saves
+\* it, so the turn stays open for the next launch. late_end_skips_hold
+\* plants fx before it, where the cancel ended the turn.
+LateEnd ==
+    /\ ended = "no"
+    /\ Closing
+    /\ Running
+    /\ ~(Held /\ Bug # "late_end_skips_hold")
+    /\ turn' = "cancelled"
+    /\ rec' = "none"
+    /\ stepped' = TRUE
+    /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing,
+                   ended, endedIn, beside>>
+
 \* The tools end, or the closer's `stopAll` kills them, and their results
 \* are saved.
 ToolsEnd ==
@@ -406,6 +435,8 @@ Next ==
     \/ \E kind \in {"next", "replay"} : SendModel(kind)
     \/ Hook
     \/ Review
+    \/ ToolSend
+    \/ LateEnd
     \/ Refuse
     \/ Respond
     \/ StartTools
@@ -433,8 +464,9 @@ NoFalseCrash ==
     ended \in CloseEnds => rec # "send"
 
 \* Once the close has saved the turn, the turn takes no new step: no send,
-\* the auth replay and the safety review included, no hook, and no tool
-\* start, so the next launch repeats nothing the log does not show.
+\* the auth replay, the safety review, and a running tool's own included,
+\* no hook, no tool start, and no end of a turn that did not complete, so
+\* the next launch repeats nothing the log does not show.
 NoStepAfterClose ==
     ~stepped
 

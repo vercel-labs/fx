@@ -46,6 +46,8 @@ NAMED_FILES = (
     "src/core/shared/net_proxy.zig",
     "src/core/shared/ipv6_loopback.zig",
     "src/mcp/host.zig",
+    "src/core/shared/net_connect.zig",
+    "src/tools/web/http_fetch.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -552,7 +554,7 @@ class ScanTests(unittest.TestCase):
         repo = Repo(self)
         repo.write(
             {
-                "src/gateway/send.zig": "fn send(client: *Client) !void {\n    var req = try client.request(.POST, uri, .{});\n    _ = try client.fetch(.{ .location = .{ .url = url } });\n}\n",
+                "src/gateway/send.zig": "fn send(client: *Client) !void {\n    var req = try client.request(.POST, uri, .{});\n    _ = try client.fetch(.{ .location = .{ .url = url } });\n    _ = posix.system.connect(fd, &addr, len);\n    try std.Io.net.HostName.lookup(host, io, &queue, .{});\n}\n",
                 "src/core/shared/net_proxy.zig": "    return client.request(method, uri, through);\n",
                 "src/gateway/fake.zig": 'test "x" {\n    return client.request(method, uri, options);\n}\n',
             }
@@ -561,6 +563,8 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/gateway/send.zig:2:     var req = try client.request(.POST, uri, .{});", result.stderr)
         self.assertIn(b"src/gateway/send.zig:3:     _ = try client.fetch(.{ .location = .{ .url = url } });", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:4:     _ = posix.system.connect(fd, &addr, len);", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:5:     try std.Io.net.HostName.lookup(host, io, &queue, .{});", result.stderr)
         self.assertNotIn(b"net_proxy.zig:", result.stderr)
         self.assertNotIn(b"fake.zig", result.stderr)
 

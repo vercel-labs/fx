@@ -269,6 +269,52 @@ test("a killed fx acp leaves the record of its send, so the next launch counts t
   }
 }, TIMEOUT * 2);
 
+// NoStepAfterClose for a cancel that comes after the close's save: the
+// client's session/cancel stops the request on the wire, and the turn's
+// cancelled end holds where the session saves it, so the turn stays open,
+// clean, and continues (CloseResumes).
+test("a session/cancel after the close's save leaves the turn open, clean, and it continues", async () => {
+  const run = await startRun("late-cancel");
+  const held = join(run.root, "closer-held");
+  const release = join(run.root, "closer-release");
+  const trace = join(run.root, "trace.log");
+  run.env.FX_TEST_CLOSER_FINISH_HELD = held;
+  run.env.FX_TEST_CLOSER_FINISH_RELEASE = release;
+  run.env.FX_TRACE_LOG = trace;
+  try {
+    const saved = await targetModule("saved-sessions.ts");
+    const acp = startAcp(run.workspace, run.env);
+    acp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await within(acp.response(1), "initialize");
+    acp.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: run.workspace, mcpServers: [] } });
+    const sessionId: string = (await within(acp.response(2), "session/new")).result.sessionId;
+    acp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: run.prompt }] } });
+    await within(run.held, "the prompt's held request");
+    acp.proc.kill("SIGTERM");
+    await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
+    const logPath = join(saved.sessionDir(run.home, sessionId), "log.jsonl");
+    acp.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+    // Waits until the turn's end holds, or the cancel ended the turn.
+    const holds = () => readText(trace).includes("event=close_hold step=turn_end");
+    await within(waitFor(() => holds() || turnEnd(readText(logPath)) !== null), "the cancelled end to hold, or the turn to end");
+    const endAtHold = turnEnd(readText(logPath));
+    writeFileSync(release, "");
+    const end = await within(acp.exited, "fx acp to end once the closer goes on");
+    const log = readText(logPath);
+    expect({ rule: "CloseResumes", endAtHold, end: turnEnd(log) }).toEqual({ rule: "CloseResumes", endAtHold: null, end: null });
+    expect(holds()).toBe(true);
+    expect(end).toEqual({ code: null, signal: "SIGTERM" });
+    expect({ rule: "NoFalseCrash", record: newestRecord(log) }).toEqual({ rule: "NoFalseCrash", record: { phase: 1, clean: true, deaths: 0 } });
+    expect(acp.stderr()).not.toContain("panic");
+    delete run.env.FX_TEST_CLOSER_FINISH_HELD;
+    delete run.env.FX_TEST_CLOSER_FINISH_RELEASE;
+    await continueSendsAgain(run, sessionId);
+  } finally {
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 test("an end of input while a SIGTERM close still runs waits, and fx ends by SIGTERM with one close", async () => {
   const run = await startRun("term-then-eof");
   // The closer holds after its save until the release file exists.
