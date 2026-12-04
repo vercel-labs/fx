@@ -30,7 +30,6 @@ import struct
 import sys
 from collections.abc import Mapping, Sequence
 
-from scripts.pgso.macos import PROFILE_SECTION_ALIGNMENTS
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
@@ -396,6 +395,12 @@ def darwin_link_facts(verbose_link_output: str) -> tuple[str, pathlib.Path]:
     return minimum, pathlib.Path(runtimes[0])
 
 
+def profile_section_alignments(page_bytes: int) -> tuple[str, ...]:
+    """Continuous mode maps the counters at a page boundary of the host,
+    16 KiB on Apple silicon and 4 KiB on Intel Macs."""
+    return tuple(f"-Wl,-sectalign,__DATA,{name},{page_bytes:#x}" for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits"))
+
+
 def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], obj: pathlib.Path, runtime: pathlib.Path) -> None:
     """Zig's Mach-O linker resolves each profile record's relative reference
     to its counters wrongly, so this links with Apple's linker, as the fx
@@ -414,7 +419,7 @@ def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequ
             tools.llvm("clang"), "-target", f"{platform.machine()}-apple-macos{minimum}", "-isysroot", sdk,
             # Node resolves the addon's Node-API imports when it loads it; Apple's
             # linker warns that chained fixups may not resolve them that way.
-            "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-no_fixup_chains", *PROFILE_SECTION_ALIGNMENTS,
+            "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-no_fixup_chains", *profile_section_alignments(os.sysconf("SC_PAGE_SIZE")),
             obj, runtime, compiler_runtime, "-o", paths.instrumented, "-lc",
         ),
         paths, "link-instrumented",

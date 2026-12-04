@@ -565,8 +565,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The pinned LLVM's linker needs Ubuntu 24.04's libxml2, as in the PGSO workflows.
           - platform: linux-x64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
           - platform: linux-arm64
             runner: ubuntu-24.04-arm

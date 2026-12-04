@@ -111,6 +111,13 @@ class CompileAndLinkTests(unittest.TestCase):
             with self.subTest(broken=broken[:40]), self.assertRaises(PgsoError):
                 addon.darwin_link_facts(broken)
 
+    def test_profile_sections_align_to_the_host_page(self) -> None:
+        self.assertEqual(
+            ("-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x1000", "-Wl,-sectalign,__DATA,__llvm_prf_data,0x1000", "-Wl,-sectalign,__DATA,__llvm_prf_bits,0x1000"),
+            addon.profile_section_alignments(4096),
+        )
+        self.assertIn("-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000", addon.profile_section_alignments(16384))
+
     def test_target_flags_take_only_target_and_cpu(self) -> None:
         self.assertEqual(["-Dtarget=x86_64-linux-gnu.2.34", "-Dcpu=baseline"], addon.parse_target_flags("-Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline"))
         self.assertEqual([], addon.parse_target_flags(""))
