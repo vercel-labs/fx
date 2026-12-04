@@ -5,7 +5,7 @@ import struct
 import unittest
 from unittest import mock
 
-from scripts.pgso import addon
+from scripts.pgso import addon, qualify
 from scripts.pgso.model import PgsoError
 
 COMPILE = (
@@ -111,12 +111,22 @@ class CompileAndLinkTests(unittest.TestCase):
             with self.subTest(broken=broken[:40]), self.assertRaises(PgsoError):
                 addon.darwin_link_facts(broken)
 
-    def test_profile_sections_align_to_the_host_page(self) -> None:
-        self.assertEqual(
-            ("-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x1000", "-Wl,-sectalign,__DATA,__llvm_prf_data,0x1000", "-Wl,-sectalign,__DATA,__llvm_prf_bits,0x1000"),
-            addon.profile_section_alignments(4096),
+    def test_the_profile_runtime_is_the_one_fx_pgso_links_on_the_host(self) -> None:
+        tools = addon.Tools(zig="zig", llvm_bin=pathlib.Path("/llvm/bin"), libllvm=pathlib.Path("/llvm/lib/libLLVM.so"))
+        hosts = (
+            ("darwin", "arm64", "darwin/libclang_rt.profile_osx.a"),
+            ("linux", "x86_64", "x86_64-unknown-linux-gnu/libclang_rt.profile.a"),
+            ("linux", "aarch64", "aarch64-unknown-linux-gnu/libclang_rt.profile.a"),
         )
-        self.assertIn("-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000", addon.profile_section_alignments(16384))
+        for system, machine, relative in hosts:
+            with self.subTest(machine=machine), mock.patch.object(addon.sys, "platform", system), \
+                    mock.patch.object(addon.platform, "machine", return_value=machine), \
+                    mock.patch.object(addon, "llvm_profile_runtime", return_value=pathlib.Path("/found")) as lookup:
+                self.assertEqual(pathlib.Path("/found"), addon.profile_runtime(tools))
+                lookup.assert_called_once_with(pathlib.Path("/llvm/bin/clang"), relative)
+        with mock.patch.object(addon.sys, "platform", "linux"), mock.patch.object(addon.platform, "machine", return_value="riscv64"), \
+                self.assertRaises(PgsoError):
+            addon.profile_runtime(tools)
 
     def test_target_flags_take_only_target_and_cpu(self) -> None:
         self.assertEqual(["-Dtarget=x86_64-linux-gnu.2.34", "-Dcpu=baseline"], addon.parse_target_flags("-Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline"))
@@ -292,12 +302,12 @@ class SpeedGateTests(unittest.TestCase):
 
     def test_the_summary_pools_every_round(self) -> None:
         rounds = [{"capacity_run_ms": [900.0]}, {"capacity_run_ms": [1000.0]}, {"capacity_run_ms": [1100.0]}]
-        self.assertEqual({"capacity_run_ms": {"samples": 3, "p50": 1000.0, "p95": 1090.0}}, addon.summarize(rounds))
+        self.assertEqual({"capacity_run_ms": {"samples": 3, "p50": 1000.0, "p95": 1100.0}}, addon.summarize(rounds))
 
-    def test_percentiles_interpolate_between_samples(self) -> None:
-        self.assertEqual(2.5, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.5))
-        with self.assertRaises(PgsoError):
-            addon.percentile([], 0.5)
+    def test_each_percentile_is_a_time_one_run_took_as_in_the_fx_gate(self) -> None:
+        self.assertIs(qualify.percentile, addon.percentile)
+        self.assertEqual(2.0, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.5))
+        self.assertEqual(4.0, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.95))
 
 
 if __name__ == "__main__":

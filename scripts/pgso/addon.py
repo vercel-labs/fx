@@ -31,10 +31,13 @@ import struct
 import sys
 from collections.abc import Mapping, Sequence
 
+from scripts.pgso import linux, macos
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
+# The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
+from scripts.pgso.qualify import percentile
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
-from scripts.pgso.toolchain import REQUIRED_LLVM_VERSION
+from scripts.pgso.toolchain import REQUIRED_LLVM_VERSION, llvm_profile_runtime
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -366,20 +369,18 @@ def compile_object(tools: Tools, paths: AddonPaths, source: pathlib.Path, obj: p
     _run(tools, (tools.llvm("llc"), "-filetype=obj", "-O=2", "-relocation-model=pic", *flags, source, "-o", obj), paths, name)
 
 
-def profile_runtime(tools: Tools, paths: AddonPaths) -> pathlib.Path:
+LINUX_PROFILE_RUNTIME_TRIPLES = {target.HOST_ARCH: target.PROFILE_RUNTIME_TRIPLE for target in (linux.ARM64, linux.X86_64)}
+
+
+def profile_runtime(tools: Tools) -> pathlib.Path:
     """LLVM's profile runtime for this host, the only platform an instrumented addon runs on."""
-    resource = pathlib.Path(_run(tools, (tools.llvm("clang"), "--print-resource-dir"), paths, "resource-dir").stdout.strip())
     if sys.platform == "darwin":
-        runtime = resource / "lib" / "darwin" / "libclang_rt.profile_osx.a"
+        relative = macos.PROFILE_RUNTIME
+    elif platform.machine() in LINUX_PROFILE_RUNTIME_TRIPLES:
+        relative = linux.profile_runtime_path(LINUX_PROFILE_RUNTIME_TRIPLES[platform.machine()])
     else:
-        runtime = resource / "lib" / f"{platform.machine()}-unknown-linux-gnu" / "libclang_rt.profile.a"
-    if not runtime.is_file():
-        raise PgsoError(f"missing LLVM profile runtime: {runtime}")
-    return runtime
-
-
-# Counters and the per-function records that name them; a profile needs both.
-PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
+        raise PgsoError(f"no LLVM profile runtime for {sys.platform} {platform.machine()}")
+    return llvm_profile_runtime(tools.llvm("clang"), relative)
 
 
 # Each process keeps its counts in its own file as it runs, as for the fx
@@ -407,16 +408,11 @@ def darwin_link_facts(verbose_link_output: str) -> tuple[str, pathlib.Path]:
     return minimum, pathlib.Path(runtimes[0])
 
 
-def profile_section_alignments(page_bytes: int) -> tuple[str, ...]:
-    """Continuous mode maps the counters at a page boundary of the host,
-    16 KiB on Apple silicon and 4 KiB on Intel Macs."""
-    return tuple(f"-Wl,-sectalign,__DATA,{name},{page_bytes:#x}" for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits"))
-
-
 def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], obj: pathlib.Path, runtime: pathlib.Path) -> None:
     """Zig's Mach-O linker resolves each profile record's relative reference
     to its counters wrongly, so this links with Apple's linker, as the fx
-    candidate's macOS build does, with its page-aligned profile sections."""
+    candidate's macOS build does, with its profile sections on 16 KiB
+    boundaries, which are page boundaries on Apple silicon and Intel Macs."""
     probe_output = paths.root / "zig-link-probe" / "libfx.node"
     probe_output.parent.mkdir(parents=True, exist_ok=True)
     probe = run_checked(
@@ -431,7 +427,7 @@ def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequ
             tools.llvm("clang"), "-target", f"{platform.machine()}-apple-macos{minimum}", "-isysroot", sdk,
             # Node resolves the addon's Node-API imports when it loads it; Apple's
             # linker warns that chained fixups may not resolve them that way.
-            "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-no_fixup_chains", *profile_section_alignments(os.sysconf("SC_PAGE_SIZE")),
+            "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-no_fixup_chains", *macos.PROFILE_SECTION_ALIGNMENTS,
             obj, runtime, compiler_runtime, "-o", paths.instrumented, "-lc",
         ),
         paths, "link-instrumented",
@@ -445,7 +441,7 @@ def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[s
     _run(tools, (tools.llvm("opt"), *GENERATION_FLAGS, f"-profile-file={default_profile}", paths.bitcode, "-o", instrumented_bitcode), paths, "instrument")
     compile_object(tools, paths, instrumented_bitcode, instrumented_object, (), "instrumented-object")
     paths.instrumented.parent.mkdir(parents=True, exist_ok=True)
-    runtime = profile_runtime(tools, paths)
+    runtime = profile_runtime(tools)
     if sys.platform == "darwin":
         link_instrumented_darwin(tools, paths, compile_argv, instrumented_object, runtime)
     else:
@@ -456,7 +452,8 @@ def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[s
             require_empty_stderr=True,
         )
     sections = describe_addon(tools, paths.instrumented, paths.logs, "instrumented")["profile_sections"]
-    missing = [name for name in PROFILE_SECTIONS if name not in sections]
+    # The sections Linux PGSO requires of the instrumented fx; Mach-O names them the same.
+    missing = [name for name in linux.PROFILE_SECTIONS if name not in sections]
     if missing:
         raise PgsoError(f"the instrumented addon lacks the profile sections {missing}")
 
@@ -583,16 +580,6 @@ def build_candidate(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]
 
 
 # Speed.
-
-
-def percentile(values: Sequence[float], fraction: float) -> float:
-    ordered = sorted(values)
-    if not ordered:
-        raise PgsoError("no samples to summarize")
-    rank = (len(ordered) - 1) * fraction
-    low = int(rank)
-    high = min(low + 1, len(ordered) - 1)
-    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
 
 
 def stream_metric(chunks: int, chunk_bytes: int) -> str:
