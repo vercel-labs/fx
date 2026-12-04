@@ -1,5 +1,4 @@
 const std = @import("std");
-const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const builtin = @import("builtin");
@@ -332,12 +331,14 @@ fn captureRejectionNotice(err: anyerror) ?[]const u8 {
     };
 }
 
+/// `agent` is the agent on screen, whose images the composer holds.
 pub fn captureImageAttachmentForAdmission(
     comptime App: type,
     app: *App,
+    agent: anytype,
     attachment: *types.ImageAttachment,
 ) !CaptureAdmissionResult {
-    App.captureImageAttachment(app, agents.screenAgentOf(app), attachment) catch |err| {
+    App.captureImageAttachment(app, agent, attachment) catch |err| {
         const notice = captureRejectionNotice(err) orelse return err;
         if (comptime !@hasDecl(App, "writeDomainNotice")) return err;
         try app.writeDomainNotice(.{
@@ -353,6 +354,7 @@ pub fn captureImageAttachmentForAdmission(
 pub fn captureImageAttachmentsForAdmission(
     comptime App: type,
     app: *App,
+    agent: anytype,
     attachments: []types.ImageAttachment,
 ) !CaptureAdmissionResult {
     var captured: usize = 0;
@@ -360,7 +362,7 @@ pub fn captureImageAttachmentsForAdmission(
         discardImageSnapshots(app.alloc, attachments[0..captured]);
     }
     for (attachments) |*attachment| {
-        switch (try captureImageAttachmentForAdmission(App, app, attachment)) {
+        switch (try captureImageAttachmentForAdmission(App, app, agent, attachment)) {
             .captured => captured += 1,
             .rejected => {
                 discardImageSnapshots(app.alloc, attachments[0..captured]);

@@ -767,7 +767,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                             stage.images.items.len,
                         ) catch return error.ImageIdOverflow;
                         attached.id = id;
-                        switch (try image_attachments.captureImageAttachmentForAdmission(App, app, &attached)) {
+                        switch (try image_attachments.captureImageAttachmentForAdmission(App, app, agents.screenAgentOf(app), &attached)) {
                             .captured => {},
                             .rejected => continue,
                         }

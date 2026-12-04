@@ -334,7 +334,7 @@ pub fn Commands(comptime App: type) type {
             if (comptime @hasField(@TypeOf(composer.*), "entities")) {
                 try composer.entities.image_tokens.ensureUnusedCapacity(app.alloc, 1);
             }
-            switch (try image_attachments.captureImageAttachmentForAdmission(A, app, &attached)) {
+            switch (try image_attachments.captureImageAttachmentForAdmission(A, app, agents.screenAgentOf(app), &attached)) {
                 .captured => {},
                 .rejected => return .rejected,
             }
