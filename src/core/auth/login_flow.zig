@@ -3480,7 +3480,8 @@ test "a team sign-in keeps the new login only when AI Gateway serves the team wi
     ;
     const still_limited_teams =
         \\{"teams":[
-        \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":true,"limitedBy":["scope"],"saml":{"enforced":true}}
+        \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":true,"limitedBy":["scope"],"saml":{"enforced":true}},
+        \\{"id":"team_ok","slug":"ok","name":"Ok","limited":false}
         \\]}
     ;
     const other_account_teams =
@@ -3488,21 +3489,32 @@ test "a team sign-in keeps the new login only when AI Gateway serves the team wi
     ;
     const Case = struct {
         teams_body: []const u8,
-        answers: TeamAnswers,
+        answers: @FieldType(TeamAnswers, "answers"),
         saved: bool,
         target_state: ?team_readiness.State,
+        /// Model list requests the new login sends: only a kept login
+        /// checks the other teams.
+        requests: usize,
+        /// Every `team_check` row `/trace` gets, in order: each team once.
+        trace: []const []const u8,
     };
+    const needs_sso_labs = "team=2 outcome=needs_sso reason=limited_scope http_status=0 tries=0";
     const cases = [_]Case{
-        .{ .teams_body = signed_in_teams, .answers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .models = 176 } }} }, .saved = true, .target_state = .usable },
-        .{ .teams_body = signed_in_teams, .answers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 503 } }} }, .saved = true, .target_state = .{ .busy = .{ .http_status = 503 } } },
-        .{ .teams_body = still_limited_teams, .answers = .{ .answers = &.{} }, .saved = false, .target_state = .{ .needs_team_sign_in = .{ .saml = true } } },
-        .{ .teams_body = signed_in_teams, .answers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} }, .saved = false, .target_state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } } },
-        .{ .teams_body = other_account_teams, .answers = .{ .answers = &.{} }, .saved = false, .target_state = null },
+        .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .models = 176 } }}, .saved = true, .target_state = .usable, .requests = 1, .trace = &.{needs_sso_labs} },
+        .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 503 } }}, .saved = true, .target_state = .{ .busy = .{ .http_status = 503 } }, .requests = 2, .trace = &.{ "team=1 outcome=busy reason=passing http_status=503 tries=2", needs_sso_labs } },
+        .{ .teams_body = still_limited_teams, .answers = &.{}, .saved = false, .target_state = .{ .needs_team_sign_in = .{ .saml = true } }, .requests = 0, .trace = &.{} },
+        .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }}, .saved = false, .target_state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } }, .requests = 1, .trace = &.{"team=1 outcome=refused reason=no_access http_status=403 tries=1"} },
+        .{ .teams_body = other_account_teams, .answers = &.{}, .saved = false, .target_state = null, .requests = 0, .trace = &.{} },
     };
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
     for (cases) |case| {
+        sign_in_trace.reset();
+        var calls = std.atomic.Value(usize).init(0);
+        const answers: TeamAnswers = .{ .answers = case.answers, .calls = &calls };
         var transport: TeamSignInTransport = .{ .teams_body = case.teams_body };
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const context = try testTeamSignInContext(alloc, "team_saml", &case.answers, &cancel_flag);
+        const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
         defer TeamSignInContext.deinit(context, alloc);
         var token = try testTokenSet(alloc);
         defer token.deinit(alloc);
@@ -3518,6 +3530,17 @@ test "a team sign-in keeps the new login only when AI Gateway serves the team wi
         if (case.target_state) |want| {
             try std.testing.expectEqualDeep(want, selection.teams.items[target.?].state);
         } else try std.testing.expectEqual(@as(?usize, null), target);
+        try std.testing.expectEqual(case.requests, calls.load(.seq_cst));
+        var events: [64]sign_in_trace.Event = undefined;
+        const count = sign_in_trace.snapshot(&events);
+        var rows: usize = 0;
+        for (events[0..count]) |*event| {
+            if (event.kind != .team_check) continue;
+            try std.testing.expect(rows < case.trace.len);
+            try std.testing.expectEqualStrings(case.trace[rows], event.detail());
+            rows += 1;
+        }
+        try std.testing.expectEqual(case.trace.len, rows);
     }
 }
 
