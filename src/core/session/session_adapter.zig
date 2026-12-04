@@ -21570,3 +21570,36 @@ test "the doctor names the v1 session it stopped at" {
     defer alloc.free(trace);
     try testing.expect(std.mem.find(u8, trace, "event=doctor_v1_stopped session=") != null);
 }
+
+test "the doctor says when a v2 check stopped part way" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("first", "a"), types.ConversationLanguage.default());
+
+    const path = try std.Io.Dir.path.join(alloc, &.{ t.home, "doctor-v2-stopped.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    // The loop's own check passes once; the check inside the verification is
+    // the one that stops it.
+    var watch = CountingWatch{ .stop_after = 1 };
+    var cut = try doctorWith(&t.store, alloc, .{
+        .limit = 64,
+        .now_ms = io_mod.milliTimestamp(),
+        .orphans = .count,
+        .blobs = .exists,
+        .stop = .{ .context = &watch, .requested = CountingWatch.requested },
+    });
+    defer cut.deinit(alloc);
+
+    const trace = try tracedStoreLog(alloc, path);
+    defer alloc.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_doctor_stopped session=") != null);
+}
