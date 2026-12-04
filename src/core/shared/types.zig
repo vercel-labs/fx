@@ -274,6 +274,60 @@ pub const ToolOutcome = struct {
     summary: []const u8,
 };
 
+/// A fact about how a call ended, beyond its `ToolOutcomeKind`, that the
+/// summary words for fx's terminal and a front end words itself
+/// (`outcome.reason` in `sh.fx/toolCall`).
+pub const ToolOutcomeReason = enum {
+    /// The command ran past its time limit.
+    timed_out,
+    /// fx could not capture the command's output.
+    output_capture_failed,
+    /// A `shell` run returned with its command still running.
+    still_running,
+    /// A `shell` action started its command.
+    started,
+    /// A `shell` wait found its condition.
+    condition_met,
+    /// A `shell` wait reached its time limit.
+    wait_limit_reached,
+    /// A cancel stopped a `shell` wait.
+    stopped_waiting,
+    /// The `shell` session ended when fx exited.
+    ended_with_fx,
+    /// The call's arguments were not JSON.
+    invalid_json,
+    /// The call's arguments were JSON but not an object.
+    non_object_arguments,
+    /// The reply was cut off at its output limit before the call ran.
+    cut_off,
+    /// A file change that changed nothing.
+    unchanged,
+    /// A permission denial's reason, for each reason whose label is its own.
+    auto_denied,
+    review_caution,
+    review_evidence_incomplete,
+    review_unavailable,
+    permission_required,
+};
+
+/// What core knows about how a call ended, as facts, on the terminal event
+/// beside the summary it words for fx's terminal. Each field is null when
+/// it does not apply. Borrowed for this push only; copies own `message`.
+pub const ToolOutcomeFacts = struct {
+    reason: ?ToolOutcomeReason = null,
+    /// Why a `shell` action failed, in place of `reason`.
+    terminal_failure: ?TerminalFailurePresentation = null,
+    exit_code: ?i64 = null,
+    signal: ?u32 = null,
+    /// The tool's own text about the end, such as why it failed: secrets
+    /// masked, control bytes written as visible text, at most 256 bytes.
+    message: ?[]const u8 = null,
+    /// How many fields of a `shell` request were invalid.
+    invalid_fields: ?usize = null,
+    web_fetch: ?WebFetchCompletion = null,
+    web_search: ?WebSearchCompletion = null,
+};
+
 /// The MCP server a call's tool is on, by its configured name, and the tool's
 /// own name on it, before fx gives it an alias such as `mcp_slack_read`.
 pub const McpToolName = struct {
@@ -334,6 +388,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Where an admitted shell command runs, when admission placed it.
         /// Live memory only; saved sessions never write it (R3.5).
         command_placement: ?CommandPlacement = null,
+        /// What the call works on, as core's shared presentation names it
+        /// (`tool_presentation.plainActionTarget`), with control bytes
+        /// written as visible text. Borrowed for this push only.
+        target: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,
@@ -360,6 +418,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// src/core/agent/runtime/tool_presentation.zig). Only the
         /// transcript's compact rows read it.
         resolved_path: ?[]const u8 = null,
+        /// How the call ended, as facts, for a front end that words its row itself.
+        facts: ToolOutcomeFacts = .{},
     },
     turn_finished: TurnFinished,
 };

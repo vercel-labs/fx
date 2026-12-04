@@ -9563,9 +9563,9 @@ test "four clients of a session get the same bytes for a restarted reply, and on
 // start and end: one client lists `sh.fx/toolCall` and
 // `sh.fx/toolPresentation`, one lists only `sh.fx/toolCall`, as fx-desktop
 // does, and one lists neither. Only the first gets the card's presentation:
-// its activity, group, the provisional row it replaces, its path, where a
-// command ran, and the row's outcome. The others get the bytes fx sent
-// before the capability.
+// its activity, group, the provisional row it replaces, its target and
+// path, where a command ran, and how the call ended, as facts: no summary
+// text, no ANSI. The others get the bytes fx sent before the capability.
 test "three clients of a session get the same bytes for a tool card, and only the client that lists sh.fx/toolPresentation gets its presentation" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
@@ -9615,6 +9615,7 @@ test "three clients of a session get the same bytes for a tool card, and only th
         .activity_kind = .read,
         .arguments_json = "{\"path\":\"a.txt\"}",
         .resolved_display_target = "/tmp/workspace/a.txt",
+        .target = "a.txt",
     } } } });
     try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = 7, .call_id = "call_1" },
@@ -9629,10 +9630,12 @@ test "three clients of a session get the same bytes for a tool card, and only th
         .activity_kind = .command,
         .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"sh build.sh\"}}",
         .command_placement = .remote,
+        .target = "sh build.sh",
     } } } });
     try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = 7, .call_id = "call_2" },
-        .outcome = .{ .kind = .failed, .summary = "Exited 2 sh build.sh" },
+        .outcome = .{ .kind = .failed, .summary = "Exited 2 sh build.sh \x1b[38;5;245m\xc2\xb7 Expected 1 arguments, but got 3.\x1b[0m" },
+        .facts = .{ .exit_code = 2, .message = "Expected 1 arguments, but got 3." },
     } } } });
 
     const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
@@ -9651,10 +9654,10 @@ test "three clients of a session get the same bytes for a tool card, and only th
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
     ++ "\n", only_tool_call);
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","replaces":"stream_1","path":"/tmp/workspace/a.txt"}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","summary":"Read a.txt"},"path":"/tmp/workspace/a.txt"}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","group":"7-2","placement":"remote"}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","summary":"Exited 2 sh build.sh"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","replaces":"stream_1","target":"a.txt","path":"/tmp/workspace/a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"},"path":"/tmp/workspace/a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","group":"7-2","target":"sh build.sh","placement":"remote"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","exitCode":2,"message":"Expected 1 arguments, but got 3."}}}}}}
     ++ "\n", owner);
 }
 

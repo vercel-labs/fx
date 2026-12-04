@@ -1689,6 +1689,52 @@ test "shell lifecycle start and end carry command placement" {
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
 }
 
+// A front end words a card's row itself, from facts: what the call works on
+// at its start, and how it ended at its end. Both hosts send the same facts,
+// since core makes them, while each host words the summary its own way.
+test "a call's start carries its target and its end the facts of how it ended" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, read, null, &.{}));
+    try std.testing.expectEqualStrings("notes.md", capture.events.items[0].authoritative_started.target orelse "");
+    const shell = ToolCall{ .id = "shell", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sh build.sh\"}" };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, shell, null, &.{}));
+    try std.testing.expectEqualStrings("sh build.sh", capture.events.items[2].authoritative_started.target orelse "");
+
+    const out = "{\"state\":\"completed\",\"exit_code\":2,\"output_delta\":\"\"}";
+    try finishExecutedToolStatus(&hooks, arena, 5, shell, true, null, .{ .status = .success, .model_output = out }, out, .{ .command_process_presentation = .{ .exit_code = 2 } }, null, &.{});
+    const exited = capture.events.items[4].terminal;
+    try std.testing.expectEqual(types.ToolOutcomeKind.failed, exited.outcome.kind);
+    try std.testing.expectEqual(@as(?i64, 2), exited.facts.exit_code);
+    try std.testing.expect(exited.facts.reason == null and exited.facts.message == null);
+
+    try finishExecutedToolStatus(&hooks, arena, 5, read, true, null, .{ .status = .failure, .model_output = "", .status_detail = "Expected 1 arguments, but got 3." }, "", .{}, null, &.{});
+    try std.testing.expectEqualStrings("Expected 1 arguments, but got 3.", capture.events.items[5].terminal.facts.message orelse "");
+
+    var malformed = read;
+    malformed.argument_integrity = .malformed_json;
+    try finishExecutedToolStatus(&hooks, arena, 5, malformed, true, null, .{ .status = .failure, .model_output = "" }, "", .{}, null, &.{});
+    const invalid = capture.events.items[6].terminal.facts;
+    try std.testing.expectEqual(@as(?types.ToolOutcomeReason, .invalid_json), invalid.reason);
+    try std.testing.expect(invalid.message == null);
+
+    try finishExecutedToolStatus(&hooks, arena, 5, shell, true, null, .{ .status = .failure, .model_output = "" }, "", .{ .terminal_action_presentation = .{ .failed = .session_not_found } }, null, &.{});
+    try std.testing.expectEqual(@as(?types.TerminalFailurePresentation, .session_not_found), capture.events.items[7].terminal.facts.terminal_failure);
+
+    try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied by auto agent", &.{});
+    try std.testing.expectEqual(@as(?types.ToolOutcomeReason, .auto_denied), capture.events.items[8].terminal.facts.reason);
+    // A user's and a policy's denial read the same, so neither names a reason.
+    try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied", &.{});
+    try std.testing.expect(capture.events.items[9].terminal.facts.reason == null);
+}
+
 fn presentedToolResult(
     arena: Allocator,
     call: ToolCall,
