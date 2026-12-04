@@ -802,12 +802,15 @@ test "scanning never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzScan, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_log_scan.*) });
 }
 
-test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_log_scan);
+test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_log_scan, log_scan_buffer_bytes);
 }
 
+/// The most bytes of log bytes `fuzzScan` reads. A longer one reads as empty.
+const log_scan_buffer_bytes = 512;
+
 fn fuzzScan(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [log_scan_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const result = scanBytes(buffer[0..len], 0, 1);
     try testing.expect(result.scanner.good_end <= len);
