@@ -291,6 +291,14 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertIn("src/acp/server.zig:1 imports src/core/app/app.zig", stderr.getvalue())
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
 
+    def test_an_import_path_with_a_nul_byte_fails_with_its_line(self) -> None:
+        # The #3949 deep review: the path went to the file system, which
+        # raises ValueError for it or, on newer Pythons, finds no such file,
+        # so the import was skipped and the check passed.
+        status, err = self.run_main({"src/acp/server.zig": 'const std = @import("std");\nconst x = @import("a\\x00b.zig");\n'})
+        self.assertEqual(1, status)
+        self.assertIn("src/acp/server.zig:2: an import path holds a NUL byte", err)
+
     def run_main(self, files: dict[str, str | bytes]) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
