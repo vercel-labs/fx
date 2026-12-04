@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const host = @import("host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const native_secret_store = @import("native_secret_store.zig");
 const debug_trace = @import("shared").debug_trace;
 const io_mod = @import("shared").io;

@@ -160,7 +160,6 @@ src/libfx/lib.zig -> src/core/execution/command_contract.zig
 src/libfx/lib.zig -> src/core/gateway/gateway_provider.zig
 src/libfx/lib.zig -> src/core/gateway/model_catalog.zig
 src/libfx/lib.zig -> src/core/gateway/provider_set.zig
-src/libfx/lib.zig -> src/core/hosts/host.zig
 src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
 src/libfx/lib.zig -> src/core/output/activity_status.zig
 src/libfx/lib.zig -> src/core/output/compaction_activity.zig
@@ -276,7 +275,6 @@ src/libfx/tools/tool_dispatch.zig -> src/core/config/context_limits.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/execution/command_environment.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/execution/command_runner.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/execution/managed_execution.zig
-src/libfx/tools/tool_dispatch.zig -> src/core/hosts/host.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/mods/registry.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/monitor/monitor.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/runner/runner.zig

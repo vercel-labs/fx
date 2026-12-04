@@ -1,5 +1,5 @@
 const std = @import("std");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const host_target = @import("shared").target;
 const io_mod = @import("shared").io;
 const profile_paths = @import("shared").profile_paths;

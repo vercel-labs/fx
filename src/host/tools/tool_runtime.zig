@@ -9,7 +9,7 @@ const builtin_tools_built = build_options.builtin_tools;
 const agent_stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const oauth_transport = @import("../../core/auth/oauth_transport.zig");
-const host_mod = @import("../../core/hosts/host.zig");
+const host_mod = @import("../../libfx/lib.zig").host;
 const command_contract = @import("../../core/execution/command_contract.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
@@ -115,7 +115,7 @@ const helpers = struct {
 const parseToolArgsObject = helpers.parseToolArgsObject;
 const context_limits = @import("../../core/config/context_limits.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
-const host_capabilities = @import("../../core/hosts/host.zig");
+const host_capabilities = @import("../../libfx/lib.zig").host;
 const terminal_client_runtime = @import("../../core/terminal/client.zig");
 const terminal_managed_observer = @import("../../core/terminal/managed_observer.zig");
 

@@ -510,6 +510,7 @@ test {
     _ = @import("libfx/hooks/definitions.zig");
     _ = @import("libfx/hooks/prompt.zig");
     _ = @import("libfx/hooks/runtime.zig");
+    _ = @import("libfx/host/host.zig");
     _ = @import("libfx/host/host_attachments.zig");
     _ = @import("libfx/lib.zig");
     _ = @import("libfx/mcp/access_policy.zig");

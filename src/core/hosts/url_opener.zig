@@ -5,7 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("shared").debug_trace;
-const host = @import("host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;

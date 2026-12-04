@@ -1211,7 +1211,7 @@ const LiveTerminalFixture = struct {
     persistence: ?operation.PreparedAuthority = null,
 
     fn init(fixture: *LiveTerminalFixture) !void {
-        const host_capabilities = @import("../hosts/host.zig");
+        const host_capabilities = @import("../../libfx/lib.zig").host;
         if (comptime !host_capabilities.terminalSupportForOs(builtin.target.os.tag).isSupported()) {
             return error.SkipZigTest;
         }

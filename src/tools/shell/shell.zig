@@ -5784,7 +5784,7 @@ const TtySteeringCancelTest = struct {
     cancel: ?*std.atomic.Value(bool),
 
     fn init(self: *TtySteeringCancelTest) !void {
-        const host = @import("../../core/hosts/host.zig");
+        const host = @import("../../libfx/lib.zig").host;
         if (comptime !host.terminalSupportForOs(builtin.target.os.tag).isSupported()) {
             return error.SkipZigTest;
         }

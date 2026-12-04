@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const host = @import("../../core/hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const io_mod = @import("shared").io;
 const process_identity = @import("../../core/execution/process_identity.zig");
 const process_provider = @import("../../core/execution/process_provider.zig");
