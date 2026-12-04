@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 
-from scripts import zig_imports
+from scripts import check_boundaries, zig_imports
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -66,22 +66,40 @@ class ShellScriptTests(unittest.TestCase):
         # Python writes scripts/__pycache__ unless it runs with -B, and that
         # ignored folder makes a sandbox sync of the worktree refuse.
         with tempfile.TemporaryDirectory() as temp:
-            repo = pathlib.Path(temp)
+            # A folder whose name ends in a line break, which command
+            # substitution in a caller would drop.
+            repo = pathlib.Path(temp) / "repo\n"
+            repo.mkdir()
             git(repo, "init", "-q")
             (repo / "scripts").mkdir()
-            checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "python3" in path.read_text(encoding="utf-8"))
+            # Every check that only runs a Python module.
+            checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
             for name in ("__init__.py", "zig_imports.py", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
-            (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\n')
+            (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
             (repo / "src" / "napi_core_main.zig").write_text("")
+            # Every folder and file a boundary rule names, so each check runs
+            # its rules to the end.
+            for rules in check_boundaries.RULES.values():
+                for rule in rules:
+                    names = [f"{rule.folder}/{rule.door}"] if hasattr(rule, "door") else []
+                    for sources in (getattr(rule, "sources", None), getattr(rule, "folder", None)):
+                        if isinstance(sources, tuple):
+                            names += list(sources)
+                        elif isinstance(sources, str):
+                            names.append(f"{sources}/plain.zig")
+                    for name in names:
+                        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                        (repo / name).write_text("")
             git(repo, "add", "-A")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
                 with self.subTest(check=check):
                     result = subprocess.run(["bash", f"scripts/{check}"], cwd=repo, env=env, capture_output=True, text=True)
                     self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(0, result.returncode, result.stderr)
                     self.assertEqual([], [str(p) for p in repo.rglob("__pycache__")])
 
     def test_every_cd_in_a_shell_script_clears_cdpath(self) -> None:

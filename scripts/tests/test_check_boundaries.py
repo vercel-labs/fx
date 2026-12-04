@@ -61,11 +61,12 @@ def git(cwd: pathlib.Path, *args: str) -> None:
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
 
-    def __init__(self, case: unittest.TestCase) -> None:
+    def __init__(self, case: unittest.TestCase, folder: str = "repo") -> None:
         temp = tempfile.TemporaryDirectory()
         case.addCleanup(temp.cleanup)
         self.case = case
-        self.path = pathlib.Path(temp.name)
+        self.path = pathlib.Path(temp.name) / folder
+        self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
         for name in ("__init__.py", "zig_imports.py", "check_boundaries.py"):
@@ -182,10 +183,47 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertIn(b"boundary check: cannot read src/locked.zig", result.stderr)
 
     def test_a_check_outside_a_repository_fails(self) -> None:
+        # The callers found the root with git rev-parse, which exited 128.
         shutil.rmtree(self.repo.path / ".git")
-        result = subprocess.run(["python3", "-B", "-m", "scripts.check_boundaries", "agents"], cwd=self.repo.path, capture_output=True)
+        for name in FRONT_DOORS:
+            with self.subTest(name):
+                result = self.repo.check(name, add=False)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_a_check_runs_in_a_repository_whose_folder_name_ends_in_a_line_break(self) -> None:
+        # The callers' command substitution dropped the line break and
+        # entered a folder that is not there.
+        repo = Repo(self, "repo\n")
+        for name in (*FRONT_DOORS, "mods-store"):
+            with self.subTest(name):
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(b"", result.stderr)
+        repo.write({"src/core/agents/inner.zig": "", "src/app.zig": 'const inner = @import("core/agents/inner.zig");\n'})
+        result = repo.check("agents")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/app.zig:1:@import("core/agents/inner.zig")', result.stderr)
+
+    def test_a_check_runs_from_any_folder(self) -> None:
+        for cwd, script in ((self.repo.path / "src", "../scripts/check-agents-boundary.sh"), (self.repo.path / "scripts", "check-agents-boundary.sh")):
+            with self.subTest(cwd=cwd.name):
+                git(self.repo.path, "add", "-A")
+                result = subprocess.run(["bash", script], cwd=cwd, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_folder_link_loop_fails_the_check(self) -> None:
+        # The test-review and gate of #4220: Python 3.12 raised RuntimeError
+        # with a traceback, and 3.14 passed the import.
+        self.repo.write({"src/a.zig": 'const x = @import("loopdir/x.zig");\n'})
+        try:
+            (self.repo.path / "src" / "loopdir").symlink_to("loopdir")
+        except OSError:
+            self.skipTest("this file system makes no links")
+        result = self.repo.check("agents")
         self.assertEqual(2, result.returncode, result.stderr)
-        self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+        self.assertIn(b"boundary check: src/a.zig:1: src/loopdir/x.zig ", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
 
     def test_an_unknown_boundary_is_refused(self) -> None:
         for argv in ([], ["nothing"]):
@@ -400,6 +438,18 @@ class NoReachTests(unittest.TestCase):
             {"src/core/agents/a.zig": 'const util = @import("../dir\\n/util.zig");\n', "src/core/dir\n/util.zig": 'const screen = @import("../../ui/screen.zig");\n'},
             'src/core/agents/a.zig:1:@import("../dir\\x0a/util.zig") leads to src/core/dir\\x0a/util.zig:1:@import("../../ui/screen.zig")',
         )
+
+    def test_a_link_into_the_folder_is_followed_from_the_folder_it_is_in(self) -> None:
+        # The gate of #4220: a link whose real file is in the folder was
+        # skipped, but Zig reads its imports from the link's own folder.
+        try:
+            self.repo.write({"src/core/agents/a.zig": 'const x = @import("../x.zig");\n', "src/core/agents/y.zig": 'const z = @import("../ui/z.zig");\n', "src/ui/z.zig": "", "src/core/ui/z.zig": ""})
+            (self.repo.path / "src" / "core" / "x.zig").symlink_to("agents/y.zig")
+        except OSError:
+            self.skipTest("this file system makes no links")
+        result = self.repo.check("agents")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/agents/a.zig:1:@import("../x.zig") leads to src/core/x.zig:1:@import("../ui/z.zig")', result.stderr)
 
     def test_an_import_from_a_folder_whose_name_has_a_colon_is_followed_from_its_folder(self) -> None:
         self.one_step(

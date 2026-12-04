@@ -24,7 +24,9 @@ Run from the repository root: python3 -m scripts.check_libfx_boundary
 from __future__ import annotations
 
 import argparse
+import os
 import posixpath
+import stat
 import sys
 from collections import deque
 from dataclasses import dataclass
@@ -75,7 +77,15 @@ def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
             continue
         if posixpath.isabs(target) or target == ".." or target.startswith("../"):
             raise CheckError(f"{source}:{line} imports {name}, which is outside the repository")
-        if (repo / target).is_file():
+        # A file that is not there, as Zig would report, is not followed; one
+        # the check cannot follow, such as a link loop, fails it.
+        try:
+            info = os.stat(repo / target)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise CheckError(f"{source}:{line} imports {name}, which cannot be read: {error.strerror or error}") from None
+        if stat.S_ISREG(info.st_mode):
             found.append((line, target))
     return found
 
@@ -89,7 +99,10 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     while queue:
         source = queue.popleft()
         for line, target in imports_of(repo, source):
-            real = real_path(resolved, target)
+            try:
+                real = real_path(resolved, target)
+            except ImportPathError as error:
+                raise CheckError(f"{source}:{line}: {error}") from None
             if target.startswith(banned) or (real is not None and real.startswith(banned)):
                 links_to = real if real != target else None
                 found.append(Crossing(source, line, target, chain_to(parent, source), links_to))

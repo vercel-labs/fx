@@ -303,9 +303,9 @@ class Tree:
         for line, target in import_paths(self.text(path)):
             try:
                 named = import_path(path, target)
+                real = None if named is None else self.real(named)
             except ImportPathError as error:
                 raise CheckError(f"{path}:{line}: {error}") from None
-            real = None if named is None else self.real(named)
             found.append(Import(path, line, target, named, real))
         self.parsed[path] = found
         return found
@@ -353,9 +353,11 @@ def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
             if any(inside(p, place) for p in paths for place in rule.banned):
                 direct.append(imported.shown())
                 continue
-            # A module, a file of the folder itself, a path out of the
-            # repository, or a file that is not there leads nowhere.
-            if imported.real is None or any(inside(p, rule.folder) for p in paths) or not tree.is_file(imported.path):
+            # A module, a path out of the repository, a file that is not
+            # there, or a file of the folder itself leads nowhere. A link
+            # into the folder is still read from its own folder, as Zig
+            # reads it, so only the path as written counts here.
+            if imported.real is None or inside(imported.path, rule.folder) or not tree.is_file(imported.path):
                 continue
             for step in tree.imports(imported.path):
                 if any(inside(p, place) for p in step.paths() for place in rule.step_banned):

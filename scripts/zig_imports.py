@@ -141,6 +141,18 @@ def import_path(source: str, target: str) -> str | None:
 
 def real_path(root: Path, path: str) -> str | None:
     """The path from `root`, which is resolved, of the file `path` really is,
-    following every link, or None when it lies outside `root`."""
-    real = (root / path).resolve()
+    following every link, or None when it lies outside `root`. A file that is
+    not there is named as written, its links followed as far as they go.
+    Raises ImportPathError when the path leads into a link loop or a folder
+    that cannot be searched, which every Python names its own way."""
+    target = root / path
+    try:
+        try:
+            real = target.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            real = target.resolve()
+    except RuntimeError:
+        raise ImportPathError(f"{path} leads into a link loop") from None
+    except OSError as error:
+        raise ImportPathError(f"{path} cannot be resolved: {error.strerror or error}") from None
     return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
