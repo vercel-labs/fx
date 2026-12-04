@@ -2937,6 +2937,30 @@ describe("with experimental.mods off", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("fx config get shows each secret switch in use, not a workspace override fx ignores", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      setModsExperiment(f, false);
+      const workspace = realpathSync(f.workspace);
+      Object.assign(f.settings, { workspaces: { [workspace]: { experimental: { mods: true, google: true } } } });
+      f.save();
+      const run = (args: string[]) => runFx(args, { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      for (const key of ["experimental.mods", "experimental.google"]) {
+        const got = await run(["config", "get", "--show-origin", key]);
+        expect([got.code, got.stdout], got.stderr).toEqual([0, "default\tfalse\n"]);
+        const scoped = await run(["config", "get", "--workspace", key]);
+        expect([scoped.code, scoped.stdout], scoped.stderr).toEqual([0, "true\n"]);
+      }
+      expect((await fxMod(f, ["list"])).code).not.toBe(0);
+
+      Object.assign(f.settings, { experimental: { mods: true } });
+      f.save();
+      const on = await run(["config", "get", "--show-origin", "experimental.mods"]);
+      expect([on.code, on.stdout], on.stderr).toEqual([0, "file:~/.fx/settings.json\ttrue\n"]);
+      expect((await fxMod(f, ["list"])).code).toBe(0);
+    } finally { f.close(); }
+  }, 60000);
+
   test("fx config set and unset turn mods on and off without listing the key", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {

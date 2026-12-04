@@ -41,6 +41,18 @@ pub const LogoutFacts = struct {
     available_sources: std.EnumSet(credentials.Source),
 };
 
+/// The facts as a run with Google hidden sees them: a resumed Google session
+/// counts as Gateway, and no Google source counts, so a bare logout never
+/// picks Google. A requested provider stays as given; parsing refuses google.
+pub fn withoutGoogle(facts: LogoutFacts) LogoutFacts {
+    var hidden = facts;
+    if (hidden.selected == .google) hidden.selected = .gateway;
+    if (hidden.active_source == .gemini_api_key or hidden.active_source == .google_subscription) hidden.active_source = null;
+    hidden.available_sources.remove(.gemini_api_key);
+    hidden.available_sources.remove(.google_subscription);
+    return hidden;
+}
+
 pub fn decideLogoutProvider(facts: LogoutFacts) model_provider.ProviderId {
     if (facts.requested) |provider| return provider;
     if (facts.selected == .grok or facts.active_source == .grok_subscription) return .grok;
@@ -130,6 +142,27 @@ test "google logout targets google and falls back to gateway when available" {
         .active_source = .gemini_api_key,
         .available_sources = .initOne(.gemini_api_key),
     }));
+}
+
+test "with the google experiment off, a bare logout on a resumed Google session never picks Google" {
+    const resumed: LogoutFacts = .{
+        .requested = null,
+        .selected = .google,
+        .active_source = .google_subscription,
+        .available_sources = .initMany(&.{ .google_subscription, .gemini_api_key }),
+    };
+    try std.testing.expectEqual(model_provider.ProviderId.google, decideLogoutProvider(resumed));
+    const hidden = withoutGoogle(resumed);
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, decideLogoutProvider(hidden));
+    try std.testing.expectEqual([2]?model_provider.ProviderId{ null, null }, logoutFallbackProviders(hidden));
+
+    var with_codex = resumed;
+    with_codex.available_sources.insert(.chatgpt_subscription);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, decideLogoutProvider(withoutGoogle(with_codex)));
+
+    var asked = resumed;
+    asked.requested = .grok;
+    try std.testing.expectEqual(model_provider.ProviderId.grok, decideLogoutProvider(withoutGoogle(asked)));
 }
 
 test "default logout honors an active fx login before other subscriptions" {
