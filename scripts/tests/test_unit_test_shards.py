@@ -801,10 +801,25 @@ class UnitTestShardTests(unittest.TestCase):
     def test_an_import_path_that_names_no_file_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "src"
-            write_zig(src, "core/a.zig", 'const n = @import("b\\x00.zig");\nconst s = @import("\\u{D800}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/a.zig", 'const n = @import("b\\x00.zig");\nconst b = @import("b.zig");\ntest "a" {}\n')
             write_zig(src, "core/b.zig", 'test "b" {}\n')
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_a_file_zig_rejects_leads_to_no_file(self) -> None:
+        # Zig rejects an import path with an escape that is no code point, or
+        # a file it cannot parse, so none of that file's imports is followed;
+        # the build reports the file.
+        for text in (
+            'const s = @import("\\u{D800}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n',
+            'const u = @import("\\u{110000}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n',
+            '"\\\nconst b = @import("b.zig");\n',
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                src = pathlib.Path(tmp) / "src"
+                write_zig(src, "core/a.zig", text)
+                write_zig(src, "core/b.zig", 'test "b" {}\n')
+                self.assertEqual({"core/a.zig"}, shards._reachable_zig_files(src, "core/a.zig"))
 
     def test_a_double_slash_inside_a_string_does_not_hide_an_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -822,14 +837,6 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig"}, reachable)
 
-    def test_an_import_with_an_escape_out_of_unicode_range_is_skipped(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            src = pathlib.Path(tmp) / "src"
-            write_zig(src, "core/a.zig", 'const u = @import("\\u{110000}.zig");\nconst n = @import("\\u{110000}");\nconst b = @import("b.zig");\ntest "a" {}\n')
-            write_zig(src, "core/b.zig", 'test "b" {}\n')
-            reachable = shards._reachable_zig_files(src, "core/a.zig")
-        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
-
     def test_following_imports_is_linear_on_unclosed_quotes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "src"
@@ -839,7 +846,8 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
             elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
-        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+        # Zig cannot parse the file, so it leads nowhere.
+        self.assertEqual({"core/a.zig"}, reachable)
 
     def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
         # Each input is one line of 50,000 unclosed quote pairs. A pattern that

@@ -54,12 +54,14 @@ CONSTANTS MaxTurns, MaxSteps, MaxCompactions, CompactOutside, IdleCompactAfterSt
 
 Designs == {"current", "a", "a_restated", "b",
             "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
-            "a_number_only", "a_pieces_only", "a_one_turn", "b_no_pre_cut"}
+            "a_number_only", "a_pieces_only", "a_one_turn", "b_no_pre_cut",
+            "a_hold_unflushed", "a_inner_sinks"}
 ASSUME Design \in Designs
 ASSUME {CompactOutside, IdleCompactAfterStop, FailedRequests, StaleCloses, Rewrites} \subseteq BOOLEAN
 
 DesignA == Design \in {"a", "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
-                       "a_number_only", "a_pieces_only", "a_one_turn"}
+                       "a_number_only", "a_pieces_only", "a_one_turn",
+                       "a_hold_unflushed", "a_inner_sinks"}
 DesignB == Design \in {"b", "b_no_pre_cut"}
 (* A continuation's marker names the turn it continues, and the reader     *)
 (* joins only the held turn of that number. fx does not: with the wait     *)
@@ -70,7 +72,7 @@ ByNumber == Design \in {"a_by_number", "a_number_only"}
 (* compaction line, leave the stopped turn waiting, as fx's history keeps  *)
 (* it. The replay fix is the same for designs A and B.                     *)
 Deferred == Design \in {"a", "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
-                        "a_one_turn", "b", "b_no_pre_cut"}
+                        "a_one_turn", "b", "b_no_pre_cut", "a_hold_unflushed", "a_inner_sinks"}
 DeferPieces == Deferred \/ Design = "a_pieces_only"
 
 NoTrim == [keep |-> 0, cut |-> 0]
@@ -273,6 +275,73 @@ Reader(lg) ==
   IN [summary |-> l,
       turns |-> IF trims THEN [hist EXCEPT ![1].steps = DropFirst(@, st.cut)] ELSE hist,
       trim |-> IF trims THEN st ELSE NoTrim]
+
+(***************************************************************************)
+(* `replay` into `DetailSink`, the listing `fx session` and an ACP load    *)
+(* read: every turn and every summary, from the log's start. A summary     *)
+(* counts the turns listed before it as removed (`removed_turn_count`), so *)
+(* the listing keeps log order: each entry sits at the line where it ends, *)
+(* a summary at its compaction line and a turn at the end of its last part *)
+(* that stays (a held turn joined to its continuation ends with the        *)
+(* continuation). A summary read while a stopped turn is held, or while    *)
+(* its continuation runs, waits; every end of a turn that stays places     *)
+(* them (`endStayingTurn`): a held turn it does not continue first, then   *)
+(* the waiting summaries, then the turn, or the turn waits as the new held *)
+(* turn. A continuation fx gives up leaves the held turn and its waiting   *)
+(* summaries as they were. Planted bugs:                                   *)
+(*   "a_hold_unflushed" a crash or a close of a continuation holds the     *)
+(*                      joined turn and leaves the summaries waiting       *)
+(*                      behind it, as fx before this fix did               *)
+(*   "a_inner_sinks"    a summary read inside a continuation goes to the   *)
+(*                      listing at once, as fx before this fix did         *)
+(***************************************************************************)
+NoHeldD == [num |-> 0, at |-> 0]
+DAcc0 == [list |-> <<>>, held |-> NoHeldD, cur |-> NoCur, replaced |-> NoHeldD, waiting |-> <<>>]
+TurnAt(n, i) == [k |-> "turn", num |-> n, at |-> i]
+SummaryAt(i) == [k |-> "summary", num |-> 0, at |-> i]
+Summaries(ws) == [x \in 1..Len(ws) |-> SummaryAt(ws[x])]
+(* The held turn, if any, then the summaries that waited behind it. *)
+DRelease(a) ==
+  (IF a.held # NoHeldD THEN Append(a.list, TurnAt(a.held.num, a.held.at)) ELSE a.list)
+  \o Summaries(a.waiting)
+DContinues(a) == a.cur.cont = "extends" /\ a.cur.joins /\ a.held # NoHeldD
+
+DRead1(a, l, i) ==
+  CASE l.k = "start" ->
+         LET joins == l.cont # "none" /\ a.held # NoHeldD /\ (~ByNumber \/ a.held.num = l.of)
+         IN [a EXCEPT !.cur = [t |-> l.t, cont |-> l.cont, joins |-> joins, steps |-> <<>>],
+                      !.replaced = IF l.cont = "copy" /\ joins THEN a.held ELSE NoHeldD,
+                      !.held = IF l.cont = "copy" /\ joins THEN NoHeldD ELSE a.held]
+    [] l.k = "end" /\ l.t = a.cur.t /\ l.how \in {"commit", "crash"} ->
+         LET num == IF DContinues(a) THEN a.held.num ELSE l.t
+             (* A held turn this one does not continue ended first. *)
+             before == IF DContinues(a) THEN a.list
+                       ELSE IF a.held # NoHeldD THEN Append(a.list, TurnAt(a.held.num, a.held.at))
+                       ELSE a.list
+         IN IF l.how = "commit"
+            THEN [list |-> Append(before \o Summaries(a.waiting), TurnAt(num, i)),
+                  held |-> NoHeldD, cur |-> NoCur, replaced |-> NoHeldD, waiting |-> <<>>]
+            ELSE IF Design = "a_hold_unflushed" /\ DContinues(a)
+            THEN [list |-> before, held |-> [num |-> num, at |-> i], cur |-> NoCur,
+                  replaced |-> NoHeldD, waiting |-> a.waiting]
+            ELSE [list |-> before \o Summaries(a.waiting), held |-> [num |-> num, at |-> i],
+                  cur |-> NoCur, replaced |-> NoHeldD, waiting |-> <<>>]
+    [] l.k = "end" /\ l.t = a.cur.t /\ l.how = "superseded" ->
+         [a EXCEPT !.cur = NoCur,
+                   !.held = IF a.cur.cont = "copy" /\ a.cur.joins THEN a.replaced ELSE a.held,
+                   !.replaced = NoHeldD]
+    [] l.k = "compacted" ->
+         LET waits == IF Design = "a_inner_sinks"
+                      THEN Len(a.waiting) > 0 \/ (a.held # NoHeldD /\ ~DContinues(a))
+                      ELSE Len(a.waiting) > 0 \/ a.held # NoHeldD \/ a.replaced # NoHeldD
+         IN IF waits THEN [a EXCEPT !.waiting = Append(@, i)]
+            ELSE [a EXCEPT !.list = Append(@, SummaryAt(i))]
+    [] OTHER -> a
+
+RECURSIVE DFold(_, _, _)
+DFold(lg, i, a) == IF i > Len(lg) THEN a ELSE DFold(lg, i + 1, DRead1(a, lg[i], i))
+
+Detail(lg) == DRelease(DFold(lg, 1, DAcc0))
 
 Init ==
   /\ log = <<>>
@@ -541,6 +610,13 @@ Norm(h) == [summary |-> h.summary, turns |-> h.turns, trim |-> Eff(h.trim, h.tur
 (* Between turns, the history fx holds is the one a reload reads: the same *)
 (* summary, the same turns with the same steps, and the same cut.          *)
 LiveIsReload == Idle => Norm(live) = Norm(Reader(log))
+
+(* Between turns, the listing of every turn and summary keeps log order:   *)
+(* each entry ends after the one before it, whatever ended a held turn's   *)
+(* continuation.                                                           *)
+DetailInLogOrder ==
+  Idle => LET d == Detail(log)
+          IN \A x, y \in 1..Len(d) : x < y => d[x].at < d[y].at
 
 (* A give-up puts the stopped turn back as fx took it. *)
 GiveUpKeepsStopped ==

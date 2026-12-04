@@ -9463,18 +9463,18 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
             childReply.release();
             await showAgent(session, "worker");
             // The woken turn holds no request of the person's and none of
-            // main's, so no review can run, and fx asks the person. A review
-            // of the probe against main's request would run it at once.
-            const asked = await session.waitForPane(
-              (pane) =>
-                (pane.includes("Safety review unavailable (invalid_context)") && pane.includes("GC_PROBE")) || pane.includes("GC_WORKER_DONE"),
-              20_000,
+            // main's, so the probe is reviewed on what it does alone: never
+            // against main's request, and never put to the person.
+            const done = await session.waitForPane(
+              (pane) => pane.includes("Safety review unavailable") || (pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
+              30_000,
             );
-            expect(classifierRequests.filter((request) => request.body.includes("GC_PROBE"))).toHaveLength(0);
-            expect(asked).toContain("Safety review unavailable (invalid_context)");
-            // No: the worker's turn ends without the probe.
-            await session.sendKeys("3");
-            await session.waitForPane((pane) => pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+            expect(done).not.toContain("Safety review unavailable");
+            const reviews = classifierRequests.filter((request) => request.body.includes("GC_PROBE"));
+            expect(reviews).toHaveLength(1);
+            expect(reviews[0]!.body).toContain("review_context_kind: normal");
+            expect(reviews[0]!.body).not.toContain("GC_MAIN_REQUEST");
+            expect(reviews[0]!.body).not.toContain("GC_PARENT_TASK");
           },
         );
       } finally {

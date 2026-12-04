@@ -17,6 +17,7 @@ const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
 const compactor = @import("../compactor/compactor.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const session_store = @import("../session/session_store.zig");
 const session_list_text = @import("session_list_text.zig");
 const usage = @import("../../usage/usage.zig");
@@ -2138,8 +2139,17 @@ pub const StatusSnapshot = struct {
     };
 
     pub const native_acp_commands = [_]SessionCommand{
-        .{ .name = "compact", .description = "Summarize context into a fresh window" },
+        .{ .name = "compact", .description = capitalized(command_specs.compact_description) },
     };
+
+    fn capitalized(comptime text: []const u8) []const u8 {
+        comptime {
+            var out = text[0..text.len].*;
+            out[0] = std.ascii.toUpper(out[0]);
+            const final = out;
+            return &final;
+        }
+    }
 
     pub const ShellSession = union(enum) {
         /// No session could be created, so the shell saves nothing.

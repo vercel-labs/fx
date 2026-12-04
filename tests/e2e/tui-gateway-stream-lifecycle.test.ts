@@ -458,6 +458,74 @@ test.skipIf(!tmuxAvailable())("closing a subagent while its steered tty command 
     expect(session.paneStatus().status).toBe(0); expect(readFileSync(stderr, "utf8")).toBe("");
   } finally { if (commandPid > 0 && isProcessAlive(commandPid)) process.kill(commandPid, "SIGKILL"); }
 }, 60000);
+
+// A subagent's run takes main's provider order as its own copy, so freeing
+// the subagent leaves main's list whole: main's next request still names it,
+// and fx quits without freeing it twice.
+for (const end of ["closed, then main's next turn", "quit after its run"] as const) test.skipIf(!tmuxAvailable())(
+  `a subagent with main's provider order leaves main's list intact, ${end}`, async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-child-provider-order-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const trace = join(root, "trace.log"), stderr = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  const order = ["openai", "anthropic"];
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ provider_order: order }));
+  const answers: Record<string, string> = { "child-order-start": "CHILD_TASK_SENT", "child-order-close": "CHILD_CLOSED" };
+  const orders: Array<{ who: string; order: unknown }> = [];
+  const routeErrors: string[] = [];
+  let childCalls = 0, afterCloseSeen = false;
+  const host = startDynamicFakeGateway(raw => {
+    try {
+      // A subagent never carries main's first prompt.
+      const request = JSON.parse(raw), child = !raw.includes("Start the child task.");
+      orders.push({ who: child ? "child" : "main", order: request.providerOptions?.gateway?.order ?? null });
+      if (child) { childCalls++; return fakeGatewayFinalText("CHILD_DONE"); }
+      const last = request.prompt.at(-1);
+      const result = last?.role === "tool" ? (Array.isArray(last.content) ? last.content : []).find((p: any) => p.type === "tool-result") : null;
+      if (result && answers[result.toolCallId]) return fakeGatewayFinalText(answers[result.toolCallId]!);
+      const latest = contentText(request.prompt.findLast((m: any) => m.role === "user")?.content);
+      if (latest.includes("After the close.")) { afterCloseSeen = true; return fakeGatewayFinalText("AFTER_CLOSE_REPLY"); }
+      if (latest.includes("Close the child.")) return fakeGatewayToolCall("child-order-close", "subagent",
+        { request: { action: "close", agent: "reviewer" } });
+      if (latest.includes("Start the child task.")) return fakeGatewayToolCall("child-order-start", "subagent",
+        { request: { action: "message", agent: "reviewer", message: "CHILD_TASK: answer once.", report: "never" } });
+      throw new Error(`unexpected parent request: ${latest}`);
+    } catch (error) { routeErrors.push(String(error)); return new Response("fixture route error", { status: 422 }); }
+  }, { classifierDecision: "clear" });
+  gateway = host;
+  session = await TmuxSession.create({ cwd: workspace, width: 120, height: 40, stderrPath: stderr, isolated: true, remainOnExit: true,
+    env: { HOME: home, AI_GATEWAY_API_KEY: "fake-child-provider-order", FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TRACE_LOG: trace } });
+  const traceText = () => existsSync(trace) ? readFileSync(trace, "utf8") : "";
+  // A list the child freed crashes fx, so each wait also ends at its exit,
+  // and the exit status below names the crash.
+  const exited = () => session!.paneStatus().dead;
+  await session.waitForStableComposer(TIMEOUT);
+  await session.sendText("Start the child task.");
+  await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
+  await waitForCondition(() => childCalls === 1 && traceText().includes("child_run_ended"), "the child's run to end");
+  if (end === "closed, then main's next turn") {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Close the child.");
+    await session.waitForReplyAndTurnEnd("CHILD_CLOSED", TIMEOUT);
+    // The close frees the child's worker, with its settings.
+    await waitForCondition(() => traceText().includes("subagent_closed"), "the child to be freed");
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("After the close.");
+    await waitForCondition(() => afterCloseSeen || exited(), "main's request after the close, or fx's exit");
+    if (!exited()) await session.waitForReplyAndTurnEnd("AFTER_CLOSE_REPLY", TIMEOUT);
+  }
+  if (!exited()) { await session.waitForStableComposer(TIMEOUT); await session.sendText("/quit"); }
+  await waitForCondition(exited, "fx exit");
+  expect(session.paneStatus().status).toBe(0); expect(readFileSync(stderr, "utf8")).toBe("");
+  if (end === "closed, then main's next turn") expect(afterCloseSeen).toBe(true);
+  expect(routeErrors).toEqual([]);
+  expect(orders.filter(request => request.who === "child")).toHaveLength(1);
+  // Every request, main's after the close too, names the whole list.
+  for (const request of orders) expect(request).toEqual({ who: request.who, order });
+}, 90000);
 const GLM_MODEL = "zai/glm-5.2";
 const TURN_SUMMARY_WITH_TOKENS =
   /^ {2}(?:\d+s|\d+m \d+s|\d+h \d{2}m) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)$/m;
@@ -10900,6 +10968,82 @@ test("the saved cache-read total leaves out a line fx is still appending", () =>
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test.skipIf(!tmuxAvailable())("a manual /compact stops the pings before its summary request, and none goes out while it runs", async () => {
+  // Claude 4.5 has no provider compaction, so `/compact` asks fx's own
+  // summary right away, between turns, while the warmer is armed.
+  const model = "anthropic/claude-sonnet-4.5";
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cache-warming-compact-")));
+  const home = join(root, "home"), workspace = join(root, "workspace"), stderr = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  writeFileSync(join(home, ".fx/settings.json"), "{}");
+  writeFileSync(join(workspace, "big.txt"), "WARM_COMPACT_LINE\n".repeat(4_000));
+  const pings: number[] = [];
+  let agentRequests = 0;
+  let summaryAt = 0;
+  const summaryArrived = Promise.withResolvers<void>();
+  const releaseSummary = Promise.withResolvers<void>();
+  const host = startDynamicFakeGateway(async (body) => {
+    if (JSON.parse(body).maxOutputTokens === 1) {
+      pings.push(Date.now());
+      return fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "length", raw: "max_tokens" },
+        usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: PING_CACHE_READ, cacheWrite: 0 }, outputTokens: { total: 1 } },
+      }]);
+    }
+    agentRequests += 1;
+    if (agentRequests === 1) return fakeGatewayToolCall("warm_compact_read", "read_file", { path: "big.txt" });
+    if (agentRequests === 2) return fakeGatewayFinalText("WARM_READ_DONE");
+    if (agentRequests === 3) return fakeGatewayFinalText("WARM_SECOND_DONE");
+    if (agentRequests === 4) {
+      summaryAt = Date.now();
+      summaryArrived.resolve();
+      await releaseSummary.promise;
+    }
+    return fakeGatewayFinalText("The user read big.txt and asked to keep going.");
+  }, {
+    models: [{ id: model, type: "language", tags: ["explicit-caching", "tool-use"], context_window: 128_000, max_tokens: 64_000 }],
+    classifierDecision: "clear",
+  });
+  gateway = host;
+  try {
+    session = await TmuxSession.create({
+      cwd: workspace, width: 120, height: 40, stderrPath: stderr, isolated: true, remainOnExit: true,
+      env: {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Read big.txt.");
+    await session.waitForText("WARM_READ_DONE", TIMEOUT);
+    await session.sendText("Keep going.");
+    await session.waitForText("WARM_SECOND_DONE", TIMEOUT);
+    // The warmer pings the second turn's request while the session waits.
+    const secondDoneAt = Date.now();
+    await waitForCondition(() => pings.some((at) => at >= secondDoneAt), "first ping after the turn");
+
+    await session.sendText("/compact");
+    await summaryArrived.promise;
+    // Longer than two ping intervals, well inside the warming cap.
+    await Bun.sleep(2 * WARM_TTL_MS + 500);
+    const pingsDuringSummary = pings.filter((at) => at >= summaryAt).length;
+    releaseSummary.resolve();
+    expect(pingsDuringSummary).toBe(0);
+
+    await session.waitForText("Context compacted", TIMEOUT);
+    await session.sendText("/quit");
+    await waitForCondition(() => session!.paneStatus().dead, "fx exit");
+    expect(session.paneStatus().status).toBe(0);
+    session = null;
+    expect(readFileSync(stderr, "utf8")).toBe("");
+  } finally {
+    releaseSummary.resolve();
+  }
+}, 90_000);
 
 test.skipIf(!tmuxAvailable())("an idle Claude session pings its exact last request until the cap, and the next prompt saves their usage", async () => {
   const { home, trace, stderr, requests } = await startWarmingSession("idle");

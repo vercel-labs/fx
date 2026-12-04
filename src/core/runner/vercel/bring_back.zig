@@ -5,6 +5,7 @@
 //! imports only `vercel.zig`.
 
 const std = @import("std");
+const api = @import("api.zig");
 const config_write = @import("../config_write.zig");
 const display_width = @import("../../shared/display_width.zig");
 const exec = @import("exec.zig");
@@ -741,7 +742,7 @@ pub fn runIsolated(arena: Allocator, ctx: *sandbox.Context, session_id: []const 
 
 /// Sends the script and applies its archive. Null means it finished; otherwise the detail.
 fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, request: []const u8, apply: *Apply, notes: *Notes) ?[]const u8 {
-    const path = sandbox.commandPath(ctx, session_id) catch return "out of memory";
+    const path = sandbox.commandPath(ctx, session_id) catch |err| return api.pathErrorText(err);
     var body: std.Io.Reader = .fixed(request);
     const opened = stream.open(arena, ctx.cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "bring_back",
