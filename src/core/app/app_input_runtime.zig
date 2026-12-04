@@ -21674,6 +21674,8 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
 /// An app with an `/mcp` menu that records the window it is given and the
 /// tool filters it sees, and a footer whose row budget comes from its
 /// terminal's rows. With `steering_fails`, that budget cannot be read.
+/// `snapshot_calls` counts each read, which copies the queued steering
+/// messages.
 const McpWindowTestApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
@@ -21684,8 +21686,10 @@ const McpWindowTestApp = struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         worker: struct {
             steering_fails: bool = false,
+            snapshot_calls: usize = 0,
 
             pub fn snapshotSteeringPresentation(self: *@This(), _: std.mem.Allocator) !worker_runtime.SteeringPresentationSnapshot {
+                self.snapshot_calls += 1;
                 if (self.steering_fails) return error.OutOfMemory;
                 return .{};
             }
@@ -21733,11 +21737,13 @@ test "the /mcp menu takes the window its panel draws, keeps the last one when th
     app.main_agent.worker.steering_fails = true;
     completion.syncMcpHostMenuWindow(&app, &app.main_agent);
     try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
-    // A closed menu is left alone.
+    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.snapshot_calls);
+    // A closed menu is left alone, and its footer is not read.
     app.main_agent.worker.steering_fails = false;
     app.mcp.active = false;
     completion.syncMcpHostMenuWindow(&app, &app.main_agent);
     try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.snapshot_calls);
 }
 
 test "a tool filter gives the /mcp menu the window drawn now before the filter applies, with no refresh first" {
@@ -21752,11 +21758,14 @@ test "a tool filter gives the /mcp menu the window drawn now before the filter a
     try std.testing.expectEqualStrings("window", app.mcp.calls[0]);
     try std.testing.expectEqualStrings("filter", app.mcp.calls[1]);
 
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
+
     // While the menu is closed, an edit only reaches the filter, which
-    // ignores it.
+    // ignores it, and the footer is not read.
     app.mcp.active = false;
     app.mcp.call_count = 0;
     Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 1), app.mcp.call_count);
     try std.testing.expectEqualStrings("filter", app.mcp.calls[0]);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
 }
