@@ -4924,10 +4924,15 @@ const PagedLiteralCommandRecord = struct {
 
 test "paged command records match shared wrapping geometry" {
     const alloc = std.testing.allocator;
-    const text = try alloc.alloc(u8, command_record_exact_bytes + 1);
-    defer alloc.free(text);
-    @memset(text, 'x');
-    @memcpy(text[0..11], "aa\tbbbbbbbb");
+    const tabbed = try alloc.alloc(u8, command_record_exact_bytes + 1);
+    defer alloc.free(tabbed);
+    @memset(tabbed, 'x');
+    @memcpy(tabbed[0..11], "aa\tbbbbbbbb");
+    // Runs of 1, 2 and 3 spaces at every width: a paged row keeps or drops
+    // the spaces of a run at its end as the shared wrap does.
+    var runs: std.ArrayList(u8) = .empty;
+    defer runs.deinit(alloc);
+    while (runs.items.len <= command_record_exact_bytes) try runs.appendSlice(alloc, "aaaa bbbb aaaa  bbbb aaaa   bbbb ");
     const styles = transcript_blocks.Styles{
         .system_notice_label_style = "",
         .system_notice_text_style = "",
@@ -4936,33 +4941,35 @@ test "paged command records match shared wrapping geometry" {
         .red_style = "",
     };
 
-    for ([_]u16{ 1, 2, 5, 10, 16, 80 }) |cols| {
-        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(
-            alloc,
-            styles,
-            text,
-            cols,
-        );
-        defer alloc.free(expected);
-        var walker = ProjectionRowWalker.initWindow(
-            alloc,
-            cols,
-            0,
-            std.math.maxInt(u16),
-            null,
-        );
-        defer walker.deinit();
-        var projector = PagedLiteralCommandRecord{
-            .walker = &walker,
-            .styles = styles,
-        };
-        defer projector.deinit(alloc);
+    for ([_][]const u8{ tabbed, runs.items }) |text| {
+        for ([_]u16{ 1, 2, 5, 7, 10, 16, 40, 80 }) |cols| {
+            const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(
+                alloc,
+                styles,
+                text,
+                cols,
+            );
+            defer alloc.free(expected);
+            var walker = ProjectionRowWalker.initWindow(
+                alloc,
+                cols,
+                0,
+                std.math.maxInt(u16),
+                null,
+            );
+            defer walker.deinit();
+            var projector = PagedLiteralCommandRecord{
+                .walker = &walker,
+                .styles = styles,
+            };
+            defer projector.deinit(alloc);
 
-        try projector.append(alloc, text);
-        try projector.finish(alloc);
-        const actual = try walker.toOwnedSlice();
-        defer alloc.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+            try projector.append(alloc, text);
+            try projector.finish(alloc);
+            const actual = try walker.toOwnedSlice();
+            defer alloc.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
     }
 }
 
