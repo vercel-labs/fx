@@ -1439,7 +1439,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer run.deinit(app.alloc);
             // A user turn the last run opened and never saw end ends now.
             if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
-            installChildRun(app, child, run);
+            try installChildRun(app, child, run);
             debug_trace.eventf("host", "own_turn_admitted", .{}, "agent={s} model={s} permission_mode={s}", .{
                 child.id,
                 child.agent.child_run.?.admission.model,
@@ -4079,7 +4079,8 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("host", "child run refused agent={s} work_id={s}: its stop came first, so its turn does not begin and the stop counted its messages", .{ child.id, post.run.?.work_id });
                 return error.Cancelled;
             }
-            installChildRun(app, child, post.run.?);
+            // On an error the run stays with the post, which settles as failed.
+            try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
             visit(app, child, start, startInContext) catch |err| {
@@ -4713,15 +4714,17 @@ pub fn Runtime(comptime App: type) type {
         /// ownership of `run`, which `app.alloc` owns. The child's turns take
         /// their effort from the admission and use ultrafast only when both main
         /// and the admission have it; every other setting follows main's. Call
-        /// on the main loop while the child is idle.
-        pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) void {
-            if (child.agent.child_run) |*previous| previous.deinit(app.alloc);
+        /// on the main loop while the child is idle. On an error the child is
+        /// unchanged and the caller still owns `run`.
+        pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
             var settings = (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings;
             settings.effort = run.admission.effort;
             // Its own fast mode, not main's.
             settings.fast_mode = child.agent.worker.agent_turn_settings.fast_mode;
             settings.ultrafast_mode = settings.ultrafast_mode and run.admission.ultrafast_mode;
-            child.agent.worker.agent_turn_settings = settings;
+            // Worker-owned memory uses the C allocator, matching worker deinit.
+            try child.agent.worker.inheritTurnSettings(std.heap.c_allocator, settings);
+            if (child.agent.child_run) |*previous| previous.deinit(app.alloc);
             var owned = run;
             // Its tool calls and hooks name it, as a subagent turn's do.
             if (owned.subagent_id == 0) owned.subagent_id = debug_trace.nextSubagentId();

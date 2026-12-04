@@ -73,8 +73,9 @@ pub const PromptOps = struct {
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
-/// Asks whether the stream that `Context.err` writes to hung up. Only the CLI
-/// sets it, so a `--yes` run ends before it installs or updates.
+/// Asks whether the terminal that `Context.err` writes to hung up, on stderr or on
+/// the stream stderr goes quiet after. Only the CLI sets it, so a `--yes` run ends
+/// before it installs or updates.
 pub const HangUpProbe = struct {
     ctx: *const anyopaque,
     check: *const fn (*const anyopaque) bool,
@@ -680,11 +681,15 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
     if (yes) {
         // `--yes` installs a new fetch, which can differ from an earlier
         // preview when a branch moved, so the screen shows what goes in.
-        try (if (c.surface == .shell) c.out else c.err).writeAll(preview_text);
-        // Flush now, so a terminal shows the preview before the buffered result line.
-        // A closed stderr loses only the preview, and the install still runs, unless the
-        // terminal hung up: then nothing installs (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-        if (c.surface != .shell) c.err.flush() catch {};
+        if (c.surface == .shell) {
+            try c.out.writeAll(preview_text);
+        } else {
+            // A closed stderr loses only the preview: the install still runs, unless the terminal
+            // hung up, and the check below stops the command then (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+            c.err.writeAll(preview_text) catch {};
+            // Flush now, so a terminal shows the preview before the buffered result line.
+            c.err.flush() catch {};
+        }
         if (c.errHungUp()) return error.TerminalHungUp;
     } else {
         if (c.surface == .shell) {
@@ -802,14 +807,15 @@ noinline fn runSingleUpdate(
                 const preview = try buildInstallPreview(arena, &prep.install);
                 const preview_text = try preview.renderText(arena);
                 if (yes) {
-                    const target_w = if (c.surface == .shell) c.out else c.err;
-                    try target_w.writeAll(preview_text);
-                    try target_w.writeByte('\n');
-                    try writeUpdateChanges(target_w, diff);
-                    // Flush now, so a terminal shows the preview before the buffered result line.
-                    // A closed stderr loses only the preview, and the update still runs, unless the
-                    // terminal hung up: then nothing updates (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-                    if (c.surface != .shell) c.err.flush() catch {};
+                    if (c.surface == .shell) {
+                        try writeUpdatePreview(c.out, preview_text, diff);
+                    } else {
+                        // A closed stderr loses only the preview: the update still runs, unless the terminal
+                        // hung up, and the check below stops the command then (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+                        writeUpdatePreview(c.err, preview_text, diff) catch {};
+                        // Flush now, so a terminal shows the preview before the buffered result line.
+                        c.err.flush() catch {};
+                    }
                     if (c.errHungUp()) return error.TerminalHungUp;
                 } else if (c.surface == .shell) {
                     try c.out.writeAll(preview_text);
@@ -915,6 +921,9 @@ noinline fn runSingleUpdate(
 }
 
 noinline fn writeRefreshResult(c: Context, name: []const u8, res: mods.RefreshResult, batch: bool) !bool {
+    // A batch result goes out before the next mod's preview, which is flushed to stderr. A closed stdout
+    // loses only text, and a hung-up terminal is caught by the hang-up checks (`catch {}` is safe here).
+    defer if (batch) c.out.flush() catch {};
     const safe_name = text_utils.terminalSafe(name);
     switch (res) {
         .updated => |u| {
@@ -1183,6 +1192,13 @@ fn hasSend(sends: []const output_contracts.ModProviderSend, target: output_contr
         if (std.mem.eql(u8, s.env, target.env) and std.mem.eql(u8, s.header, target.header)) return true;
     }
     return false;
+}
+
+/// The update preview that `--yes` writes before it updates: the install screen, then the changes.
+fn writeUpdatePreview(w: *Writer, preview_text: []const u8, diff: UpdateSafetyDiff) !void {
+    try w.writeAll(preview_text);
+    try w.writeByte('\n');
+    try writeUpdateChanges(w, diff);
 }
 
 fn writeUpdateChanges(w: *Writer, diff: UpdateSafetyDiff) !void {

@@ -2672,10 +2672,18 @@ test("a turn the crash-loop guard stops keeps the text its earlier run wrote", a
   const resumed = await createFxEngine(options(targetBackend, crashed));
   const before = requests.length;
   const turn = resumed.resume();
-  await assert.rejects((async () => { for await (const _ of turn) {} })(), failed);
+  let streamed = "";
+  await assert.rejects((async () => {
+    for await (const event of turn) if (event.type === "text_delta") streamed += event.delta;
+  })(), failed);
   await assert.rejects(turn.result, failed);
   await resumed.close();
   assert.equal(requests.length - before, 0, "the guard sends no model request");
+  assert.equal(
+    streamed,
+    "answer to remember plums\n\nThis turn crashed fx three times, so fx stopped it. Send a message to go on.",
+    "the guard's notice is a paragraph of its own after the earlier run's text",
+  );
   const last = crashed.events.at(-1);
   assert.equal(last.type, "turn_committed", "the guard ends the open turn");
   assert.equal(last.data.kind, "interrupted");

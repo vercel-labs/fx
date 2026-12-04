@@ -4,7 +4,9 @@
 // summary.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { userInfo } from "node:os";
+import { basename, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { logLines, rootSessionIds, savedSessionIds } from "./saved-sessions";
 import {
@@ -179,6 +181,21 @@ const PATTERN_WORDS: StoryStep[] = [
   { at: 1, text: "Case 2 next.", calls: [sh("shopt -s extglob\necho $(( 1 + $(printf %s @(a|b)#2 | wc -c) ))\nls -la")] },
   { at: 2, text: "Both patterns are done." },
 ];
+
+// The shell tool runs the login shell when it is bash or zsh, and otherwise
+// zsh on macOS and bash elsewhere (shell_resolver.zig). The two stories below
+// need bash 4 or later: bash 3.2, the macOS /bin/bash, ends a comment inside
+// `$( )` at its `)`, and zsh has no extglob. So they skip where that shell is
+// not bash 4, such as on the macOS runner.
+const SHELL_TOOL_SHELL = (() => {
+  const login = userInfo().shell ?? "";
+  if (["bash", "zsh"].includes(basename(login))) return login;
+  if (process.platform === "darwin") return "/bin/zsh";
+  return ["/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"].find(existsSync) ?? "";
+})();
+const SHELL_TOOL_RUNS_BASH_4 =
+  basename(SHELL_TOOL_SHELL) === "bash" &&
+  spawnSync(SHELL_TOOL_SHELL, ["-c", "((BASH_VERSINFO[0] >= 4))"]).status === 0;
 
 // Commands whose `(` opens an array's words or a function's empty `( )` in
 // arithmetic's `$( )`, where a `#` that starts a word starts a comment, and an
@@ -1354,7 +1371,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
   "an array's or a function's ( keeps its comment, and a # in a pattern hides no step, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(ARRAY_AND_PATTERN_WORDS, {
@@ -1385,7 +1402,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
   "a comment's last \\ joins no line, and a pattern of one blank hides no step, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(COMMENT_AND_BLANK_PATTERN_WORDS, {

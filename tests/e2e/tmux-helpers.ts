@@ -607,6 +607,10 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  // The client port of each completion request. Requests on one TCP
+  // connection share its port, so the distinct ports count the connections
+  // that carried completions.
+  const completionPorts = new Set<number>();
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
@@ -684,6 +688,8 @@ function serveFakeGateway(
         return fakeGatewayTitleDefault();
       }
       requests.push({ body, headers });
+      const port = server.requestIP(req)?.port;
+      if (port !== undefined) completionPorts.add(port);
       return nextCompletion(body);
     },
   });
@@ -698,6 +704,10 @@ function serveFakeGateway(
     modelRequests,
     requestCount() {
       return requests.length;
+    },
+    // How many TCP connections carried the completion requests.
+    completionConnectionCount() {
+      return completionPorts.size;
     },
     stop() {
       server.stop(true);
