@@ -199,7 +199,7 @@ test "a sink with no tail consumer gets no tail and builds no preview" {
     };
     defer consuming_ctx.deinit();
     runtime_assistant_stream.onStreamContentChunk(&consuming_ctx, "Plain **bo");
-    try std.testing.expectEqual(@as(usize, 2), consuming_ctx.tail_previews_built);
+    try std.testing.expectEqual(@as(usize, 2), consuming_ctx.renderer.tail_previews_built);
 
     var no_tail_owner: u8 = 0;
     var silent_ctx = StreamChunkContext{
@@ -217,8 +217,8 @@ test "a sink with no tail consumer gets no tail and builds no preview" {
     defer silent_ctx.deinit();
     runtime_assistant_stream.onStreamContentChunk(&silent_ctx, "Plain **bo");
     try runtime_assistant_stream.finishAssistantTail(&silent_ctx);
-    try std.testing.expectEqual(@as(usize, 0), silent_ctx.tail_previews_built);
-    try std.testing.expectEqual(@as(usize, 0), silent_ctx.sent_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 0), silent_ctx.renderer.tail_previews_built);
+    try std.testing.expectEqual(@as(usize, 0), silent_ctx.renderer.sent_tail.items.len);
 }
 
 test "an unchanged open line is not sent twice" {
