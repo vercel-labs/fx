@@ -641,8 +641,16 @@ const ShellCommand = struct {
     fn join(self: *ShellCommand, bytes: []const u8) void {
         for (bytes) |byte| {
             if (self.joined_len == joined_capacity) {
-                const keep = joined_capacity / 2;
-                @memmove(self.joined[1 .. keep + 1], self.joined[joined_capacity - keep ..]);
+                // A run of `\` that the cut splits keeps its parity: when an
+                // odd number of them would go, one more stays, so the byte
+                // after the run reads as quoted or not as before, as
+                // `followsPatternOperator` reads it.
+                var start: usize = joined_capacity - joined_capacity / 2;
+                var backslashes: usize = 0;
+                while (backslashes < start and self.joined[start - 1 - backslashes] == '\\') backslashes += 1;
+                if (backslashes % 2 == 1) start -= 1;
+                const keep = joined_capacity - start;
+                @memmove(self.joined[1 .. keep + 1], self.joined[start..]);
                 self.joined[0] = 0;
                 self.joined_len = keep + 1;
             }
@@ -1898,6 +1906,40 @@ test "a long command keeps the end of its joined text, so an array after it open
     try body.print(alloc, "$ " ++ command ++ "out\n$ echo next\nnext\n", .{ words.items, name.items });
     try expected.print(alloc, command ++ "echo next\n", .{ words.items, name.items });
     try expectPromptedCommands(body.items, expected.items);
+}
+
+test "a run of \\ that the joined text's cut splits keeps its parity, so a ksh operator after it reads as bash reads it" {
+    const alloc = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var command: std.ArrayList(u8) = .empty;
+    defer command.deinit(alloc);
+    // The joined text keeps its newer half past 256 bytes, so with these
+    // lengths the cut falls in the run of `\` or right after it. bash with
+    // extglob reads an odd run before `@` as escaped `\` and an escaped `@`,
+    // so `@()` is a function's `()` and the `#` after it starts a comment.
+    // It reads an even run as escaped `\` only, so `@()` is a pattern, and
+    // the `'` after its `#` opens a quote that the next line closes.
+    for ([_]usize{ 0, 1, 64, 100, 122, 126, 127, 128, 129, 200 }) |lead| {
+        for ([_]usize{ 127, 128, 129, 130, 131, 255, 256 }) |count| {
+            body.clearRetainingCapacity();
+            expected.clearRetainingCapacity();
+            command.clearRetainingCapacity();
+            const odd = count % 2 == 1;
+            if (!odd) try command.appendSlice(alloc, "echo ");
+            try command.appendNTimes(alloc, 'a', lead);
+            try command.appendNTimes(alloc, '\\', count);
+            try command.appendSlice(alloc, if (odd) "@()# don't\n" else "@()#'q\nr'\n");
+            try body.print(alloc, "$ {s}out\nr\n$ echo next\nnext\n", .{command.items});
+            try expected.print(alloc, "{s}echo next\n", .{command.items});
+            expectPromptedCommands(body.items, expected.items) catch |err| {
+                std.debug.print("lead: {d}, backslashes: {d}\n", .{ lead, count });
+                return err;
+            };
+        }
+    }
 }
 
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
