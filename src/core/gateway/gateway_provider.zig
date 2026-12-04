@@ -412,6 +412,8 @@ pub const CapabilityResolver = struct {
         requested: model_catalog.AccessMetadata,
         wait_ms: i64,
         cancel_flag: ?*std.atomic.Value(bool),
+        /// "first load" or "refresh", read under the catalog lock when the ticket is made.
+        kind: []const u8 = "refresh",
     };
 
     /// Starts the due refresh, or joins the load in flight for the same provider
@@ -433,17 +435,18 @@ pub const CapabilityResolver = struct {
         }
         self.leaveLoadForOtherAccess(provider, input.access);
         self.freeEndedAbandonedLoads(alloc);
+        const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         if (self.pending_load) |load| {
             load.waiters += 1;
-            return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag };
+            return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
         }
         const load = CatalogLoad.start(alloc, provider, input) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started err={s}", .{@errorName(err)});
-            return .{ .load = null, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag };
+            return .{ .load = null, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
         };
         load.waiters = 1;
         self.pending_load = load;
-        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag };
+        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
     }
 
     /// Waits for the ticket's load with no lock held, then installs its result
@@ -463,6 +466,7 @@ pub const CapabilityResolver = struct {
         };
         var cancelled = false;
         var timed_out = false;
+        if (!load.finished.load(.acquire)) debug_trace.logf("gateway", "model catalog {s} wait started", .{ticket.kind});
         while (!load.finished.load(.acquire)) {
             if (ticket.cancel_flag) |flag| if (flag.load(.seq_cst)) {
                 cancelled = true;
