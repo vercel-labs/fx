@@ -7410,7 +7410,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
     var view = try mcp.catalog.snapshotAccessView(alloc, "child-1", "main-session");
     view.runtime_generation +%= 1;
     child_run.admission.mcp_view = view;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn run(live_host: *mcp_host.Host, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11137,7 +11137,7 @@ test "a subagent's run ends only once the turn carrying its work id is saved" {
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
     child_run.completion = &completion;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn saved(work_id: ?[]const u8) types.FinishedPrompt {
@@ -11174,7 +11174,7 @@ test "a subagent turn a cut reply failed tells its parent output_limit, and a pr
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
     child_run.completion = &completion;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn run(_: *agents.ChildRunCompletion, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11241,7 +11241,7 @@ test "a turn's end gives a subagent's row and its parent's work one outcome, for
         var child_run = try testChildRun(alloc, &resolver, false, null);
         child_run.work_id = try alloc.dupe(u8, "work-1");
         child_run.completion = &completion;
-        App.AgentsAppRuntime.installChildRun(app, child, child_run);
+        try App.AgentsAppRuntime.installChildRun(app, child, child_run);
         child.last_end = .done;
         const turn_id: u64 = 10 + index;
         child.agent.worker.handed_off_turn_id = if (case.handed_off) turn_id else 0;
@@ -11281,7 +11281,7 @@ test "each agent keeps its own fast mode across switches, and a run leaves the s
     // A run main sends keeps the subagent's fast mode.
     app.main_agent.worker.agent_turn_settings.fast_mode = false;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.fast_mode);
 }
 
@@ -11296,7 +11296,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.subagent_id = 7;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
     app.main_agent.permission_mode = .yolo;
 
     const Check = struct {
@@ -11629,7 +11629,7 @@ test "a subagent's turn is stamped with its run's model, permissions, and creden
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
 
     const Snapshot = struct {
         fn run(_: void, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11663,7 +11663,7 @@ test "a report reaches the agent that owns its host as its subagent's message" {
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
     // An image waiting in the composer stays there.
     try child.agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/shot.png"), .media_type = try alloc.dupe(u8, "image/png") });
 
@@ -11689,7 +11689,7 @@ test "a turn another agent's message opened continues as that agent's after a cr
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
 
     const checkpoint = session_codec.unsentTurnCheckpoint(
         .{ .text = @constCast("Message from the parent: publish the release"), .author = .parent },
@@ -11764,7 +11764,7 @@ fn addReportTarget(
         .token = try app.alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(app, child, try testChildRun(app.alloc, resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(app, child, try testChildRun(app.alloc, resolver, false, credential));
     child.agent.session_persistence.subagent_host = reporter;
     return child;
 }
@@ -12399,14 +12399,14 @@ test "installing a subagent's run sets its effort, keeps ultrafast only when mai
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = false;
     app.main_agent.worker.agent_turn_settings.max_tool_result_bytes = 4321;
 
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
     const settings = child.agent.worker.agent_turn_settings;
     try std.testing.expect(settings.effort.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expect(!settings.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 4321), settings.max_tool_result_bytes);
 
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = true;
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expect(app.main_agent.child_run == null);
 }

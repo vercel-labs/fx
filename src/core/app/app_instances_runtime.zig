@@ -292,9 +292,11 @@ pub fn Runtime(comptime App: type) type {
                 seed.fast_process_override,
                 seed.provider_process_override,
             );
-            agent.worker.agent_turn_settings = seed.turn_settings;
-            agent.worker.agent_turn_settings.provider_order = &.{};
-            try agent.worker.setProviderRouting(std.heap.c_allocator, constNames(seed.provider_order), seed.provider_strict);
+            var settings = seed.turn_settings;
+            settings.provider_order = constNames(seed.provider_order);
+            settings.provider_strict = seed.provider_strict;
+            // Worker-owned memory uses the C allocator, matching worker deinit.
+            try agent.worker.inheritTurnSettings(std.heap.c_allocator, settings);
             // Its screen starts in its worker's fast mode, so a change made on
             // it reaches the worker.
             child.screen.fast_mode = agent.worker.agent_turn_settings.fast_mode;
