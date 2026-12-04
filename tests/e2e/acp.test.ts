@@ -18156,6 +18156,49 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after a prefix with a redirection in or before its word, or a joined name, gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-prefix-word-note-");
+      // Every shell runs `rm` here: `nohup>/dev/null` is `nohup` and a redirection, a redirection before `nohup`
+      // only redirects, and the shell reads `no\\<newline>hup` and `NODE\\<newline>_ENV=test` with their lines joined.
+      const commands = [
+        "nohup>/dev/null rm -rf /tmp/x",
+        "time>/dev/null rm -rf /tmp/x",
+        ">/dev/null nohup rm -rf /tmp/x",
+        "CI=$(echo 1) no\\\nhup >/dev/null rm -rf /tmp/x",
+        "su -c 'CI=$(echo 1) NODE\\\n_ENV=test rm -rf /tmp/x'",
+        "su -c 'sudo NODE\\\n_ENV=test CI=$(echo 1) rm -rf /tmp/x'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`prefix_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "explicit rejection blocks execution with a failed terminal status",
     async () => {
       const root = createIsolatedRoot("fx-acp-permission-reject-");
