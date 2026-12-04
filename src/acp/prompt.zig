@@ -7494,6 +7494,36 @@ const SwitchProviderForCatalogTest = struct {
     }
 };
 
+/// Keeps the frames one connection writes, for a test to print on failure.
+const FrameCaptureForCatalogTest = struct {
+    alloc: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *FrameCaptureForCatalogTest = @ptrCast(@alignCast(raw.?));
+        try self.buf.appendSlice(self.alloc, frame);
+    }
+};
+
+/// The configured provider the catalog-wait tests switch to: its catalog answers
+/// with a model name no gated load returns.
+const ConfiguredCatalogForTest = struct {
+    fn bundle(_: ?*anyopaque, _: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        return .{ .model_catalog = .{ .fetch_fn = fresh, .reports_connection = true, .refresh_interval_ms = 0 } };
+    }
+
+    fn fresh(_: ?*anyopaque, alloc: Allocator, _: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "openai/fresh");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
 test "a session/new answer on one connection does not wait for another connection's catalog load" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -7502,12 +7532,14 @@ test "a session/new answer on one connection does not wait for another connectio
     defer fixture.deinit(alloc);
     fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
     var gated = GatedCatalogForTest{};
-    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
         .fetch_fn = GatedCatalogForTest.fetch,
         .reports_connection = true,
         .refresh_interval_ms = 0,
     } });
+    catalog_set.configured_fn = ConfiguredCatalogForTest.bundle;
+    fixture.host.cfg.provider_set = catalog_set;
     var first: server.ServerState = undefined;
     try fixture.connect(alloc, &first);
     defer first.deinit();
@@ -7541,14 +7573,20 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
+    // The configured provider needs a saved model; a default provider stays the Gateway.
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
     fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
     var gated = GatedCatalogForTest{};
-    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
         .fetch_fn = GatedCatalogForTest.fetch,
         .reports_connection = true,
         .refresh_interval_ms = 0,
     } });
+    catalog_set.configured_fn = ConfiguredCatalogForTest.bundle;
+    fixture.host.cfg.provider_set = catalog_set;
     var first: server.ServerState = undefined;
     try fixture.connect(alloc, &first);
     defer first.deinit();
@@ -7572,6 +7610,9 @@ test "a provider switch during a catalog load neither waits for the load nor is 
         return error.FirstLoadNeverConnected;
     }
 
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
     var switch_answer = SwitchProviderForCatalogTest{ .state = &second, .session_id = switching.session_id };
     const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
     // The switch must finish while the first load still waits.
@@ -7581,8 +7622,13 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
     if (!switched_during_load) return error.ProviderSwitchWaitedForLoad;
     if (switch_answer.failed.load(.seq_cst)) return error.ProviderSwitchFailed;
+    if (switching.provider != .configured) {
+        std.debug.print("switch reply: {s}\n", .{reply.buf.items});
+        return error.ProviderSwitchDidNotApply;
+    }
     // The first load's gateway answer must not replace the switched provider's catalog.
-    if (std.meta.activeTag(fixture.host.capability_resolver.provider_id.?) != .configured) return error.StaleLoadOverwroteSwitchedCatalog;
+    const installed = fixture.host.capability_resolver.catalogEntries() orelse return error.StaleLoadOverwroteSwitchedCatalog;
+    if (!std.mem.eql(u8, installed[0].id, "openai/fresh")) return error.StaleLoadOverwroteSwitchedCatalog;
 }
 
 /// Sends `initialize` on each connection in `states`, and then `then` on one
