@@ -2600,9 +2600,9 @@ pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{
     return redactUrlForDisplay(alloc, hidden);
 }
 
-/// Without a scheme, everything up to the last '@' before the first '?' or '#'
-/// is hidden, so a `://` in a later query cannot move the cut past a secret.
-/// Caller owns the result.
+/// Hides the password of a URL and the values of credential-like query keys.
+/// A port that is not a number is hidden too, since it may be a password, and
+/// the host is never moved. Caller owns the result.
 pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -2613,6 +2613,9 @@ pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{
             out.writer.writeAll(raw_url[0..parts.start]) catch return error.OutOfMemory;
             out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
             out.writer.writeAll(raw_url[parts.host_start..parts.end]) catch return error.OutOfMemory;
+        } else if (nonNumericPortColon(raw_url[parts.start..parts.end])) |colon| {
+            out.writer.writeAll(raw_url[0 .. parts.start + colon + 1]) catch return error.OutOfMemory;
+            out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
         } else {
             out.writer.writeAll(raw_url[0..parts.end]) catch return error.OutOfMemory;
         }
@@ -2622,34 +2625,68 @@ pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{
         if (std.mem.findScalarLast(u8, raw_url[0..before_query], '@')) |at| {
             out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
             query_search_start = at + 1;
+        } else {
+            const head_end = std.mem.findAny(u8, raw_url, "?#/") orelse raw_url.len;
+            if (nonNumericPortColon(raw_url[0..head_end])) |colon| {
+                out.writer.writeAll(raw_url[0 .. colon + 1]) catch return error.OutOfMemory;
+                out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
+                query_search_start = head_end;
+            }
         }
     }
 
-    const query_marker = std.mem.findScalarPos(u8, raw_url, query_search_start, '?') orelse {
-        out.writer.writeAll(raw_url[query_search_start..]) catch return error.OutOfMemory;
-        return out.toOwnedSlice() catch return error.OutOfMemory;
-    };
-    out.writer.writeAll(raw_url[query_search_start .. query_marker + 1]) catch return error.OutOfMemory;
+    try writeRedactedQuery(&out, raw_url[query_search_start..]);
+    return out.toOwnedSlice() catch return error.OutOfMemory;
+}
 
-    const query_end = std.mem.findScalarPos(u8, raw_url, query_marker + 1, '#') orelse raw_url.len;
+/// The ':' before a port that is not a number, in a host and port with no user
+/// name: the first ':' after any IPv6 closing ']', so a password that holds a
+/// ':' stays hidden. Null for an empty port or one of only digits.
+fn nonNumericPortColon(host_port: []const u8) ?usize {
+    const from = ipv6HostEnd(host_port);
+    const colon = from + (std.mem.findScalar(u8, host_port[from..], ':') orelse return null);
+    return if (isNonNumericPort(host_port[colon + 1 ..])) colon else null;
+}
+
+fn ipv6HostEnd(text: []const u8) usize {
+    return if (std.mem.findScalar(u8, text, ']')) |close| close + 1 else 0;
+}
+
+fn isNonNumericPort(port: []const u8) bool {
+    if (port.len == 0) return false;
+    for (port) |byte| {
+        if (!std.ascii.isDigit(byte)) return true;
+    }
+    return false;
+}
+
+/// Writes `text` with the value of each credential-like query key redacted. The
+/// query runs from the first '?' to the first '#'.
+fn writeRedactedQuery(out: *std.Io.Writer.Allocating, text: []const u8) error{OutOfMemory}!void {
+    const query_marker = std.mem.findScalar(u8, text, '?') orelse {
+        out.writer.writeAll(text) catch return error.OutOfMemory;
+        return;
+    };
+    out.writer.writeAll(text[0 .. query_marker + 1]) catch return error.OutOfMemory;
+
+    const query_end = std.mem.findScalarPos(u8, text, query_marker + 1, '#') orelse text.len;
     var segment_start = query_marker + 1;
     while (segment_start < query_end) {
-        const segment_end = std.mem.findScalarPos(u8, raw_url, segment_start, '&') orelse query_end;
-        const equals = std.mem.findScalarPos(u8, raw_url, segment_start, '=') orelse segment_end;
-        out.writer.writeAll(raw_url[segment_start..equals]) catch return error.OutOfMemory;
+        const segment_end = std.mem.findScalarPos(u8, text, segment_start, '&') orelse query_end;
+        const equals = std.mem.findScalarPos(u8, text, segment_start, '=') orelse segment_end;
+        out.writer.writeAll(text[segment_start..equals]) catch return error.OutOfMemory;
         if (equals < segment_end) {
             out.writer.writeByte('=') catch return error.OutOfMemory;
-            if (sensitiveUrlQueryKey(raw_url[segment_start..equals])) {
+            if (sensitiveUrlQueryKey(text[segment_start..equals])) {
                 out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
             } else {
-                out.writer.writeAll(raw_url[equals + 1 .. segment_end]) catch return error.OutOfMemory;
+                out.writer.writeAll(text[equals + 1 .. segment_end]) catch return error.OutOfMemory;
             }
         }
         if (segment_end < query_end) out.writer.writeByte('&') catch return error.OutOfMemory;
         segment_start = segment_end + 1;
     }
-    out.writer.writeAll(raw_url[query_end..]) catch return error.OutOfMemory;
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    out.writer.writeAll(text[query_end..]) catch return error.OutOfMemory;
 }
 
 pub fn sanitizeAssistantText(text: []const u8) []const u8 {
@@ -4419,6 +4456,30 @@ test "redactUrlWithNoHost cuts a user name and password before a query key hides
         defer alloc.free(shown);
         try std.testing.expectEqualStrings(case.shown, shown);
         try std.testing.expect(std.mem.find(u8, shown, "pass") == null);
+    }
+}
+
+test "redactUrlForDisplay shows a port that is not a number as [redacted] and never moves the host" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://user:pass?token=x@host/", .shown = "https://user:[redacted]?token=[redacted]" },
+        .{ .url = "user:SECRETPW?x=@host", .shown = "user:[redacted]?x=@host" },
+        .{ .url = "https://example.com/@user/post", .shown = "https://example.com/@user/post" },
+        .{ .url = "https://user:pw@example.com/docs?token=abc&page=2", .shown = "https://[redacted]@example.com/docs?token=[redacted]&page=2" },
+        .{ .url = "https://example.com:8080/a@b", .shown = "https://example.com:8080/a@b" },
+        .{ .url = "https://evil.com:443?x=a@good.com", .shown = "https://evil.com:443?x=a@good.com" },
+        .{ .url = "https://user:pw@host/?email=a@b.com", .shown = "https://[redacted]@host/?email=a@b.com" },
+        .{ .url = "https://[::1]:8080/x", .shown = "https://[::1]:8080/x" },
+        .{ .url = "https://host:/x", .shown = "https://host:/x" },
+        .{ .url = "mailto:me@example.com", .shown = "[redacted]@example.com" },
+        .{ .url = "localhost:8080/x", .shown = "localhost:8080/x" },
+        .{ .url = "https://user:pa:ss/x", .shown = "https://user:[redacted]/x" },
+        .{ .url = "user:pa:ss/x", .shown = "user:[redacted]/x" },
+    };
+    for (cases) |case| {
+        const shown = try redactUrlForDisplay(alloc, case.url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
     }
 }
 
