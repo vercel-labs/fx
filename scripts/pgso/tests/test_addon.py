@@ -518,6 +518,15 @@ else:
 """
 
 
+def running(pid: int) -> bool:
+    """Whether the process `pid` still runs."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 class AddonRunTests(unittest.TestCase):
     """The #4229 deep review's cases, each a run of `python3 -m
     scripts.pgso.addon measure` in a repository of its own, so the test never
@@ -608,24 +617,30 @@ class AddonRunTests(unittest.TestCase):
         self.block.write_text("block")
         os.mkfifo(self.started)
         process = self.start(self.control, self.candidate)
+        benchmark = None
         try:
             # Opening the FIFO waits for the benchmark to open it, mid-run.
             with open(self.started) as started:
                 self.assertEqual("started", started.read())
+            benchmark = int(self.pid.read_text())
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            # The benchmark runs in its own session, so a run that leaves it
+            # behind leaves it running; it is stopped here, so a failing run
+            # of this test leaves no process behind either.
+            outlived = benchmark is not None and running(benchmark)
+            if outlived:
+                os.kill(benchmark, signal.SIGKILL)
+        # The benchmark the run started is gone with it.
+        self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
         self.assertIn("cancelled by SIGTERM", output)
         self.assert_left_alone(b"INSTALLED")
-        # The benchmark the run started is gone with it.
-        benchmark = int(self.pid.read_text())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(benchmark, 0)
 
 
 class AddonInputTests(unittest.TestCase):
