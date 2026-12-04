@@ -21587,9 +21587,9 @@ test "the doctor says when a v2 check stopped part way" {
     defer debug_trace.resetForTest();
     try debug_trace.configureForTest(alloc, path);
 
-    // The loop's own check passes once; the check inside the verification is
-    // the one that stops it.
-    var watch = CountingWatch{ .stop_after = 1 };
+    // The loop's own check passes; the second check inside the verification is
+    // the one that stops it, after the first line.
+    var watch = CountingWatch{ .stop_after = 2 };
     var cut = try doctorWith(&t.store, alloc, .{
         .limit = 64,
         .now_ms = io_mod.milliTimestamp(),
@@ -21599,7 +21599,48 @@ test "the doctor says when a v2 check stopped part way" {
     });
     defer cut.deinit(alloc);
 
+    // What the person reads: one session left unchecked, none found damaged.
+    try testing.expectEqual(@as(usize, 1), cut.unfinished);
+    try testing.expectEqual(@as(usize, 0), cut.checked);
+    try testing.expectEqual(@as(usize, 0), cut.damaged.items.len);
+
     const trace = try tracedStoreLog(alloc, path);
     defer alloc.free(trace);
     try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_doctor_stopped session=") != null);
+    // A stop past the first line, not at it.
+    try testing.expect(std.mem.find(u8, trace, "at=0\n") == null);
+}
+
+test "kept children stop with the caller and name the last one" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    // A family's children are strays once the root that owns them is gone.
+    const ids = try v1.fixture("family", 3);
+    const sessions = try std.Io.Dir.path.join(alloc, &.{ t.home, ".fx", "sessions" });
+    defer alloc.free(sessions);
+    var dir = try std.Io.Dir.cwd().openDir(io_mod.getIo(), sessions, .{});
+    defer dir.close(io_mod.getIo());
+    try dir.deleteTree(io_mod.getIo(), ids[0]);
+
+    const path = try std.Io.Dir.path.join(alloc, &.{ t.home, "kept-stop.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    // Both strays are walked; the loop's own check is the one that stops.
+    var watch = CountingWatch{ .stop_after = 2 };
+    var complete = true;
+    const kept = try keptChildrenUntil(&t.store, alloc, .{ .context = &watch, .requested = CountingWatch.requested }, &complete);
+    defer freeKeptChildren(alloc, kept);
+    try testing.expect(!complete);
+    try testing.expectEqual(@as(usize, 0), kept.len);
+
+    const trace = try tracedStoreLog(alloc, path);
+    defer alloc.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "action=KeptChildrenCancelled session=") != null);
 }
