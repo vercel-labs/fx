@@ -73,6 +73,9 @@
 #                                               save still saves itself       NoWriteAfterFault
 #   compaction-cancel-mutation-fault-retry      no write, but try /compact
 #                                               again                         FaultSaysReopen
+#   compaction-cancel-mutation-fault-again-retry
+#                                               another compaction after the
+#                                               fault says try again          FaultSaysReopen
 #
 # Usage: ./check.sh [config ...]
 set -eu
@@ -108,4 +111,5 @@ CompactionCancel compaction-cancel-save-fault - -deadlock
 CompactionCancel compaction-cancel-save-fault-today FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-writes NoWriteAfterFault -deadlock
 CompactionCancel compaction-cancel-mutation-fault-retry FaultSaysReopen -deadlock
+CompactionCancel compaction-cancel-mutation-fault-again-retry FaultSaysReopen -deadlock
 VERDICTS

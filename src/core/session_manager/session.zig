@@ -952,6 +952,18 @@ pub const Session = struct {
         session.synced_seq = synced;
     }
 
+    /// The fault every later write reports, once a write or sync failed the
+    /// session (D40); null while it can still be written.
+    pub fn failedCause(session: *Session) ?storage.IoFault {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        return switch (session.phase) {
+            .failed => session.fault orelse error.Io,
+            else => faultFromCode(session.sync_fault.load(.acquire)),
+        };
+    }
+
     /// Fails a live session with `cause`; the first cause is the one kept.
     fn markFailed(session: *Session, cause: storage.IoFault) void {
         switch (session.phase) {

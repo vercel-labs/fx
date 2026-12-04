@@ -2040,6 +2040,33 @@ test.skipIf(!tmuxAvailable())("a /compact whose save the disk refuses says to re
   }
 }, TIMEOUT * 4);
 
+test.skipIf(!tmuxAvailable())("a second /compact after the save the disk refused says to reopen the session again, not try again", async () => {
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-compact-fault-again-");
+  const trace = join(fixture.root, "again.trace.log");
+  try {
+    const app = await startApp(fixture, gateway, ["--resume", id], true, { ...faultEnv, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "context_compaction,session" }, blocksJustPast(log));
+    await app.session.sendText("/compact");
+    await app.session.waitForText(reopenText, TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    await app.session.sendText("/compact");
+    // The second compaction has failed once the trace holds two failures; its
+    // row then replaces the first one's.
+    const failures = () => readFileSync(trace, "utf8").split("event=transaction_failed").length - 1;
+    const deadline = Date.now() + TIMEOUT;
+    while (failures() < 2 && Date.now() < deadline) await Bun.sleep(50);
+    expect(failures()).toBe(2);
+    await app.session.waitForPane((pane) => !pane.includes("Compacting") && (pane.includes(reopenText) || pane.includes("Try /compact again")), TIMEOUT);
+    const pane = await app.session.capturePane();
+    expect(pane).toContain(reopenText);
+    expect(pane).not.toContain("Try /compact again");
+    expectTornCompactionTail(log);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 test("a turn whose own compaction the disk refuses ends fx ask with the reopen advice and no further write", async () => {
   const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-compaction-fault-");
   const trace = join(fixture.root, "ask.trace.log");

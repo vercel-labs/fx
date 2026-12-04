@@ -46,8 +46,11 @@
 (* compaction row says to reopen. "today" is fx before it: the raw fault   *)
 (* reads as a plain failure, so the row says to try /compact again and the *)
 (* turn tries to save itself as failed (`persistFailedTurnOnce`). The rest *)
-(* are planted bugs: "label_only" says to reopen but still writes, and     *)
-(* "quiet_retry" writes nothing but says to try again.                     *)
+(* are planted bugs: "label_only" says to reopen but still writes,         *)
+(* "quiet_retry" writes nothing but says to try again, and "first_only"    *)
+(* says to reopen after the fault but to try again after another           *)
+(* compaction in the same process, as fx did before the record store       *)
+(* asked whether the session still takes writes (`BlobHost.putRecord`).    *)
 (*                                                                         *)
 (* Code: the save as the turn starts (`persistPromptAtStart` in           *)
 (* src/core/agent/runtime/orchestrator.zig), the follow-up                 *)
@@ -80,7 +83,7 @@ CONSTANTS
     FaultHandling
 
 ASSUME {SavesAtStart, KeepsFinished, ChecksEachAttempt, SaveFaults} \subseteq BOOLEAN
-ASSUME FaultHandling \in {"uncertain", "today", "label_only", "quiet_retry"}
+ASSUME FaultHandling \in {"uncertain", "today", "label_only", "quiet_retry", "first_only"}
 
 \* "gateway": the build returns a cancel it sees. "other": the build does
 \* not look at the cancel.
@@ -102,10 +105,11 @@ VARIABLES
     faulted,     \* the summary's save failed with an I/O fault
     told,        \* what fx told the person after it: "none", "reopen", "retry"
     wroteAfterFault, \* fx tried another write for the turn after it
-    work         \* the turn holds steps or notes of its own to save
+    work,        \* the turn holds steps or notes of its own to save
+    again        \* another compaction ran in the same process after the fault
 
-faultVars == <<faulted, told, wroteAfterFault, work>>
-vars == <<phase, cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery, faulted, told, wroteAfterFault, work>>
+faultVars == <<faulted, told, wroteAfterFault, work, again>>
+vars == <<phase, cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery, faulted, told, wroteAfterFault, work, again>>
 
 TypeOK ==
     /\ phase \in Phases
@@ -121,6 +125,7 @@ TypeOK ==
     /\ told \in {"none", "reopen", "retry"}
     /\ wroteAfterFault \in BOOLEAN
     /\ work \in BOOLEAN
+    /\ again \in BOOLEAN
 
 \* The first notes request is out. The turn was saved first, or not.
 Init ==
@@ -137,6 +142,7 @@ Init ==
     /\ told = "none"
     /\ wroteAfterFault = FALSE
     /\ work \in BOOLEAN
+    /\ again = FALSE
 
 \* A shown status ends as `kind`; with none shown there is nothing to end.
 Settle(kind) == IF recovery = "shown" THEN kind ELSE recovery
@@ -221,9 +227,20 @@ SaveFault ==
     /\ logSummary' \in BOOLEAN
     /\ phase' = "ended"
     /\ recovery' = Settle("failed")
-    /\ told' = IF FaultHandling \in {"uncertain", "label_only"} THEN "reopen" ELSE "retry"
+    /\ told' = IF FaultHandling \in {"uncertain", "label_only", "first_only"} THEN "reopen" ELSE "retry"
     /\ wroteAfterFault' = (work \/ FaultHandling \in {"today", "label_only"})
-    /\ UNCHANGED <<cancelled, cancelledAt, notes, logPrompt, ending, provider, work>>
+    /\ UNCHANGED <<cancelled, cancelledAt, notes, logPrompt, ending, provider, work, again>>
+
+\* Another compaction in the same process after the fault, a second
+\* /compact or the next turn's own: the session refuses its record and
+\* summary writes (D40), so it saves nothing and says what the first said.
+CompactAgain ==
+    /\ phase = "ended"
+    /\ faulted
+    /\ ~again
+    /\ again' = TRUE
+    /\ told' = IF FaultHandling = "first_only" THEN "retry" ELSE told
+    /\ UNCHANGED <<phase, cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery, faulted, wroteAfterFault, work>>
 
 \* The summary is installed, and the request's next attempt begins.
 Install ==
@@ -283,6 +300,7 @@ Next ==
           \/ AttemptCancelled \/ Build \/ BuildCancelled \/ Send \/ Reply \/ Crash
        /\ UNCHANGED faultVars
     \/ SaveFault
+    \/ CompactAgain
 
 Spec == Init /\ [][Next]_vars
 

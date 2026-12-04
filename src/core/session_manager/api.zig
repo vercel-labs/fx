@@ -607,6 +607,12 @@ pub const Session = struct {
         return result.last_seq;
     }
 
+    /// The fault every later write reports once a write or sync failed this
+    /// session (D40); null while it can still be written.
+    pub fn failedCause(s: Session) ?IoFault {
+        return s.inner.failedCause();
+    }
+
     /// Stores a large body and returns its hash, once it is durable (D6).
     pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
         return s.inner.putBlob(bytes);

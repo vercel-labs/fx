@@ -1881,13 +1881,18 @@ const BlobHost = struct {
         return hash;
     }
 
-    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) session_child_store.BlobError!void {
+    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) session_child_store.RecordError!void {
         const host = from(ctx);
         const io = io_mod.getIo();
         host.life.lockUncancelable(io);
         defer host.life.unlock(io);
         const handle = host.session orelse return error.BlobStoreClosed;
-        const hash = handle.putBlob(bytes) catch |err| return host.storeFailed(err);
+        const hash = handle.putBlob(bytes) catch |err| {
+            // A session an earlier fault failed takes no more writes (D40),
+            // so this compaction can say only what the first one said: reopen.
+            if (handle.failedCause() != null) return error.SessionPersistenceUncertain;
+            return host.storeFailed(err);
+        };
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         try host.records_added.ensureUnusedCapacity(host.alloc, 1);
@@ -12016,6 +12021,10 @@ test "a compaction whose write may have landed reports the save as uncertain, an
     }
     // The session keeps the fault's own cause for every later write (D40).
     try testing.expectError(error.FileTooBig, commitPlainTurn(s, "second"));
+    // So a later compaction cannot keep its records either, and says what
+    // the first one said.
+    const records = result_store.compactorStore(try s.childCapability());
+    try testing.expectError(error.SessionPersistenceUncertain, records.write(testing.allocator, "compacted-M1.txt", "M1 first\n"));
     s.close();
 
     // The torn line is not a compaction: the reopened session holds the turn.
