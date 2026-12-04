@@ -15,14 +15,18 @@ const ui_render = @import("../render.zig");
 const Allocator = std.mem.Allocator;
 const Row = std.ArrayList(u8);
 
-/// The title, the blank row under it, and the server window.
-pub const max_inline_rows: u16 = menu.server_window + 2;
+/// The title and the blank row under it.
+const title_rows: u16 = 2;
+
+/// The title rows and the server window.
+pub const max_inline_rows: u16 = menu.server_window + title_rows;
 
 /// The lines a server's screen shows below its title in a panel of at most
 /// `row_budget` rows, the menu's `State.window`.
 pub fn serverWindow(row_budget: u16) usize {
-    return std.math.clamp(@as(usize, row_budget) -| 2, 1, menu.server_window);
+    return std.math.clamp(@as(usize, row_budget) -| title_rows, 1, menu.server_window);
 }
+
 /// Where a server's facts start: after `http`, `runs`, `file`, `status`,
 /// `protocol`, `error`.
 const fact_col: usize = 12;

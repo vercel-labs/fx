@@ -1535,7 +1535,7 @@ describe("/mcp in the shell", () => {
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws", async () => {
+  test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
     try {
       const root = createRoot({ mcpServers: { many: { type: "http", url: many.url(0) } } });
@@ -1598,6 +1598,13 @@ describe("/mcp in the shell", () => {
       await session.sendKeys("Up");
       const after = await waitForRows((rows) => selectedTool(rows) === "tool_01");
       expect(after.map((row) => row.text)).toEqual(short.map((row) => row.text));
+
+      // Grown back, a tool filter starts from the first line again.
+      await session.resizeWindow(100, 40);
+      await waitForRows((rows) => selectedTool(rows) === "tool_01" && rows.length > after.length);
+      await session.sendLiteral("t");
+      const filtered = await waitForRows((rows) => selectedTool(rows) === "tool_00");
+      expect(filtered.map((row) => row.text.split(/\s+/)[0])).toEqual(expect.arrayContaining(["http", "file", "status", "protocol"]));
     } finally {
       many.stop();
     }

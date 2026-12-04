@@ -3550,7 +3550,7 @@ pub fn Runtime(comptime App: type) type {
             syncUsageMenu(app);
             syncEffortMenu(app);
             syncSessionMenu(app, agent);
-            syncMcpHostMenu(app);
+            syncMcpHostMenu(app, agent);
         }
 
         fn syncUsageMenu(app: *App) void {
@@ -3562,8 +3562,12 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.effort_menu.setQuery(app.input_runtime.edit_state.input.items);
         }
 
-        fn syncMcpHostMenu(app: *App) void {
+        fn syncMcpHostMenu(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuFilterChanged")) return;
+            // A new tool filter keeps its selection in the lines drawn now,
+            // also when the terminal changed size since the last refresh.
+            if (comptime @hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow"))
+                input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(app, agent);
             app.mcp.hostMenuFilterChanged(app.input_runtime.edit_state.input.items);
         }
 
@@ -11981,8 +11985,6 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
             const McpState = struct {
                 host_menu: struct {
                     screen: enum { list, server, confirm } = .server,
-                    /// The arrow route sets the drawn window before each key.
-                    window: usize = 0,
                     confirm: ?struct {
                         pub fn asksOnRow(_: @This()) bool {
                             return false;
@@ -21647,13 +21649,13 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
     var app: McpOnlyFakeApp = .{ .alloc = alloc };
     defer app.input_runtime.deinit(alloc);
 
+    // This app has no agents, so its agent type is empty.
+    var no_agent: Runtime(McpOnlyFakeApp).AppAgent = .{};
     try app.input_runtime.edit_state.input.appendSlice(alloc, "gh");
-    Runtime(McpOnlyFakeApp).syncMcpHostMenu(&app);
+    Runtime(McpOnlyFakeApp).syncMcpHostMenu(&app, &no_agent);
     try std.testing.expectEqual(@as(usize, 1), app.mcp.filter_calls);
     try std.testing.expectEqualStrings("gh", app.mcp.last_filter[0..app.mcp.last_filter_len]);
 
-    // This app has no agents, so its agent type is empty.
-    var no_agent: Runtime(McpOnlyFakeApp).AppAgent = .{};
     try std.testing.expect(Runtime(McpOnlyFakeApp).exitComposerMenuIfActive(&app, &no_agent, "ctrl_c"));
     try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
