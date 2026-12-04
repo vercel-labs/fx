@@ -612,6 +612,18 @@ class ScanTests(unittest.TestCase):
                 repo.write({f"{folder}/plan.zig": '    // std.debug.print in a note\ntest "x" {\n    std.debug.print("x", .{});\n}\n'})
                 self.assertEqual(0, repo.check(name).returncode)
 
+    def test_a_test_in_a_nested_container_does_not_end_the_scan(self) -> None:
+        # Only a top-level test starts the file's tests, so a global after a
+        # struct's own test is still found.
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/plan.zig": 'const S = struct {\n    test "x" {}\n};\nvar count: u8 = 0;\n'})
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"{folder}/plan.zig:4: var count: u8 = 0;\n".encode(), result.stderr)
+
     def test_the_indexer_never_starts_a_process(self) -> None:
         repo = Repo(self)
         repo.write({"src/core/indexer/walk.zig": 'test "x" {\n    // fork(\n}\n', "src/tools/filesystem/glob_files.zig": "const c = std.process.Child;\n"})

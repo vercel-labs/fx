@@ -90,10 +90,13 @@ CLI_DIR = "src/core/cli"
 
 @dataclass(frozen=True)
 class Line:
+    """One line of a Zig file, with the text of its test blocks blanked, and
+    its code when the file was read with it (`Checker.lines`)."""
+
     path: str
     number: int
     text: str
-    code: str
+    code: str | None
 
 
 @dataclass(frozen=True)
@@ -111,19 +114,28 @@ class ShapeSourceError(Exception):
     """The source no longer has the structure the check reads."""
 
 
-def non_test_lines(path: str, text: str, facts: zig_facts.Facts) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose,
-    with its code: Zig's parser finds the test blocks and its tokenizer the
-    code (scripts/zig_facts.py), and a line ends at a line feed, as Zig
-    counts lines."""
-    if facts.error is not None or facts.code is None:
-        raise ShapeSourceError(f"{path}: {facts.error or 'Zig gave no code view'}")
-    in_test = {number for test in facts.tests for number in range(test.first, test.last + 1)}
-    return [
-        Line(path, number, raw, code)
-        for number, (raw, code) in enumerate(zip(text.split("\n"), facts.code.split("\n")), 1)
-        if number not in in_test
-    ]
+# Every byte but a line feed, as a space.
+BLANK = bytes(byte if byte == 0x0A else 0x20 for byte in range(256))
+
+
+def non_test_lines(path: str, data: bytes, facts: zig_facts.Facts) -> list[Line]:
+    """The lines of the Zig file `data` with the text of every `test` block
+    blanked, since tests use odd arguments on purpose, and with its code when
+    `facts` has it. Zig's parser finds the test blocks and its tokenizer the
+    code (scripts/zig_facts.py), and a line ends at a line feed, as Zig counts
+    lines. A line wholly inside a test block is left out."""
+    if facts.error is not None:
+        raise ShapeSourceError(f"{path}: {facts.error}")
+    views = [bytearray(data)] + ([] if facts.code is None else [bytearray(facts.code.encode("utf-8", "surrogateescape"))])
+    inside: set[int] = set()
+    for test in facts.tests:
+        # A test starts and ends at a token, so no character is cut.
+        for view in views:
+            view[test.start : test.end] = view[test.start : test.end].translate(BLANK)
+        inside.update(range(test.first + 1, test.last))
+    texts = [view.decode("utf-8", "surrogateescape").split("\n") for view in views]
+    codes = texts[1] if len(texts) > 1 else [None] * len(texts[0])
+    return [Line(path, number, raw, code) for number, (raw, code) in enumerate(zip(texts[0], codes), 1) if number not in inside]
 
 
 def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
@@ -138,6 +150,7 @@ def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
 
 
 def function_body(lines: list[Line], name: str) -> list[Line]:
+    """The lines of fn `name`, from `lines` read with their code."""
     header = re.compile(rf"^{WHITESPACE}*(?:pub{WHITESPACE}+)?fn{WHITESPACE}+{re.escape(name)}{WHITESPACE}*\(")
     for index, line in enumerate(lines):
         if not header.match(line.text):
@@ -155,7 +168,8 @@ def function_body(lines: list[Line], name: str) -> list[Line]:
 
 
 def help_flags(lines: list[Line]) -> dict[str, Line]:
-    """Flags named by `.flag` and flag-shaped `.usage` entries in a spec region."""
+    """Flags named by `.flag` and flag-shaped `.usage` entries in a spec
+    region, from `lines` read with their code."""
     flags: dict[str, Line] = {}
     entry = re.compile(r'\.(?:flag|usage) = "(-[^"]*)"')
     for line in lines:
@@ -184,23 +198,23 @@ class Checker:
         self.registry = json.loads((root / REGISTRY).read_text())
         self.exceptions = self.registry.get("exceptions", {})
         self.used_exceptions: set[tuple[str, str]] = set()
-        self.cache: dict[str, list[Line]] = {}
+        self.cache: dict[tuple[str, bool], list[Line]] = {}
 
-    def lines(self, path: str) -> list[Line]:
-        if path not in self.cache:
-            self.load([path])
-        return self.cache[path]
+    def lines(self, path: str, code: bool = False) -> list[Line]:
+        """The lines of the Zig file `path`; with `code`, each with its code."""
+        if (path, code) not in self.cache:
+            self.load([path], code)
+        return self.cache[(path, code)]
 
-    def load(self, paths: list[str]) -> None:
+    def load(self, paths: list[str], code: bool = False) -> None:
         """Reads each Zig file of `paths` not read yet, all in one run of Zig's
-        parser."""
-        missing = [path for path in dict.fromkeys(paths) if path not in self.cache]
+        parser; with `code`, each line's code too."""
+        missing = [path for path in dict.fromkeys(paths) if (path, code) not in self.cache]
         if not missing:
             return
-        facts = zig_facts.read(self.root, missing, code=True)
+        facts = zig_facts.read(self.root, missing, code=code)
         for path in missing:
-            text = (self.root / path).read_bytes().decode("utf-8", "surrogateescape")
-            self.cache[path] = non_test_lines(path, text, facts[path])
+            self.cache[(path, code)] = non_test_lines(path, (self.root / path).read_bytes(), facts[path])
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:
         if line is None:
@@ -294,7 +308,7 @@ class Checker:
         stable. An unregistered name is check_env's to report."""
         registered = self.registry.get("env", {})
         overrides: dict[str, Line] = {}
-        for line in function_body(self.lines(ENV_SETTINGS), "collect"):
+        for line in function_body(self.lines(ENV_SETTINGS, code=True), "collect"):
             for match in FX_LITERAL.finditer(line.text):
                 overrides.setdefault(match.group(1), line)
         for name, line in sorted(overrides.items()):
@@ -309,7 +323,7 @@ class Checker:
 
     def check_flags(self) -> None:
         flags: dict[str, Line] = {}
-        flags.update(help_flags(self.lines(COMMANDS)))
+        flags.update(help_flags(self.lines(COMMANDS, code=True)))
         for path in (CLI_SURFACE, CLI_ASK):
             for flag, line in parsed_flags(self.lines(path)).items():
                 flags.setdefault(flag, line)
@@ -361,7 +375,7 @@ class Checker:
             self.report(None, "registry", f'hand_parsed_files lists "{path}", which compares no flag by hand; remove it')
 
     def check_settings(self) -> None:
-        config = self.lines(CONFIG_RUNTIME)
+        config = self.lines(CONFIG_RUNTIME, code=True)
         profile = function_body(config, "parseProfileOnlyFields")
         project = function_body(config, "parseProjectSafeFields")
         for line in profile + project:

@@ -433,7 +433,8 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         lines = tree.text(source).split("\n")
         # The code view keeps every line break, so its lines are the file's.
         searched = facts.code.split("\n") if rule.code_only and facts.code is not None else lines
-        end = facts.tests[0].first - 1 if rule.until_test and facts.tests else len(lines)
+        first_test = next((test.first for test in facts.tests if test.top_level), None)
+        end = first_test - 1 if rule.until_test and first_test is not None else len(lines)
         hits = {number for number, line in enumerate(searched[:end], start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
             hits |= {number for number in facts.globals if number <= end}

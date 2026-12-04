@@ -10,7 +10,7 @@
 //!
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
-//!      "tests": [[FIRST, LAST, NAME], ...], each test block's lines and name
+//!      "tests": [[FIRST, LAST, NAME, START, END, TOP], ...], each test block
 //!      "globals": [LINE, ...],             each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "code": HEX}                        only with --code
@@ -25,9 +25,11 @@
 //! reads as ["other"].
 //!
 //! `tests` holds every test block, in a nested container too, in source
-//! order, with its name as Zig names it: the string decoded, or the
-//! identifier of a decltest; null for a test with no name. A line is what
-//! ends at a line feed, as Zig counts lines.
+//! order: its first and last lines, its name as Zig names it (the string
+//! decoded, or the identifier of a decltest; null for a test with no name),
+//! its bytes from START up to END, and TOP, 1 for a top-level declaration.
+//! A line is what ends at a line feed, as Zig counts lines. An eql call's
+//! IN_TEST is 1 inside a top-level test.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -103,7 +105,7 @@ const Source = struct {
     line_starts: []const u32,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
-    /// The token spans of the test blocks, in any container, in source order.
+    /// The token spans of the top-level test blocks.
     tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
 
     fn line(source: *const Source, token: Ast.TokenIndex) u32 {
@@ -314,6 +316,10 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }
     std.mem.sort(u32, globals.items, {}, std.sort.asc(u32));
 
+    // The top-level test blocks, which an eql call's IN_TEST reads.
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+    }
     // Every test block, in a nested container too, as Zig compiles each, in
     // source order: the parser stores nodes in no such order.
     var test_nodes: std.ArrayList(Ast.Node.Index) = .empty;
@@ -330,7 +336,6 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     // identifier; null for a test with no name.
     var test_names: std.ArrayList(?[]const u8) = .empty;
     for (test_nodes.items) |node| {
-        try source.tests.append(gpa, .{ tree.firstToken(node), tree.lastToken(node) });
         const name_token = tree.nodeData(node).opt_token_and_node[0].unwrap() orelse {
             try test_names.append(gpa, null);
             continue;
@@ -371,11 +376,14 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeByte(']');
     }
     try out.writeAll("],\"tests\":[");
-    for (source.tests.items, test_names.items, 0..) |span, test_name, n| {
+    for (test_nodes.items, test_names.items, 0..) |node, test_name, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("[{d},{d},", .{ source.line(span[0]), source.line(span[1]) });
+        const first = tree.firstToken(node);
+        const last = tree.lastToken(node);
+        try out.print("[{d},{d},", .{ source.line(first), source.line(last) });
         if (test_name) |name_bytes| try writeHex(out, name_bytes) else try out.writeAll("null");
-        try out.writeByte(']');
+        const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
+        try out.print(",{d},{d},{d}]", .{ tree.tokenStart(first), end, @intFromBool(isRootDecl(tree, node)) });
     }
     try out.writeAll("],\"globals\":[");
     for (globals.items, 0..) |line_number, n| {
@@ -421,6 +429,13 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try writeHex(out, try codeView(gpa, text));
     }
     try out.writeAll("}\n");
+}
+
+fn isRootDecl(tree: *const Ast, node: Ast.Node.Index) bool {
+    for (tree.rootDecls()) |decl| {
+        if (decl == node) return true;
+    }
+    return false;
 }
 
 fn isMemEql(value: Value) bool {

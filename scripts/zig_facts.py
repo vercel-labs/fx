@@ -49,12 +49,16 @@ class EqlCall:
 
 @dataclass(frozen=True)
 class Test:
-    """One test block, in any container: its first and last lines, and its
-    name as Zig names it, or None for a test with no name."""
+    """One test block, in any container: its first and last lines, its name
+    as Zig names it, or None for a test with no name, its bytes from `start`
+    up to `end`, and whether it is a top-level declaration."""
 
     first: int
     last: int
     name: str | None
+    start: int
+    end: int
+    top_level: bool
 
 
 @dataclass(frozen=True)
@@ -167,7 +171,10 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
             path,
             None,
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
-            tests=tuple(Test(first, last, None if name is None else text(name)) for first, last, name in entry["tests"]),
+            tests=tuple(
+                Test(first, last, None if name is None else text(name), start, end, bool(top))
+                for first, last, name, start, end, top in entry["tests"]
+            ),
             globals=tuple(entry["globals"]),
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))

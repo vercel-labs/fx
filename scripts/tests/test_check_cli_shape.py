@@ -244,6 +244,15 @@ class CheckCliShapeTests(unittest.TestCase):
                     self.run_check()
                 self.assertLess(time.perf_counter() - start, 5.0)
 
+    def test_a_compare_beside_a_test_on_one_line_is_still_read(self) -> None:
+        # Only the test block's own text is left out, so code that shares its
+        # line, which zig fmt would split, is still checked.
+        path = "src/core/cli/extra.zig"
+        self.files[path] = 'fn f(arg: []const u8) bool { return std.mem.eql(u8, arg, "--shared"); } test "t" { _ = std.mem.eql(u8, arg, "--in-a-test"); }\n'
+        problems = self.run_check()
+        self.assertOnly(problems, "parsing", "--shared is compared with an argument by hand")
+        self.assertEqual((path, 1), (problems[0].path, problems[0].number))
+
     def test_a_test_in_a_nested_container_is_skipped_too(self) -> None:
         self.files["src/core/cli/extra.zig"] = 'const S = struct {\n    test "nested" {\n        _ = std.mem.eql(u8, arg, "--in-a-nested-test");\n    }\n};\n'
         self.assertEqual([], self.run_check())
