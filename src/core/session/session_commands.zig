@@ -1515,11 +1515,11 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer detailed.deinit(app.alloc);
-            const msg = try app.alloc.print("model: {s}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {s}\nstep_limit: {d}", .{
-                provider_runtime.model(app),
+            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
+                text_utils.terminalSafe(provider_runtime.model(app)),
                 @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
                 permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
-                app.workspace_root,
+                text_utils.terminalSafe(app.workspace_root),
                 app.agent_step_limit,
             });
             defer app.alloc.free(msg);
@@ -2798,6 +2798,31 @@ test "session_commands handleSettings shows settings status" {
     try expectTranscriptContains(&app, "permission_mode: auto");
     try expectTranscriptContains(&app, "step_limit: 12");
     try std.testing.expect(std.mem.find(u8, app.text(), "startup_scrollback") == null);
+}
+
+test "session_commands settings status draws escapes in the model id and workspace as text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "ws\x1b]0;title\x07x");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "ws\x1b]0;title\x07x");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "acme/\x1b[31mred");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleSettings(&app, "");
+
+    try expectTranscriptContains(&app, "model: acme/\\x1b[31mred");
+    try expectTranscriptContains(&app, "/ws\\x1b]0;title\\x07x\n");
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x07) == null);
 }
 
 test "session_commands statusline shadow notice names the preference field" {

@@ -1425,9 +1425,10 @@ fn formatLoginProviderSwitchNotice(
         .gateway, .codex, .grok, .google => provider_catalog.find(target).name,
         .configured => target.label(),
     };
+    // The model comes from a catalog, and a configured name from the profile.
     return try alloc.print(
-        "New chats now use {s} with {s}. To go back, run fx provider {s}.",
-        .{ display_name, selected_model, previous_provider.label() },
+        "New chats now use {f} with {f}. To go back, run fx provider {f}.",
+        .{ text_utils.terminalSafe(display_name), text_utils.terminalSafe(selected_model), text_utils.terminalSafe(previous_provider.label()) },
     );
 }
 
@@ -9481,6 +9482,29 @@ test "formatLoginProviderSwitchNotice formats cross-provider switches and return
 
     try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .google, .google, "gemini-4-hydrogen"));
     try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .gateway, .gateway, "spacexai/grok-4.7"));
+}
+
+test "formatLoginProviderSwitchNotice draws escapes in the model and provider names as text" {
+    const alloc = std.testing.allocator;
+    var named: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    const name = "lab\x1b]0;t\x07";
+    @memcpy(named.configured.bytes[0..name.len], name);
+    named.configured.len = name.len;
+
+    // To a configured provider: its name and the catalog's model.
+    const to_named = (try formatLoginProviderSwitchNotice(alloc, .gateway, named, "acme/\x1b[31mred")).?;
+    defer alloc.free(to_named);
+    try std.testing.expectEqualStrings(
+        "New chats now use lab\\x1b]0;t\\x07 with acme/\\x1b[31mred. To go back, run fx provider gateway.",
+        to_named,
+    );
+    // Back from it: the name it leaves.
+    const from_named = (try formatLoginProviderSwitchNotice(alloc, named, .gateway, "acme/plain")).?;
+    defer alloc.free(from_named);
+    try std.testing.expectEqualStrings(
+        "New chats now use Vercel AI Gateway with acme/plain. To go back, run fx provider lab\\x1b]0;t\\x07.",
+        from_named,
+    );
 }
 
 test "activateProviderSelection reports switch notice when switching back to gateway from google and omits when unchanged" {
