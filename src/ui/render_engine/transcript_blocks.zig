@@ -4318,6 +4318,8 @@ test "a tool status line cut at a run of spaces ends at its last word" {
         .{ .text = "aa \x01 bbbbbb", .width = 7, .first = "aa \x01", .rest = "bbbbbb" },
         // A line of only spaces keeps them.
         .{ .text = "   bbbb", .width = 2, .first = "  ", .rest = "bbbb" },
+        // A line that ends at a line break, not at a cut, keeps its spaces.
+        .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .rest = "bbb" },
     };
     for (cases) |case| {
         const line = scanToolStatusLine(case.text, 0, case.width);
@@ -4339,6 +4341,8 @@ test "a notice line cut at a run of spaces ends at its last word" {
         .{ .text = "aa \x1b[1m bbbbbb", .width = 7, .first = "aa \x1b[1m", .rest = "bbbbbb" },
         // A line of only spaces keeps them.
         .{ .text = "   bbbb", .width = 2, .first = "  ", .rest = "bbbb" },
+        // A line that ends at a line break, not at a cut, keeps its spaces.
+        .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .rest = "bbb" },
     };
     for (cases) |case| {
         const line = scanNoticeLine(case.text, 0, case.width, false);
