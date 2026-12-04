@@ -293,12 +293,79 @@ fn load(alloc: Allocator, dir: *io.VerifiedDir) !?Installation {
     const stat = try file.stat(io.getIo());
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) return error.UnsafeSlackCredentialFile;
     const bytes = try io.readFileToEnd(alloc, &file, 65536);
-    // Every text fx saves here is visible ASCII (`string`, `validate_config`),
-    // written as a JSON string, so one saved as an array of numbers is not fx's.
+    return try decode(alloc, bytes);
+}
+
+/// The installation a saved `installation.json` holds, when fx could have
+/// written it. Every text fx saves here is visible ASCII (`string`,
+/// `validate_config`), written as a JSON string, so one saved as an array of
+/// numbers is not fx's. The result belongs to `alloc`, an arena.
+fn decode(alloc: Allocator, bytes: []const u8) !Installation {
     const record = (try json_decode.text_only.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
     if (record.version != 1 or !valid_id(record.app_id, "A") or !valid_id(record.team_id, "T") or !valid_id(record.bot_user_id, "UW") or !valid_id(record.bot_id, "B") or !valid_id(record.installed_by, "UW") or !std.mem.eql(u8, record.scope, bot_scope) or record.access_token.len == 0 or
         (record.refresh_token != null) != (record.expires_at_ms != null) or (record.refresh_token != null) != (record.refresh_expires_at_ms != null)) return error.InvalidSlackCredentialFile;
     return record;
+}
+
+/// A fuzzed `installation.json`: it loads or is refused, and one that loads
+/// writes back as fx saves it, with every text a JSON string, to bytes that
+/// load the same.
+fn fuzzDecode(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [8192]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const record = decode(alloc, buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    var saved: std.Io.Writer.Allocating = .init(alloc);
+    try text_utils.writeJsonCompact(record, &saved.writer);
+    _ = try json_decode.text_only.parseFromSliceLeaky(Installation, alloc, saved.written(), .{});
+    var again: std.Io.Writer.Allocating = .init(alloc);
+    try text_utils.writeJsonCompact(try decode(alloc, saved.written()), &again.writer);
+    try std.testing.expectEqualStrings(saved.written(), again.written());
+}
+
+test "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same" {
+    const fields = "\"bridge_origin\":\"https://fx.sh\",\"client_id\":\"123.456\",\"app_id\":\"A1\",\"team_id\":\"T1\",\"bot_user_id\":\"U1\",\"bot_id\":\"B1\",\"installed_by\":\"U2\",\"scope\":\"" ++ bot_scope ++ "\"";
+    try std.testing.fuzz({}, fuzzDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxe.xoxb-1\",\"refresh_token\":\"xoxe-1\",\"expires_at_ms\":1700000000000,\"refresh_expires_at_ms\":1702592000000}",
+            // A token as an array of its bytes, and one that is not UTF-8,
+            // which fx never writes.
+            "{\"version\":1," ++ fields ++ ",\"access_token\":[120,111,120,98],\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            "{\"version\":1," ++ fields ++ ",\"access_token\":[255],\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            // A refresh token with no expiry, and another version.
+            "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":\"xoxe-1\",\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+            "{\"version\":2," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+        }) ++ @import("fuzz_corpus").slack_installation.*),
+    });
+}
+
+test "every saved input of the slack_installation fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").slack_installation);
+}
+
+test "a saved Slack installation loads only as fx writes it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const fields = "\"bridge_origin\":\"https://fx.sh\",\"client_id\":\"123.456\",\"app_id\":\"A1\",\"team_id\":\"T1\",\"bot_user_id\":\"U1\",\"bot_id\":\"B1\",\"installed_by\":\"U2\",\"scope\":\"" ++ bot_scope ++ "\"";
+    const record = try decode(alloc, "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}");
+    try std.testing.expectEqualStrings("xoxb-1", record.access_token);
+    try std.testing.expectEqualStrings("U2", record.installed_by);
+    for ([_][]const u8{
+        "{\"version\":1," ++ fields ++ ",\"access_token\":[120,111,120,98],\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+        "{\"version\":1," ++ fields ++ ",\"access_token\":\"\",\"refresh_token\":null,\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+        "{\"version\":1," ++ fields ++ ",\"access_token\":\"xoxb-1\",\"refresh_token\":\"xoxe-1\",\"expires_at_ms\":null,\"refresh_expires_at_ms\":null}",
+    }) |bytes| {
+        if (decode(alloc, bytes)) |_| return error.TestUnexpectedResult else |_| {}
+    }
 }
 
 fn snapshot(action: Action, record: ?Installation) output.SlackSnapshot {
