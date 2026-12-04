@@ -1354,6 +1354,43 @@ test "a finish whose work never began saves its failure and how many messages ne
     try std.testing.expectEqual(longest.len, finishFailure(escaped).?.view().len);
 }
 
+fn fuzzFinishData(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [4096]u8 = undefined;
+    const data = buffer[0..smith.slice(&buffer)];
+    const end = finishEndFacts(data);
+    const failure = finishFailure(data);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    // What a finish line's data says reads back the same once fx saves it
+    // again for a report that is still owed.
+    const failure_text: ?[]const u8 = if (failure) |*read| read.view() else null;
+    const saved = (try finishData(arena_state.allocator(), failure_text, true, end)).?;
+    try std.testing.expectEqual(end, finishEndFacts(saved));
+    if (failure_text) |text| {
+        try std.testing.expect(text.len <= types.ModelFailureDiagnostic.max_bytes);
+        try std.testing.expectEqualStrings(text, finishFailure(saved).?.view());
+    } else try std.testing.expect(finishFailure(saved) == null);
+}
+
+test "a child_finished line's data reads as its end facts and failure, or as none, on fuzzed bytes, and what reads writes back the same" {
+    try std.testing.fuzz({}, fuzzFinishData, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"failure\":\"start_failed: ReceiverRestarting\",\"report\":true,\"unrun\":2}",
+            "{\"report\":true,\"by\":\"user\",\"cause\":\"user_stop\"}",
+            "{\"report\":true,\"by\":\"child\",\"cause\":\"fx_quit\",\"unrun\":0}",
+            "{\"failure\":\"model refused\",\"report\":false}",
+            "{\"closed\":true}",
+            "{\"by\":[\"user\"],\"cause\":7,\"unrun\":-1}",
+            "{\"failure\":\"\\u0000\\n\\\"\",\"unrun\":18446744073709551616}",
+            "not json",
+        }) ++ @import("fuzz_corpus").subagent_finish_data.*),
+    });
+}
+
+test "every saved input of the subagent_finish_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_finish_data);
+}
+
 test "a finish that owes a report saves who started its work and why it was cancelled" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
