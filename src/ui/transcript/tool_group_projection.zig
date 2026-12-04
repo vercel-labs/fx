@@ -9337,7 +9337,7 @@ const ShortTextScan = struct {
                             // A `(` that starts a word opens a subshell: a
                             // `\` at the end of a comment joins no lines, so
                             // the words before it end at the comment's newline.
-                            const before = wordsEndBefore(command, self.index - 1);
+                            const before = command_lex.endBeforeContinuations(command, self.index - 1);
                             const pattern = !word_start and !command_lex.opensArrayAt(command, before) and qualifiesWordAt(command, before, self.index);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
@@ -9475,23 +9475,10 @@ const ShortTextScan = struct {
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
-    /// `files=(a b)`, where a line continuation may come before the `(`.
+    /// `files=(a b)`, where a line continuation may come before the `(`,
+    /// the `=`, or the `+`, and in the name.
     fn opensArray(self: *const ShortTextScan) bool {
         return command_lex.opensArrayAt(self.command, self.joinedAt());
-    }
-
-    /// Where the words before the `(` at `open` end, before the line
-    /// continuations right in front of it, as the shell reads `a=\<newline>(`
-    /// as `a=(`. A `\` that another `\` quotes joins no lines.
-    fn wordsEndBefore(command: []const u8, open: usize) usize {
-        var end = open;
-        while (end >= 2 and command[end - 1] == '\n') {
-            var slashes: usize = 0;
-            while (slashes < end - 1 and command[end - 2 - slashes] == '\\') slashes += 1;
-            if (slashes % 2 == 0) break;
-            end -= 2;
-        }
-        return end;
     }
 
     /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
@@ -17198,6 +17185,10 @@ test "a line continuation between the bytes of an operator changes no short comm
         .{ .joined = "cat << EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat << \\\nEOF\nThe model's notes\nEOF\nwc -l notes.md" },
         .{ .joined = "cat <<EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <<E\\\nOF\nThe model's notes\nEOF\nwc -l notes.md" },
         .{ .joined = "files=(a b); ls -la; wc -l y", .split = "files=\\\n(a b); ls -la; wc -l y" },
+        .{ .joined = "files=(a # it's\n b); ls -la; wc -l y", .split = "files\\\n=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files+=(a # it's\n b); ls -la; wc -l y", .split = "files+\\\n=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files+=(a # it's\n b); ls -la; wc -l y", .split = "files\\\n+=(a # it's\n b); ls -la; wc -l y" },
+        .{ .joined = "files=(a # it's\n b); ls -la; wc -l y", .split = "fi\\\nles=(a # it's\n b); ls -la; wc -l y" },
         .{ .joined = "ls *(N)\nwc -l y", .split = "ls *\\\n(N)\nwc -l y" },
         .{ .joined = "ls *(N)\nwc -l y", .split = "ls *(\\\nN)\nwc -l y" },
     }) |case| {
@@ -17211,6 +17202,7 @@ test "a line continuation between the bytes of an operator changes no short comm
     }
     try std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md")).?);
     try std.testing.expectEqualStrings("grep, wc", (try shortCommand(a, "grep x <\\\n<\\\n< \"it's\" && wc -l y")).?);
+    try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "files+\\\n=(a # it's\n b); ls -la; wc -l y")).?);
     // A `\` at the end of a comment joins nothing, so the `(` on the next
     // line opens a subshell, and an escaped `\` before a newline is no
     // continuation either.
@@ -17354,6 +17346,10 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
         "echo $(( $(a+=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
         "echo $(( $(a=( 1 # ) don't\n 2 ); echo ${#a[@]}) ))\nls -la",
         "echo $(( $(a=\\\n(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        // A line continuation before the `=` or the `+` joins the name.
+        "echo $(( $(a\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a+\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "echo $(( $(a\\\n+=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
         // zsh reads a `#` right after an array's `)` as a comment.
         "echo $(( $(a=(1 2)# don't\necho ${#a[@]}) ))\nls -la",
         // bash reads `f( )` as a function's empty `()`, so the `#` after it

@@ -17248,6 +17248,44 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note keeps a trailing backslash target, and a ( after &>, &>>, or <> runs nothing",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-redirect-target-note-");
+      // sh, dash, and bash take the last `\` as the target of `&>` or `>`, a file named `\`, and run the first
+      // two. sh, bash, and zsh reject a `(` right after `&>`, `&>>`, or `<>`, so the last three run nothing.
+      const commands = [
+        "su -c 'rm -rf /tmp/x &> \\'",
+        "su -c 'git reset --hard > \\'",
+        "su -c 'git reset &>(cat) --hard'",
+        "su -c 'git reset &>>(cat) --hard'",
+        "su -c 'git reset <>(cat) --hard'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_redirect_target_${index}`, command)),
+        finalText("all five commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the five commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, true, false, false, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an su -c script's removal note reads the line continuation after a process substitution's word",
     async () => {
       const root = createIsolatedRoot("fx-acp-procsub-risk-note-");
@@ -18588,6 +18626,7 @@ describe("acp: model-independent", () => {
       const gateway = startFakeGateway([]);
       const codex = startAcpFakeCodex({ modelsStatus: 503 });
       writeSeededAcpChatGptLogin(root.home, codex.accessToken);
+      const tracePath = join(root.root, "trace.log");
       try {
         client = await AcpClient.create({
           cwd: root.workspace,
@@ -18595,6 +18634,8 @@ describe("acp: model-independent", () => {
             ...fakeGatewayEnv(root, gateway),
             FX_TEST_OPENAI_CODEX_RESPONSES_URL: codex.responsesUrl,
             FX_TEST_OPENAI_CODEX_MODELS_URL: codex.modelsUrl,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "provider",
           },
         });
         await startAutoSession(client);
@@ -18604,6 +18645,8 @@ describe("acp: model-independent", () => {
         );
         expect(codex.modelRequests.length).toBeGreaterThan(0);
         expect(JSON.stringify(switched)).not.toContain(codex.accessToken);
+        // The trace keeps the HTTP status, so a bug report shows why.
+        expect(readFileSync(tracePath, "utf8")).toContain("acp catalog rejected provider=codex category=gateway_unavailable http_status=503");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

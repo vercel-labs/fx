@@ -438,7 +438,10 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = provider_runtime.modelOf(app, agent) }, true);
+                // A catalog's model id is outside text (R4.6).
+                const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
                 return;
             }
 
@@ -1159,7 +1162,7 @@ pub fn Commands(comptime App: type) type {
         fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
-            const line = try app.alloc.print("{s}{s} for {s}", .{ prefix, agent.effort.displayLabel(), provider_runtime.modelOf(app, agent) });
+            const line = try app.alloc.print("{s}{s} for {f}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1212,9 +1215,9 @@ pub fn Commands(comptime App: type) type {
         /// capabilities the caller read, so the notice explains the same read that found no levels.
         fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
-                try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
+                try app.alloc.print("levels for {f} are still loading; try {s} again in a moment", .{ text_utils.terminalSafe(model), retry })
             else
-                try app.alloc.print("{s} has no levels to choose from", .{model});
+                try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
         }
@@ -1255,9 +1258,9 @@ pub fn Commands(comptime App: type) type {
             }
             // Only a well-formed level name is repeated back.
             const message = if (parsed) |effort|
-                try app.alloc.print("{s} is not available for {s}; levels: {s}", .{ effort.label(), model, offered.items })
+                try app.alloc.print("{s} is not available for {f}; levels: {s}", .{ effort.label(), text_utils.terminalSafe(model), offered.items })
             else
-                try app.alloc.print("levels for {s}: {s}", .{ model, offered.items });
+                try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
             return .done;
@@ -4024,6 +4027,38 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.effort_sync_count);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "session_commands model and effort notices draw escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    const model = "acme/\x1b[31mred";
+    var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+    defer app.deinit();
+
+    // No levels, and levels still loading.
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
+    app.model_cache_loading = true;
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    app.model_cache_loading = false;
+
+    // A level the model does not list, no level, and one it lists.
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls(model, &efforts, false);
+    for ([_][]const u8{ "low", "?", "high" }) |level| {
+        app.clearTranscript();
+        try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), level) == .done);
+        try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+    }
+
+    // `/model` with nothing after it names the model in use.
+    app.clearTranscript();
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
+    try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+    try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
 }
 
 test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {

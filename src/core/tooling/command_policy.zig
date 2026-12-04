@@ -1599,6 +1599,15 @@ test "an su -c script's first command keeps an &> redirection, a process substit
         .{ "su -c 'git reset 2> >(cat) --hard'", discard },
         .{ "su -c 'rm -rf /tmp/x \\'", removal },
         .{ "su -c 'git reset --hard \\'", discard },
+        // sh, dash, and bash also take a `\` at the end as a redirection's
+        // target, a file named `\`, and run the command.
+        .{ "su -c 'rm -rf /tmp/x > \\'", removal },
+        .{ "su -c 'rm -rf /tmp/x >\\'", removal },
+        .{ "su -c 'rm -rf /tmp/x &> \\'", removal },
+        .{ "su -c 'git reset --hard > \\'", discard },
+        .{ "su -c 'git reset --hard &>\\'", discard },
+        // bash and zsh read a `<( )` after `&>` as its target.
+        .{ "su -c 'git reset &><(echo 1) --hard'", discard },
     }) |case| {
         std.testing.expectEqualStrings(case[1], command_risk_note_for(case[0]) orelse "none") catch |err| {
             std.debug.print("command: {s}\n", .{case[0]});
@@ -1606,7 +1615,17 @@ test "an su -c script's first command keeps an &> redirection, a process substit
         };
     }
     // A lone `&` or `&&` still ends the first command, so `rm` gets no target.
-    for ([_][]const u8{ "su -c 'rm -rf & foo'", "su -c 'rm -rf && foo'" }) |command| {
+    // sh, bash, and zsh reject a `(` right after `&>`, `&>>`, or `<>`, so
+    // those scripts run nothing.
+    for ([_][]const u8{
+        "su -c 'rm -rf & foo'",
+        "su -c 'rm -rf && foo'",
+        "su -c 'git reset &>(cat) --hard'",
+        "su -c 'git reset &>>(cat) --hard'",
+        "su -c 'git reset <>(cat) --hard'",
+        "su -c 'git reset &>(echo 1\n) --hard'",
+        "su -c 'rm -rf <>(cat) /tmp/x'",
+    }) |command| {
         std.testing.expect(command_risk_note_for(command) == null) catch |err| {
             std.debug.print("command: {s}\n", .{command});
             return err;

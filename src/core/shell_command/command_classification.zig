@@ -45,6 +45,14 @@ const Redirection = enum {
         return if (self == .none) .amp else .operator;
     }
 
+    /// Whether the byte `ch` is the `>` of `&>`, `&>>`, or `<>`, so a `(`
+    /// right after it opens no `>( )`: sh, bash, and zsh reject `&>(cat)`,
+    /// `&>>(cat)`, and `<>(cat)`. zsh reads `>>(cat)` and `<<(cat)` as a
+    /// `>` or `<` and a process substitution, so those stay one.
+    fn takesGreaterThan(self: Redirection, ch: u8) bool {
+        return ch == '>' and (self == .amp or self == .amp_gt or self == .lt);
+    }
+
     /// The state after the byte `ch`, read on its own and joining no
     /// redirection as `&` or `|`. Null when `ch` is a `<` or `>` that no
     /// operator takes, as in `>&>`, `>>>`, or `><`, which the shell rejects.
@@ -379,8 +387,9 @@ pub fn word_end(input: []const u8, start: usize) ?usize {
 /// `word_end` reads it, with two more pieces that bash and zsh read: a
 /// `<( )` or `>( )` anywhere in it, also as a redirection's target, as in
 /// `--prompt=<(pwd)` or `> >(cat)`, and a `\` at the very end of the input,
-/// which the shell keeps as a byte of the word. Null when a piece never
-/// closes or a redirection never gets its target.
+/// which the shell keeps as a byte of the word, also as a redirection's
+/// target. Null when a piece never closes or a redirection never gets its
+/// target, as the `>` of `&>`, `&>>`, or `<>` before a `(`.
 pub fn commandWordEnd(input: []const u8, start: usize) ?usize {
     return shellTextEnd(input, start, .command_word, 0);
 }
@@ -419,7 +428,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
         var joined = false;
         switch (text) {
             .word, .command_word => {
-                if (text == .command_word) {
+                if (text == .command_word and !redirection.takesGreaterThan(ch)) {
                     if (processSubstitutionOpen(input, i)) |open| {
                         // The substitution is a piece of the word, and it is
                         // the target of a redirection before it.
@@ -459,7 +468,9 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             },
         }
         if (ch == '\\') {
-            if (i + 1 >= input.len) return if (text == .command_word and redirection == .none) i + 1 else null;
+            // sh, dash, and bash keep a `\` at the very end as a byte of the
+            // word, also as a redirection's target, as in `> \`.
+            if (i + 1 >= input.len) return if (text == .command_word) i + 1 else null;
             if (!joinsLines(input, i)) redirection = .none;
             i += 2;
             continue;
@@ -1228,10 +1239,32 @@ test "a command's word holds a process substitution anywhere and a backslash at 
     try std.testing.expectEqual(@as(?usize, 11), commandWordEnd("< <(echo 1) x", 0));
     try std.testing.expectEqual(@as(?usize, 3), commandWordEnd("x \\", 2));
     try std.testing.expectEqual(@as(?usize, 11), commandWordEnd("&>/dev/null x", 0));
+    // sh, dash, and bash keep a `\` at the very end as the redirection's
+    // target, a file named `\`.
+    try std.testing.expectEqual(@as(?usize, 3), commandWordEnd("> \\", 0));
+    try std.testing.expectEqual(@as(?usize, 2), commandWordEnd(">\\", 0));
+    try std.testing.expectEqual(@as(?usize, 4), commandWordEnd("&> \\", 0));
+    try std.testing.expectEqual(@as(?usize, 4), commandWordEnd("2>>\\", 0));
+    // After a whole operator, a `<( )` or `>( )` is its target: bash and zsh
+    // read `&><(echo 1)`, `&>><(echo 1)`, `>>>(cat)`, and `&> >(cat)` so.
+    // zsh reads `>>(cat)` as `>` and `>(cat)`.
+    try std.testing.expectEqual(@as(?usize, 11), commandWordEnd("&><(echo 1) x", 0));
+    try std.testing.expectEqual(@as(?usize, 12), commandWordEnd("&>><(echo 1) x", 0));
+    try std.testing.expectEqual(@as(?usize, 8), commandWordEnd(">>>(cat) x", 0));
+    try std.testing.expectEqual(@as(?usize, 9), commandWordEnd("&> >(cat) x", 0));
+    try std.testing.expectEqual(@as(?usize, 7), commandWordEnd(">>(cat) x", 0));
     // A substitution or redirection that never closes or gets no target ends no word.
     try std.testing.expectEqual(@as(?usize, null), commandWordEnd("<(echo", 0));
     try std.testing.expectEqual(@as(?usize, null), commandWordEnd(">\nx", 0));
-    try std.testing.expectEqual(@as(?usize, null), commandWordEnd("> \\", 0));
+    // The `>` of `&>`, `&>>`, and `<>` belongs to the operator, so the `(`
+    // after it opens nothing: sh, bash, and zsh reject each, also with a
+    // line continuation or a newline in it.
+    for ([_][]const u8{ "&>(cat) x", "&>>(cat) x", "<>(cat) x", "&>(echo 1\n) x", "&\\\n>(cat) x", "<\\\n>(cat) x" }) |word| {
+        std.testing.expectEqual(@as(?usize, null), commandWordEnd(word, 0)) catch |err| {
+            std.debug.print("word: {s}\n", .{word});
+            return err;
+        };
+    }
     // `word_end` keeps reading neither: the tail of `CI=a<(echo x)` is not peeled.
     try std.testing.expectEqual(@as(?usize, null), word_end("CI=a<(echo x); rm -rf /tmp/x", 0));
     try std.testing.expectEqual(@as(?usize, null), word_end("x \\", 2));
