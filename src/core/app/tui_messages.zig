@@ -78,25 +78,22 @@ const State = struct {
     turn_end: ?TurnEnd = null,
 };
 
-var state: ?*State = null;
+/// The one state, made with the process, so the TUI's reply always has its
+/// messages to come from: nothing falls back to the engine's render path.
+var state: State = .{};
 var state_mutex: std.Io.Mutex = .init;
 var checked = false;
 
-/// The messages' state, or null in a libfx build, a unit test build, or when
-/// it could not be made.
+/// The messages' state, or null in a libfx build or a unit test build.
 fn active() ?*State {
     if (comptime build_options.libfx or builtin.is_test) return null;
     state_mutex.lockUncancelable(io_mod.getIo());
     defer state_mutex.unlock(io_mod.getIo());
-    if (checked) return state;
-    checked = true;
-    const created = std.heap.c_allocator.create(State) catch {
-        debug_trace.logf("tui_messages", "event=off err=OutOfMemory", .{});
-        return null;
-    };
-    created.* = .{ .file = testFile() };
-    state = created;
-    return created;
+    if (!checked) {
+        checked = true;
+        state.file = testFile();
+    }
+    return &state;
 }
 
 /// The file `FX_TEST_TUI_MESSAGES` names, made empty, or null.
