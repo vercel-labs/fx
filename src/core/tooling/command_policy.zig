@@ -1258,6 +1258,39 @@ test "command notes read two or more digits before a redirection as bash does to
     try std.testing.expect(command_risk_note_for("nice -n 2>/dev/null rm -rf /tmp/x") == null);
 }
 
+test "command notes read the program after env's assignment or timeout's duration and their redirections" {
+    // sh, dash, bash, and zsh run the program after a redirection that
+    // follows env's assignment or timeout's duration, and they remove the
+    // line continuation in env's `C\<newline>I=1` first. bash reads
+    // `10>/dev/null` as a redirection only.
+    const commands = [_][]const u8{
+        "env CI=1 >/dev/null ",
+        "env CI=1 2>&1 ",
+        "timeout 5 >/dev/null ",
+        "timeout 5 2>/dev/null ",
+        "env C\\\nI=1 ",
+        "env CI=1 10>/dev/null ",
+        "timeout 5 10>/dev/null ",
+    };
+    inline for (commands) |prefix| {
+        const removal = prefix ++ "rm -rf /tmp/x";
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(removal) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{removal});
+            return err;
+        };
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(removal).?);
+        const grep = prefix ++ "grep foo";
+        std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(grep, 1, "") orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{grep});
+            return err;
+        };
+    }
+    // A `$` keeps the policy from joining the line continuation first, and
+    // the shell still reads `CI=1`.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$(echo 1) env C\\\nI=1 rm -rf /tmp/x").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("env C\\\nI=1 grep $HOME", 1, "").?);
+}
+
 test "nice's and stdbuf's arguments end at a newline, a comment, or an operator, so the next command is read" {
     const removal = "note: command may remove files forcefully";
     // sh, dash, bash, and zsh run `rm` or `grep` after nice or stdbuf fails.
