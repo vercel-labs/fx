@@ -370,8 +370,8 @@ test {
     _ = @import("core/output/transcript_release.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/output/worker_status.zig");
-    _ = @import("libfx/permissions/approval_amendment.zig");
-    _ = @import("libfx/permissions/approval_decision.zig");
+    _ = @import("ui/permissions/approval_amendment.zig");
+    _ = @import("ui/permissions/approval_decision.zig");
     _ = @import("ui/permissions/approval_prompt.zig");
     _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("host/permissions/auto_classifier_context.zig");

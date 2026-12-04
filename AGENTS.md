@@ -189,7 +189,7 @@ Runtime state lives under `~/.fx/sessions/<session-id>/` (`session.json`, `backg
 
 ## Permissions
 
-Security is permission-first. All sensitive tool behavior must integrate with `src/libfx/permissions/permissions.zig`. It is the front door of `src/libfx/permissions/`: outside code imports only it, and the import rules driver rejects an import past it (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`). The auto reviewer is host code in `src/host/permissions/`, and the approval prompt is screen code in `src/ui/permissions/`.
+Security is permission-first. All sensitive tool behavior must integrate with `src/libfx/permissions/permissions.zig`. It is the front door of `src/libfx/permissions/`: outside code imports only it, and the import rules driver rejects an import past it (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`). The auto reviewer is host code in `src/host/permissions/`. The approval prompt and the approval card's state machine (`approval_decision.zig` and `approval_amendment.zig`) are screen code in `src/ui/permissions/`.
 
 * `permission_mode` controls baseline (`ask`, `auto`, or `full-access`; `yolo` remains an alias). Full access bypasses fx permission policy
 

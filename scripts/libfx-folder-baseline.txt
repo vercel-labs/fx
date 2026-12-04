@@ -213,9 +213,6 @@ src/libfx/mcp/features/tools.zig -> src/core/images/image_data.zig
 src/libfx/mcp/selected_schema.zig -> src/core/config/context_limits.zig
 src/libfx/mcp/tool_result.zig -> src/core/images/image_data.zig
 src/libfx/mcp/tool_search.zig -> src/core/config/context_limits.zig
-src/libfx/permissions/approval_amendment.zig -> src/core/input/editor_state.zig
-src/libfx/permissions/approval_amendment.zig -> src/core/input/text_boundaries.zig
-src/libfx/permissions/approval_decision.zig -> src/core/input/editor_state.zig
 src/libfx/permissions/command_admission.zig -> src/core/execution/command_environment.zig
 src/libfx/permissions/command_admission.zig -> src/core/runner/runner.zig
 src/libfx/permissions/command_admission.zig -> src/core/shell_command/command_effect.zig

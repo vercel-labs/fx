@@ -1,5 +1,5 @@
 const std = @import("std");
-const approval_decision = @import("../../libfx/permissions/permissions.zig").approval_decision;
+const approval_decision = @import("../permissions/approval_decision.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const types = @import("../../core/shared/types.zig");
