@@ -89,7 +89,7 @@ fn parseProjectSafeFields(root: std.json.Value) void {
 }
 """
 
-ACP_SESSIONS = r"""fn writeModelOption(w: *std.Io.Writer) !void {
+ACP_CONFIG_OPTIONS = r"""fn writeModelOption(w: *std.Io.Writer) !void {
     try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"type\":\"select\"}");
 }
 """
@@ -147,7 +147,7 @@ class CheckCliShapeTests(unittest.TestCase):
             check_cli_shape.CONFIG_RUNTIME: CONFIG_RUNTIME,
             check_cli_shape.ENV_SETTINGS: ENV_SETTINGS,
             check_cli_shape.SETTINGS_KEYS: SETTINGS_KEYS,
-            check_cli_shape.ACP_SESSIONS: ACP_SESSIONS,
+            check_cli_shape.ACP_CONFIG_OPTIONS: ACP_CONFIG_OPTIONS,
             check_cli_shape.ACP_SERVER: ACP_SERVER,
             check_cli_shape.MAIN: MAIN,
             check_cli_shape.COMMAND_SPECS: COMMAND_SPECS,
@@ -177,6 +177,12 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(1, len(problems), [problem.render() for problem in problems])
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
+
+    def test_the_real_config_option_file_writes_the_config_options(self) -> None:
+        # A move that leaves the check naming a file that no longer writes them makes every run option look stale.
+        root = pathlib.Path(__file__).resolve().parents[2]
+        text = (root / check_cli_shape.ACP_CONFIG_OPTIONS).read_text(encoding="utf-8")
+        self.assertGreaterEqual(len(set(check_cli_shape.ACP_CONFIG_ID.findall(text))), 3)
 
     def test_clean_tree_passes_and_test_blocks_are_ignored(self) -> None:
         self.assertEqual([], self.run_check())
@@ -363,7 +369,7 @@ class CheckCliShapeTests(unittest.TestCase):
 
     def test_acp_config_option_needs_a_run_options_row(self) -> None:
         self.edit(
-            check_cli_shape.ACP_SESSIONS,
+            check_cli_shape.ACP_CONFIG_OPTIONS,
             "}\n",
             '}\n\nfn writeFastOption(w: *std.Io.Writer) !void {\n    try w.writeAll("{\\\"id\\\":\\\"fast\\\",\\\"name\\\":\\\"Fast\\\"}");\n}\n',
         )
