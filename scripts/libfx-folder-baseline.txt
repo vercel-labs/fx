@@ -160,7 +160,6 @@ src/libfx/lib.zig -> src/core/execution/command_contract.zig
 src/libfx/lib.zig -> src/core/gateway/gateway_provider.zig
 src/libfx/lib.zig -> src/core/gateway/model_catalog.zig
 src/libfx/lib.zig -> src/core/gateway/provider_set.zig
-src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
 src/libfx/lib.zig -> src/core/output/activity_status.zig
 src/libfx/lib.zig -> src/core/output/compaction_activity.zig
 src/libfx/lib.zig -> src/core/output/output_contracts.zig

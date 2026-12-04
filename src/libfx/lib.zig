@@ -61,8 +61,6 @@ pub const oauth_transport = @import("../core/auth/oauth_transport.zig");
 pub const model_catalog = @import("../core/gateway/model_catalog.zig");
 pub const output_contracts = @import("../core/output/output_contracts.zig");
 pub const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
-// The wasm root's panic handler: it installs this as its own `panic`.
-pub const wasm_panic = @import("../core/hosts/wasm_panic.zig");
 // The engine files and build options src/protocol/libfx/ reaches; later slices replace them with API names.
 pub const build_options = @import("build_options");
 pub const debug_trace = @import("shared").debug_trace;

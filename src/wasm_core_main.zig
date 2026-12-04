@@ -37,7 +37,7 @@ comptime {
     }
 }
 
-pub const panic = libfx.wasm_panic.panic;
+pub const panic = @import("core/hosts/wasm_panic.zig").panic;
 
 pub fn main(init: std.process.Init) !void {
     io_mod.setIo(init.io);
