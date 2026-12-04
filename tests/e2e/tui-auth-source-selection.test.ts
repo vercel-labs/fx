@@ -12306,6 +12306,116 @@ tmuxTest(
   60_000,
 );
 
+/// Saves an AI Gateway session, then starts fx with its first instance on
+/// Codex, launches a second instance, and resumes the saved session there, so
+/// the instance on show runs on AI Gateway. The gateway counts its credits
+/// requests and answers that the team has Token Pass; its catalog has no Token
+/// Pass marks, so only a credits answer can say so. Returns once the Token
+/// Pass check has answered.
+async function showGatewayInstanceBesideCodexFirst() {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-token-pass-codex-first-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  const workspace = join(home, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  let credits = 0;
+  gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_SEED_REPLY")], {
+    usage: (url) => {
+      if (url.pathname !== "/coding-agent/v1/credits") return null;
+      credits += 1;
+      return Response.json({
+        balance: "12.50",
+        token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+      });
+    },
+  });
+  oauth = startFakeOAuth(null);
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  const models = { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" };
+  const settingsPath = join(home, ".fx", "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({ provider: "gateway", credential_source: "fx_login", models }) + "\n", { mode: 0o600 });
+  const seeded = await runFx(["ask", "--json", "Save the AI Gateway session."], {
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+    },
+    timeoutMs: TIMEOUT,
+  });
+  expect(seeded.code, `stdout: ${seeded.stdout}\nstderr: ${seeded.stderr}`).toBe(0);
+  expect(seeded.stdout).toContain("GATEWAY_SEED_REPLY");
+  // The first instance runs on Codex, and no Token Pass answer is saved.
+  writeFileSync(settingsPath, JSON.stringify({ provider: "codex", credential_source: "fx_login", models }) + "\n", { mode: 0o600 });
+  rmSync(join(home, ".fx", "token-pass.json"), { force: true });
+
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    ...chatgptOauth.env,
+    AI_GATEWAY_API_KEY: undefined,
+    FX_MODEL: undefined,
+    FX_TRACE_SCOPES: "token_pass",
+  }, workspace);
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("/launch");
+  await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+  const creditsBeforeShow = credits;
+  await session.sendText("/resume");
+  await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
+  await session.sendKeys("Enter");
+  await session.waitForText("* session resumed:", TIMEOUT);
+  await waitForTrace(tracePath, "check answered");
+  return { fx: session, tracePath, creditsBeforeShow, credits: () => credits };
+}
+
+// FXC-2999: the check asked the first instance's provider, Codex, which has
+// no credits lookup, so no credits request left fx and it answered none.
+tmuxTest(
+  "the Token Pass check asks AI Gateway's credits when the first instance runs on Codex",
+  async () => {
+    const shown = await showGatewayInstanceBesideCodexFirst();
+
+    expect(shown.credits() - shown.creditsBeforeShow).toBeGreaterThanOrEqual(1);
+    const trace = readFileSync(shown.tracePath, "utf8");
+    expect(trace).not.toContain("check answered answer=none");
+    expect(trace).toContain("check answered answer=has_pass");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// FXC-2999: /credits asked the first instance's provider, Codex, and said
+// credits are unavailable on the AI Gateway instance on show.
+tmuxTest(
+  "/credits on an AI Gateway instance asks AI Gateway when the first instance runs on Codex",
+  async () => {
+    const shown = await showGatewayInstanceBesideCodexFirst();
+    const before = shown.credits();
+
+    await shown.fx.sendText("/credits");
+    await shown.fx.waitForPane(
+      (pane) => pane.includes("credits: balance=") || pane.includes("Credits are unavailable"),
+      TIMEOUT,
+    );
+    const scrollback = await shown.fx.captureFullScrollback();
+    expect(scrollback).not.toContain("Credits are unavailable for the selected provider");
+    expect(scrollback).toContain("* credits: balance=12.50");
+    expect(shown.credits()).toBe(before + 1);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "picking a Vercel team with a stalled credits endpoint does not hang and confirms active from catalog marks",
   async () => {
