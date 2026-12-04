@@ -22,6 +22,8 @@
 #   approve-now    the check before a start does not compare the snapshot
 #                  with the file, so an approval of the new file starts
 #                  the old hook                                       NoHookFromChangedFile
+#   changed-passes a hook whose approved file changed counts as one
+#                  that waits, so the action it guards goes ahead     ChangedGuardDenies
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -45,4 +47,5 @@ FolderTrust folder-trust -
 FolderTrust folder-trust-mutation-skip-surface NoRepoHookInUntrustedFolder
 FolderTrust folder-trust-mutation-check-at-load NoRepoHookInUntrustedFolder
 FolderTrust folder-trust-mutation-approve-now NoHookFromChangedFile
+FolderTrust folder-trust-mutation-changed-passes ChangedGuardDenies
 VERDICTS

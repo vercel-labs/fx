@@ -15,7 +15,6 @@ const testing_listener = @import("../shared/testing_listener.zig");
 const hooks_view = @import("../hooks/hooks.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const hook_engine = @import("../../hooks/hooks.zig");
 
 /// A permission mode change: from `old` to `target`. A reset (`/permissions reset`) goes to ask and
 /// clears the session grants. `typed` is whether a person typed `/permissions`: that command prints a

@@ -3823,6 +3823,7 @@ const App = struct {
         if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
+        try app_commands.Handlers(App).collectFolderTrustFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

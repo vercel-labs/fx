@@ -2552,6 +2552,11 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                         .denial_reason = .user_denied,
                         .feedback = try arena.print("A hook denied this request: {s}", .{reason}),
                     },
+                    .stopped => |reason| .{
+                        .decision = .deny,
+                        .denial_reason = .user_denied,
+                        .feedback = try arena.print("Request stopped: {s}", .{reason}),
+                    },
                     // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
                     .cancelled => .{
                         .decision = .deny,
@@ -2859,6 +2864,14 @@ fn promptPermissionOutcome(
                     arena,
                     .deny,
                     try arena.print("A hook denied this request: {s}", .{reason}),
+                );
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+            },
+            .stopped => |reason| blk: {
+                const hook_response = permission_request.OwnedPermissionResponse.init(
+                    arena,
+                    .deny,
+                    try arena.print("Request stopped: {s}", .{reason}),
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
             },
@@ -9348,6 +9361,33 @@ test "a permission request hook denies a shell prompt with its reason" {
     try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
     try std.testing.expect(std.mem.find(u8, outcome.feedback.?, "A hook denied this request: no") != null);
+}
+
+test "a permission request hook that changed since trust stops a shell prompt, and says the request was stopped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.permission_prompter = recording.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .{ .stopped = "no" } };
+    input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const call = ToolCall{
+        .id = "prompt-hook-stopped",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
+    };
+
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, outcome.denial_reason.?);
+    try std.testing.expectEqualStrings("Request stopped: no", outcome.feedback.?);
 }
 
 test "a permission request hook with no answer shows the prompt" {

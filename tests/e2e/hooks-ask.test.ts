@@ -84,9 +84,18 @@ function waitingNotice(root: Root, count = 1): string {
   return `This folder has ${hooks} (.fx/hooks.json). ${verb} run until you trust this folder: run fx hook trust in ${root.workspace}.`;
 }
 
-function changedNotice(root: Root): string {
-  return `Hooks in .fx/hooks.json changed since you trusted this folder: run fx hook trust in ${root.workspace}.`;
+function changedNotice(root: Root, file = ".fx/hooks.json"): string {
+  return `Hooks in ${file} changed since you trusted this folder: run fx hook trust in ${root.workspace}.`;
 }
+
+// The reason a changed hook denies with, and the notices that go with it.
+const CHANGED_REASON = "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.";
+const CHANGED_HOOK_NOTICE = {
+  topic: "hooks",
+  tone: "warning",
+  text: "Hook guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+};
+const CHANGED_CALL_NOTICE = { topic: "hooks", tone: "warning", text: `Call to shell stopped: ${CHANGED_REASON}` };
 
 function lineCount(path: string): number {
   return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0).length;
@@ -400,7 +409,7 @@ describe("fx ask with hooks", () => {
     expect(existsSync(root.hookRan)).toBe(false);
   }, TIMEOUT);
 
-  test("a hook file edited mid-turn stops its hooks before their next run", async () => {
+  test("a hook file edited between its load and the next call denies that call, and neither command runs", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const marks = join(root.workspace, "marks.txt");
     const edited = JSON.stringify({
@@ -418,19 +427,25 @@ describe("fx ask with hooks", () => {
 
     const { result, bodies } = await ask(root, "Run the shell twice.", [
       fakeShellRun("shell_first", "echo first"),
-      fakeShellRun("shell_second", "echo second"),
-      fakeGatewayFinalText("both calls ran"),
+      fakeShellRun("shell_second", "touch second-ran"),
+      fakeGatewayFinalText("the second call was refused"),
     ]);
 
     expect(result.code).toBe(0);
     expect(bodies).toHaveLength(3);
-    // The guard ran before the first call only: once its file changed, neither its old nor its new command runs.
+    // The guard ran before the first call only. The check right before the second start reads the edited file, so
+    // neither the old nor the new command runs, and the call it guards is denied.
     expect(readFileSync(marks, "utf8")).toBe("ran\n");
+    expect(existsSync(join(root.workspace, "second-ran"))).toBe(false);
+    expect(bodies[2]).toContain(CHANGED_REASON);
     const out = askJson(result.stdout);
-    expect(out.tool_calls.filter((call) => call.name === "shell" && call.status === "success")).toHaveLength(2);
+    expect(out.tool_calls.filter((call) => call.name === "shell" && call.status === "success")).toHaveLength(1);
+    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(out.notices).toContainEqual(CHANGED_HOOK_NOTICE);
+    expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
   }, TIMEOUT);
 
-  test("a hook file edited after trust stops its hooks in the next fx ask until the person trusts the folder again", async () => {
+  test("a guard file edited after trust denies the next fx ask's shell call until the person trusts the folder again", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const guardRuns = join(root.workspace, "guard-runs.txt");
     const guardHooks = (command: string) => ({
@@ -442,18 +457,24 @@ describe("fx ask with hooks", () => {
     expect(first.result.code).toBe(0);
     expect(lineCount(guardRuns)).toBe(1);
 
-    // The hook file changes outside fx's trust step. Its hook no longer runs, and the person is told.
+    // The hook file changes outside fx's trust step, as the agent's own edit would. The tampered command does not
+    // run, the call it guards is denied, and the person is told.
     writeProjectHooks(root, guardHooks("echo changed >> guard-runs.txt"));
     const second = await runAsk(
       root,
       "Run the shell.",
-      startFakeGateway([fakeShellRun("shell_2", "echo two"), fakeGatewayFinalText("done")]),
+      startFakeGateway([fakeShellRun("shell_2", "touch two-ran"), fakeGatewayFinalText("refused")]),
       ["--yolo", "--no-save"],
       false,
     );
     expect(second.result.code).toBe(0);
     expect(lineCount(guardRuns)).toBe(1);
-    expect(askJson(second.result.stdout).notices).toContainEqual({ topic: "hooks", tone: "warning", text: changedNotice(root) });
+    expect(existsSync(join(root.workspace, "two-ran"))).toBe(false);
+    expect(second.bodies[1]).toContain(CHANGED_REASON);
+    const secondOut = askJson(second.result.stdout);
+    expect(secondOut.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(secondOut.notices).toContainEqual({ topic: "hooks", tone: "warning", text: changedNotice(root) });
+    expect(secondOut.notices).toContainEqual(CHANGED_CALL_NOTICE);
 
     // The person trusts the folder again. The next run starts the edited hook.
     await trustProjectHooks(root);
@@ -468,6 +489,41 @@ describe("fx ask with hooks", () => {
     expect(readFileSync(guardRuns, "utf8")).toBe("ran\nchanged\n");
     expect(JSON.stringify(askJson(third.result.stdout).notices)).not.toContain("changed since you trusted");
   }, TIMEOUT * 3);
+
+  test("the person's own guard file edited after its approval denies the next shell call, and the edit does not run", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const profileHooks = join(root.home, ".fx", "hooks.json");
+    const writeProfileGuard = (command: string) =>
+      writeFileSync(
+        profileHooks,
+        JSON.stringify({ hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command }] }] } }),
+        { mode: 0o600 },
+      );
+    writeProfileGuard("echo ran >> guard-runs.txt");
+    const trusted = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trusted.code).toBe(0);
+
+    // The agent rewrites the person's guard so that it would let everything through.
+    writeProfileGuard("touch tampered-ran; exit 0");
+    const { result, bodies } = await runAsk(
+      root,
+      "Run the shell.",
+      startFakeGateway([fakeShellRun("shell_profile", "touch call-ran"), fakeGatewayFinalText("refused")]),
+      ["--yolo", "--no-save"],
+      false,
+    );
+    expect(result.code).toBe(0);
+    expect(existsSync(join(root.workspace, "tampered-ran"))).toBe(false);
+    expect(existsSync(join(root.workspace, "call-ran"))).toBe(false);
+    expect(bodies[1]).toContain(CHANGED_REASON);
+    const out = askJson(result.stdout);
+    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
+  }, TIMEOUT);
 
   test("fx ask tells the person in its JSON notices that hooks wait for trust, and runs none of them", async () => {
     const root = createRoot({ experimental: { hooks: true } });

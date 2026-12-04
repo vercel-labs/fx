@@ -1346,6 +1346,47 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+const COMPACT_STOPPED = "Compaction stopped: hook pre-f changed since you trusted this folder. Run /trust or fx hook trust to review it.";
+
+test.skipIf(!tmuxAvailable())(
+  "/compact with a PreCompact hook whose file changed since trust says fx stopped the compaction",
+  async () => {
+    const fixture = makeFixture();
+    const sessionId = await seedCompactSession(fixture);
+
+    // The folder is trusted, then the hook file changes. The changed hook does not run, so neither marker appears.
+    const marker = join(fixture.workspace, "pre-f-ran.log");
+    const preCompact = (command: string) => ({
+      hooks: { PreCompact: [{ hooks: [{ type: "command", id: "pre-f", command }] }] },
+    });
+    writeProjectHooks(fixture, preCompact(`echo ran >> '${marker}'`));
+    await trust(fixture, "pre-f");
+    writeProjectHooks(fixture, preCompact(`echo changed >> '${marker}'`));
+
+    let summaryRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+      if (summary) summaryRequests++;
+      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
+    await session.waitForStableComposer(20_000);
+    await session.sendText("/compact");
+    await session.waitForPane((pane) => pane.includes(COMPACT_STOPPED), TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    const pane = await session.capturePane();
+    expect(pane).toContain(COMPACT_STOPPED);
+    expect(pane).not.toContain("A hook blocked this compaction");
+    expect(await session.captureFullScrollbackEscapes()).not.toContain("Context compacted (");
+    expect(await session.captureFullScrollbackEscapes()).not.toContain("No context to compact.");
+    expect(existsSync(marker)).toBe(false);
+    expect(summaryRequests).toBe(0);
+  },
+  TEST_TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "/compact stopped by a PreCompact hook shows only the hook's notice",
   async () => {

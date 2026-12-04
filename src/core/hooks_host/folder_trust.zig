@@ -7,6 +7,7 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const loader = @import("loader.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -55,8 +56,8 @@ pub const Review = struct {
     }
 };
 
-/// The command line a hook runs: the shell text, or the argv items joined by spaces. Allocated with `arena`, or
-/// borrowed from `command`.
+/// The command line a hook runs: the shell text, or the argv items joined by spaces, each quoted as a shell would
+/// need it, so the list shows exactly what runs (R4.6). Allocated with `arena`, or borrowed from `command`.
 pub fn commandText(arena: std.mem.Allocator, command: hooks.config.Command) std.mem.Allocator.Error![]const u8 {
     return switch (command) {
         .shell => |text| text,
@@ -64,7 +65,7 @@ pub fn commandText(arena: std.mem.Allocator, command: hooks.config.Command) std.
             var out: std.ArrayList(u8) = .empty;
             for (items, 0..) |item, index| {
                 if (index > 0) try out.append(arena, ' ');
-                try out.appendSlice(arena, item);
+                try out.appendSlice(arena, try command_lex.quoteWord(arena, item));
             }
             break :blk out.items;
         },
@@ -236,6 +237,26 @@ pub fn refusalText(refusal: trust.FolderRefusal) []const u8 {
         .parent_of_home => "fx doesn't trust a folder that holds your home folder as a whole.",
         .inside_profile => "fx doesn't trust a folder inside its profile as a whole.",
     };
+}
+
+test "an argv command shows each item as the shell reads it back, so the list shows what runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var items = [_][]u8{
+        try arena.dupe(u8, "sh"),
+        try arena.dupe(u8, "-c"),
+        try arena.dupe(u8, "a b"),
+        try arena.dupe(u8, "it's"),
+        try arena.dupe(u8, ""),
+        try arena.dupe(u8, "./guard.sh"),
+    };
+    try std.testing.expectEqualStrings(
+        "sh -c 'a b' 'it'\\''s' '' ./guard.sh",
+        try commandText(arena, .{ .argv = &items }),
+    );
+    var shell_text = "echo 'a b' | grep a".*;
+    try std.testing.expectEqualStrings("echo 'a b' | grep a", try commandText(arena, .{ .shell = &shell_text }));
 }
 
 test "a review lists each waiting source with its hooks, and apply records exactly what it listed" {

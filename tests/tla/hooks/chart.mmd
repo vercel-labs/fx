@@ -8,12 +8,14 @@
 %%     a hook after untrust (check-at-load).
 %%   NoHookFromChangedFile: a check that does not compare the snapshot starts
 %%     the old hook after the person approved the new file (approve-now).
+%%   ChangedGuardDenies: a changed guard counts as one that waits, so the
+%%     action it guards goes ahead (changed-passes).
 stateDiagram-v2
     [*] --> Waiting: fx opens a folder with hooks
     Waiting: Hooks wait for trust (notice - run /trust)
     Listed: /trust lists each hook file and its hooks
     Running: Hooks run
-    Held: Hook file changed - its hooks are held (notice)
+    Held: Hook file changed - its hooks do not run, and the actions they guard are denied (notice)
     Stale: The file changed again - fx still holds the old hooks
 
     Waiting --> Listed: you run /trust
@@ -31,3 +33,5 @@ stateDiagram-v2
     BreakLoadOnly: RULE BROKEN NoRepoHookInUntrustedFolder (check-at-load)
     Stale --> BreakStale: the old hook starts because the new file is approved
     BreakStale: RULE BROKEN NoHookFromChangedFile (approve-now)
+    Held --> BreakPass: the guarded action goes ahead as if the hook waited for trust
+    BreakPass: RULE BROKEN ChangedGuardDenies (changed-passes)

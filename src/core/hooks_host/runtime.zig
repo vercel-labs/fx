@@ -287,8 +287,9 @@ pub const Runtime = struct {
         return engine.wants(runnable, name, match_value);
     }
 
-    /// Whether an enabled hook that runs now listens for this event, so a run would wait for its answer. Builtins are
-    /// left out, since they never wait. Reuses the matching in `Engine.countMatching`, as `countWaiting` does.
+    /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so a run would
+    /// wait for its answer; a changed hook answers `changed`, which can deny. Builtins are left out,
+    /// since they never wait. Reuses the matching in `Engine.countMatching`, as `countWaiting` does.
     pub fn hasTrustedMatch(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8) std.mem.Allocator.Error!bool {
         if (!self.enabled) return false;
         const shared = self.acquire() orelse return false;
@@ -344,7 +345,7 @@ pub const Runtime = struct {
         }
         defer if (allocated) alloc.free(runnable);
 
-        var gate = HoldGate{
+        var gate = TrustGate{
             .inner = host,
             .snapshot = if (shared) |value| &value.snapshot else null,
             .trust_required = trust_required,
@@ -353,7 +354,7 @@ pub const Runtime = struct {
         if (!engine.wants(runnable, ev.name, ev.match_value)) return null;
         const outcome = try engine.run(alloc, runnable, ev, cancel);
         // Background runs come through here too, so one call logs both.
-        if (outcome.ran > 0) self.logRun(ev, &outcome);
+        if (outcome.ran > 0 or outcome.changed > 0) self.logRun(ev, &outcome);
         return outcome;
     }
 
@@ -855,9 +856,15 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
     } else {
         try w.writeAll("null");
     }
-    // A hook that changed since its approval no longer starts, so it is not in a run; the field stays for readers.
-    try w.writeAll(",\"changed\":[]");
-    try w.print(",\"notices\":{d}}}\n", .{outcome.notices.len});
+    try w.writeAll(",\"changed\":[");
+    var first_changed = true;
+    for (outcome.notices) |notice| {
+        if (notice.kind != .changed) continue;
+        if (!first_changed) try w.writeAll(",");
+        first_changed = false;
+        try text_utils.writeJsonCompact(notice.hook_id, w);
+    }
+    try w.print("],\"notices\":{d}}}\n", .{outcome.notices.len});
     return try out.toOwnedSlice();
 }
 
@@ -958,25 +965,26 @@ const ExitBudget = struct {
     }
 };
 
-/// Checks each hook right before the engine starts its process: a hook whose file changed since the person approved
-/// it, or whose folder lost its trust, does not start (`loader.stateNow`). The engine asks through `Host`, so this host
-/// wraps the one it was given and changes no engine code, as `ExitBudget` does. A run that does not need trust, such
-/// as a person's `fx hook test`, is not gated: the person asked for that hook, so it runs.
-/// (`tests/tla/hooks/FolderTrust.tla` CheckBeforeRun.)
-const HoldGate = struct {
+/// Checks each hook right before the engine starts its process (`loader.stateNow`): a hook whose folder lost its trust
+/// waits and does not start, and a hook whose approved file changed does not start either, and denies on an event that
+/// can deny. The engine asks through `Host`, so this host wraps the one it was given and changes no engine code, as
+/// `ExitBudget` does. A run that does not need trust, such as a person's `fx hook test`, is not gated: the person asked
+/// for that hook, so it runs. (`tests/tla/hooks/FolderTrust.tla` CheckBeforeRun.)
+const TrustGate = struct {
     inner: hooks.Host,
     /// The snapshot this run uses, which says which source each hook came from. Null when there is none.
     snapshot: ?*const loader.Snapshot,
-    /// Whether this run needs trust, so a held hook must not start. False for a person's `fx hook test`.
+    /// Whether this run needs trust, so a hook that does not run now must not start. False for a person's
+    /// `fx hook test`.
     trust_required: bool,
 
-    fn host(self: *HoldGate) hooks.Host {
+    fn host(self: *TrustGate) hooks.Host {
         return .{
             .ctx = self,
             .run_process = runProcess,
             .now_ms = nowMs,
             .trace = trace,
-            .hook_held = if (self.snapshot != null and self.trust_required) &hookHeld else null,
+            .hook_gate = if (self.snapshot != null and self.trust_required) &hookGate else null,
         };
     }
 
@@ -985,33 +993,36 @@ const HoldGate = struct {
         alloc: std.mem.Allocator,
         request: hooks.host.ProcessRequest,
     ) std.mem.Allocator.Error!hooks.host.ProcessResult {
-        const self: *HoldGate = @ptrCast(@alignCast(ctx));
+        const self: *TrustGate = @ptrCast(@alignCast(ctx));
         return self.inner.run_process(self.inner.ctx, alloc, request);
     }
 
     fn nowMs(ctx: *anyopaque) u64 {
-        const self: *HoldGate = @ptrCast(@alignCast(ctx));
+        const self: *TrustGate = @ptrCast(@alignCast(ctx));
         return self.inner.now_ms(self.inner.ctx);
     }
 
     fn trace(ctx: *anyopaque, line: []const u8) void {
-        const self: *HoldGate = @ptrCast(@alignCast(ctx));
+        const self: *TrustGate = @ptrCast(@alignCast(ctx));
         self.inner.trace(self.inner.ctx, line);
     }
 
-    fn hookHeld(ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const hooks.config.Hook) std.mem.Allocator.Error!bool {
-        const self: *HoldGate = @ptrCast(@alignCast(ctx));
-        return heldNow(alloc, self.snapshot.?, hook);
+    fn hookGate(ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const hooks.config.Hook) std.mem.Allocator.Error!hooks.host.Gate {
+        const self: *TrustGate = @ptrCast(@alignCast(ctx));
+        return gateNow(alloc, self.snapshot.?, hook);
     }
 };
 
-/// Whether `hook` must not start now: its source does not run as the files are on disk now. A hook that is not in the
-/// snapshot does not run.
-fn heldNow(alloc: std.mem.Allocator, snapshot: *const loader.Snapshot, hook: *const hooks.config.Hook) std.mem.Allocator.Error!bool {
+/// What `hook` may do now, from its source as the files are on disk now. A hook that is not in the snapshot waits.
+fn gateNow(alloc: std.mem.Allocator, snapshot: *const loader.Snapshot, hook: *const hooks.config.Hook) std.mem.Allocator.Error!hooks.host.Gate {
     const index = for (snapshot.hooks, 0..) |candidate, position| {
         if (candidate == hook) break position;
-    } else return true;
-    return try loader.stateNow(alloc, snapshot, snapshot.hook_file_of[index]) != .runs;
+    } else return .waits;
+    return switch (try loader.stateNow(alloc, snapshot, snapshot.hook_file_of[index])) {
+        .runs => .run,
+        .waits_for_trust => .waits,
+        .changed => .changed,
+    };
 }
 
 fn containsText(items: []const []const u8, wanted: []const u8) bool {
@@ -1316,6 +1327,8 @@ test "a held-hooks notice is due once for each new key, and again after nothing 
 }
 
 /// Trusts the workspace and approves every hook source with the hash of its hooks now, as `fx hook trust` does.
+const folder_trust = @import("folder_trust.zig");
+
 fn trustFolderNow(alloc: std.mem.Allocator, fixture: *const Fixture) !void {
     var snapshot = try loader.load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
     defer snapshot.deinit(alloc);
@@ -1393,13 +1406,15 @@ test "a hook whose file changed after the load does not start, and a run that ne
     try std.testing.expectEqual(@as(usize, 1), first.ran);
 
     // The hook file changes after the load and before the next run, with no refresh between: the check right before
-    // the hook starts reads the file again and holds the hook.
+    // the hook starts reads the file again, so the hook does not start, and the call it guards is denied.
     try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"echo changed >> marks.txt\"}]}]}}");
-    if (try runtime.dispatch(alloc, event, true, null)) |second_outcome| {
-        var second = second_outcome;
-        defer second.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), second.ran);
-    }
+    var second = (try runtime.dispatch(alloc, event, true, null)).?;
+    defer second.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), second.ran);
+    try std.testing.expectEqual(@as(usize, 1), second.changed);
+    try std.testing.expectEqual(hooks.Decision.deny, second.decision);
+    try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", second.reason.?);
+    try std.testing.expectEqual(hooks.answer.NoticeKind.changed, second.notices[0].kind);
     const after = try readRunLog(alloc, marks);
     defer alloc.free(after);
     try std.testing.expectEqualStrings("ran\n", after);
@@ -1408,6 +1423,34 @@ test "a hook whose file changed after the load does not start, and a run that ne
     var person = (try runtime.dispatch(alloc, event, false, null)).?;
     defer person.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), person.ran);
+}
+
+test "a hook whose folder lost its trust after the load waits: it does not start and does not deny" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeProject(alloc, &fixture, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"echo ran >> marks.txt\"}]}]}}");
+    try trustFolderNow(alloc, &fixture);
+
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    var runtime = try Runtime.init(alloc, .{ .enabled = true, .home = fixture.home, .workspace_root = fixture.workspace });
+    defer runtime.deinit();
+    runtime.native.base_env = &env;
+    runtime.refresh();
+
+    _ = try folder_trust.untrust(alloc, fixture.home, fixture.workspace, false);
+    const fields = [_]hooks.Field{
+        .{ .key = "tool_name", .value = .{ .string = "shell" } },
+    };
+    const event = testEvent(fixture.workspace, &fields);
+    if (try runtime.dispatch(alloc, event, true, null)) |outcome_value| {
+        var outcome = outcome_value;
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), outcome.ran);
+        try std.testing.expectEqual(@as(usize, 0), outcome.changed);
+        try std.testing.expectEqual(hooks.Decision.proceed, outcome.decision);
+    }
 }
 
 test "a hook from a snapshot older than the file does not start, even after the person approves the file now" {
@@ -1434,11 +1477,10 @@ test "a hook from a snapshot older than the file does not start, even after the 
         .{ .key = "tool_name", .value = .{ .string = "shell" } },
     };
     const event = testEvent(fixture.workspace, &fields);
-    if (try runtime.dispatch(alloc, event, true, null)) |stale_outcome| {
-        var stale = stale_outcome;
-        defer stale.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), stale.ran);
-    }
+    var stale = (try runtime.dispatch(alloc, event, true, null)).?;
+    defer stale.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), stale.ran);
+    try std.testing.expectEqual(hooks.Decision.deny, stale.decision);
     try std.testing.expectError(error.FileNotFound, readRunLog(alloc, marks));
 
     // The next refresh loads the approved hooks, and they run.

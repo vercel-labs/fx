@@ -110,15 +110,17 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 
-    /// The hooks to run. With `trust_required`, only the hooks whose source runs; otherwise all, as a person's
-    /// `fx hook test` runs them. A refused trust file or a disabled hook runs nothing either way.
+    /// The hooks to run. With `trust_required`, the hooks whose source runs, and those whose approved source changed,
+    /// so the check right before each start can deny for them (`Runtime` TrustGate); a hook that waits for trust is
+    /// left out. Otherwise all, as a person's `fx hook test` runs them. A refused trust file or a disabled hook runs
+    /// nothing either way.
     /// The caller frees the returned slice (not the hooks).
     pub fn runnable(self: *const Snapshot, alloc: std.mem.Allocator, trust_required: bool) std.mem.Allocator.Error![]*const hooks.config.Hook {
         var list: std.ArrayList(*const hooks.config.Hook) = .empty;
         errdefer list.deinit(alloc);
         for (self.hooks, 0..) |hook, index| {
             if (self.trust_refused or self.disabled[index]) continue;
-            if (trust_required and self.stateOf(index) != .runs) continue;
+            if (trust_required and self.stateOf(index) == .waits_for_trust) continue;
             try list.append(alloc, hook);
         }
         return list.toOwnedSlice(alloc);
@@ -764,9 +766,10 @@ test "a hook file whose hooks changed since the approval reads as changed, befor
     defer reloaded.deinit(alloc);
     try std.testing.expectEqual(trust.FileState.changed, reloaded.stateOf(0));
     try std.testing.expectEqual(@as(usize, 1), reloaded.countInState(.changed));
+    // A changed hook stays in a run that needs trust, so the check right before its start denies for it.
     const runnable_now = try reloaded.runnable(alloc, true);
     defer alloc.free(runnable_now);
-    try std.testing.expectEqual(@as(usize, 0), runnable_now.len);
+    try std.testing.expectEqual(@as(usize, 1), runnable_now.len);
 }
 
 test "the check before a run holds a hook once the folder's trust is taken back" {

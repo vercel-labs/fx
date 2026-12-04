@@ -8,7 +8,6 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
-const io_mod = @import("../shared/io.zig");
 
 const config = hooks.config;
 const match = hooks.match;
@@ -129,6 +128,8 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
             const looks_json = trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
             if (code == 0 and !looks_json) try expectWithin(stdout, context);
         },
+        // readOutput only reads a process's output, so it never reports a hook that did not start.
+        .changed => return error.TestUnexpectedResult,
     }
 }
 

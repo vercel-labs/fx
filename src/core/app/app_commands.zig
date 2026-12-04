@@ -461,6 +461,12 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// Shows what a finished `/trust` step found. The tick calls it.
+        pub fn collectFolderTrustFacts(app: *App) !void {
+            if (comptime !@hasField(App, "folder_trust")) return;
+            if (try app_folder_trust_runtime.collect(app, &app.folder_trust)) app.shell.render_requests.request(.footer);
+        }
+
         pub fn collectMcpHostFacts(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
             // A reload that fails leaves its warning among the notices.
@@ -1245,7 +1251,9 @@ pub fn Handlers(comptime App: type) type {
             }
             if (comptime !@hasField(App, "mcp")) return;
             if (comptime !@hasField(App, "folder_trust")) return app_mcp_runtime.trustFolder(app);
+            // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
             try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
+            app.shell.render_requests.request(.footer);
         }
 
         fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
