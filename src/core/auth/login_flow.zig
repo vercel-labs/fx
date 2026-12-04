@@ -2411,8 +2411,7 @@ fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, draw
         var lines: usize = 0;
         for (rows, 0..) |row, i| {
             var head_buf: [32]u8 = undefined;
-            const drawn = pickerLine(&head_buf, row, i, false, old_cols);
-            lines += @max(1, @divCeil(drawn.width(), @max(cols, 1)));
+            lines += pickerLine(&head_buf, row, i, false, old_cols).wrappedLines(cols);
         }
         out.writer.print("\x1b[{d}A\r\x1b[J", .{lines}) catch return error.OutOfMemory;
     }
@@ -2432,8 +2431,27 @@ const PickerLine = struct {
     /// Whether the line is cut, and "…" follows it.
     cut: bool,
 
-    fn width(self: PickerLine) usize {
-        return display_width.visibleWidth(self.head) + display_width.visibleWidth(self.row) + @intFromBool(self.cut);
+    /// The lines the row takes on a terminal `cols` columns wide that wraps
+    /// it. A character that does not fit in what is left of a line starts
+    /// the next one, so a wide one, such as 漢 or an emoji, can leave the
+    /// last column of a line empty.
+    fn wrappedLines(self: PickerLine, cols: usize) usize {
+        if (cols == 0) return 1;
+        var lines: usize = 1;
+        var col: usize = 0;
+        for ([_][]const u8{ self.head, self.row, if (self.cut) "…" else "" }) |part| {
+            var index: usize = 0;
+            while (index < part.len) {
+                const unit = display_width.displayUnitAt(part, index);
+                index += @max(unit.byte_len, 1);
+                if (col > 0 and col + unit.cell_width > cols) {
+                    lines += 1;
+                    col = 0;
+                }
+                col += unit.cell_width;
+            }
+        }
+        return lines;
     }
 };
 
@@ -2517,13 +2535,19 @@ test "the row picker shows a row that fits whole and cuts a row one column longe
     const frame = try pickerFrame(alloc, &rows, 0, null, 20);
     defer alloc.free(frame);
     try std.testing.expectEqualStrings("\x1b[2K  › 1. first\n\x1b[2K    2. abcdefghijkl\n\x1b[2K    3. abcdefghijk…\n", frame);
+
+    // A terminal that says it has no columns gets empty lines, one a row.
+    const none = try pickerFrame(alloc, rows[0..2], 1, 0, 0);
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("\x1b[2A\r\x1b[J\x1b[2K\n\x1b[2K\n", none);
 }
 
-test "the row picker keeps each row on one line on a terminal of 2 to 12 columns" {
+test "the row picker keeps each row on one line on a terminal of 1 to 12 columns" {
     const alloc = std.testing.allocator;
-    // Twelve rows, so the numbers reach two digits.
+    // Twelve rows, so the numbers reach two digits. At 1 column each line
+    // is empty.
     const rows: [12][]const u8 = @splat("Team (team)");
-    var cols: u16 = 2;
+    var cols: u16 = 1;
     while (cols <= 12) : (cols += 1) {
         var grid = try test_vt.Grid.init(alloc, cols, 20);
         defer grid.deinit();
@@ -2581,6 +2605,55 @@ test "the row picker draws again in place after the terminal gets narrower and w
     try std.testing.expectEqualStrings("    3. Other (other-team)", lines[3].items);
     try std.testing.expectEqualStrings("", lines[4].items);
     try std.testing.expectEqual(@as(u16, 5), narrow.cursor_row);
+}
+
+test "the row picker draws again in place after a resize when wide characters wrap a line early" {
+    const alloc = std.testing.allocator;
+    // A 2-column character with 1 column left on a line starts the next,
+    // so these rows take a line more than their width divided by the new
+    // width, and the last one gets wider.
+    const kanji = text_utils.repeat("漢", 100);
+    for ([_]struct { row: []const u8, old: u16, new: u16 }{
+        .{ .row = kanji, .old = 102, .new = 50 },
+        .{ .row = kanji, .old = 80, .new = 26 },
+        .{ .row = "A" ++ kanji, .old = 100, .new = 33 },
+        .{ .row = text_utils.repeat("🚀", 100), .old = 80, .new = 26 },
+        .{ .row = kanji, .old = 50, .new = 100 },
+    }) |case| {
+        const rows = [_][]const u8{ case.row, "Other Team (other-team)" };
+        var before = try test_vt.Grid.init(alloc, case.old, 12);
+        defer before.deinit();
+        try before.feed("Heading\r\n");
+        const first = try pickerFrame(alloc, &rows, 0, null, case.old);
+        defer alloc.free(first);
+        try feedPickerFrameForTest(alloc, &before, first);
+
+        // The resized terminal wraps the lines drawn before again.
+        var after = try test_vt.Grid.init(alloc, case.new, 20);
+        defer after.deinit();
+        for (1..rows.len + 2) |row| {
+            var line: std.ArrayList(u8) = .empty;
+            defer line.deinit(alloc);
+            try before.rowTextTrimmed(@intCast(row), &line);
+            try after.feed(line.items);
+            try after.feed("\r\n");
+        }
+
+        // Down draws the rows again where they were.
+        const down = try pickerFrame(alloc, &rows, 1, case.old, case.new);
+        defer alloc.free(down);
+        try feedPickerFrameForTest(alloc, &after, down);
+        var lines: [4]std.ArrayList(u8) = @splat(.empty);
+        defer {
+            for (&lines) |*line| line.deinit(alloc);
+        }
+        for (&lines, 1..) |*line, row| try after.rowTextTrimmed(@intCast(row), line);
+        try std.testing.expectEqualStrings("Heading", lines[0].items);
+        try std.testing.expect(std.mem.startsWith(u8, lines[1].items, "    1. "));
+        try std.testing.expect(std.mem.startsWith(u8, lines[2].items, "  › 2. "));
+        try std.testing.expectEqualStrings("", lines[3].items);
+        try std.testing.expectEqual(@as(u16, 4), after.cursor_row);
+    }
 }
 
 const TeamPickerKey = union(enum) {
