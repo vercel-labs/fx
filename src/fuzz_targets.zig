@@ -86,8 +86,8 @@ test {
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
-    _ = @import("libfx/skills/skills.zig").skill_contract;
-    _ = @import("libfx/skills/skills.zig").skill_invocation;
+    _ = @import("libfx/skills/skill_contract.zig");
+    _ = @import("libfx/skills/skill_invocation.zig");
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");
