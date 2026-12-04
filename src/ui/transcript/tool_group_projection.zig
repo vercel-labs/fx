@@ -9346,8 +9346,7 @@ const ShortTextScan = struct {
                             // the words before it end at the comment's newline.
                             const line = self.wordsSinceLineStart();
                             const open = (self.index - 1) -| self.line_start;
-                            const before = command_lex.endBeforeContinuations(line, open);
-                            const pattern = !word_start and !command_lex.opensArrayAt(line, before) and qualifiesWordAt(line, before, open + 1);
+                            const pattern = !word_start and command_lex.opensPatternAt(line, open);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
                         '"' => try parts.append(self.scratch, .double),
@@ -9482,7 +9481,7 @@ const ShortTextScan = struct {
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
     /// A line continuation may come before or after the `(`.
     fn qualifiesWord(self: *const ShortTextScan) bool {
-        return qualifiesWordAt(self.command, self.joinedAt(), self.index + 1);
+        return command_lex.qualifiesWordAt(self.command, self.joinedAt(), self.index + 1);
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
@@ -9497,26 +9496,6 @@ const ShortTextScan = struct {
     /// `(`: it never reads into the comment or here-document line before.
     fn wordsSinceLineStart(self: *const ShortTextScan) []const u8 {
         return self.command[@min(self.line_start, self.command.len)..];
-    }
-
-    /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
-    /// a ksh pattern does, and is no function's empty `()`, which may hold
-    /// blanks and line continuations, as in `f( )`. After a ksh pattern's
-    /// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
-    /// `( )` and `()` as a pattern too. The words before the `(` end at
-    /// `before`, and `after` is the byte after it.
-    fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
-        if (before == 0) return false;
-        if (std.mem.findScalar(u8, command_lex.word_delimiters, command[before - 1]) != null) return false;
-        if (command_lex.followsPatternOperator(command, before)) return true;
-        var next = after;
-        while (true) {
-            var at = command_lex.skipLineContinuations(command, next);
-            while (at < command.len and (command[at] == ' ' or command[at] == '\t')) at += 1;
-            if (at == next) break;
-            next = at;
-        }
-        return next < command.len and command[next] != ')';
     }
 };
 
