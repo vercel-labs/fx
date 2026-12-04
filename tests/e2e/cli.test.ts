@@ -6023,6 +6023,41 @@ describe("cli: models", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx provider writes why the target's model list did not load to FX_TRACE_LOG",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startFakeGateway([], {
+        models: () => Response.json({ error: "unavailable" }, { status: 503 }),
+      });
+      try {
+        const settingsPath = join(home, ".fx", "settings.json");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(settingsPath, JSON.stringify({ provider: "codex" }));
+        const tracePath = join(home, "trace.log");
+        const selection = await runFx(["provider", "gateway"], {
+          env: {
+            ...modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "catalog",
+          },
+        });
+        expect(selection.code).not.toBe(0);
+        expect(selection.stderr).toBe(
+          "fx provider: Vercel AI Gateway did not answer (HTTP 503), so fx could not load its model list. Try again in a moment.\n",
+        );
+        expect(readFileSync(tracePath, "utf8")).toContain(
+          "provider selection catalog failed provider=gateway category=gateway_unavailable http_status=503",
+        );
+        expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   for (const scenario of [
     {
       name: "rate limiting",

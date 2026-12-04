@@ -18546,6 +18546,7 @@ describe("acp: model-independent", () => {
       const gateway = startFakeGateway([]);
       const codex = startAcpFakeCodex({ modelsStatus: 503 });
       writeSeededAcpChatGptLogin(root.home, codex.accessToken);
+      const tracePath = join(root.root, "trace.log");
       try {
         client = await AcpClient.create({
           cwd: root.workspace,
@@ -18553,6 +18554,8 @@ describe("acp: model-independent", () => {
             ...fakeGatewayEnv(root, gateway),
             FX_TEST_OPENAI_CODEX_RESPONSES_URL: codex.responsesUrl,
             FX_TEST_OPENAI_CODEX_MODELS_URL: codex.modelsUrl,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "provider",
           },
         });
         await startAutoSession(client);
@@ -18562,6 +18565,8 @@ describe("acp: model-independent", () => {
         );
         expect(codex.modelRequests.length).toBeGreaterThan(0);
         expect(JSON.stringify(switched)).not.toContain(codex.accessToken);
+        // The trace keeps the HTTP status, so a bug report shows why.
+        expect(readFileSync(tracePath, "utf8")).toContain("acp catalog rejected provider=codex category=gateway_unavailable http_status=503");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
