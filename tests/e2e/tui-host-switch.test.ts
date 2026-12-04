@@ -2011,10 +2011,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "a line typed on a subagent's screen that joins main's work reaches main with the subagent's next message, and a message before it carries none",
     async () => {
-      let release = () => {};
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const childHold = held();
       const frames: { before?: Record<string, unknown>; joined?: Record<string, unknown> } = {};
       const frameWith = (body: string, marker: string) => {
         const frame = userTexts(body).find((t) => t.includes(marker) && t.includes('"child_id"'));
@@ -2036,7 +2033,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           }
           if (!body.includes("SWITCH_JOINED_LINE")) {
             // Held until the user has typed on its screen, so the line joins this turn.
-            await held;
+            await childHold.promise;
             return text("child_waited", "SWITCH_CHILD_WAITED");
           }
           if (!body.includes('"child_after"')) {
@@ -2061,7 +2058,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_JOINED_LINE tell main the deploy is off");
         await session.waitForText("SWITCH_JOINED_LINE", 15_000);
-        release();
+        childHold.release();
         await until(() => frames.joined !== undefined, 30_000);
       });
       // Before the user typed, the message carries no words of the user's.
@@ -6187,22 +6184,20 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const env: Record<string, string> = {};
       let tapePath = "";
       let tracePath = "";
-      let mainWaiting = () => {};
-      const mainWaits = new Promise<void>((resolve) => { mainWaiting = resolve; });
-      let releaseMain = () => {};
-      const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
+      const mainWaits = held();
+      const mainReleased = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // The report reaches main only while main waits on the model.
-          await mainWaits;
+          await mainWaits.promise;
           return text("solo_reply", "SOLO_DONE");
         }
         if (latestUserText(body).includes('"child_id"')) return text("main_report", "MAIN_SAW_REPORT");
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK answer at once" } });
         }
-        mainWaiting();
-        await mainReleased;
+        mainWaits.release();
+        await mainReleased.promise;
         return text("main_done", "MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER go");
@@ -6211,7 +6206,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("the report to reach main", () => traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         // Give the screen time to draw what main's queue holds.
         await Bun.sleep(1_000);
-        releaseMain();
+        mainReleased.release();
         await session.waitForReplyAndTurnEnd("MAIN_SAW_REPORT", 60_000);
         await session.waitForComposer(30_000);
         await session.sendText("/quit");
@@ -6247,11 +6242,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const noEarlyYield = () => {
         if (mainWentOnEarly) throw new Error("main's command yielded before its gate opened");
       };
-      let releaseSolo = () => {};
-      const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
+      const soloReleased = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
-          await soloReleased;
+          await soloReleased.promise;
           return text("solo_reply", "SOLO_DONE");
         }
         if (body.includes('"main_solo"') && gate !== "" && !existsSync(gate)) mainWentOnEarly = true;
@@ -6275,7 +6269,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The user's own message waits for main's command, in the footer.
         await session.sendText("MY_STEER");
         await session.waitForPane((pane) => pane.includes("\u250b MY_STEER"), 10_000);
-        releaseSolo();
+        soloReleased.release();
         await until("the report to reach main", () => mainWentOnEarly || traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         noEarlyYield();
         // The report is now the newest steering, but ↑ brings back the
@@ -6317,7 +6311,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       let home = "";
       let mainSends = 0;
       let subagentSends = 0;
-      const never = new Promise<Response>(() => {});
+      // Held for the whole test; withFx releases it when the test ends.
+      const unanswered = held();
+      const never = unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // A short command first, so the subagent's next request starts

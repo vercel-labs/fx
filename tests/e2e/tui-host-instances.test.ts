@@ -243,6 +243,7 @@ async function withHost(
     options.requests?.push(...gateway.requests);
     return gateway.requests.map((request) => request.body);
   } finally {
+    releaseOpenHolds();
     gateway.stop();
     try {
       if (session) await session.kill();
@@ -472,10 +473,24 @@ interface Gate {
   promise: Promise<void>;
   release: () => void;
 }
+// The releases of every held reply not yet released. `withHost` releases them
+// when its run ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 function held(): Gate {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // What the model does when main works in the turn that started a subagent,
@@ -1133,14 +1148,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "an instance keeps working while another one is on screen",
     async () => {
-      let releaseSlow: () => void = () => {};
-      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slowGate = held();
       const order: string[] = [];
       await withHost(async (body) => {
         const letter = letterOf(body);
         order.push(`request ${letter}`);
         if (letter === "A") {
-          await slowGate;
+          await slowGate.promise;
           order.push("answer A");
         }
         return answerByLetter(body);
@@ -1153,7 +1167,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendText("HOST_B fast");
         await session.waitForText("HOST_ANSWER_B", 30_000);
         order.push("B shown");
-        releaseSlow();
+        slowGate.release();
         await switchAgent(session, "previous");
         const first = await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A"), 30_000);
         expect(shownAnswers(first)).toEqual(["HOST_ANSWER_A"]);
