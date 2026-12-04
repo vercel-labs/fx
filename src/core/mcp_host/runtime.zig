@@ -7065,3 +7065,25 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     }
     try testing.expect(cleaned);
 }
+
+test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots error" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const mcp_http = @import("../../mcp/io/http.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tls_roots.makeFifo(&tmp, "ca.pem");
+    defer std.testing.allocator.free(path);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put(tls_roots.cert_file_env, path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var c: mcp_http.Client = undefined;
+    try c.init(std.testing.io, std.testing.allocator, .{ .url = "https://127.0.0.1:1/mcp", .prepare_tls = &tls_roots.prepareAnyClient });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    // The request waits in its roots load on the FIFO until this cancel ends it.
+    c.cancel(1);
+    try std.testing.expectEqual(@as(?anyerror, null), c.rootsError());
+}
