@@ -80,9 +80,11 @@ SIZE_PASSES: tuple[str, ...] = ("sparse-constants", "overlay-constants", "compac
 CODEGEN_FLAGS: tuple[str, ...] = ("-enable-machine-outliner=never",)
 
 SPEED_LIMIT_RATIO = 1.10
-MEASURE_ROUNDS = 12
-WARM_SAMPLES = 200
-STREAM_SAMPLES = 100
+# Many short alternating blocks, as the fx startup gate uses, so a slow moment
+# of a shared runner lands on both addons instead of one addon's tail.
+MEASURE_ROUNDS = 40
+WARM_SAMPLES = 100
+STREAM_SAMPLES = 30
 CAPACITY_AGENTS = 25
 
 
@@ -624,12 +626,18 @@ def _bench(paths: AddonPaths, argv: Sequence[str], name: str) -> tuple[dict, flo
     return json.loads(result.stdout), result.elapsed_seconds * 1000
 
 
-def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: int, label: str) -> dict[str, dict[str, list[float]]]:
-    """Time each addon in alternating order, so a slow moment of the machine lands on both."""
+def measure_once(
+    paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: int, label: str,
+) -> tuple[dict[str, dict[str, list[float]]], list[dict[str, float]]]:
+    """Time each addon in alternating order, so a slow moment of the machine
+    lands on both. Also returns each round's warm-prompt p95, which shows such
+    a moment when it lands on one."""
     samples: dict[str, dict[str, list[float]]] = {name: {} for name in addons}
+    round_tails: list[dict[str, float]] = []
     names = list(addons)
     for round_index in range(rounds):
         order = names if round_index % 2 == 0 else names[::-1]
+        tails: dict[str, float] = {}
         for name in order:
             bucket = samples[name]
             with InstalledAddon(addons[name]):
@@ -639,8 +647,10 @@ def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: 
                      "--warm-samples", str(WARM_SAMPLES), "--stream-samples", str(STREAM_SAMPLES)),
                     f"{label}-runtime-{name}-{round_index}",
                 )
-                for metric, values in runtime_samples(report).items():
+                round_samples = runtime_samples(report)
+                for metric, values in round_samples.items():
                     bucket.setdefault(metric, []).extend(values)
+                tails[name] = round(percentile(round_samples["warm_first_text_ms"], 0.95), 4)
                 capacity, elapsed_ms = _bench(
                     paths,
                     ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", str(CAPACITY_AGENTS)),
@@ -649,8 +659,9 @@ def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: 
                 if capacity["failures"]:
                     raise PgsoError(f"bench-capacity failed for the {name}: {capacity['failures']}")
                 bucket.setdefault("capacity_run_ms", []).append(elapsed_ms)
+        round_tails.append(tails)
         emit_progress(f"{label}: round {round_index + 1} of {rounds}")
-    return samples
+    return samples, round_tails
 
 
 def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, rounds: int) -> dict[str, object]:
@@ -662,13 +673,14 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
     addons = {"control": control, "candidate": candidate}
     attempts = []
     for label in ("first", "retry"):
-        samples = measure_once(paths, addons, rounds, label)
+        samples, round_tails = measure_once(paths, addons, rounds, label)
         regressions = speed_regressions(samples["control"], samples["candidate"])
         attempts.append({
             "label": label,
             "control": summarize(samples["control"]),
             "candidate": summarize(samples["candidate"]),
             "regressions": regressions,
+            "warm_first_text_p95_by_round": round_tails,
         })
         if not regressions:
             return {"passed": True, "limit_ratio": SPEED_LIMIT_RATIO, "rounds": rounds, "attempts": attempts}
