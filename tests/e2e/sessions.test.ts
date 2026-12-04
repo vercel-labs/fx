@@ -2102,13 +2102,14 @@ test.skipIf(!tmuxAvailable())("a turn whose own compaction the disk refuses show
     await app.session.sendText("Compaction fault fourth.");
     await app.session.waitForText(reopenText, TIMEOUT);
     await app.session.waitForComposer(TIMEOUT);
+    // The app's runtime context is not the one fx ask saved, so its turn
+    // holds a context note and still saves itself as failed. The session
+    // refuses that write too (D40), and its notice names the cause. The
+    // notice can paint a few milliseconds after the composer comes back.
+    await app.session.waitForText("Couldn't save this turn: a file-size limit was reached.", TIMEOUT);
     const pane = await app.session.capturePane();
     expect(pane).not.toContain("Try /compact again");
     expect(pane).not.toContain("Request failed");
-    // The app's runtime context is not the one fx ask saved, so its turn
-    // holds a context note and still saves itself as failed. The session
-    // refuses that write too (D40), and its notice names the cause.
-    expect(pane).toContain("Couldn't save this turn: a file-size limit was reached.");
     expectTornCompactionTail(log);
     await app.session.sendText("/quit");
     expect(await app.session.waitForSessionEnd()).toBe(true);
