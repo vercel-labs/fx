@@ -4605,6 +4605,7 @@ const RoutingFakeApp = struct {
     capability_reads: usize = 0,
     upgrader: RoutingUpgradeStatus = .{},
     instances: struct {
+        first_open: bool = true,
         agents_menu: struct {
             open: bool = false,
             draft: ?composer_stash.State = null,

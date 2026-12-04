@@ -515,9 +515,11 @@ const App = struct {
         return trace_report.writeCrashReport(self, err);
     }
 
+    /// The credits lookup of the instance on show, for `/credits`. The Token
+    /// Pass check asks AI Gateway's own (`providerCredits(.gateway)`).
     pub fn creditsProvider(self: *const Self) gateway_provider.CreditsProvider {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.provider(self))
             .credits orelse gateway_provider.unavailable_credits_provider;
     }
 
@@ -13075,6 +13077,31 @@ test "wait card: a hidden first instance's sign-in wait is read from its own slo
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
     _ = app.main_screen.transcript.notebook.worker_status.clear();
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "credits: /credits asks the provider of the instance on show, not the first instance's" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.4-mini");
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    try giveTestPreferences(alloc, second, "google/gemini-4-neon");
+    defer if (second.agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    const gateway = app.providerCredits(.gateway) orelse return error.TestExpectedGatewayCredits;
+    try std.testing.expect(gateway.fetch_fn == app.creditsProvider().fetch_fn);
 }
 
 test "wait card: a closed first instance reads no sign-in wait, and the instance on show still does" {
