@@ -29,7 +29,7 @@ from scripts.fuzz_nightly import (
     recover_inputs,
     report,
 )
-from scripts.zig_imports import import_paths
+from scripts import zig_facts
 
 TARGET = Target(
     name="sse_framing",
@@ -61,7 +61,15 @@ def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> N
 def root_imports(text: str) -> list[str]:
     """Each file a Zig source imports, in order, as one normalized path, so
     `./a.zig` and `a.zig` name the same file."""
-    return [posixpath.normpath(path) for _, path in import_paths(text)]
+    facts = zig_facts.read_text(text)
+    if facts.error is not None:
+        raise ValueError(facts.error)
+    return [posixpath.normpath(path) for _, path in facts.imports]
+
+
+def in_test(body: str) -> str:
+    """`body` as the statements of a test block, as src/fuzz_targets.zig holds its imports."""
+    return "test {\n" + body + "}\n"
 
 
 def duplicate_imports(text: str) -> list[str]:
@@ -131,16 +139,16 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([], duplicate_imports(fuzz_root))
 
     def test_a_commented_out_import_is_not_an_import(self) -> None:
-        self.assertEqual(["b.zig"], root_imports('// _ = @import("a.zig");\n_ = @import("b.zig");\n'))
+        self.assertEqual(["b.zig"], root_imports(in_test('// _ = @import("a.zig");\n_ = @import("b.zig");\n')))
 
     def test_an_import_named_again_in_a_trailing_comment_is_imported_once(self) -> None:
-        self.assertEqual([], duplicate_imports('_ = @import("a.zig"); // replaces @import("a.zig")\n'))
+        self.assertEqual([], duplicate_imports(in_test('_ = @import("a.zig"); // replaces @import("a.zig")\n')))
 
     def test_a_dot_slash_path_names_the_same_file(self) -> None:
-        self.assertEqual(["a.zig"], duplicate_imports('_ = @import("a.zig");\n_ = @import("./a.zig");\n'))
+        self.assertEqual(["a.zig"], duplicate_imports(in_test('_ = @import("a.zig");\n_ = @import("./a.zig");\n')))
 
     def test_a_multiline_import_counts(self) -> None:
-        self.assertEqual(["a.zig"], duplicate_imports('_ = @import("a.zig");\n_ = @import(\n    "a.zig",\n);\n'))
+        self.assertEqual(["a.zig"], duplicate_imports(in_test('_ = @import("a.zig");\n_ = @import(\n    "a.zig",\n);\n')))
 
     def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
         # `zig build fuzz` keeps each test whose name contains a registered

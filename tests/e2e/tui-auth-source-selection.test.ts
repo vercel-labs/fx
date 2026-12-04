@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
-import { closeStatusPanel, panelAuth, readStatusPanel, waitForStatusPanel } from "./info-panel";
+import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
@@ -27,6 +27,7 @@ import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
+  type FakeGatewayResponse,
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
@@ -213,6 +214,7 @@ let oauth: ReturnType<typeof startFakeOAuth> | null = null;
 let chatgptOauth: ReturnType<typeof startFakeChatGptOAuth> | null = null;
 let creditsGateway: ReturnType<typeof startFakeCreditsGateway> | null = null;
 let catcher: ReturnType<typeof startRequestCatcher> | null = null;
+let codexInstance: ReturnType<typeof startFakeCodexInstance> | null = null;
 
 afterEach(async () => {
   await session?.kill();
@@ -227,6 +229,8 @@ afterEach(async () => {
   creditsGateway = null;
   catcher?.stop();
   catcher = null;
+  codexInstance?.stop();
+  codexInstance = null;
   if (home) rmSync(home, { recursive: true, force: true });
   home = null;
   stderrPath = null;
@@ -400,6 +404,12 @@ function writeSeededFxLogin(
   }
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
+}
+
+/** The Google provider ships dark; this turns it on in `testHome`'s profile (`src/core/config/experiments.zig`). */
+function turnOnGoogle(testHome: string): void {
+  mkdirSync(join(testHome, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
 }
 
 async function startFx(
@@ -1607,6 +1617,7 @@ for (const provider of ["codex", "grok"] as const) {
 
   tmuxTest(`provider recovery activates ${provider} sign-in after a cancelled turn`, async () => {
     home = mkdtempSync(join(tmpdir(), `fx-cancel-login-${provider}-`));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     let release!: () => void;
@@ -2918,9 +2929,111 @@ for (const [label, savedTeam] of [
 }
 
 tmuxTest(
+  "fx login draws a team whose name is longer than 512 bytes on one line and moves over it with Down and Up",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-long-team-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    // A long name once stopped the picker before it drew, and then wrapped,
+    // so each arrow key drew the rows again below the old ones.
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
+      { id: "team_123", slug: "long-team", name: `Long ${"n".repeat(600)} Team` },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ] });
+    // The lines under the picker's heading: one for each team, one marked.
+    const pickerLines = (pane: string) =>
+      pane
+        .slice(pane.lastIndexOf("Gateway access may still require"))
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0);
+    const expectPicked = (pane: string, picked: number) => {
+      const lines = pickerLines(pane);
+      expect(lines).toHaveLength(2);
+      expect(lines.filter((line) => line.includes("›"))).toEqual([lines[picked - 1]!]);
+      expect(lines[0]).toMatch(/ 1\. Long n+…$/);
+      expect(lines[1]).toMatch(/ 2\. Other Team \(other-team\)$/);
+    };
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    }, undefined, undefined, ["login"]);
+    await chooseVercelLogin(session);
+    await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 1. Long nnnn")), TIMEOUT), 1);
+    await session.sendKeys("Down");
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
+    await session.sendKeys("Up");
+    expectPicked(await session.waitForPane((pane) => !pickerLines(pane).some((line) => line.includes("› 2.")), TIMEOUT), 1);
+    await session.sendKeys("Down");
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
+    await session.sendKeys("Enter");
+    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    expect(saved.team_id).toBe("team_456");
+    expect(saved.team_slug).toBe("other-team");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The first row wraps onto more lines at 50 columns: an ASCII name drawn
+// 100 columns wide onto two, and a name of wide characters drawn 102
+// columns wide onto three, because a line ends early when a 漢 does not
+// fit. tmux wraps wide characters again in its own way at some widths;
+// at 102 to 50 it agrees with other terminals.
+for (const [label, name, drawCols, firstRow] of [
+  ["", `Long ${"n".repeat(600)} Team`, 100, /^ {4}1\. Long n+…$/],
+  [" with a wide team name", "漢".repeat(100), 102, /^ {4}1\. 漢+…$/],
+] as const) tmuxTest(
+  `fx login draws the team picker again in place after the terminal gets narrower${label}`,
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-narrower-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
+      { id: "team_123", slug: "long-team", name },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ] });
+    // The lines after the picker's heading, which ends "API setup.".
+    const pickerLines = (pane: string) =>
+      pane
+        .slice(pane.lastIndexOf("API setup."))
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0);
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    }, undefined, undefined, ["login"]);
+    if (drawCols !== 100) await session.resizeWindow(drawCols, 30);
+    await chooseVercelLogin(session);
+    await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
+    await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes(`› 1. ${name.slice(0, 2)}`)), TIMEOUT);
+    await session.resizeWindow(50, 30);
+    await session.sendKeys("Down");
+    const lines = pickerLines(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(firstRow);
+    // One column a character for the ASCII name: the line leaves the last one empty.
+    if (!label) expect(lines[0]!.length).toBeLessThanOrEqual(49);
+    expect(lines[1]).toBe("  › 2. Other Team (other-team)");
+    await session.sendKeys("Enter");
+    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    expect(saved.team_id).toBe("team_456");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "fx login in a terminal asks which provider and signs in to none when the question is left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-question-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -2951,6 +3064,7 @@ tmuxTest(
   "fx login in a terminal signs in to the provider picked by its number",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-number-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -4262,6 +4376,7 @@ tmuxTest(
   "Codex sign-in renders browser OAuth without a device code and cancels cleanly",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-chatgpt-cancel-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -4463,7 +4578,8 @@ tmuxTest(
     writeSeededChatGptLogin(home, chatgptOauth.accessToken);
     writeFileSync(
       join(home, ".fx", "settings.json"),
-      JSON.stringify({ credential_source: "fx_login" }) + "\n",
+      // The provider rows below count Google, so this profile turns it on (`src/core/config/experiments.zig`).
+      JSON.stringify({ credential_source: "fx_login", experimental: { google: true } }) + "\n",
       { mode: 0o600 },
     );
 
@@ -4496,6 +4612,7 @@ tmuxTest(
   "provider switch reauthenticates current Codex and replaces an unavailable model",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-chatgpt-success-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([], {
@@ -4676,6 +4793,7 @@ tmuxTest(
   "interactive Codex login activates a Codex catalog model",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-chatgpt-login-activation-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -8075,6 +8193,7 @@ tmuxTest(
   "interactive Grok login activates Grok and setup round-trips without reauthentication",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-grok-tui-switch-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_GROK")]);
     const grok = startFakeGrokOAuth();
@@ -8161,6 +8280,7 @@ tmuxTest(
   "interactive Grok login auto-expands for a bracketed-paste authorization code",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-grok-tui-code-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     gateway = startFakeGateway([]);
     const grok = startFakeGrokOAuth();
@@ -12306,6 +12426,116 @@ tmuxTest(
   60_000,
 );
 
+/// Saves an AI Gateway session, then starts fx with its first instance on
+/// Codex, launches a second instance, and resumes the saved session there, so
+/// the instance on show runs on AI Gateway. The gateway counts its credits
+/// requests and answers that the team has Token Pass; its catalog has no Token
+/// Pass marks, so only a credits answer can say so. Returns once the Token
+/// Pass check has answered.
+async function showGatewayInstanceBesideCodexFirst() {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-token-pass-codex-first-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  const workspace = join(home, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  let credits = 0;
+  gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_SEED_REPLY")], {
+    usage: (url) => {
+      if (url.pathname !== "/coding-agent/v1/credits") return null;
+      credits += 1;
+      return Response.json({
+        balance: "12.50",
+        token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+      });
+    },
+  });
+  oauth = startFakeOAuth(null);
+  chatgptOauth = startFakeChatGptOAuth();
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  const models = { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" };
+  const settingsPath = join(home, ".fx", "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({ provider: "gateway", credential_source: "fx_login", models }) + "\n", { mode: 0o600 });
+  const seeded = await runFx(["ask", "--json", "Save the AI Gateway session."], {
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+    },
+    timeoutMs: TIMEOUT,
+  });
+  expect(seeded.code, `stdout: ${seeded.stdout}\nstderr: ${seeded.stderr}`).toBe(0);
+  expect(seeded.stdout).toContain("GATEWAY_SEED_REPLY");
+  // The first instance runs on Codex, and no Token Pass answer is saved.
+  writeFileSync(settingsPath, JSON.stringify({ provider: "codex", credential_source: "fx_login", models }) + "\n", { mode: 0o600 });
+  rmSync(join(home, ".fx", "token-pass.json"), { force: true });
+
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    ...chatgptOauth.env,
+    AI_GATEWAY_API_KEY: undefined,
+    FX_MODEL: undefined,
+    FX_TRACE_SCOPES: "token_pass",
+  }, workspace);
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("/launch");
+  await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+  const creditsBeforeShow = credits;
+  await session.sendText("/resume");
+  await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
+  await session.sendKeys("Enter");
+  await session.waitForText("* session resumed:", TIMEOUT);
+  await waitForTrace(tracePath, "check answered");
+  return { fx: session, tracePath, creditsBeforeShow, credits: () => credits };
+}
+
+// FXC-2999: the check asked the first instance's provider, Codex, which has
+// no credits lookup, so no credits request left fx and it answered none.
+tmuxTest(
+  "the Token Pass check asks AI Gateway's credits when the first instance runs on Codex",
+  async () => {
+    const shown = await showGatewayInstanceBesideCodexFirst();
+
+    expect(shown.credits() - shown.creditsBeforeShow).toBeGreaterThanOrEqual(1);
+    const trace = readFileSync(shown.tracePath, "utf8");
+    expect(trace).not.toContain("check answered answer=none");
+    expect(trace).toContain("check answered answer=has_pass");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// FXC-2999: /credits asked the first instance's provider, Codex, and said
+// credits are unavailable on the AI Gateway instance on show.
+tmuxTest(
+  "/credits on an AI Gateway instance asks AI Gateway when the first instance runs on Codex",
+  async () => {
+    const shown = await showGatewayInstanceBesideCodexFirst();
+    const before = shown.credits();
+
+    await shown.fx.sendText("/credits");
+    await shown.fx.waitForPane(
+      (pane) => pane.includes("credits: balance=") || pane.includes("Credits are unavailable"),
+      TIMEOUT,
+    );
+    const scrollback = await shown.fx.captureFullScrollback();
+    expect(scrollback).not.toContain("Credits are unavailable for the selected provider");
+    expect(scrollback).toContain("* credits: balance=12.50");
+    expect(shown.credits()).toBe(before + 1);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "picking a Vercel team with a stalled credits endpoint does not hang and confirms active from catalog marks",
   async () => {
@@ -12366,6 +12596,7 @@ tmuxTest(
   async () => {
     const TEST_GEMINI_KEY = "AIza-e2e-gemini-secret-key-1234";
     home = mkdtempSync(join(tmpdir(), "fx-tui-google-api-key-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -12955,9 +13186,12 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
   writeFileSync(settingsPath, JSON.stringify({ provider, models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }));
   const authPath = join(home, ".fx", "auth.json");
   const beforeAuth = readFileSync(authPath, "utf8");
+  const tracePath = join(home, "trace.log");
   const result = await runFx(["teams"], {
     env: {
       HOME: home,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
       AI_GATEWAY_API_KEY: ENV_TOKEN,
       VERCEL_OIDC_TOKEN: undefined,
       FX_DISABLE_KEYCHAIN: "1",
@@ -12973,12 +13207,15 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
     stdin: "\n",
     timeoutMs: TIMEOUT,
   });
-  return { result, authPath, beforeAuth, settingsPath };
+  // The pick's own check keeps the HTTP status in the trace.
+  const traced = readFileSync(tracePath, "utf8").includes("team catalog failed category=gateway_unavailable http_status=503");
+  return { result, authPath, beforeAuth, settingsPath, traced };
 }
 
 test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
-  const { result, authPath } = await runTeamsOnBusyTeam("gateway");
+  const { result, authPath, traced } = await runTeamsOnBusyTeam("gateway");
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(traced).toBe(true);
   expect(result.stdout).toContain("Busy Team (busy-team) (AI Gateway busy)");
   expect(result.stdout).toContain("Selected Vercel team: Busy Team (busy-team).");
   expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
@@ -12987,8 +13224,9 @@ test("fx teams switches to a team AI Gateway is only busy for, with a warning", 
 }, 60_000);
 
 test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
-  const { result, authPath, beforeAuth, settingsPath } = await runTeamsOnBusyTeam("codex");
+  const { result, authPath, beforeAuth, settingsPath, traced } = await runTeamsOnBusyTeam("codex");
   expect(result.code).toBe(1);
+  expect(traced).toBe(true);
   expect(result.stderr).toContain("fx teams: AI Gateway did not answer for busy-team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.");
   expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
@@ -13106,3 +13344,287 @@ test("waitForDisplayedSubscriptionLoginUrl waits past a mid-repaint snapshot unt
     ),
   ).rejects.toThrow("Authorize with Grok");
 });
+
+/// A fake Codex server that records the sign-in and body of every request.
+/// Its turns answer from `replies` in order: a string is the reply's text, and
+/// `{ shell }` is a shell call that writes over an existing file, so auto mode
+/// reviews it. A review is cleared; a title gets no usable title.
+function startFakeCodexInstance(replies: Array<string | { shell: string }>) {
+  const accessToken = chatgptAccessToken("acct_instances");
+  const requests: Array<{ path: string; authorization: string | null; body: string }> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const body = request.method === "POST" ? await request.text() : "";
+      requests.push({ path, authorization: request.headers.get("authorization"), body });
+      if (path === "/models") {
+        return Response.json({ models: [
+          { slug: "gpt-5.6-sol", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "high" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 272000 },
+          { slug: "gpt-5.6-luna", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "medium" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 272000 },
+        ] });
+      }
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes('"name":"permission_decision"')) {
+        return new Response(
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_permission","name":"permission_decision"}}\n\n' +
+            'data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\\"risk\\":\\"low\\",\\"decision\\":\\"clear\\",\\"rationale\\":\\"The user requested this harmless command.\\"}"}\n\n' +
+            'data: {"type":"response.completed","response":{"id":"gen_review","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      const reply = replies.shift();
+      if (reply === undefined) return new Response("unexpected request", { status: 500 });
+      if (typeof reply !== "string") {
+        const args = JSON.stringify({ request: { action: "run", command: reply.shell, yield_time_ms: 30000 } });
+        return new Response(
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_shell","name":"shell"}}\n\n' +
+            `data: ${JSON.stringify({ type: "response.function_call_arguments.done", output_index: 0, arguments: args })}\n\n` +
+            'data: {"type":"response.completed","response":{"id":"gen_shell","status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n',
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(
+        `data: ${JSON.stringify({ type: "response.output_text.delta", delta: reply })}\n\n` +
+          'data: {"type":"response.completed","response":{"id":"gen_text","status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+  return {
+    accessToken,
+    requests,
+    env: {
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${baseUrl}/responses`,
+      FX_TEST_OPENAI_CODEX_MODELS_URL: `${baseUrl}/models`,
+    },
+    stop() { server.stop(true); },
+  };
+}
+
+/// Every place the fake AI Gateway saw `secret`: a request's headers or body.
+function gatewaySawSecret(fake: ReturnType<typeof startFakeGateway>, gets: Array<{ authorization: string | null }>, secret: string): string[] {
+  const seen: string[] = [];
+  const lists = {
+    turn: fake.requests,
+    title: fake.titleRequests,
+    review: fake.classifierRequests,
+    confirmation: fake.confirmationRequests,
+    evaluation: fake.evaluationRequests,
+  };
+  for (const [kind, list] of Object.entries(lists)) {
+    for (const request of list) {
+      if (request.body.includes(secret) || [...request.headers.values()].some((value) => value.includes(secret))) seen.push(kind);
+    }
+  }
+  for (const request of fake.modelRequests) {
+    if ([...request.headers.values()].some((value) => value.includes(secret))) seen.push("models");
+  }
+  for (const request of gets) if (request.authorization?.includes(secret)) seen.push("get");
+  return seen;
+}
+
+/// Starts fx with its first instance on `first` and shows a second instance
+/// with a fresh session on the other provider: the second resumes a session
+/// `fx ask` saved there, then `/new` starts one that keeps its provider. AI
+/// Gateway signs in with ENV_TOKEN and Codex with the fake Codex's ChatGPT
+/// token. Returns once the second instance's new session waits for a prompt.
+async function showInstanceBesideFirst(
+  first: "codex" | "gateway",
+  replies: { gateway: FakeGatewayResponse[]; codex: Array<string | { shell: string }> },
+  auto = false,
+) {
+  const other = first === "codex" ? "gateway" : "codex";
+  home = mkdtempSync(join(tmpdir(), `fx-tui-instance-beside-${first}-`));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  const workspace = join(home, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, "instance-review.txt"), "before\n");
+  const gets: Array<{ authorization: string | null }> = [];
+  gateway = startFakeGateway(other === "gateway" ? [fakeGatewayFinalText("GATEWAY_SEED_REPLY"), ...replies.gateway] : replies.gateway, {
+    usage: (_url, request) => {
+      gets.push({ authorization: request.headers.get("authorization") });
+      return null;
+    },
+  });
+  const codex = startFakeCodexInstance(other === "codex" ? ["CODEX_SEED_REPLY", ...replies.codex] : replies.codex);
+  codexInstance = codex;
+  writeSeededChatGptLogin(home, codex.accessToken);
+  const models = { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" };
+  const settingsPath = join(home, ".fx", "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({ provider: other, models }) + "\n", { mode: 0o600 });
+  const seeded = await runFx(["ask", "--json", `Save the ${other} session.`], {
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      ...codex.env,
+    },
+    timeoutMs: TIMEOUT,
+  });
+  expect(seeded.code, `stdout: ${seeded.stdout}\nstderr: ${seeded.stderr}`).toBe(0);
+  expect(seeded.stdout).toContain(other === "codex" ? "CODEX_SEED_REPLY" : "GATEWAY_SEED_REPLY");
+  writeFileSync(settingsPath, JSON.stringify({ provider: first, models }) + "\n", { mode: 0o600 });
+  // Only what the TUI sends counts.
+  const seen = {
+    gatewayTurns: gateway.requests.length,
+    gatewayTitles: gateway.titleRequests.length,
+    codexRequests: codex.requests.length,
+  };
+
+  session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+    ...codex.env,
+    FX_MODEL: undefined,
+    FX_PERMISSION_MODE: auto ? "auto" : undefined,
+    FX_TRACE_SCOPES: "session,permission",
+  }, workspace);
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("/launch");
+  await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("/resume");
+  await session.waitForPane((pane) => pane.includes("Sessions") && /\bturns?\b/.test(pane), TIMEOUT);
+  await session.sendKeys("Enter");
+  await session.waitForText("* session resumed:", TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("/new");
+  await readStatusPanel(session, TIMEOUT, (panel) =>
+    panel.fields.Model === (other === "codex" ? "gpt-5.6-sol" : FAKE_GATEWAY_MODEL) &&
+    panelSession(panel).saved === false);
+  await closeStatusPanel(session, TIMEOUT);
+  return {
+    fx: session,
+    codex,
+    tracePath,
+    workspace,
+    gatewayTurns: () => gateway!.requests.slice(seen.gatewayTurns),
+    gatewayTitles: () => gateway!.titleRequests.slice(seen.gatewayTitles),
+    codexRequests: () => codex.requests.slice(seen.codexRequests),
+    gatewaySaw: (secret: string) => gatewaySawSecret(gateway!, gets, secret),
+  };
+}
+
+function codexSawSecret(requests: Array<{ authorization: string | null; body: string }>, secret: string): number {
+  return requests.filter((request) => request.authorization?.includes(secret) || request.body.includes(secret)).length;
+}
+
+// FXC-3009: the title of an instance's first prompt used the first instance's
+// provider: Codex refused the AI Gateway key, so no title request left fx.
+tmuxTest(
+  "an AI Gateway instance beside a Codex first instance titles its session on AI Gateway",
+  async () => {
+    const shown = await showInstanceBesideFirst("codex", { gateway: [fakeGatewayFinalText("GATEWAY_INSTANCE_REPLY")], codex: [] });
+
+    await shown.fx.sendText("Name this chat on AI Gateway.");
+    await shown.fx.waitForReplyAndTurnEnd("GATEWAY_INSTANCE_REPLY", TIMEOUT);
+    await waitForTrace(shown.tracePath, "event=title_generation_done");
+
+    expect(shown.gatewayTurns()).toHaveLength(1);
+    expect(shown.gatewayTitles().map((request) => request.headers.get("ai-language-model-id"))).toEqual(["openai/gpt-5.6-luna"]);
+    expect(shown.gatewayTitles().map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${ENV_TOKEN}`]);
+    expect(shown.codexRequests().filter((request) => request.path === "/responses")).toHaveLength(0);
+    expect(codexSawSecret(shown.codexRequests(), ENV_TOKEN)).toBe(0);
+    expect(readFileSync(shown.tracePath, "utf8")).not.toContain("CodexSubscriptionCredentialRequired");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// FXC-3009: the reverse; AI Gateway refused the ChatGPT token, so no title
+// request left fx.
+tmuxTest(
+  "a Codex instance beside an AI Gateway first instance titles its session on Codex",
+  async () => {
+    const shown = await showInstanceBesideFirst("gateway", { gateway: [], codex: ["CODEX_INSTANCE_REPLY"] });
+
+    await shown.fx.sendText("Name this chat on Codex.");
+    await shown.fx.waitForReplyAndTurnEnd("CODEX_INSTANCE_REPLY", TIMEOUT);
+    await waitForTrace(shown.tracePath, "event=title_generation_done");
+
+    const titles = shown.codexRequests().filter((request) => request.body.includes(TITLE_GENERATION_MARKER));
+    expect(titles.map((request) => (JSON.parse(request.body) as { model: string }).model)).toEqual(["gpt-5.6-luna"]);
+    expect(titles.map((request) => request.authorization)).toEqual([`Bearer ${shown.codex.accessToken}`]);
+    expect(shown.gatewayTurns()).toHaveLength(0);
+    expect(shown.gatewayTitles()).toHaveLength(0);
+    expect(shown.gatewaySaw(shown.codex.accessToken)).toEqual([]);
+    expect(readFileSync(shown.tracePath, "utf8")).not.toContain("SubscriptionCredentialCannotAuthorizeGateway");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// FXC-3009: in auto mode the instance's safety review used the first
+// instance's reviewer, AI Gateway's, and sent it the ChatGPT token (R4.8).
+tmuxTest(
+  "a Codex instance beside an AI Gateway first instance reviews on Codex and never sends AI Gateway its ChatGPT token",
+  async () => {
+    const shown = await showInstanceBesideFirst(
+      "gateway",
+      { gateway: [], codex: [{ shell: "printf reviewed > instance-review.txt" }, "CODEX_INSTANCE_REPLY"] },
+      true,
+    );
+
+    await shown.fx.sendText("Update instance-review.txt on Codex.");
+    await shown.fx.waitForPane(
+      (pane) => pane.includes("CODEX_INSTANCE_REPLY") || pane.includes("Safety review unavailable"),
+      TIMEOUT,
+    );
+    await shown.fx.waitForReplyAndTurnEnd("CODEX_INSTANCE_REPLY", TIMEOUT);
+
+    expect(shown.gatewaySaw(shown.codex.accessToken)).toEqual([]);
+    expect(gateway!.classifierRequests).toHaveLength(0);
+    const reviews = shown.codexRequests().filter((request) => request.body.includes('"name":"permission_decision"'));
+    expect(reviews.map((request) => (JSON.parse(request.body) as { model: string }).model)).toEqual(["gpt-5.6-luna"]);
+    expect(reviews.map((request) => request.authorization)).toEqual([`Bearer ${shown.codex.accessToken}`]);
+    expect(readFileSync(join(shown.workspace, "instance-review.txt"), "utf8")).toBe("reviewed");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+// FXC-3009: the reverse; Codex's reviewer refused the AI Gateway key, so the
+// review was unavailable and fx asked the person.
+tmuxTest(
+  "an AI Gateway instance beside a Codex first instance reviews on AI Gateway and never sends Codex its AI Gateway key",
+  async () => {
+    const shown = await showInstanceBesideFirst(
+      "codex",
+      {
+        gateway: [
+          fakeGatewayToolCall("instance-shell", "shell", {
+            request: { yield_time_ms: 30_000, action: "run", command: "printf reviewed > instance-review.txt" },
+          }),
+          fakeGatewayFinalText("GATEWAY_INSTANCE_REPLY"),
+        ],
+        codex: [],
+      },
+      true,
+    );
+
+    await shown.fx.sendText("Update instance-review.txt on AI Gateway.");
+    await shown.fx.waitForPane(
+      (pane) => pane.includes("GATEWAY_INSTANCE_REPLY") || pane.includes("Safety review unavailable"),
+      TIMEOUT,
+    );
+    expect(await shown.fx.capturePane()).not.toContain("Safety review unavailable");
+    await shown.fx.waitForReplyAndTurnEnd("GATEWAY_INSTANCE_REPLY", TIMEOUT);
+
+    expect(codexSawSecret(shown.codexRequests(), ENV_TOKEN)).toBe(0);
+    expect(gateway!.classifierRequests.map((request) => request.headers.get("authorization"))).toEqual([`Bearer ${ENV_TOKEN}`]);
+    expect(shown.codexRequests().filter((request) => request.body.includes('"name":"permission_decision"'))).toHaveLength(0);
+    expect(readFileSync(join(shown.workspace, "instance-review.txt"), "utf8")).toBe("reviewed");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  90_000,
+);

@@ -580,7 +580,7 @@ fn clipSummary(
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, cols - 1);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
-    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (endsInsideLink(prefix)) link_close else "", "…" });
+    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
     // A cut inside a styled run can leave the final SGR open; close it so the
     // accent cannot bleed into whatever the terminal paints next.
     if (std.mem.find(u8, clipped, "\x1b") == null or std.mem.endsWith(u8, clipped, "\x1b[0m"))
@@ -3446,12 +3446,6 @@ fn writeFileUrlPath(writer: *std.Io.Writer, path: []const u8) !void {
     }
 }
 
-/// Whether `text` ends inside a link: its last link sequence opens one.
-fn endsInsideLink(text: []const u8) bool {
-    const last = std.mem.findLast(u8, text, "\x1b]8;") orelse return false;
-    return !std.mem.startsWith(u8, text[last..], link_close);
-}
-
 fn storyArgInt(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?i64 {
     const json = record.arguments_json orelse return null;
     return switch (jsonField(scratch, json, key) orelse return null) {
@@ -5373,7 +5367,8 @@ test "a fetch row never shows a user name or password, with or without the call'
         // A browser reads this host as evil.test, and fx's fetch as
         // example.com.
         .{ .url = "https://evil.test\\@example.com/spoof", .row = "● Couldn't fetch https://[redacted]@example.com/spoof" },
-        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:abc/x" },
+        // A port that is not a number may be a password, so it is hidden.
+        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:[redacted]/x" },
         .{ .url = "https://agent\x00client.com/x", .row = "● Couldn't fetch https://agent\\x00client.com/x" },
         .{ .url = "file://srv/share/x", .row = "● Couldn't fetch file://srv/share/x" },
         .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = "● Couldn't fetch javascript://agentclientprotocol.com/%0aalert(1)" },
@@ -5745,7 +5740,7 @@ test "compact rows link read, edit, and write names to the files core resolved, 
         try std.testing.expect(std.mem.find(u8, plain, "\x1b]8;") == null);
         // A cut row closes every link it opens.
         var lines = std.mem.splitScalar(u8, linked, '\n');
-        while (lines.next()) |line| try std.testing.expect(!endsInsideLink(line));
+        while (lines.next()) |line| try std.testing.expect(!transcript_blocks.linkOpenAfter(line));
         if (cols < 120) continue;
         try std.testing.expect(std.mem.find(u8, linked_text, "├ Edited spec.md +10/-9\n") != null);
         try std.testing.expect(std.mem.find(u8, linked_text, "├ Wrote ledger.md +1\n") != null);
@@ -11390,6 +11385,37 @@ test "expanded tool group keeps diff count accents" {
     try std.testing.expectEqualStrings("● Wrote note.txt [G]+143\x1b[0m", expanded);
 }
 
+test "clipSummary closes only a link that its cut leaves open" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // A link that closes with BEL, or with an id= parameter, is closed.
+        .{
+            .text = "\x1b]8;;file:///x\x07name\x1b]8;;\x07 and more text here",
+            .want = "\x1b]8;;file:///x\x07name\x1b]8;;\x07 an\u{2026}\x1b[0m",
+        },
+        .{
+            .text = "\x1b]8;id=1;file:///x\x1b\\name\x1b]8;id=1;\x1b\\ and more text here",
+            .want = "\x1b]8;id=1;file:///x\x1b\\name\x1b]8;id=1;\x1b\\ an\u{2026}\x1b[0m",
+        },
+        // A malformed escape after the close opens nothing.
+        .{
+            .text = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\and more text",
+            .want = "\x1b]8;;file:///x\x1b\\name\x1b]8;;\x1b\\ \x1b]8;bad\x1b\\an\u{2026}\x1b[0m",
+        },
+        // A link still open at the cut closes before the marker.
+        .{
+            .text = "\x1b]8;;file:///x\x1b\\namenamename\x1b]8;;\x1b\\",
+            .want = "\x1b]8;;file:///x\x1b\\namenam\x1b]8;;\x1b\\\u{2026}\x1b[0m",
+        },
+    };
+    for (cases) |case| {
+        const clipped = try clipSummary(alloc, case.text, 8);
+        defer alloc.free(clipped);
+        try std.testing.expectEqualStrings(case.want, clipped);
+    }
+}
+
 test "clipSummary clips styled text by visible width and closes open SGR" {
     const alloc = std.testing.allocator;
 
@@ -13897,7 +13923,7 @@ test "commands one after the other share a row, and reads show the file by name"
     var narrow = try build(alloc, entries[0..1], details[0..1], 16);
     defer narrow.deinit(alloc);
     const clipped = narrow.entry_actions.items[0].override.bytes;
-    try std.testing.expect(!endsInsideLink(clipped));
+    try std.testing.expect(!transcript_blocks.linkOpenAfter(clipped));
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trimEnd(u8, clipped, "\n")) <= 16);
 
     // A relative path shows the name with no link.

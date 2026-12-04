@@ -2370,7 +2370,7 @@ pub fn writeProviderConfigOption(
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[");
     var first = true;
-    for (provider_picker_catalog.visible_providers) |id| {
+    for (provider_picker_catalog.offeredProviders()) |id| {
         try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
     }
     if (comptime !host_target.is_wasm) {
@@ -2636,6 +2636,23 @@ test "provider option lists the catalog providers in order, then configured conn
     for (expected, options) |want, option| {
         try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
         try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
+    }
+}
+
+test "with experimental.google off, the ACP provider option lists no google" {
+    const experiments = @import("../core/config/experiments.zig");
+    const alloc = std.testing.allocator;
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeProviderConfigOption(&out.writer, .gateway, &.{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const options = parsed.value.object.get("options").?.array.items;
+    try std.testing.expect(options.len > 0);
+    for (options) |option| {
+        try std.testing.expect(!std.mem.eql(u8, option.object.get("value").?.string, "google"));
     }
 }
 

@@ -9,7 +9,7 @@ const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
 const env_settings = @import("core/config/env_settings.zig");
 
-pub const version = "0.0.18";
+pub const version = "0.0.19";
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
 /// default handler. Debug and test builds keep formatted safety-panic messages;
@@ -171,6 +171,7 @@ const question_prompt = @import("core/agent/question_prompt.zig");
 const wait_card = @import("core/agent/wait_card.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
 const gateway_client = @import("gateway/client.zig");
+const http_pool = @import("core/shared/http_pool.zig");
 const js_host_stream_provider = @import("gateway/js_host_stream_provider.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const url_opener = @import("core/hosts/url_opener.zig");
@@ -491,7 +492,7 @@ const App = struct {
     }
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
-        var registry = builtin_commands.slash_registry;
+        var registry = builtin_commands.slashRegistry();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
@@ -515,23 +516,27 @@ const App = struct {
         return trace_report.writeCrashReport(self, err);
     }
 
+    /// The credits lookup of the instance on show, for `/credits`. The Token
+    /// Pass check asks AI Gateway's own (`providerCredits(.gateway)`).
     pub fn creditsProvider(self: *const Self) gateway_provider.CreditsProvider {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.provider(self))
             .credits orelse gateway_provider.unavailable_credits_provider;
     }
 
-    pub fn agentStreamProvider(self: *const Self) agent_stream_provider.Provider {
+    /// The stream provider of `agent`'s provider. Each instance runs on its
+    /// own provider, so this never reads the first instance's.
+    pub fn agentStreamProvider(self: *const Self, agent: *const agents.Agent) agent_stream_provider.Provider {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.providerOf(self, agent))
             .agent_stream_or_unavailable();
     }
 
-    /// Fixed low-cost model the active provider uses for session title
+    /// Fixed low-cost model `agent`'s provider uses for session title
     /// generation; null when the provider does not support generated titles.
-    pub fn sessionTitleModel(self: *const Self) ?[]const u8 {
+    pub fn sessionTitleModel(self: *const Self, agent: *const agents.Agent) ?[]const u8 {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.providerOf(self, agent))
             .title_model;
     }
 
@@ -1892,8 +1897,8 @@ const App = struct {
         // auto mode's review (R4.4).
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
-        queued.recovery_resume = resumed;
-        queued.continuation = kind;
+        queued.resumed.request = resumed;
+        queued.resumed.stop = kind;
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
             self,
@@ -2190,8 +2195,10 @@ const App = struct {
             .skill_bindings = skill_bindings,
             .skill_display_spans = skill_display_spans,
             .context_snapshot = context_snapshot_copy,
-            .recovery_checkpoint = recovery_checkpoint_copy,
-            .recovery_source_already_presented = recovery_checkpoint != null,
+            .resumed = .{
+                .checkpoint = recovery_checkpoint_copy,
+                .source_presented = recovery_checkpoint != null,
+            },
             .user_prompt_already_presented = user_prompt_already_presented,
             .stale_shell_handles = agent.session.takeStaleShellHandles(),
         };
@@ -2340,7 +2347,7 @@ const App = struct {
 
     pub fn refreshMcpHostMenu(self: *App) void {
         // The refresh keeps the selection in the lines drawn now.
-        if (self.mcp.hostMenuActive()) input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(self, self.screenAgent());
+        input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(self, self.screenAgent());
         const was = self.mcp.host_menu.screen;
         const changed = self.mcp.refreshHostMenu(self.input_runtime.edit_state.input.items);
         self.mcp.swapHostMenuFilter(was, self.alloc, &self.input_runtime.edit_state) catch |err|
@@ -2640,9 +2647,10 @@ const App = struct {
         try app_permission_runtime.Runtime(App).allowForSession(self, agent, tool_name, target_path, shell_epoch);
     }
 
-    pub fn permissionReviewerProvider(self: *const App) ?permission_auto_classifier.Provider {
+    /// The safety reviewer of `agent`'s provider.
+    pub fn permissionReviewerProvider(self: *const App, agent: *const agents.Agent) ?permission_auto_classifier.Provider {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.providerOf(self, agent))
             .permission_reviewer;
     }
 
@@ -2667,15 +2675,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| {
-            // Rebind the gateway stream provider to the process-long pooled
-            // client so chat requests reuse warm keep-alive connections.
-            if (providers.gateway.agent_stream) |stream| {
-                var stamped = stream;
-                stamped.context = pool;
-                providers.gateway.agent_stream = stamped;
-            }
-        }
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -4467,7 +4467,7 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
     const parsed = try cli_surface.parseInteractiveLaunch(
         alloc,
         cli_args.items,
-        builtin_commands.top_level_registry,
+        builtin_commands.topLevelRegistry(),
     );
     var launch = switch (parsed) {
         .interactive => |value| value,
@@ -4645,9 +4645,11 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const style = topLevelHelpStyle(raw_env);
     var buffer: [builtin_commands.top_level_help_fast_buffer_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    // The registry reads the profile to know whether mods are on.
+    io_mod.setRawEnviron(raw_env);
     const text = try command_specs.renderTopLevelHelpWithStyle(
         fixed.allocator(),
-        builtin_commands.top_level_registry,
+        builtin_commands.topLevelRegistry(),
         columns,
         version,
         style,
@@ -5274,7 +5276,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
         .models_path = builtin_gateway.models_path,
@@ -5312,7 +5314,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
         .models_path = builtin_gateway.models_path,
@@ -5350,7 +5352,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = "",
         .default_agent_step_limit = 0,
         .models_path = "",
@@ -5391,7 +5393,15 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // Before the signals go back: a server that ends after fx took a close signal, even before the
     // save, waits for the closer to end fx by that signal (`closer.claimExit`).
     defer closer.claimExit();
-    return acp_server.run(alloc, cfg);
+    // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
+    // keep-alive connections across turns and sessions. The server returns only after its prompts,
+    // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
+    const pool = try alloc.create(http_pool.HttpPool);
+    pool.* = http_pool.HttpPool.init(alloc);
+    defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
+    var pooled = cfg;
+    pooled.provider_set.useGatewayHttpPool(pool);
+    return acp_server.run(alloc, pooled);
 }
 
 fn handleSigWinchNative(_: std.posix.SIG) callconv(.c) void {
@@ -7401,7 +7411,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
     var view = try mcp.catalog.snapshotAccessView(alloc, "child-1", "main-session");
     view.runtime_generation +%= 1;
     child_run.admission.mcp_view = view;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn run(live_host: *mcp_host.Host, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11128,7 +11138,7 @@ test "a subagent's run ends only once the turn carrying its work id is saved" {
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
     child_run.completion = &completion;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn saved(work_id: ?[]const u8) types.FinishedPrompt {
@@ -11165,7 +11175,7 @@ test "a subagent turn a cut reply failed tells its parent output_limit, and a pr
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
     child_run.completion = &completion;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn run(_: *agents.ChildRunCompletion, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11232,7 +11242,7 @@ test "a turn's end gives a subagent's row and its parent's work one outcome, for
         var child_run = try testChildRun(alloc, &resolver, false, null);
         child_run.work_id = try alloc.dupe(u8, "work-1");
         child_run.completion = &completion;
-        App.AgentsAppRuntime.installChildRun(app, child, child_run);
+        try App.AgentsAppRuntime.installChildRun(app, child, child_run);
         child.last_end = .done;
         const turn_id: u64 = 10 + index;
         child.agent.worker.handed_off_turn_id = if (case.handed_off) turn_id else 0;
@@ -11272,7 +11282,7 @@ test "each agent keeps its own fast mode across switches, and a run leaves the s
     // A run main sends keeps the subagent's fast mode.
     app.main_agent.worker.agent_turn_settings.fast_mode = false;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.fast_mode);
 }
 
@@ -11287,7 +11297,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.subagent_id = 7;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
     app.main_agent.permission_mode = .yolo;
 
     const Check = struct {
@@ -11620,7 +11630,7 @@ test "a subagent's turn is stamped with its run's model, permissions, and creden
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
 
     const Snapshot = struct {
         fn run(_: void, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11654,7 +11664,7 @@ test "a report reaches the agent that owns its host as its subagent's message" {
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
     // An image waiting in the composer stays there.
     try child.agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/shot.png"), .media_type = try alloc.dupe(u8, "image/png") });
 
@@ -11680,7 +11690,7 @@ test "a turn another agent's message opened continues as that agent's after a cr
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
 
     const checkpoint = session_codec.unsentTurnCheckpoint(
         .{ .text = @constCast("Message from the parent: publish the release"), .author = .parent },
@@ -11755,7 +11765,7 @@ fn addReportTarget(
         .token = try app.alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(app, child, try testChildRun(app.alloc, resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(app, child, try testChildRun(app.alloc, resolver, false, credential));
     child.agent.session_persistence.subagent_host = reporter;
     return child;
 }
@@ -12390,14 +12400,14 @@ test "installing a subagent's run sets its effort, keeps ultrafast only when mai
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = false;
     app.main_agent.worker.agent_turn_settings.max_tool_result_bytes = 4321;
 
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
     const settings = child.agent.worker.agent_turn_settings;
     try std.testing.expect(settings.effort.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expect(!settings.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 4321), settings.max_tool_result_bytes);
 
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = true;
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expect(app.main_agent.child_run == null);
 }
@@ -12438,6 +12448,45 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
+}
+
+test "a subagent's rebuilt view keeps its prepared history for the screen's width" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    app.shell.layout = .{
+        .rows = 24,
+        .cols = 70,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("EARLIER_TASK") },
+        .assistant = @constCast("EARLIER_ANSWER"),
+    } }};
+    const Body = struct {
+        fn run(turns: []const types.HistoryTurn, a: *App, agent: *agents.Agent) anyerror!void {
+            try App.SessionAppRuntime.rebuildChildView(a, agent, turns);
+        }
+    };
+    try App.AgentsAppRuntime.visit(&app, child, @as([]const types.HistoryTurn, &history), Body.run);
+
+    // The replay was prepared at the screen's width, so the view keeps it
+    // for its first frame instead of preparing the history again.
+    var cached_at_screen_width: usize = 0;
+    for (child.screen.transcript.notebook.compact_transcript_source_cache.entries) |entry| {
+        if (entry) |cached| {
+            if (cached.cols == 70) cached_at_screen_width += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), cached_at_screen_width);
 }
 
 /// Adds a child with one saved turn and main text in the transcript, then builds
@@ -13077,6 +13126,68 @@ test "wait card: a hidden first instance's sign-in wait is read from its own slo
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
     _ = app.main_screen.transcript.notebook.worker_status.clear();
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "credits: /credits asks the provider of the instance on show, not the first instance's" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.4-mini");
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    try giveTestPreferences(alloc, second, "google/gemini-4-neon");
+    defer if (second.agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    const gateway = app.providerCredits(.gateway) orelse return error.TestExpectedGatewayCredits;
+    try std.testing.expect(gateway.fetch_fn == app.creditsProvider().fetch_fn);
+}
+
+test "an instance's title, image reads, and safety review use its own provider, not the first instance's" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer Permission.deinitSessionGrants(&app, &app.main_agent);
+    const second = try addTestChildAgent(&app, "second");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    second.agent.role = .instance;
+    Permission.initMode(&app, &second.agent, .auto);
+    // `shutdownChildren` frees the preferences with the instance.
+    try giveTestPreferences(alloc, second, "openai/gpt-5");
+
+    const Case = struct { first: model_provider.ProviderId, first_model: []const u8, second: model_provider.ProviderId };
+    const Served = struct { agent: *agents.Agent, provider: model_provider.ProviderId };
+    for ([_]Case{
+        .{ .first = .codex, .first_model = "gpt-5.4-mini", .second = .gateway },
+        .{ .first = .gateway, .first_model = "openai/gpt-5", .second = .codex },
+    }) |case| {
+        try app.provider_selection.replaceSelection(case.first, case.first_model);
+        second.agent.session_persistence.session_preferences.?.provider = case.second;
+        for ([_]Served{
+            .{ .agent = &app.main_agent, .provider = case.first },
+            .{ .agent = &second.agent, .provider = case.second },
+        }) |served| {
+            const bundle = app.providerSet().select(served.provider);
+            try std.testing.expectEqualStrings(bundle.title_model.?, app.sessionTitleModel(served.agent).?);
+            try std.testing.expect(bundle.agent_stream_or_unavailable().stream_fn == app.agentStreamProvider(served.agent).stream_fn);
+            const ctx = tuiToolContext(&app, served.agent);
+            try std.testing.expect(bundle.agent_stream_or_unavailable().stream_fn == ctx.agent_stream_provider.stream_fn);
+            try std.testing.expect(bundle.permission_reviewer.?.review_fn == ctx.permission_reviewer_provider.?.review_fn);
+        }
+    }
 }
 
 test "wait card: a closed first instance reads no sign-in wait, and the instance on show still does" {

@@ -1092,12 +1092,19 @@ pub fn Runtime(comptime App: type) type {
         /// `image_commands.zig` keeps a scratch picker.
         const HiddenPasteScratch = struct {
             const EscapeDecoder = @FieldType(@FieldType(App, "terminal_input_runtime"), "terminal_action_decoder");
+            const has_skills = @hasField(App, "skills");
 
             picker: picker_state.State = .{},
             gestures: gesture_state.State = .{},
             input_limit_rejection: input_limit_rejection.State = .{},
             text_scalar: text_scalar.State = .{},
             escape_decoder: EscapeDecoder = .{},
+            /// The skills menu a pasted `$name` opens or follows. The one on
+            /// screen can be open with nothing drawn, for a finished `$`
+            /// mention in the composer.
+            skill_menu: if (has_skills) skill_runtime.SkillMenu else void = if (has_skills) .{} else {},
+            skill_menu_index: if (has_skills) skill_runtime.SkillMenuIndex else void = if (has_skills) .{} else {},
+            skill_menu_index_ready: bool = false,
 
             /// Puts this state in the place of the screen's, or back.
             fn swap(self: *HiddenPasteScratch, app: *App) void {
@@ -1106,6 +1113,16 @@ pub fn Runtime(comptime App: type) type {
                 std.mem.swap(input_limit_rejection.State, &app.input_runtime.input_limit_rejection, &self.input_limit_rejection);
                 std.mem.swap(text_scalar.State, &app.input_runtime.text_scalar, &self.text_scalar);
                 std.mem.swap(EscapeDecoder, &app.terminal_input_runtime.terminal_action_decoder, &self.escape_decoder);
+                if (comptime has_skills) {
+                    std.mem.swap(skill_runtime.SkillMenu, &app.skills.menu, &self.skill_menu);
+                    std.mem.swap(skill_runtime.SkillMenuIndex, &app.skills.menu_index, &self.skill_menu_index);
+                    std.mem.swap(bool, &app.skills.menu_index_ready, &self.skill_menu_index_ready);
+                }
+            }
+
+            fn deinit(self: *HiddenPasteScratch, alloc: std.mem.Allocator) void {
+                self.picker.deinit(alloc);
+                if (comptime has_skills) self.skill_menu_index.deinit(alloc);
             }
         };
 
@@ -1119,7 +1136,6 @@ pub fn Runtime(comptime App: type) type {
             const max_input_len = composerByteLimit();
             const hidden = draft orelse return pasteClipboardTextOrNotice(app, agent, max_input_len);
 
-            const skill_menu_was_open = if (comptime @hasField(App, "skills")) app.skills.menu.active else false;
             var scratch: HiddenPasteScratch = .{};
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
@@ -1127,12 +1143,10 @@ pub fn Runtime(comptime App: type) type {
             defer {
                 hidden.* = composer_stash.State.capture(app.input_runtime.composerStashView());
                 shown.restore(app.alloc, app.input_runtime.composerStashView());
+                // A `$name` pasted into a hidden draft opens its menu in the
+                // scratch state, so the menu on screen stays as it was.
                 scratch.swap(app);
-                scratch.picker.deinit(app.alloc);
-                // A `$name` pasted into a hidden draft opens no skill menu over the composer on screen.
-                if (comptime @hasField(App, "skills")) {
-                    if (!skill_menu_was_open and app.skills.menu.active) app.skills.closeMenu();
-                }
+                scratch.deinit(app.alloc);
             }
             _ = try pasteClipboardText(app, agent, max_input_len);
         }
@@ -3591,15 +3605,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 return;
             }
-            const target = app.skills.menu.target orelse return;
-            const items = app.input_runtime.edit_state.input.items;
-            if (target.start >= items.len or items[target.start] != '$') {
-                app.skills.closeMenu();
-                return;
-            }
-            const end = skillTokenEnd(items, target.start + 1);
-            app.skills.menu.target = .{ .start = target.start, .end = end };
-            app.skills.setMenuQuery(app.alloc, items[target.start + 1 .. end]);
+            app.skills.syncMentionMenu(app.alloc, app.input_runtime.edit_state.input.items);
         }
 
         fn syncModelMenu(app: *App) void {
@@ -3623,15 +3629,6 @@ pub fn Runtime(comptime App: type) type {
                     .{@errorName(err)},
                 );
             };
-        }
-
-        fn skillTokenEnd(items: []const u8, start: usize) usize {
-            var end = start;
-            while (end < items.len) : (end += 1) {
-                const byte = items[end];
-                if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
-            }
-            return end;
         }
 
         fn cycleSkillsMenuSource(app: *App, delta: i32) bool {
@@ -4609,6 +4606,7 @@ const RoutingFakeApp = struct {
     capability_reads: usize = 0,
     upgrader: RoutingUpgradeStatus = .{},
     instances: struct {
+        first_open: bool = true,
         agents_menu: struct {
             open: bool = false,
             draft: ?composer_stash.State = null,
@@ -6035,6 +6033,78 @@ test "app_input_runtime at path dollars do not enter typed or pasted skill menus
     try std.testing.expect(control.skills.menu.active);
 }
 
+test "app_input_runtime a pasted skill opens its menu after a finished dollar mention" {
+    const alloc = std.testing.allocator;
+    // `$alpha.` is a finished mention: it draws no menu, though the
+    // description matches it.
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+        .{ .name = "beta-tool", .description = "", .path = "/tmp/beta-tool/SKILL.md", .source = .global_fx },
+    };
+    // Typed first, then pasted; and pasted together.
+    for ([_][2][]const u8{ .{ "$alpha.", " $beta" }, .{ "", "$alpha. $beta" } }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        if (case[0].len > 0) {
+            try feedRoutingBytes(&app, case[0]);
+            try std.testing.expect(app.skills.menu.active);
+            try std.testing.expect(!app.skills.menuVisible());
+        }
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), case[1], RoutingFakeApp.input_byte_limit);
+        try std.testing.expectEqualStrings("$alpha. $beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.skills.menuVisible());
+        try std.testing.expectEqual(skill_runtime.SkillMenuOrigin.paste, app.skills.menu.origin);
+        try std.testing.expectEqualStrings("beta", app.skills.menu.query());
+    }
+}
+
+test "app_input_runtime a paste that ends the typed dollar mention opens the pasted skill's menu" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+        .{ .name = "beta-tool", .description = "", .path = "/tmp/beta-tool/SKILL.md", .source = .global_fx },
+    };
+    // `$alpha` draws its menu; the paste finishes that mention with `.`, or
+    // replaces it when it is selected.
+    for ([_]struct { select: bool, paste: []const u8, want: []const u8 }{
+        .{ .select = false, .paste = ". $beta", .want = "$alpha. $beta" },
+        .{ .select = true, .paste = "hello $beta", .want = "hello $beta" },
+    }) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        try feedRoutingBytes(&app, "$alpha");
+        try std.testing.expect(app.skills.menuVisible());
+        if (case.select) _ = app.input_runtime.edit_state.selectAll();
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), case.paste, RoutingFakeApp.input_byte_limit);
+        try std.testing.expectEqualStrings(case.want, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.skills.menuVisible());
+        try std.testing.expectEqual(skill_runtime.SkillMenuOrigin.paste, app.skills.menu.origin);
+        try std.testing.expectEqualStrings("beta", app.skills.menu.query());
+    }
+}
+
+test "app_input_runtime a pasted finished mention opens no menu and a pasted dotted skill name does" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+        .{ .name = "my.skill", .description = "", .path = "/tmp/my.skill/SKILL.md", .source = .global_fx },
+    };
+    var finished = try RoutingFakeApp.init(alloc);
+    defer finished.deinit();
+    finished.skills.items = @constCast(&skills);
+    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&finished, (&finished).agent(), "$alpha.", RoutingFakeApp.input_byte_limit);
+    try std.testing.expect(!finished.skills.menu.active);
+
+    var dotted = try RoutingFakeApp.init(alloc);
+    defer dotted.deinit();
+    dotted.skills.items = @constCast(&skills);
+    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&dotted, (&dotted).agent(), "$my.sk", RoutingFakeApp.input_byte_limit);
+    try std.testing.expect(dotted.skills.menuVisible());
+    try std.testing.expectEqualStrings("my.sk", dotted.skills.menu.query());
+}
+
 test "app_input_runtime skills menu navigation remains interactive while streaming" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -7158,6 +7228,31 @@ test "app_input_runtime hidden zero-match dollar menu yields navigation to the c
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expect(!app.skills.menuVisible());
+}
+
+test "app_input_runtime hidden dollar menu that matches only a description yields navigation to the composer" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "alpha-tool",
+        .description = "runs alpha. workflow",
+        .path = "/tmp/alpha-tool/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+
+    // `$alpha.` is a finished mention: no menu is drawn, though the
+    // description matches.
+    try feedRoutingBytes(&app, "$alpha.");
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expect(!app.skills.menuVisible());
+    try std.testing.expect(app.skills.menuItemCount() > 0);
+
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+
+    try std.testing.expectEqualStrings("$alpha.", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
 }
 
 test "app_input_runtime Escape cancels an idle session picker before empty-composer handling" {
@@ -12897,6 +12992,40 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     control.skills.items = @constCast(&skills);
     try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).insertClipboardText(&control, (&control).agent(), "words $review ", RoutingFakeApp.input_byte_limit);
     try std.testing.expect(control.skills.menu.active);
+}
+
+test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves the screen's hidden dollar mention menu as it was" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+        .{ .name = "beta-tool", .description = "", .path = "/tmp/beta-tool/SKILL.md", .source = .global_fx },
+    };
+    // Each keeps the menu open with nothing drawn: a finished mention, and
+    // a mention no skill matches.
+    for ([_][]const u8{ "$alpha.", "$a $missing" }) |shown| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        try feedRoutingBytes(&app, shown);
+        try std.testing.expect(app.skills.menu.active);
+        try std.testing.expect(!app.skills.menuVisible());
+        const before = app.skills.menu;
+        app.clipboard_text = "$beta";
+
+        var stash: composer_stash.State = .{};
+        defer stash.deinit(alloc);
+        try stash.edit.input.appendSlice(alloc, "hidden draft ");
+        stash.edit.cursor = "hidden draft ".len;
+        var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+        try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
+
+        try std.testing.expectEqualStrings("hidden draft $beta", stash.edit.input.items);
+        try std.testing.expectEqualStrings(shown, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(!app.skills.menuVisible());
+        try std.testing.expectEqual(before.origin, app.skills.menu.origin);
+        try std.testing.expectEqualDeep(before.target, app.skills.menu.target);
+        try std.testing.expectEqualStrings(before.query(), app.skills.menu.query());
+    }
 }
 
 test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves the screen's gestures, limit notice, picker, typed scalar, and escape decoder alone" {
@@ -21668,4 +21797,103 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
     try std.testing.expect(app.mcp.active_calls >= 2);
+}
+
+/// An app with an `/mcp` menu that records the window it is given and the
+/// tool filters it sees, and a footer whose row budget comes from its
+/// terminal's rows. With `steering_fails`, that budget cannot be read.
+/// `snapshot_calls` counts each read, which copies the queued steering
+/// messages.
+const McpWindowTestApp = struct {
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    shell: struct {
+        layout: struct { rows: u16 = 40, cols: u16 = 100, content_bottom: u16 = 30 } = .{},
+    } = .{},
+    main_agent: struct {
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        worker: struct {
+            steering_fails: bool = false,
+            snapshot_calls: usize = 0,
+
+            pub fn snapshotSteeringPresentation(self: *@This(), _: std.mem.Allocator) !worker_runtime.SteeringPresentationSnapshot {
+                self.snapshot_calls += 1;
+                if (self.steering_fails) return error.OutOfMemory;
+                return .{};
+            }
+        } = .{},
+    } = .{},
+    mcp: struct {
+        active: bool = true,
+        window: ?usize = null,
+        /// Each call in order: the window, then the filter it came before.
+        calls: [4][]const u8 = undefined,
+        call_count: usize = 0,
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.active;
+        }
+
+        pub fn fitHostMenuWindow(self: *@This(), window: usize) void {
+            self.window = window;
+            self.calls[self.call_count] = "window";
+            self.call_count += 1;
+        }
+
+        pub fn hostMenuFilterChanged(self: *@This(), _: []const u8) void {
+            self.calls[self.call_count] = "filter";
+            self.call_count += 1;
+        }
+    } = .{},
+};
+
+test "the /mcp menu takes the window its panel draws, keeps the last one when the budget cannot be read, and takes none while closed" {
+    const alloc = std.testing.allocator;
+    var app: McpWindowTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    const completion = input_completion_runtime.CompletionRuntime(McpWindowTestApp);
+
+    // 40 rows give the panel its 14 rows: 12 lines below the title.
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 12), app.mcp.window);
+    // 18 rows leave it 8: 6 lines.
+    app.shell.layout.rows = 18;
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    // A budget that cannot be read keeps the window the panel drew last.
+    app.shell.layout.rows = 40;
+    app.main_agent.worker.steering_fails = true;
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.snapshot_calls);
+    // A closed menu is left alone, and its footer is not read.
+    app.main_agent.worker.steering_fails = false;
+    app.mcp.active = false;
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.snapshot_calls);
+}
+
+test "a tool filter gives the /mcp menu the window drawn now before the filter applies, with no refresh first" {
+    const alloc = std.testing.allocator;
+    var app: McpWindowTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    app.shell.layout.rows = 18;
+
+    Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    try std.testing.expectEqual(@as(usize, 2), app.mcp.call_count);
+    try std.testing.expectEqualStrings("window", app.mcp.calls[0]);
+    try std.testing.expectEqualStrings("filter", app.mcp.calls[1]);
+
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
+
+    // While the menu is closed, an edit only reaches the filter, which
+    // ignores it, and the footer is not read.
+    app.mcp.active = false;
+    app.mcp.call_count = 0;
+    Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.call_count);
+    try std.testing.expectEqualStrings("filter", app.mcp.calls[0]);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
 }

@@ -1048,12 +1048,15 @@ test "header parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzHeader, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_schema_header.*) });
 }
 
-test "every saved input of the session_schema_header fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_schema_header);
+test "every saved input of the session_schema_header fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_schema_header, schema_header_buffer_bytes);
 }
 
+/// The most bytes of a header `fuzzHeader` reads. A longer one reads as empty.
+const schema_header_buffer_bytes = 256;
+
 fn fuzzHeader(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [256]u8 = undefined;
+    var buffer: [schema_header_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const bytes = buffer[0..len];
     if (parseHeader(bytes)) |h| {

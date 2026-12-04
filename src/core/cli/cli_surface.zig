@@ -14,6 +14,7 @@ const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const cli_flags = @import("cli_flags.zig");
 const completion = @import("completion.zig");
+const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const cli_config = @import("cli_config.zig");
@@ -1346,19 +1347,24 @@ fn validateCliTeamCredential(
         .view = .picker,
     });
     return switch (fetched) {
-        // The pick's request is the team's last try: only a lasting answer
-        // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
-        .failure => |failure| switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
-            .settled => |state| switch (state) {
-                .busy => |busy| result: {
-                    const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
-                    if (context.unanswered) |old| context.alloc.free(old.slug);
-                    context.unanswered = .{ .status = busy.http_status, .slug = slug };
-                    break :result if (context.gateway_ready) .accepted else .unanswered;
+        .failure => |failure| failed: {
+            // The same line as the team list's own check, so a trace shows
+            // why `fx teams` kept or refused the team.
+            debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+            // The pick's request is the team's last try: only a lasting answer
+            // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
+            break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
+                .settled => |state| switch (state) {
+                    .busy => |busy| result: {
+                        const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
+                        if (context.unanswered) |old| context.alloc.free(old.slug);
+                        context.unanswered = .{ .status = busy.http_status, .slug = slug };
+                        break :result if (context.gateway_ready) .accepted else .unanswered;
+                    },
+                    .usable, .unchecked, .refused, .needs_team_sign_in => .rejected,
                 },
-                .usable, .unchecked, .refused, .needs_team_sign_in => .rejected,
-            },
-            .retry_after_ms => .rejected,
+                .retry_after_ms => .rejected,
+            };
         },
         .catalog => |catalog_value| result: {
             var catalog = catalog_value;
@@ -3840,9 +3846,12 @@ const DepsWriter = struct {
         return failure == error.TerminalHungUp;
     }
 
-    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream.
+    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream. A stream that
+    /// went quiet because its partner hung up counts too: the terminal is gone, so nothing more is
+    /// written or installed (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
+        if (self.quiet_after) |other| if (other.hungUp()) return true;
         return self.hungUp();
     }
 
@@ -3960,6 +3969,36 @@ test "a deps writer keeps a hang-up when a later write breaks" {
     try std.testing.expectError(error.WriteFailed, writer.emit("again"));
     try std.testing.expectEqual(@as(usize, 2), deps_writer_calls);
     try std.testing.expect(writer.hungUp());
+}
+
+test "a stderr deps writer whose quiet_after partner hung up reports the hang-up to its caller" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutHungUp, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try std.testing.expect(!err.hungUp());
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+    try err.emit("fx mod: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+}
+
+test "a stderr deps writer whose partner broke with a broken pipe does not report a hang-up" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutBrokenPipe, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try std.testing.expect(!DepsWriter.hungUpProbe(&err));
 }
 
 const McpCliAuthorization = struct {
@@ -8587,6 +8626,44 @@ test "runIfRequested explains a first argument that is neither a command nor a p
         try std.testing.expectEqual(usage_failure, result);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
         try std.testing.expectEqualStrings("", capture.stdout.written());
+    }
+}
+
+test "with experimental.mods off, mod and mods are unknown words to parsing, help, and completion" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(Command.mod, std.meta.activeTag(parse(builtin_commands.topLevelRegistry(), &.{ @constCast("mod"), @constCast("list") })));
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    const dark = builtin_commands.topLevelRegistry();
+    for ([_][:0]const u8{ "mod", "mods" }) |word| {
+        try std.testing.expect(std.meta.activeTag(parse(dark, &.{ word, @constCast("list") })) != .mod);
+    }
+
+    var cfg = testConfig();
+    cfg.command_catalog = dark;
+    for ([_]struct { args: []const [:0]const u8, stderr: []const u8 }{
+        .{ .args = &.{ @constCast("mod"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"mod list\"\n" },
+        .{ .args = &.{ @constCast("zzz"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"zzz list\"\n" },
+        .{ .args = &.{ @constCast("mods"), @constCast("add"), @constCast("./x") }, .stderr = "fx: put the prompt in quotes: fx \"mods add ./x\"\n" },
+    }) |case| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        try std.testing.expectEqual(usage_failure, try runIfRequestedWithDeps(alloc, case.args, cfg, capture.deps()));
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+
+    const help = try command_specs.renderTopLevelHelp(alloc, dark, 100, "0.0.0");
+    defer alloc.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "mcp <command>") != null);
+    try std.testing.expect(std.mem.find(u8, help, "mod|mods") == null);
+
+    for ([_]completion.Shell{ .bash, .zsh, .fish }) |shell| {
+        var script: std.Io.Writer.Allocating = .init(alloc);
+        defer script.deinit();
+        try completion.writeScript(alloc, &script.writer, shell, dark, &builtin_commands.launch_options);
+        try std.testing.expect(std.mem.find(u8, script.written(), "mcp") != null);
+        try std.testing.expect(std.mem.find(u8, script.written(), "mods") == null);
     }
 }
 

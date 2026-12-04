@@ -11678,10 +11678,7 @@ pub fn captureHostAuthorityWithMcpView(
     }
     // toolbox's open and search are decided under the names of the tools
     // they replaced, so a child's profile can keep or drop each one.
-    const has_toolbox = for (tool_names.items) |name| {
-        if (std.mem.eql(u8, name, toolbox_core.tool_name)) break true;
-    } else false;
-    if (has_toolbox) for (toolbox_core.replaced) |name| {
+    if (toolbox_core.isAdvertised(tool_names.items)) for (toolbox_core.replaced) |name| {
         if (permissions.rulesDenyAllTargetsForTool(rules, name)) continue;
         try tool_names.append(alloc, name);
     };

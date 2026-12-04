@@ -386,6 +386,33 @@ const AgentMessageKind = enum {
     operational,
 };
 
+/// How the agent text a request sent so far ends. A client without notices
+/// reads fx's notice as agent text, and many join every message into one
+/// text, so a notice is its own paragraph between the text before it and the
+/// text after it (`pushSystemNotice`).
+const AgentTextEnd = enum {
+    none,
+    open_line,
+    line_break,
+    blank_line,
+    notice,
+
+    fn of(text: []const u8) AgentTextEnd {
+        if (std.mem.endsWith(u8, text, "\n\n")) return .blank_line;
+        if (std.mem.endsWith(u8, text, "\n")) return .line_break;
+        return .open_line;
+    }
+
+    /// What goes before the next text so that it starts a new paragraph.
+    fn paragraphBreak(end: AgentTextEnd) []const u8 {
+        return switch (end) {
+            .none, .blank_line => "",
+            .line_break => "\n",
+            .open_line, .notice => "\n\n",
+        };
+    }
+};
+
 /// What a turn reads of the session's model route.
 const RouteView = struct {
     provider: model_provider.ProviderId,
@@ -498,6 +525,7 @@ const AcpContext = struct {
     on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
+    text_end: AgentTextEnd = .none,
     stop_reason: acp_types.StopReason = .end_turn,
     /// The request ended on fx's content-filter status: the filter blocked
     /// the reply and every resend of it.
@@ -651,12 +679,26 @@ const AcpContext = struct {
     }
 
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        try self.sendAgentTextPart(message_id, text, .text);
+    }
+
+    /// fx's notice as agent text, for a client without notices.
+    fn sendNoticeAsText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        try self.sendAgentTextPart(message_id, text, .notice);
+    }
+
+    fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        const apart = plain.len > 0 and (part == .notice or self.text_end == .notice);
+        const lead = if (apart) self.text_end.paragraphBreak() else "";
+        const body = if (lead.len == 0) plain else try std.mem.concat(self.alloc, u8, &.{ lead, plain });
+        defer if (lead.len > 0) self.alloc.free(body);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeAgentMessageChunk(&out.writer, message_id, plain);
+        try acp_types.writeAgentMessageChunk(&out.writer, message_id, body);
         try self.sendUpdate(out.writer.buffered());
+        if (plain.len > 0) self.text_end = if (part == .notice) .notice else .of(plain);
     }
 
     /// A hook's notice as an ACP v1 Session Notice, with the tone as its severity.
@@ -1095,6 +1137,7 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
+            .reviewer_model = self.state.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
@@ -1102,6 +1145,8 @@ const AcpContext = struct {
             .fast_mode = route.fast_mode,
             .ultrafast_mode = route.ultrafast_mode,
             .effort = route.effort,
+            .provider_order = if (route.provider == .gateway) self.state.provider_order else &.{},
+            .provider_strict = route.provider == .gateway and self.state.provider_strict,
             .first_call_tool_choice = session.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
@@ -1851,17 +1896,6 @@ fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcom
     } };
 }
 
-fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
-    const deps: *const agent_runtime.AgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
-    const warmer = deps.cache_warmer orelse return;
-    warmer.disarm("manual_compaction");
-    const usage = warmer.takeUsage() orelse return;
-    const record = deps.record_usage orelse return;
-    record(deps.ctx, usage) catch |err| {
-        debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
-    };
-}
-
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
     if (err == error.SessionPersistenceUncertain or session_adapter.writeMayHaveLanded(err)) {
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
@@ -1885,7 +1919,6 @@ const ManualCompactStart = struct {
     fn run(raw: *anyopaque) anyerror!void {
         const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
         sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
-        try disarmManualCompactWarmer(@ptrCast(@constCast(self.deps)));
     }
 };
 
@@ -2311,21 +2344,32 @@ pub fn handlePromptWithInputId(
         // A host that stopped the turn itself closed it, so that stop is not a death.
         const stop: recovery_rules.Stop = if (yielded_turn) .yield else if (prompt_input.host_stopped) .close else .crash;
         const crashes = recovery_rules.crashesAfter(journal.pending_resume_crashes, stop);
-        {
+        const resumed_mark = resumed: {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
             const ids = try alloc.alloc([]const u8, inputs.len);
             defer alloc.free(ids);
             for (inputs, ids) |input, *id| id.* = input.id;
             try journal.notePlaced(state.alloc, ids);
-            // Stored before a rerun or a send, so a death after it still counts.
-            try journal.noteResumed(state.alloc, session.session_id, crashes);
-        }
+            break :resumed try journal.noteResumed(state.alloc, session.session_id, crashes);
+        };
+        // Stored before a rerun or a send, so a death after it still counts.
+        // A cancel refuses the store. The turn then reruns nothing and ends
+        // at its first cancel check, saved as interrupted; one that steering
+        // takes on stores the count with the progress before its request.
+        const resumed_stored = if (storeJournal(state, alloc, session.session_id, resumed_mark)) true else |err| stored: {
+            if (err != error.Cancelled) return err;
+            debug_trace.logf("session", "event=libfx_journal_resume_store_cancelled session={s} seq={d} next=progress_barrier", .{ session.session_id, resumed_mark.seq });
+            session.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer session.session_write_mutex.unlock(io_mod.getIo());
+            journal.storeResumedWithNextProgress();
+            break :stored false;
+        };
         journal.dropPendingResume(state.alloc);
         recovery_resume = .{ .crashes = crashes };
         continued_turn = if (yielded_turn) .yielded else .interrupted;
         // At the crash-loop guard the turn ends with no rerun and no send.
-        const rerun_step = if (recovery_rules.stopsTurn(crashes)) null else answered_step;
+        const rerun_step = if (recovery_rules.stopsTurn(crashes) or !resumed_stored) null else answered_step;
         // Calls the crash left running that the host asked to run again do
         // so before the turn continues, and their results replace the answer
         // that they may have partly run.
@@ -2380,8 +2424,7 @@ pub fn handlePromptWithInputId(
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        // A host that stores inputs first already holds the prompt.
-        journal.barrier_next_progress = !journal.inputs_durable;
+        journal.startTurn();
         journal.startYieldClock(prompt_input.yield_at_ms);
         // A new turn's first progress records the host's id for it; a
         // resumed turn keeps the id it started with.
@@ -2472,12 +2515,14 @@ pub fn handlePromptWithInputId(
             .omissions = prompt_input.omissions,
             .omission_summary = prompt_input.omission_summary,
         },
-        .recovery_checkpoint = recovery_checkpoint,
-        .continuation = continued_turn,
-        .recovery_resume = recovery_resume,
-        // An ACP client keeps what the turn sent before it stopped; an engine
-        // in a new process says it holds none of it.
-        .recovery_source_already_presented = recovery_checkpoint != null and !prompt_input.fresh_output,
+        .resumed = .{
+            .checkpoint = recovery_checkpoint,
+            .request = recovery_resume,
+            .stop = continued_turn,
+            // An ACP client keeps what the turn sent before it stopped; an
+            // engine in a new process says it holds none of it.
+            .source_presented = recovery_checkpoint != null and !prompt_input.fresh_output,
+        },
     };
     sign_in.apply(&job);
 
@@ -2523,16 +2568,34 @@ pub fn handlePromptWithInputId(
     // the prompt's now, however it ended. The agent's own count stays as it
     // is: a checkpoint saves it.
     usage_total.add(session.session_rt.agent.turn_usage);
-    // The continued turn now holds the stopped turn's work in the history. A
-    // yielded turn stays open in the log, where its resume reads it. Any other
-    // end leaves the taken copy for the deferred return to put back.
+    return endPrompt(state, session, alloc, &ctx, &deps, agent_config, job, usage_total, &prompt_input, &native_taken, first_turn);
+}
+
+/// Ends a prompt once its first turn returned `first_turn`. A native resume's
+/// stopped turn goes back first, unless the continued turn holds it: a
+/// dropped turn's close, a report turn, and the session info all read the
+/// history after it. A yielded turn stays open in the log, where its resume
+/// reads it, so its copy is freed.
+fn endPrompt(
+    state: *server.ServerState,
+    session: *server.ActiveSessionState,
+    alloc: Allocator,
+    ctx: *AcpContext,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    agent_config: agent_runtime.Config,
+    job: worker_runtime.QueuedPrompt,
+    usage_total: *types.Usage,
+    prompt_input: *ParsedPromptInput,
+    native_taken: *?session_runtime.SessionRuntime.TakenTurn,
+    first_turn: anyerror!void,
+) !TerminalOutcome {
     if (comptime server.has_v2_session_store) {
-        if (native_taken) |taken| {
+        if (native_taken.*) |taken| {
             const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
             if (ctx.history_committed or yielded) {
                 types.freeHistoryTurn(state.alloc, taken.turn);
-                native_taken = null;
-            }
+            } else returnStoppedTurn(state.alloc, session, taken);
+            native_taken.* = null;
         }
     }
     first_turn catch |err| {
@@ -2547,7 +2610,7 @@ pub fn handlePromptWithInputId(
             // the turn as interrupted, as a cancel anywhere else does.
             ctx.stop_reason = .cancelled;
             // If the commit fails, the turn still ends below.
-            commitCancelledJournalTurn(alloc, state.alloc, session, &prompt_input) catch |commit_err| {
+            commitCancelledJournalTurn(alloc, state.alloc, session, prompt_input) catch |commit_err| {
                 debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={s}", .{@errorName(commit_err)});
             };
         } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
@@ -2573,7 +2636,7 @@ pub fn handlePromptWithInputId(
     try endJournalTurn(alloc, state.alloc, session);
     var report_base = job;
     report_base.grants = &.{};
-    if (try runReportTurns(state, session, alloc, &ctx, &deps, agent_config, report_base, usage_total)) |outcome| {
+    if (try runReportTurns(state, session, alloc, ctx, deps, agent_config, report_base, usage_total)) |outcome| {
         prompt_input.retainImageSnapshots();
         return outcome;
     }
@@ -2866,6 +2929,8 @@ fn buildAgentConfig(
         .fast_mode = session.fast_mode,
         .ultrafast_mode = session.ultrafast_mode,
         .effort = session.effort,
+        .provider_order = if (session.provider == .gateway) state.provider_order else &.{},
+        .provider_strict = session.provider == .gateway and state.provider_strict,
         .first_call_tool_choice = session.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
@@ -4557,13 +4622,25 @@ fn appendJournalToolIntent(raw_ctx: *anyopaque, progress: agent_runtime.TurnProg
         if (tool.provider_executed or (tool.host_idempotent and tool.host_concurrent)) continue;
         break true;
     } else false;
-    {
+    const intent_mark = intent: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
-        try journal.appendMarked(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls }, waits);
-    }
-    if (waits) return flushJournal(ctx.state, ctx.alloc, session.session_id);
+        if (!waits) {
+            try journal.append(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
+            break :intent null;
+        }
+        break :intent try journal.appendBarrier(ctx.alloc, session.session_id, .{ .tool_intent = progress.running_calls });
+    };
+    if (intent_mark) |mark| return storeJournal(ctx.state, ctx.alloc, session.session_id, mark);
+}
+
+/// Waits until the host stores the barrier event `mark` and every journal
+/// event before it. The caller has released the session's write lock
+/// (`libfx_journal.Unstored`).
+fn storeJournal(state: *server.ServerState, alloc: Allocator, session_id: []const u8, mark: libfx_journal.Unstored) !void {
+    try flushJournal(state, alloc, session_id);
+    debug_trace.logf("session", "event=libfx_journal_barrier_stored session={s} seq={d}", .{ session_id, mark.seq });
 }
 
 /// Waits until the host holds every journal event sent so far.
@@ -4715,7 +4792,7 @@ fn runReportTurns(
         if (session.journal) |*journal| {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            journal.barrier_next_progress = !journal.inputs_durable;
+            journal.startTurn();
             journal.nameNextTurn(null);
         }
         if (session.v2) |v2| {
@@ -4748,8 +4825,8 @@ fn runReportTurns(
         job.attached_files = .{};
         job.history = history;
         job.unversioned_history_count = session.session_rt.unversionedHistoryEnd();
-        job.recovery_checkpoint = null;
-        job.recovery_source_already_presented = false;
+        // A report's turn is a new turn: it resumes nothing of the first one.
+        job.resumed = .{};
         debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s}", .{ @tagName(next.author), call_id });
         const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, deps, null, .{
             .view = state.lifecycle_view,
@@ -5061,11 +5138,11 @@ fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryChe
     const session = if (ctx.state.active_session) |*value| value else return error.SessionPersistenceUnavailable;
     var yields = false;
     const stop_requested = hostAskedToYield(session);
-    const barrier = barrier: {
+    const mark = mark: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const journal = if (session.journal) |*value| value else return error.SessionPersistenceUnavailable;
-        try journal.appendProgress(ctx.alloc, ctx.state.alloc, session.session_id, checkpoint, session.model);
+        const progress_mark = try journal.appendProgress(ctx.alloc, ctx.state.alloc, session.session_id, checkpoint, session.model);
         // Only the progress right before a request can yield; a compaction
         // or a paused retry finishes where it is.
         const kind: libfx_journal.QuiesceKind = if (!checkpoint.outstanding_reservation)
@@ -5074,15 +5151,11 @@ fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryChe
             .compaction
         else
             .request;
-        if (journal.yieldsAt(io_mod.milliTimestamp(), kind, stop_requested)) {
-            try journal.appendMarked(ctx.alloc, session.session_id, .turn_yielded, true);
-            yields = true;
-        }
-        const barrier = journal.barrier_next_progress or yields;
-        journal.barrier_next_progress = false;
-        break :barrier barrier;
+        if (!journal.yieldsAt(io_mod.milliTimestamp(), kind, stop_requested)) break :mark progress_mark;
+        yields = true;
+        break :mark libfx_journal.Unstored.later(progress_mark, try journal.appendBarrier(ctx.alloc, session.session_id, .turn_yielded));
     };
-    if (barrier) flushJournal(ctx.state, ctx.alloc, session.session_id) catch |err| {
+    if (mark) |unstored| storeJournal(ctx.state, ctx.alloc, session.session_id, unstored) catch |err| {
         // The turn commits from this progress as interrupted.
         if (err == error.Cancelled) try keepCancelledProgress(ctx.state.alloc, session, checkpoint);
         return err;
@@ -5251,7 +5324,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
         debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
-    ctx.sendAgentText(message_id, text) catch |err| {
+    ctx.sendNoticeAsText(message_id, text) catch |err| {
         debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
@@ -7031,6 +7104,64 @@ test "a hook's tone is the ACP notice severity" {
     try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
 }
 
+/// Joins the agent text an ACP client gets, as a client that ignores message
+/// ids does, and counts the notices, for the notice paragraph test.
+const AgentTextCapture = struct {
+    text: std.ArrayList(u8) = .empty,
+    notices: usize = 0,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        const self: *AgentTextCapture = @ptrCast(@alignCast(raw.?));
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?.object;
+        const kind = update.get("sessionUpdate").?.string;
+        if (std.mem.eql(u8, kind, "notice")) self.notices += 1;
+        if (!std.mem.eql(u8, kind, "agent_message_chunk")) return;
+        try self.text.appendSlice(std.testing.allocator, update.get("content").?.object.get("text").?.string);
+    }
+};
+
+test "a system notice that a client without notices reads as text is its own paragraph" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const notice = recovery_rules.crash_loop_notice;
+    const Case = struct { before: []const u8, after: []const u8, joined: []const u8 };
+    const cases = [_]Case{
+        // The text a resumed turn's earlier run wrote, then the crash-loop
+        // guard's notice (`sdk/tests/test-journal.mjs`).
+        .{ .before = "answer to remember plums", .after = "", .joined = "answer to remember plums\n\n" ++ notice },
+        .{ .before = "a line\n", .after = "", .joined = "a line\n\n" ++ notice },
+        .{ .before = "a paragraph\n\n", .after = "", .joined = "a paragraph\n\n" ++ notice },
+        .{ .before = "", .after = "", .joined = notice },
+        .{ .before = "", .after = "the reply", .joined = notice ++ "\n\nthe reply" },
+    };
+    state.client_notices = false;
+    for (cases) |case| {
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        if (case.before.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.before });
+        try pushSystemNotice(@ptrCast(&ctx), notice);
+        if (case.after.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.after });
+        try std.testing.expectEqualStrings(case.joined, capture.text.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.notices);
+
+    // A client that shows notices gets the notice apart and the text as sent.
+    state.client_notices = true;
+    capture.text.clearRetainingCapacity();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "the answer" });
+    try pushSystemNotice(@ptrCast(&ctx), notice);
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
+    try std.testing.expectEqualStrings("the answer goes on", capture.text.items);
+    try std.testing.expectEqual(@as(usize, 1), capture.notices);
+}
+
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7437,6 +7568,39 @@ test "a subagent's tool context borrows the sign-in its run already owns" {
     const tool_ctx = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualStrings("route-key", tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == sign_in.api_key.ptr);
+}
+
+test "a gateway turn's request and tool context carry the server's provider routing, and every tool context its review model" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .auto);
+    defer state.deinit();
+    const slugs = [_][]const u8{ "azure", "anthropic" };
+    state.provider_order = try alloc.alloc([]const u8, slugs.len);
+    @memset(state.provider_order, "");
+    for (state.provider_order, slugs) |*slot, slug| slot.* = try alloc.dupe(u8, slug);
+    state.provider_strict = true;
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
+    const session = &state.active_session.?;
+
+    const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.provider_order);
+    try std.testing.expect(gateway_config.provider_strict);
+    const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.provider_order);
+    try std.testing.expect(gateway_tools.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
+
+    // Another provider has no gateway routing, as in the terminal and `fx ask`.
+    session.provider = .codex;
+    const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+    try std.testing.expectEqual(@as(usize, 0), codex_config.provider_order.len);
+    try std.testing.expect(!codex_config.provider_strict);
+    const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
+    try std.testing.expectEqual(@as(usize, 0), codex_tools.provider_order.len);
+    try std.testing.expect(!codex_tools.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
 }
 
 test "a refresh and a tool call share the server's sign-in" {
@@ -9043,6 +9207,110 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     try std.testing.expect(StandIn.saw_report_text);
     // The journal keeps the yielded turn open for the host to resume.
     try std.testing.expect(state.active_session.?.journal.?.progress_open);
+}
+
+test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {
+    if (comptime host_target.is_wasm or !server.has_v2_session_store) return error.SkipZigTest;
+    const Case = enum { report_turn, session_info };
+    for ([_]Case{ .report_turn, .session_info }) |case| {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        // Declared before the state, so the state closes its session before the store ends.
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var state = try initTestAcpState(alloc, workspace, .auto);
+        defer state.deinit();
+        // What fx sends the client, which test runs keep off stdout.
+        const Sent = struct {
+            fn write(raw: ?*anyopaque, bytes: []const u8) !void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(raw.?));
+                try out.appendSlice(std.testing.allocator, bytes);
+            }
+        };
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(alloc);
+        state.writer = jsonrpc.Writer.initCallback(&sent, Sent.write);
+        const session = &state.active_session.?;
+        session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+
+        // A native resume took the stopped turn out of the history to continue it.
+        try session.session_rt.appendAssistantHistoryTurn(state.alloc, "Stopped prompt", "partial");
+        var native_taken: ?session_runtime.SessionRuntime.TakenTurn = session.session_rt.takeNewestTurn().?;
+        defer if (native_taken) |taken| types.freeHistoryTurn(state.alloc, taken.turn);
+
+        if (case == .report_turn) {
+            server.enableSubagentHost(&state);
+            const subagents = state.subagent_host.?;
+            try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .call_id = "call-1", .outcome = .completed, .output = "done" } });
+        }
+        // Stands in for the report turn's first request save: it reads the
+        // history the report turn starts from, then yields before any send.
+        const StandIn = struct {
+            var report_saw_stopped = false;
+
+            fn set(raw_ctx: *anyopaque, _: session_codec.RecoveryCheckpoint) anyerror!void {
+                const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+                for (ctx.state.active_session.?.session_rt.agent.history.items) |turn| {
+                    if (turn == .assistant and std.mem.eql(u8, turn.assistant.user.text, "Stopped prompt")) report_saw_stopped = true;
+                }
+                return error.TurnYielded;
+            }
+            fn clear(_: *anyopaque) anyerror!void {}
+            fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+                return .{ .context_window = 1_000_000, .image_input_support = .non_native };
+            }
+            fn resolveCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities {
+                return capabilities(raw_ctx, model);
+            }
+        };
+        StandIn.report_saw_stopped = false;
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        var deps = agentRuntimeDeps(&ctx);
+        deps.recovery_checkpoint = .{ .set = StandIn.set, .clear = StandIn.clear };
+        deps.available_model_capabilities = StandIn.capabilities;
+        deps.resolve_model_capabilities = StandIn.resolveCapabilities;
+        // The continued turn ended failed with nothing saved, as a turn fx
+        // leaves out ends: no error, no commit, and a refusal for the client.
+        try deps.finalize_turn(deps.ctx, 8, .failed, null);
+
+        const agent_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+        const job: worker_runtime.QueuedPrompt = .{
+            .author = .user,
+            .prompt = &.{},
+            .images = &.{},
+            .model = @constCast("test-model"),
+            .api_key = &.{},
+            .permission_mode = .auto,
+            .history = &.{},
+            .grants = &.{},
+        };
+        var prompt_input: ParsedPromptInput = .{ .text = @constCast("") };
+        var usage_total: types.Usage = .{};
+        const outcome = try endPrompt(&state, session, alloc, &ctx, &deps, agent_config, job, &usage_total, &prompt_input, &native_taken, {});
+        try std.testing.expect(native_taken == null);
+        switch (case) {
+            .report_turn => {
+                try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .yielded }, outcome);
+                try std.testing.expect(StandIn.report_saw_stopped);
+            },
+            .session_info => {
+                try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .refused }, outcome);
+                // The title comes from the history's first prompt, the stopped turn's.
+                try std.testing.expect(std.mem.find(u8, sent.items, "\"sessionUpdate\":\"session_info_update\",\"title\":\"Stopped prompt\"") != null);
+            },
+        }
+    }
 }
 
 test "ACP unanswered approval, approve path, direct call, and nested toolbox keep identical session grants" {

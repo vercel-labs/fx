@@ -4,6 +4,7 @@
 //! terminal light/dark flip reads the same files.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -170,7 +171,7 @@ pub const PinnedSource = if (build_options.libfx) struct {
         const home = io_mod.homeDir();
         const user_dir = if (home) |h| try profile_paths.rootPath(theme_alloc, h, &.{"themes"}) else null;
         defer if (user_dir) |d| theme_alloc.free(d);
-        const mods_dir = if (home) |h| try profile_paths.modsDir(theme_alloc, h) else null;
+        const mods_dir = if (home != null and experiments.on(.mods)) try profile_paths.modsDir(theme_alloc, home.?) else null;
         defer if (mods_dir) |d| theme_alloc.free(d);
         return self.resolveIn(source_alloc, theme_alloc, user_dir, mods_dir, name, terminal_light, options);
     }

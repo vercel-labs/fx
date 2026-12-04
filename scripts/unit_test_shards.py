@@ -37,7 +37,8 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts.zig_imports import display, import_paths
+from scripts import zig_facts
+from scripts.zig_imports import WHITESPACE, display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -108,7 +109,7 @@ OUTSIDE_FX_TESTS = {
 # is not closed on its line names no test, and the indent before `test` stays
 # on its line: one that crossed lines would rescan every blank line after each
 # line start, which is quadratic.
-_NAMED_TEST = re.compile(r'^[ \t]*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+_NAMED_TEST = re.compile(rf'^[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
@@ -300,32 +301,36 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
     if not root_path.is_file():
         return set()
     src_resolved = src.resolve()
-    seen: set[pathlib.Path] = set()
-    queue = [root_path]
+    seen: set[pathlib.Path] = {root_path}
+    level = [root_path]
     reachable: set[str] = set()
-    while queue:
-        current = queue.pop()
-        if current in seen or not current.is_file():
-            continue
-        seen.add(current)
-        try:
-            reachable.add(current.relative_to(src_resolved).as_posix())
-        except ValueError:
-            continue
-        # The reader every repository script uses, so space, comments, and
-        # zig fmt's trailing comma inside the call never hide an import.
-        for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
-            if not rel.endswith(".zig"):
-                continue
+    # Breadth first, one level of files in each run of Zig's parser, so
+    # space, comments, and zig fmt's trailing comma inside the call never
+    # hide an import.
+    while level:
+        facts = zig_facts.read(src_resolved, [str(path) for path in level])
+        following = []
+        for current in level:
             try:
-                target = (current.parent / rel).resolve()
-                found = target not in seen and target.is_file()
-            except (OSError, ValueError):
-                # A path with a NUL or a lone surrogate names no file; Zig
-                # rejects it too.
+                reachable.add(current.relative_to(src_resolved).as_posix())
+            except ValueError:
                 continue
-            if found:
-                queue.append(target)
+            # A file Zig cannot parse imports nothing it can follow; the
+            # build reports it.
+            for _, rel in facts[str(current)].imports:
+                if not rel.endswith(".zig"):
+                    continue
+                try:
+                    target = (current.parent / rel).resolve()
+                    found = target not in seen and target.is_file()
+                except (OSError, RuntimeError, ValueError):
+                    # A path with a NUL or a lone surrogate names no file, and
+                    # Zig rejects it too; a link loop leads to none.
+                    continue
+                if found:
+                    seen.add(target)
+                    following.append(target)
+        level = following
     return reachable
 
 
@@ -431,7 +436,12 @@ def run(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
+        try:
+            outside = outside_problems()
+        except zig_facts.FactsError as error:
+            print(f"error: {display(str(error))}", file=sys.stderr)
+            return 2
+        found = imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

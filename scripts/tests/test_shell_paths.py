@@ -12,6 +12,8 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -24,6 +26,20 @@ ls >> "$FAKE_JAVA_LOG"
 printf '%s\\n' "$@" >> "$FAKE_JAVA_LOG"
 echo "$FAKE_JAVA_SAYS"
 """
+
+
+def wait_for_content(path: pathlib.Path, deadline: float) -> str:
+    """Returns the file's text once it holds any, or "" at the deadline.
+
+    A shell writer such as `echo 0 > file` creates the file empty and then
+    writes it, so a reader waits for content, not for the file, as
+    provider-fixture.sh does with [ -s ].
+    """
+    while time.monotonic() < deadline:
+        if path.exists() and path.stat().st_size > 0:
+            return path.read_text()
+        time.sleep(0.02)
+    return ""
 
 
 class ShellPathTests(unittest.TestCase):
@@ -49,6 +65,25 @@ class ShellPathTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_a_file_created_empty_is_read_once_it_holds_text(self) -> None:
+        path = self.root / "status"
+
+        def write_late() -> None:
+            path.write_text("")
+            time.sleep(0.3)
+            path.write_text("0\n")
+
+        writer = threading.Thread(target=write_late, daemon=True)
+        writer.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(path.exists(), "the writer never created the file")
+            self.assertEqual("0\n", wait_for_content(path, time.monotonic() + 10))
+        finally:
+            writer.join(timeout=10)
 
     def write(self, path: str, text: str = "") -> None:
         target = self.root / path
@@ -121,6 +156,30 @@ class ShellPathTests(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("ACCEPTED: all 1 steps are a behavior of Spec", result.stdout)
+
+    def test_the_sandbox_daemon_runs_a_job_in_a_folder_named_dash(self) -> None:
+        # cd -- - goes to $OLDPWD, so the daemon must enter ./- for a job
+        # whose cwd is -.
+        spool = self.root / "spool"
+        spool.mkdir()
+        (self.root / "-").mkdir()
+        (self.root / "elsewhere").mkdir()
+        (spool / "job-1.cwd").write_text("-\n")
+        (spool / "job-1.cmd").write_text("pwd > ../spool/job-1.out\n")
+        errors = self.root / "daemon.err"
+        with errors.open("w") as stderr:
+            daemon = subprocess.Popen(
+                ["sh", str(TLA / "drivers" / "sandbox" / "sandbox-daemon.sh"), str(spool)],
+                cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")},
+                stdout=subprocess.DEVNULL, stderr=stderr,
+            )
+        try:
+            status = wait_for_content(spool / "job-1.status", time.monotonic() + 20)
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=10)
+        self.assertEqual("0", status.strip(), errors.read_text())
+        self.assertEqual(os.path.realpath(self.root / "-"), os.path.realpath((spool / "job-1.out").read_text().strip()))
 
     def test_crash_reports_are_copied_into_a_folder_whose_name_starts_with_a_dash(self) -> None:
         reports = self.root / "home" / "Library" / "Logs" / "DiagnosticReports"

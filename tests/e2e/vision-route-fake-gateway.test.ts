@@ -928,6 +928,44 @@ describe("Vision route fake Gateway", () => {
   );
 
   test(
+    "fx ask returns a tool failure and goes on when two Vision paths name the same file",
+    async () => {
+      const root = createIsolatedRoot();
+      copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+      const gateway = startImageGateway([
+        sseToolCall(
+          "vision",
+          { paths: ["logo.png", "./logo.png"], focus: "dup" },
+          "vision_duplicate_path",
+        ),
+        sseText("Duplicate path final answer"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--no-color", "Inspect logo.png twice."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway, GLM_MODEL),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        const json = parseFxJson(result);
+        expect(json.output).toContain("Duplicate path final answer");
+        expect(gateway.chatRequests).toHaveLength(2);
+        expect(toolResultText(gateway.chatRequests[1]!.body, "vision_duplicate_path")).toContain(
+          "Vision paths must reference different files; two paths resolve to the same file.",
+        );
+        expect(gateway.chatRequests[1]!.body).not.toContain('"type":"file"');
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "source replacement deletion and symlink retarget do not change captured Vision bytes",
     async () => {
       const cases: Array<{
@@ -4254,6 +4292,7 @@ describe("vision: agent trace headers", () => {
       const json = parseFxJson(result);
       expect(json.output).toContain("MAIN_VISION_DONE");
       const mainId = json.session_id as string;
+      expect(mainId).toBeTruthy();
       const vision = gateway.requests.filter((request) => isVision(request.body));
       expect(vision).toHaveLength(1);
       expect(vision[0]!.headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -4306,7 +4345,9 @@ describe("vision: agent trace headers", () => {
       await session.waitForReplyAndTurnEnd("TUI_WAITING_FOR_CHILD", TIMEOUT);
       releaseChild();
       await session.waitForReplyAndTurnEnd("TUI_DELEGATE_DONE", TIMEOUT * 2);
-      expect(await session.captureFullScrollback()).not.toContain("Request failed");
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("TUI_DELEGATE_DONE");
+      expect(scrollback).not.toContain("Request failed");
 
       const mainTurn = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK));
       const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
@@ -4322,6 +4363,7 @@ describe("vision: agent trace headers", () => {
       expect(traceOf(vision[0]!.headers)).toEqual({ session: mainId, trace: mainId, kind: "main", parent: null });
       expect(traceOf(vision[1]!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
     } finally {
+      releaseChild();
       if (session) await session.kill();
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -4349,8 +4391,11 @@ describe("vision: agent trace headers", () => {
       const json = parseFxJson(result);
       expect(json.output).toContain("PARENT_DONE");
       const mainId = json.session_id as string;
-      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK))!;
-      const childId = childTurn.headers.get("x-session-id")!;
+      expect(mainId).toBeTruthy();
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
+      expect(childTurn).toBeDefined();
+      const childId = childTurn!.headers.get("x-session-id");
+      expect(childId).toBeTruthy();
       expect(childId).not.toBe(mainId);
       const vision = gateway.requests.filter((request) => isVision(request.body));
       expect(vision).toHaveLength(1);

@@ -882,12 +882,15 @@ test "lock pid parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
 }
 
-test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_lock_pid);
+test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_lock_pid, lock_pid_buffer_bytes);
 }
 
+/// The most bytes of a lock file `fuzzLockPid` reads. A longer one reads as empty.
+const lock_pid_buffer_bytes = 64;
+
 fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [64]u8 = undefined;
+    var buffer: [lock_pid_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     if (parseLockPid(buffer[0..len])) |pid| {
         try testing.expect(pid > 0);
