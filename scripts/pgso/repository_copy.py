@@ -10,7 +10,8 @@ was (scripts/pgso/README.md).
 The snapshot is the tree of the commit HEAD names, as `git archive` writes it,
 in a new temporary folder outside the repository and every output folder, so
 nothing a run writes can reach into it or out of it. Changes that are not
-committed are not in it. The build outputs the programs also read, such as
+committed are not in it, so a repository whose tracked files have such
+changes is refused: the run would measure HEAD and not the files on disk. The build outputs the programs also read, such as
 `zig-out/bin/fx-core.wasm`, are links in the snapshot to the repository's own
 entries, so the programs see the same build as in the repository.
 """
@@ -49,6 +50,24 @@ def _head(repo_root: pathlib.Path) -> str:
     if result.returncode != 0:
         raise PgsoError(f"git rev-parse HEAD failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
     return result.stdout.decode("ascii").strip()
+
+
+def require_committed(repo_root: pathlib.Path) -> None:
+    """Refuses a repository whose tracked files differ from HEAD, naming them.
+    `--no-optional-locks` keeps git from writing its index."""
+    try:
+        result = subprocess.run(
+            ("git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
+            cwd=repo_root, capture_output=True, timeout=GIT_TIMEOUT_S, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PgsoError(f"could not read the repository's status: {error}") from error
+    if result.returncode != 0:
+        raise PgsoError(f"git status failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+    changed = [os.fsdecode(entry[3:]) for entry in result.stdout.split(b"\0") if len(entry) > 3]
+    if changed:
+        shown = ", ".join(changed[:10]) + (f", and {len(changed) - 10} more" if len(changed) > 10 else "")
+        raise PgsoError(f"tracked files have changes that are not committed: {shown}; commit or stash them; the pipeline runs on HEAD")
 
 
 def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None:
@@ -123,6 +142,7 @@ def repository_copy(
         wanted[placed_parts(relative)] = source
         if not source.is_file() or source.stat().st_size == 0:
             raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
+    require_committed(repo_root)
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
     try:

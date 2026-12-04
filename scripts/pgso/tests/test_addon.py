@@ -440,7 +440,6 @@ class RepositoryCopyTests(unittest.TestCase):
 
     def test_a_snapshot_holds_the_committed_files_and_the_addon_and_leaves_the_repository_as_it_was(self) -> None:
         before = self.installed_state()
-        (self.repo / "sdk/tests/a.mjs").write_bytes(b"changed, not committed\n")
         with self.snapshot(linked=()) as copy:
             self.assertEqual(self.temp, copy.parent)
             self.assertEqual(b"CANDIDATE", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
@@ -451,6 +450,15 @@ class RepositoryCopyTests(unittest.TestCase):
             self.assertEqual(before, self.installed_state())
         self.assertEqual([], list(self.temp.iterdir()))
         self.assertEqual(before, self.installed_state())
+
+    def test_a_tracked_file_changed_but_not_committed_is_refused_by_name(self) -> None:
+        # A snapshot of HEAD would measure the commit and not the files on
+        # disk, so a run with such a change is refused before anything is made.
+        (self.repo / "sdk/tests/a.mjs").write_bytes(b"changed, not committed\n")
+        with self.assertRaisesRegex(PgsoError, r"not committed: sdk/tests/a\.mjs; commit or stash them; the pipeline runs on HEAD"):
+            with self.snapshot():
+                self.fail("the block ran")
+        self.assertEqual([], list(self.temp.iterdir()))
 
     def test_the_other_build_outputs_are_links_to_the_repository_s_and_the_addon_its_own_file(self) -> None:
         core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
