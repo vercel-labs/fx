@@ -12,12 +12,14 @@
 //   bun tests/tla/drivers/acp/tui_client/driver.ts --model today   # AcpTuiClientToday
 //
 // --model rules accepts the run only if the lists are the same, in the same
-// order. --model today accepts it only if they differ by X150 alone: the TUI
-// never reaches a file edit's deferred completion, so it lacks that card's
-// completed update, and its turn's end closes the card as failed. The run of
-// the code now must be REJECTED by the rules and ACCEPTED by today (EXPECT);
-// with no --model both are checked. A build from before the shadow writes no
-// messages, which both models reject, so it fails. FX_BIN or FX_WORKTREE
+// order. --model today accepts it only if they differ by X150 alone, as the
+// TUI did before S14c-2(a): it never reached a file edit's deferred
+// completion, so it lacked that card's completed update, and its turn's end
+// closed the card as failed. The run of the code now must be ACCEPTED by the
+// rules and REJECTED by today (EXPECT); with no --model both are checked. A
+// build from before S14c-2(a) is X150's, which the rules reject, and a build
+// from before the shadow writes no messages, which both models reject; each
+// fails. FX_BIN or FX_WORKTREE
 // picks the build under test. No model calls: every reply comes from a fake
 // Gateway.
 //
@@ -279,9 +281,9 @@ function hookOf(message: any): string {
 type Verdict = "ACCEPTED" | "REJECTED";
 type Model = "rules" | "today";
 
-/// The verdict each model must give the run of the code now. S14c-2 wires the
-/// TUI's deferred completion and flips both.
-const EXPECT: Record<Model, Verdict> = { rules: "REJECTED", today: "ACCEPTED" };
+/// The verdict each model must give the run of the code now: the TUI reaches
+/// a file edit's deferred completion (S14c-2(a)), so only the rules accept it.
+const EXPECT: Record<Model, Verdict> = { rules: "ACCEPTED", today: "REJECTED" };
 
 type Difference = { side: "fx acp" | "TUI"; index: number };
 
