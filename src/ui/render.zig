@@ -827,9 +827,12 @@ fn titleOutput(raw: ?*anyopaque) std.Io.File {
 }
 
 // OSC 0 sets both icon/tab title and window title (OSC 2 only sets the window
-// title and is ignored by iTerm2 tabs and some tab strips).
+// title and is ignored by iTerm2 tabs and some tab strips). Terminating with
+// ST (`ESC \`) matches fx's other OSC sequences and avoids emitting stray BEL
+// (`0x07`) bytes during live status updates.
 const terminal_title_osc_prefix = "\x1b]0;";
-pub const terminal_title_clear_sequence = "\x1b]0;\x07";
+const terminal_title_osc_suffix = "\x1b\\";
+pub const terminal_title_clear_sequence = terminal_title_osc_prefix ++ terminal_title_osc_suffix;
 const terminal_title_max_content_bytes: usize = 128;
 const terminal_title_max_label_bytes = terminal_title_max_content_bytes;
 
@@ -866,11 +869,11 @@ fn setTerminalTitleLabel(raw: ?*anyopaque, label: []const u8) void {
     const out = titleOutput(raw);
     var label_buffer: [terminal_title_max_label_bytes]u8 = undefined;
     const sanitized = sanitizedTerminalTitleLabel(label, &label_buffer);
-    var sequence_buffer: [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + 1]u8 = undefined;
+    var sequence_buffer: [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len]u8 = undefined;
     var sequence: std.Io.Writer = .fixed(&sequence_buffer);
     sequence.writeAll(terminal_title_osc_prefix) catch return;
     sequence.writeAll(sanitized) catch return;
-    sequence.writeByte('\x07') catch return;
+    sequence.writeAll(terminal_title_osc_suffix) catch return;
     const bytes = sequence.buffered();
     out.writeStreamingAll(io_mod.getIo(), bytes) catch return;
     record_tape.recordStdout(bytes);
@@ -897,7 +900,7 @@ test "terminal title writes the label to the caller's output file" {
     defer written_file.close(io_mod.getIo());
     const written = try io_mod.readFileToEnd(alloc, &written_file, 128);
     defer alloc.free(written);
-    try std.testing.expectEqualStrings("\x1b]0;fx v" ++ build_options.app_version ++ " | fx\x07", written);
+    try std.testing.expectEqualStrings("\x1b]0;fx v" ++ build_options.app_version ++ " | fx\x1b\\", written);
 }
 
 test "terminal title sanitizes and bounds untrusted labels" {
@@ -913,11 +916,12 @@ test "terminal title sanitizes and bounds untrusted labels" {
     defer written_file.close(io_mod.getIo());
     const written = try io_mod.readFileToEnd(alloc, &written_file, 512);
     defer alloc.free(written);
-    try std.testing.expect(written.len <= terminal_title_osc_prefix.len + terminal_title_max_content_bytes + 1);
+    try std.testing.expect(written.len <= terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len);
     try std.testing.expect(std.mem.startsWith(u8, written, "\x1b]0;safe]2;owned"));
-    try std.testing.expect(std.mem.endsWith(u8, written, "...\x07"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\x07"));
-    try std.testing.expect(std.mem.find(u8, written[terminal_title_osc_prefix.len..], "\x1b") == null);
+    try std.testing.expect(std.mem.endsWith(u8, written, "...\x1b\\"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, "\x07"));
+    const body = written[terminal_title_osc_prefix.len .. written.len - terminal_title_osc_suffix.len];
+    try std.testing.expect(std.mem.find(u8, body, "\x1b") == null);
     try std.testing.expect(std.mem.find(u8, written, "\xc2\x9b") == null);
 }
 
@@ -934,7 +938,7 @@ test "terminal title clear restores a predictable empty state" {
     defer written_file.close(io_mod.getIo());
     const written = try io_mod.readFileToEnd(alloc, &written_file, 32);
     defer alloc.free(written);
-    try std.testing.expectEqualStrings("\x1b]0;\x07", written);
+    try std.testing.expectEqualStrings("\x1b]0;\x1b\\", written);
 }
 
 /// The command gets a line to itself, so selecting that line copies only the

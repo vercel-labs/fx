@@ -1952,7 +1952,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
       // Inside tmux, OSC 0 title updates still reflect live working/blocked/idle
       // status while OSC 9;4 progress reporting stays suppressed.
-      const titles = [...stdout.matchAll(/\x1b\]0;([^\x07]*)\x07/g)]
+      const titles = [...stdout.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)]
         .map((match) => Buffer.from(match[1]!, "latin1").toString("utf8"));
       expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
       expect(titles.some((title) => title.startsWith("? "))).toBe(true);
@@ -4868,13 +4868,14 @@ describe("terminal status signals on a direct PTY", () => {
         expect(pty.stderr()).toBe("");
 
         const out = pty.output();
-        const titles = [...out.matchAll(/\x1b\]0;([^\x07]*)\x07/g)].map((match) => match[1]!);
+        const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
         expect(titles.length).toBeGreaterThanOrEqual(5);
         expect(titles[0]).toContain("fx v");
         expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
         expect(titles.some((title) => title.startsWith("? "))).toBe(true);
         expect(titles.some((title) => title.startsWith("fx / "))).toBe(true);
         expect(titles.at(-1)).toBe("");
+        expect(out).not.toContain("\x07");
 
         const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
         const transitions = progress.filter((value, index) => index === 0 || progress[index - 1] !== value);
@@ -4925,10 +4926,11 @@ describe("terminal status signals on a direct PTY", () => {
         expect(pty.stderr()).toBe("");
 
         const out = pty.output();
-        const titles = [...out.matchAll(/\x1b\]0;([^\x07]*)\x07/g)].map((match) => match[1]!);
+        const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
         expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
         expect(titles.at(-1)).toBe("");
         expect(out).not.toContain("\x1b]9;4;");
+        expect(out).not.toContain("\x07");
       } finally {
         await pty.dispose();
       }
