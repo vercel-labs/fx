@@ -8959,6 +8959,11 @@ const ShortTextScan = struct {
     /// ended, for `atWordStart`. The word goes on after one, so a `#` right
     /// after its `)`, as in `$(echo 1)#2`, starts no comment.
     word_part_end: usize = 0,
+    /// Where the words that a `(` looks back to start: past the last comment
+    /// or here-document body the scan skipped. A `\` at the end of one joins
+    /// no lines, so `#\<newline>a=(` opens an array and `# a=\<newline>(` a
+    /// subshell.
+    line_start: usize = 0,
 
     const HereDoc = struct { delimiter: []const u8, strip_tabs: bool };
     const Error = std.mem.Allocator.Error;
@@ -9004,6 +9009,7 @@ const ShortTextScan = struct {
                 '#' => if (self.atWordStart()) {
                     // A comment runs to the end of its line.
                     self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                    self.line_start = self.index;
                     continue;
                 },
                 '<', '>' => if (self.operatorEnd("<(") orelse self.operatorEnd(">(")) |end| {
@@ -9327,6 +9333,7 @@ const ShortTextScan = struct {
                     switch (byte) {
                         '#' => if (word_start) {
                             self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                            self.line_start = self.index;
                         },
                         '(' => {
                             // A `(` right after a word's byte opens a glob
@@ -9337,8 +9344,10 @@ const ShortTextScan = struct {
                             // A `(` that starts a word opens a subshell: a
                             // `\` at the end of a comment joins no lines, so
                             // the words before it end at the comment's newline.
-                            const before = command_lex.endBeforeContinuations(command, self.index - 1);
-                            const pattern = !word_start and !command_lex.opensArrayAt(command, before) and qualifiesWordAt(command, before, self.index);
+                            const line = self.wordsSinceLineStart();
+                            const open = (self.index - 1) -| self.line_start;
+                            const before = command_lex.endBeforeContinuations(line, open);
+                            const pattern = !word_start and !command_lex.opensArrayAt(line, before) and qualifiesWordAt(line, before, open + 1);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
                         '"' => try parts.append(self.scratch, .double),
@@ -9420,6 +9429,7 @@ const ShortTextScan = struct {
         self.here_document = true;
         if (!self.folded) return self.here_docs.append(self.scratch, .{ .delimiter = delimiter.items, .strip_tabs = strip_tabs });
         self.index = foldedBodyEnd(command, scan, delimiter.items);
+        self.line_start = self.index;
         try self.emit(keep, "\n");
     }
 
@@ -9445,6 +9455,7 @@ const ShortTextScan = struct {
         // The newline after the last closing line follows the opening line,
         // which already ended with one.
         if (self.index < command.len) self.index += 1;
+        self.line_start = self.index;
     }
 
     /// Whether a word starts at the scan's byte, so a `#` there opens a
@@ -9476,9 +9487,16 @@ const ShortTextScan = struct {
 
     /// Whether the `(` at the scan opens an array's words, as in
     /// `files=(a b)`, where a line continuation may come before the `(`,
-    /// the `=`, or the `+`, and in the name.
+    /// the `=`, or the `+`, and in the name, but not at the end of a comment
+    /// or here-document line before them (`line_start`).
     fn opensArray(self: *const ShortTextScan) bool {
-        return command_lex.opensArrayAt(self.command, self.joinedAt());
+        return command_lex.opensArrayAt(self.wordsSinceLineStart(), self.joinedAt() -| self.line_start);
+    }
+
+    /// The command from `line_start` on, for a rule that looks back from a
+    /// `(`: it never reads into the comment or here-document line before.
+    fn wordsSinceLineStart(self: *const ShortTextScan) []const u8 {
+        return self.command[@min(self.line_start, self.command.len)..];
     }
 
     /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
@@ -17359,6 +17377,33 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
             std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a \\ at the end of a comment or a here-document line joins no array's name or (" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { command: []const u8, steps: []const u8 };
+    for ([_]Case{
+        // bash and zsh read the `(` after `# a=\` or after a here-document
+        // whose delimiter is `a=\` as a subshell, which runs echo.
+        .{ .command = "# a=\\\n(echo subshell_ok)\nls -la", .steps = "echo, ls" },
+        .{ .command = "cat <<'a=\\'\nhi\na=\\\n(echo subshell_ok)\nls -la", .steps = "cat, echo, ls" },
+        // They read `a=(` after `#\`, `# path/to/dir\`, or a here-document
+        // whose delimiter is `x-y\` as an array, whose `# don't` is a
+        // comment, also in arithmetic's `$( )`.
+        .{ .command = "#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+        .{ .command = "# path/to/dir\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+        .{ .command = "echo $(( $(\n#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la", .steps = "echo, ls" },
+        .{ .command = "cat <<'x-y\\'\nhi\nx-y\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "cat, echo, ls" },
+        // A real line continuation still joins the name: `a\<newline>=(` is `a=(`.
+        .{ .command = "# c\na\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la", .steps = "echo, ls" },
+    }) |case| {
+        std.testing.expectEqualStrings(case.steps, (try shortCommand(a, case.command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
             return err;
         };
     }
