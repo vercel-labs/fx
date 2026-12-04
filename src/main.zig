@@ -6865,6 +6865,32 @@ test "closing the first instance makes its clipboard read finish without it and 
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
 }
 
+test "closing the first instance empties its prompts, so the exit frees them only once" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+
+    const options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Beta" } };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Which one?", .options = &options }};
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    _ = try app.main_prompts.approval.syncRequest(alloc, .{ .id = 3, .label = "shell ls" });
+    try std.testing.expect(app.main_prompts.question.isActive() and app.main_prompts.approval.isActive());
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    // The exit frees `main_prompts` again, as it frees every agent's own.
+    try std.testing.expect(!app.main_prompts.question.isActive());
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.capacity);
+    try std.testing.expect(!app.main_prompts.approval.isActive());
+    app.main_prompts.question.deinit(alloc);
+    app.main_prompts.approval.deinit(alloc);
+}
+
 test "after the first instance closes, a cue left in its slot never visits its closed screen and waits for the reply on screen" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
