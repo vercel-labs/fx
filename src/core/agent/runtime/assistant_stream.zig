@@ -750,6 +750,42 @@ pub fn finishLengthLimitedToolCallCompletion(
     return rendered;
 }
 
+// Pins what a reply cut at its output limit shows when none of its text
+// streamed: the source keeps the markdown, while the shown text is the
+// normalized one, not the rendered markdown. A streamed reply shows nothing
+// more than the blocker here.
+test "a cut reply that streamed no text shows its normalized text, and its source keeps the markdown" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "  Use **bold** and `code`.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n  ";
+    const blocker = "The reply reached the output limit.";
+
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    const text = try finishLengthLimitedToolCallCompletion(&hook_set, arena, .{ .content = source }, 0, "", blocker);
+    try std.testing.expectEqualStrings(
+        "Use bold and code.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThe reply reached the output limit.",
+        text,
+    );
+    try std.testing.expectEqual(@as(usize, 1), capture.source_spans.items.len);
+    try std.testing.expectEqualStrings(source, capture.source_spans.items[0]);
+    const shown = [_][]const u8{ "Use bold and code.\n\n| a | b |\n|---|---|\n| 1 | 2 |", "\n\n", blocker, "\n" };
+    try std.testing.expectEqual(shown.len, capture.text_spans.items.len);
+    for (shown, capture.text_spans.items) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    var streamed = StreamCapture{};
+    defer streamed.deinit(alloc);
+    var streamed_hooks = streamed.hooks();
+    _ = try finishLengthLimitedToolCallCompletion(&streamed_hooks, arena, .{ .content = source }, source.len, "", blocker);
+    try std.testing.expectEqual(@as(usize, 0), streamed.source_spans.items.len);
+    const streamed_shown = [_][]const u8{ "\n", blocker, "\n" };
+    try std.testing.expectEqual(streamed_shown.len, streamed.text_spans.items.len);
+    for (streamed_shown, streamed.text_spans.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
 pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) Allocator.Error![]u8 {
     const base = sanitizeAssistantText(raw_text);
 
