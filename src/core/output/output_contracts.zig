@@ -7119,11 +7119,31 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
     defer alloc.free(text);
     try std.testing.expect(std.mem.find(u8, text, "connected_providers=Google\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "Vercel AI Gateway") == null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=gemini-4-hydrogen
+        \\[status] model_source=Google
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=Google AI Ultra plan
+        \\[status] connected_providers=Google
+        \\[status] auth_refreshable=true
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     const json = try plan_only.renderJson(alloc);
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"connected_providers\":[\"google\"]") != null);
     try std.testing.expect(std.mem.find(u8, json, "vercel-ai-gateway") == null);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"gemini-4-hydrogen\",\"model_source\":\"Google\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"Google AI Ultra plan\",\"connected_providers\":[\"google\"],\"auth_refreshable\":true,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        json,
+    );
 
     const configured_and_google = StatusSnapshot{
         .model = "custom-model",
@@ -7142,6 +7162,29 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
     const configured_text = try configured_and_google.renderText(alloc);
     defer alloc.free(configured_text);
     try std.testing.expect(std.mem.find(u8, configured_text, "connected_providers=custom, Google\n") != null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=custom-model
+        \\[status] model_source=custom
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=configured provider
+        \\[status] connected_providers=custom, Google
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , configured_text);
+
+    const configured_json = try configured_and_google.renderJson(alloc);
+    defer alloc.free(configured_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"custom-model\",\"model_source\":\"custom\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"configured provider\",\"connected_providers\":[\"custom\",\"google\"],\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        configured_json,
+    );
 }
 
 test "1874_U4: failed unarrived month with no cache renders no updated timestamp in text or JSON" {
