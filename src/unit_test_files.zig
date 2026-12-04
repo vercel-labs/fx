@@ -179,7 +179,6 @@ test {
     _ = @import("core/hooks_host/trust.zig");
     _ = @import("core/hosts/browser_capabilities.zig");
     _ = @import("core/hosts/host.zig");
-    _ = @import("core/hosts/host_attachments.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
     _ = @import("core/hosts/js_host_workspace.zig");
@@ -511,6 +510,7 @@ test {
     _ = @import("libfx/hooks/definitions.zig");
     _ = @import("libfx/hooks/prompt.zig");
     _ = @import("libfx/hooks/runtime.zig");
+    _ = @import("libfx/host/host_attachments.zig");
     _ = @import("libfx/lib.zig");
     _ = @import("libfx/mcp/access_policy.zig");
     _ = @import("libfx/mcp/atomic_value.zig");
