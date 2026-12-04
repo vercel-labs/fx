@@ -1,7 +1,6 @@
 const std = @import("std");
 const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
 const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
-const question_prompt = @import("../../host/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
 const subagent_model_contract = @import("../../libfx/subagent/subagent.zig").model_contract;
@@ -370,7 +369,7 @@ fn parseQuestionBatch(
 
             // The prompt adds its own "Other" row for a typed answer, so a
             // second one from the model would only return the word itself.
-            if (std.ascii.eqlIgnoreCase(label_safe, question_prompt.freeform_option_label)) {
+            if (std.ascii.eqlIgnoreCase(label_safe, question_answer.freeform_option_label)) {
                 if (saw_freeform_label) return error.DuplicateOptionLabel;
                 saw_freeform_label = true;
                 continue;

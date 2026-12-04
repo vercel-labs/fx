@@ -1,5 +1,6 @@
 const std = @import("std");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
+const question_answer = @import("../../libfx/lib.zig").question_answer;
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
@@ -1561,7 +1562,7 @@ test "compose question panel hides placeholder when freeform slot is selected" {
     const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
     defer std.testing.allocator.free(text);
 
-    try std.testing.expect(std.mem.find(u8, text, question_prompt.freeform_option_label) == null);
+    try std.testing.expect(std.mem.find(u8, text, question_answer.freeform_option_label) == null);
     try std.testing.expect(std.mem.find(u8, text, "\x1b[7m") != null);
 }
 
@@ -1582,7 +1583,7 @@ test "compose question panel shows dim placeholder when freeform slot is not sel
     const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
     defer std.testing.allocator.free(text);
 
-    try std.testing.expect(std.mem.find(u8, text, question_prompt.freeform_option_label) != null);
+    try std.testing.expect(std.mem.find(u8, text, question_answer.freeform_option_label) != null);
     try std.testing.expect(std.mem.find(u8, text, ui_render.dim_style) != null);
 }
 

@@ -2237,6 +2237,7 @@ const FakeApprovalPrompt = struct {
 };
 
 const question_prompt = @import("../../host/agent/question_prompt.zig");
+const question_answer = @import("../../libfx/lib.zig").question_answer;
 
 const FakeQuestionPrompt = struct {
     active: bool = false,
@@ -2649,7 +2650,7 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     app.agent().question_prompt.question = "Which branch?";
     app.agent().question_prompt.options = &.{
         .{ .label = "main" },
-        .{ .label = question_prompt.freeform_option_label, .is_freeform_slot = true },
+        .{ .label = question_answer.freeform_option_label, .is_freeform_slot = true },
     };
     app.agent().question_prompt.entry_count = 2;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);

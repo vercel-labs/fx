@@ -8,6 +8,12 @@ const Allocator = std.mem.Allocator;
 /// argument parser, and saved-result decoding all share this bound.
 pub const max_questions: u32 = 20;
 
+/// The label of the row the question prompt adds to every question, so the
+/// person can type an answer when none of the model's options fit. The
+/// argument parser drops a model option with this label, because the prompt
+/// adds its own row.
+pub const freeform_option_label = "Other";
+
 const EncodeError = Allocator.Error || error{
     AnswerCountMismatch,
 };
