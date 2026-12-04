@@ -2130,6 +2130,11 @@ test("an ACP turn whose own compaction the disk refuses tells the client to reop
     const failed = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
     expect(failed.error?.message).toBe(reopenText);
     expectTornCompactionTail(log);
+    // The session takes no more writes (D40), so the next prompt's own
+    // compaction cannot save its records either, and says the same.
+    const next = await client.request("session/prompt", { sessionId: id, ...acpPrompt("Compaction fault after the reopen.") }, TIMEOUT);
+    expect(next.error?.message).toBe(reopenText);
+    expectTornCompactionTail(log);
   } finally {
     await client?.close();
     gateway.stop();
