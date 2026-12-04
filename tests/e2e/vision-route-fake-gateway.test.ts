@@ -4306,7 +4306,9 @@ describe("vision: agent trace headers", () => {
       await session.waitForReplyAndTurnEnd("TUI_WAITING_FOR_CHILD", TIMEOUT);
       releaseChild();
       await session.waitForReplyAndTurnEnd("TUI_DELEGATE_DONE", TIMEOUT * 2);
-      expect(await session.captureFullScrollback()).not.toContain("Request failed");
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("TUI_DELEGATE_DONE");
+      expect(scrollback).not.toContain("Request failed");
 
       const mainTurn = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK));
       const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
@@ -4322,6 +4324,7 @@ describe("vision: agent trace headers", () => {
       expect(traceOf(vision[0]!.headers)).toEqual({ session: mainId, trace: mainId, kind: "main", parent: null });
       expect(traceOf(vision[1]!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
     } finally {
+      releaseChild();
       if (session) await session.kill();
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -4349,8 +4352,10 @@ describe("vision: agent trace headers", () => {
       const json = parseFxJson(result);
       expect(json.output).toContain("PARENT_DONE");
       const mainId = json.session_id as string;
-      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK))!;
-      const childId = childTurn.headers.get("x-session-id")!;
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
+      expect(childTurn).toBeDefined();
+      const childId = childTurn!.headers.get("x-session-id");
+      expect(childId).toBeTruthy();
       expect(childId).not.toBe(mainId);
       const vision = gateway.requests.filter((request) => isVision(request.body));
       expect(vision).toHaveLength(1);
