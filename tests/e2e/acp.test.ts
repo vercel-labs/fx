@@ -22715,6 +22715,7 @@ test(
       { id: "call_next", url: "https:/example.com/v1?token=SECRET&next=https://other.com", shown: "https:/example.com/v1?token=[redacted]" },
       { id: "call_user", url: "user:SECRET://ss@example.com/v1", shown: "[redacted]@example.com/v1" },
       { id: "call_path", url: "https://example.com/@user/post", shown: "https://example.com/@user/post" },
+      { id: "call_pass", url: "https://user:pass?token=x@host/", shown: "https://user:[redacted]?token=[redacted]" },
     ];
     let step = 0;
     const gateway = startDynamicFakeGateway(() => {

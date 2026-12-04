@@ -5373,7 +5373,8 @@ test "a fetch row never shows a user name or password, with or without the call'
         // A browser reads this host as evil.test, and fx's fetch as
         // example.com.
         .{ .url = "https://evil.test\\@example.com/spoof", .row = "● Couldn't fetch https://[redacted]@example.com/spoof" },
-        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:abc/x" },
+        // A port that is not a number may be a password, so it is hidden.
+        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:[redacted]/x" },
         .{ .url = "https://agent\x00client.com/x", .row = "● Couldn't fetch https://agent\\x00client.com/x" },
         .{ .url = "file://srv/share/x", .row = "● Couldn't fetch file://srv/share/x" },
         .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = "● Couldn't fetch javascript://agentclientprotocol.com/%0aalert(1)" },
