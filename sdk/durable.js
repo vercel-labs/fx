@@ -2697,6 +2697,9 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
+// Its `viewSettled` method gives the outcome without following the stream.
+const viewSettled = Symbol("libfx.viewSettled");
+
 function turnView({ messageId, resumeRequest = null, start }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
@@ -2812,6 +2815,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
     get messageId() { return id; },
     // Settles the view as cancelled here: the turn stays in the log for a later open.
     cutOff() { finish({ messageId, stopReason: "cancelled", usage: {} }); },
+    [viewSettled]() { return result; },
     get result() {
       follow();
       return result;
@@ -3258,7 +3262,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         });
         openViews.add(view);
         const forget = () => openViews.delete(view);
-        void view.result.then(forget, forget);
+        void view[viewSettled]().then(forget, forget);
         return Object.assign(view, { accepted });
       };
       const session = {
