@@ -67,13 +67,13 @@ test {
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("host/permissions/auto_classifier.zig");
-    _ = @import("libfx/session/session.zig").session_adapter;
+    _ = @import("libfx/session/session_adapter.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
-    _ = @import("libfx/session/session.zig").session_codec;
-    _ = @import("libfx/session/session.zig").session_event;
+    _ = @import("libfx/session/session_codec.zig");
+    _ = @import("libfx/session/session_event.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/display_width.zig");
