@@ -1,0 +1,163 @@
+"""Facts about Zig files, read by Zig's own parser.
+
+Every repository script that reads Zig source gets its facts here, so it
+reads the source the way Zig does: scripts/zig_facts.zig parses each file
+with std.zig.Ast and reports its imports, top-level tests, container-level
+variables, std.mem.eql calls, and the file with its comments and strings
+blanked (see that file for the exact facts). The first use builds the tool
+once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
+source and the Zig version, so every checkout shares the build; later uses
+run that binary.
+
+Each name, path, and text keeps its exact bytes: a byte that is not UTF-8
+is held as a surrogate, as os.fsdecode holds it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from scripts.zig_imports import string_value
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+SOURCE = REPOSITORY / "scripts" / "zig_facts.zig"
+
+
+class FactsError(Exception):
+    """Zig or the tool cannot run, with the reason."""
+
+
+@dataclass(frozen=True)
+class EqlCall:
+    """One std.mem.eql call: its line, whether it is in a top-level test, and
+    each value its arguments name, as ("import", path, field...), ("str",
+    text), or ("other",)."""
+
+    line: int
+    in_test: bool
+    values: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What Zig reads in one file. `error` is set when Zig cannot parse it or
+    rejects an @import path in it, and the other facts are then empty."""
+
+    path: str
+    error: str | None
+    imports: tuple[tuple[int, str], ...] = ()
+    tests: tuple[tuple[int, int], ...] = ()
+    globals: tuple[int, ...] = ()
+    eql: tuple[EqlCall, ...] = ()
+    code: str | None = None
+
+
+def text(hex_bytes: str) -> str:
+    return bytes.fromhex(hex_bytes).decode("utf-8", "surrogateescape")
+
+
+_tool: Path | None = None
+
+
+def zon_string(output: str, name: str) -> str | None:
+    """The value of one string field of `zig env`'s output, such as
+    `.version = "0.17.1",`, with its escapes decoded."""
+    match = re.search(rf'^[ ]*\.{name} = "((?:[^"\\\n]|\\.)*)",$', output, re.MULTILINE)
+    return None if match is None else string_value(match.group(1))
+
+
+def tool() -> Path:
+    """The built tool, built once for this source and Zig version."""
+    global _tool
+    if _tool is not None:
+        return _tool
+    zig = shutil.which("zig")
+    if zig is None:
+        raise FactsError("zig is not on PATH; the check reads Zig files with Zig's own parser")
+    env = subprocess.run([zig, "env"], capture_output=True)
+    if env.returncode != 0:
+        raise FactsError(f"zig env failed with status {env.returncode}")
+    output = env.stdout.decode("utf-8", "surrogateescape")
+    cache, version = zon_string(output, "global_cache_dir"), zon_string(output, "version")
+    if cache is None or version is None:
+        raise FactsError("zig env names no global cache folder or version")
+    try:
+        key = hashlib.sha256(SOURCE.read_bytes() + b"\0" + version.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    except OSError as error:
+        raise FactsError(f"cannot read {SOURCE}: {error.strerror or error}") from None
+    binary = Path(cache) / "fx-zig-facts" / key / "zig_facts"
+    if not binary.is_file():
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        # A build beside it, moved in whole, so a check running at the same
+        # time never runs half a binary.
+        with tempfile.TemporaryDirectory(dir=binary.parent) as scratch:
+            built = Path(scratch) / "zig_facts"
+            result = subprocess.run(
+                [zig, "build-exe", "-O", "ReleaseSafe", str(SOURCE), f"-femit-bin={built}"],
+                cwd=REPOSITORY,
+                capture_output=True,
+            )
+            if result.returncode != 0:
+                reason = result.stderr.decode("utf-8", "surrogateescape").strip()
+                raise FactsError(f"zig build-exe {SOURCE.name} failed with status {result.returncode}: {reason}")
+            os.replace(built, binary)
+    _tool = binary
+    return binary
+
+
+def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Facts]:
+    """The facts of each file of `paths`, relative to `root` or absolute,
+    read in one run of the tool; with `code`, each file's code view too."""
+    names = list(dict.fromkeys(paths))
+    if not names:
+        return {}
+    program = tool()
+    with tempfile.TemporaryDirectory() as scratch:
+        listing = Path(scratch) / "paths"
+        output = Path(scratch) / "facts"
+        listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in names))
+        command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else [])
+        result = subprocess.run(command, capture_output=True)
+        if result.returncode != 0:
+            reason = result.stderr.decode("utf-8", "surrogateescape").strip()
+            raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason}")
+        lines = output.read_bytes().splitlines()
+    found = {}
+    for line in lines:
+        entry = json.loads(line)
+        path = text(entry["path"])
+        if entry["error"] is not None:
+            found[path] = Facts(path, text(entry["error"]))
+            continue
+        found[path] = Facts(
+            path,
+            None,
+            imports=tuple((number, text(target)) for number, target in entry["imports"]),
+            tests=tuple((first, last) for first, last in entry["tests"]),
+            globals=tuple(entry["globals"]),
+            eql=tuple(
+                EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
+                for number, in_test, values in entry["eql"]
+            ),
+            code=text(entry["code"]) if "code" in entry else None,
+        )
+    if set(found) != set(names):
+        raise FactsError(f"{SOURCE.name} reported {len(found)} of {len(names)} files")
+    return found
+
+
+def read_text(source: str | bytes, code: bool = False) -> Facts:
+    """The facts of Zig source given as text or bytes, as one file."""
+    data = source if isinstance(source, bytes) else source.encode("utf-8", "surrogateescape")
+    with tempfile.TemporaryDirectory() as scratch:
+        (Path(scratch) / "source.zig").write_bytes(data)
+        return read(Path(scratch), ["source.zig"], code)["source.zig"]
