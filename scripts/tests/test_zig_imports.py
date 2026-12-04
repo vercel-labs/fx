@@ -49,7 +49,7 @@ PATH_NAME = re.compile(r"(?<![\w$-])(?:dirname|basename)(?=\s)(?!\s+--\s)")
 # folder or a literal path, never by a dirname that can start with -.
 # dirname gives - for a script called as -/x.sh, and cd -- - goes to $OLDPWD,
 # so a cd into a dirname adds /. to it.
-BARE_DIRNAME_CD = re.compile(r"\b(?:cd|pushd)\s+--\s+\"?\$\(dirname\s+--\s+[^)]+\)\"?(?=[\s;&|)`<>]|$)")
+BARE_DIRNAME_CD = re.compile(r"\b(?:cd|pushd)\s+--\s+\"?\$\(dirname\s+--\s+(?:[^()]|\$\([^()]*\))+\)\"?(?=[\s;&|)`<>]|$)")
 SOURCE_COMMAND = re.compile(COMMAND_START + r"(?:source|\.)\s+(?:--\s|\"?\$\(dirname\b)")
 
 
@@ -454,6 +454,7 @@ class ZigImportsTests(unittest.TestCase):
             "CDPATH='' cd --  \"$(dirname  --  \"$0\")\" || exit 1",
             "CDPATH='' cd -- \"$(dirname -- \"$0\")\">/dev/null",
             "CDPATH='' cd -- \"$(dirname -- \"$0\")\"</dev/null",
+            "CDPATH='' cd -- \"$(dirname -- \"$(pwd)/x\")\"",
         ):
             with self.subTest(line=line):
                 self.assertTrue(shell_path_problems(line))
@@ -464,6 +465,8 @@ class ZigImportsTests(unittest.TestCase):
             "here=$(CDPATH='' cd -- \"$(dirname -- \"$0\")/.\" && pwd)",
             "CDPATH='' cd -- \"$(dirname -- \"$0\")/..\"",
             "CDPATH='' cd -- \"$(dirname -- \"$0\")\"/",
+            "CDPATH='' cd -- \"$(dirname -- \"$(pwd)\")\"/sub",
+            "CDPATH='' cd -- \"$(dirname -- \"$(readlink -- \"$0\")\")/.\"",
             "CDPATH='' pushd -- \"$(dirname -- \"$0\")/.\"",
             "# cd \"$x\"",
             "tr -cd '[:print:]'",
