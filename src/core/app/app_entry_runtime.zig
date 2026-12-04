@@ -360,7 +360,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     if (comptime !cooperative) {
         if (resume_requested) app.startResumedSessionWarmup();
         if (@hasDecl(App, "configureNotifications")) try app.configureNotifications(&app.main_agent);
-        if (@hasDecl(App, "playStartupSound")) app.playStartupSound();
+        if (@hasDecl(App, "playStartupSound") and launch.upgrade_relaunch == null) app.playStartupSound();
         if (@hasDecl(App, "startAutoUpgrade")) app.startAutoUpgrade();
         if (@hasDecl(App, "startFileIndex")) app.startFileIndex();
         startWorkerThread(App, app, deps) catch |err| {
@@ -977,6 +977,7 @@ const TestCapture = struct {
     /// Whether `TestApp` reports a program resume token to the relaunch.
     resume_token_kept: bool = true,
     program_resume_clears: usize = 0,
+    startup_sound_calls: usize = 0,
     replace_error: std.process.ReplaceError = error.InvalidExe,
     replace_calls: usize = 0,
     replace_arg_count: usize = 0,
@@ -1203,6 +1204,10 @@ const TestApp = struct {
         appendTestEvent("auto-upgrade");
     }
 
+    pub fn playStartupSound(_: *TestApp) void {
+        active_capture.?.startup_sound_calls += 1;
+    }
+
     pub fn startFileIndex(_: *TestApp) void {
         appendTestEvent("file-index");
     }
@@ -1312,6 +1317,7 @@ test "app entry runs interactive startup callbacks in active order" {
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
 test "a cooperative launch rebinds the app at its final address before running it" {
@@ -2008,6 +2014,7 @@ test "app entry passes requested resume into app init" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
 test "app entry opens a fresh session when an upgrade relaunch hands over a session that saved nothing (D81)" {
@@ -2023,6 +2030,18 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
     try std.testing.expectEqualStrings("", capture.stderr.written());
     // The second init has no resume, so no resumed-session warmup runs.
     try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
+}
+
+test "app entry upgrade relaunch with a saved session plays no startup sound" {
+    const alloc = std.testing.allocator;
+    const id = try alloc.dupe(u8, "session-123");
+    var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id }, .upgrade_relaunch = .{} } });
+    defer capture.deinit();
+    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(RunOutcome.returned, outcome);
+    try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
 }
 
 test "app entry maps noninteractive terminal startup to exit one" {
