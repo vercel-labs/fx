@@ -232,7 +232,7 @@ const id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn replyChunkParams(alloc: Allocator, id: []const u8, text: []const u8) ![]u8 {
-    return std.fmt.allocPrint(alloc, "{{\"sessionId\":\"tui\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"{s}\",\"content\":{{\"type\":\"text\",\"text\":\"{s}\"}}}}}}", .{ id, text });
+    return alloc.print("{{\"sessionId\":\"tui\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"{s}\",\"content\":{{\"type\":\"text\",\"text\":\"{s}\"}}}}}}", .{ id, text });
 }
 
 test "the reader renders a reply's chunks and starts a tool's line where the phase changes into running" {
