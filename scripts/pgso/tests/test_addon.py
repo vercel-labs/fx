@@ -227,6 +227,53 @@ class SpeedGateTests(unittest.TestCase):
         self.assertEqual({"warm_first_text_ms": {"p50": 1.1, "p95": 1.1}}, ratios)
         self.assertEqual([], addon.speed_regressions(ratios))
 
+    # The metrics bench-runtime.mjs gives the gate. Twenty samples a round, the
+    # lower twelve one value and the upper eight another, so p50 reads the
+    # lower value and p95 the upper.
+    RUNTIME_METRICS = ("warm_first_text_ms", "warm_completion_ms", "stream_1x1_completion_ms", "stream_1000x1_completion_ms", "stream_16x65536_completion_ms")
+
+    def gate(self, metric: str, control: list[float], candidate: list[float]) -> list[str]:
+        rounds = 5
+        return addon.speed_regressions(addon.median_round_ratios([{metric: control}] * rounds, [{metric: candidate}] * rounds))
+
+    def test_a_runtime_metric_more_than_10_percent_slower_at_p50_alone_fails(self) -> None:
+        for metric in self.RUNTIME_METRICS:
+            with self.subTest(metric=metric):
+                self.assertEqual(
+                    [f"{metric} p50: the median round is 1.110 x the control"],
+                    self.gate(metric, [1.0] * 12 + [2.0] * 8, [1.11] * 12 + [2.0] * 8),
+                )
+
+    def test_a_runtime_metric_more_than_10_percent_slower_at_p95_alone_fails(self) -> None:
+        for metric in self.RUNTIME_METRICS:
+            with self.subTest(metric=metric):
+                self.assertEqual(
+                    [f"{metric} p95: the median round is 1.110 x the control"],
+                    self.gate(metric, [1.0] * 12 + [2.0] * 8, [1.0] * 12 + [2.22] * 8),
+                )
+
+    def test_a_runtime_metric_10_percent_slower_at_p50_and_p95_passes(self) -> None:
+        for metric in self.RUNTIME_METRICS:
+            with self.subTest(metric=metric):
+                self.assertEqual([], self.gate(metric, [1.0] * 12 + [2.0] * 8, [1.1] * 12 + [2.2] * 8))
+
+    def test_a_capacity_run_more_than_10_percent_slower_fails(self) -> None:
+        # bench-capacity.mjs gives one run time a round, so its p50 and p95 are that time.
+        self.assertEqual(
+            ["capacity_run_ms p50: the median round is 1.110 x the control", "capacity_run_ms p95: the median round is 1.110 x the control"],
+            self.gate("capacity_run_ms", [1000.0], [1110.0]),
+        )
+        self.assertEqual([], self.gate("capacity_run_ms", [1000.0], [1100.0]))
+
+    def test_the_limit_holds_each_percentile_of_every_metric_apart(self) -> None:
+        for metric in (*self.RUNTIME_METRICS, "capacity_run_ms"):
+            for slow in ("p50", "p95"):
+                with self.subTest(metric=metric, slow=slow):
+                    ratios = {metric: {"p50": 1.0, "p95": 1.0, slow: 1.11}}
+                    self.assertEqual([f"{metric} {slow}: the median round is 1.110 x the control"], addon.speed_regressions(ratios))
+            with self.subTest(metric=metric, slow="neither"):
+                self.assertEqual([], addon.speed_regressions({metric: {"p50": 1.1, "p95": 1.1}}))
+
     def test_a_tail_slower_in_every_round_fails(self) -> None:
         control = [{"warm_first_text_ms": [1.0] * 20}] * 5
         candidate = [{"warm_first_text_ms": [1.0] * 18 + [2.0] * 2}] * 5
