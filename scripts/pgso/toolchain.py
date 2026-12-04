@@ -57,7 +57,8 @@ def llvm_profile_runtime(clang: pathlib.Path, relative: str) -> pathlib.Path:
     return runtime
 
 
-def _llvm_version(tool: pathlib.Path, display_name: str) -> str:
+def require_llvm_version(tool: pathlib.Path, display_name: str) -> str:
+    """The version `tool --version` prints, which must be REQUIRED_LLVM_VERSION exactly."""
     output = _capture((str(tool), "--version"), f"{display_name} version")
     match = re.search(r"\b\d+\.\d+\.\d+\b", output)
     if match is None:
@@ -142,7 +143,7 @@ class Toolchain:
             llvm_tools[name] = resolved
 
         versions = {
-            name: _llvm_version(path, name)
+            name: require_llvm_version(path, name)
             for name, path in llvm_tools.items()
         }
         llvm_version = versions["opt"]

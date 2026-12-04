@@ -17,6 +17,7 @@ settings measured such candidates both larger and slower.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import gzip
 import json
@@ -36,13 +37,18 @@ from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
-from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
-from scripts.pgso.toolchain import REQUIRED_LLVM_VERSION, llvm_profile_runtime
+from scripts.pgso.repository_copy import repository_copy
+from scripts.pgso.runner import cancellation_guard, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-# The SDK tests and libfx benchmarks load the addon from here.
-INSTALLED_ADDON = REPO_ROOT / "zig-out" / "lib" / "libfx.node"
+# Where the SDK tests and libfx benchmarks load the addon, relative to the
+# repository. Training and measuring place an addon there only in a copy of
+# the repository (scripts/pgso/repository_copy.py), never in the repository.
+ADDON_IN_REPOSITORY = "zig-out/lib/libfx.node"
+# The build outputs a copy links to the repository's, such as fx-core.wasm.
+LINKED_OUTPUTS = ("zig-out",)
 ADDON_ROOT_SOURCE = "src/napi_core_main.zig"
 ZIG_BUILD_TIMEOUT_S = 1800
 LLVM_STEP_TIMEOUT_S = 900
@@ -221,7 +227,10 @@ def zig_build_argv(tools: Tools, paths: AddonPaths, target_flags: Sequence[str],
 
 
 def parse_target_flags(text: str) -> list[str]:
-    flags = shlex.split(text)
+    try:
+        flags = shlex.split(text)
+    except ValueError as error:
+        raise PgsoError(f"--target-flags is not a list of shell words: {error}") from error
     for flag in flags:
         if not flag.startswith(("-Dtarget=", "-Dcpu=")):
             raise PgsoError(f"--target-flags takes only -Dtarget= and -Dcpu=, not {flag}")
@@ -324,10 +333,9 @@ def _run(tools: Tools, argv: Sequence[object], paths: AddonPaths, name: str, *, 
     )
 
 
-def check_llvm_version(tools: Tools, paths: AddonPaths) -> None:
-    output = _run(tools, (tools.llvm("opt"), "--version"), paths, "llvm-version").stdout
-    if f"version {REQUIRED_LLVM_VERSION}" not in output:
-        raise PgsoError(f"addon PGSO requires LLVM {REQUIRED_LLVM_VERSION}")
+def check_llvm_version(tools: Tools) -> None:
+    """The same exact version check the fx candidate's tools pass (scripts/pgso/toolchain.py)."""
+    require_llvm_version(tools.llvm("opt"), "opt")
 
 
 def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], update_channel: str) -> list[str]:
@@ -461,26 +469,6 @@ def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[s
         raise PgsoError(f"the instrumented addon lacks the profile sections {missing}")
 
 
-class InstalledAddon:
-    """Puts an addon where the SDK tests load it, and puts back what was there."""
-
-    def __init__(self, addon: pathlib.Path) -> None:
-        self.addon = addon
-        self.saved = INSTALLED_ADDON.with_name(INSTALLED_ADDON.name + ".pgso-saved")
-
-    def __enter__(self) -> InstalledAddon:
-        INSTALLED_ADDON.parent.mkdir(parents=True, exist_ok=True)
-        if INSTALLED_ADDON.exists():
-            os.replace(INSTALLED_ADDON, self.saved)
-        shutil.copyfile(self.addon, INSTALLED_ADDON)
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        INSTALLED_ADDON.unlink(missing_ok=True)
-        if self.saved.exists():
-            os.replace(self.saved, INSTALLED_ADDON)
-
-
 def scenario_environment(paths: AddonPaths, scenario: Scenario, profile_pattern: pathlib.Path) -> dict[str, str]:
     """No model credentials, tracing, or caller profile path reach a training run."""
     environment = hermetic_environment(paths.home)
@@ -491,12 +479,12 @@ def scenario_environment(paths: AddonPaths, scenario: Scenario, profile_pattern:
 def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
     paths.home.mkdir(parents=True, exist_ok=True)
     evidence: dict[str, object] = {}
-    with InstalledAddon(paths.instrumented):
+    with repository_copy(REPO_ROOT, paths.root / "repository-instrumented", {ADDON_IN_REPOSITORY: paths.instrumented}, LINKED_OUTPUTS) as copy:
         for scenario in TRAINING:
             folder = paths.raw_profiles / scenario.name
             folder.mkdir(parents=True, exist_ok=True)
             result = run_checked(
-                scenario.argv, cwd=REPO_ROOT, env=scenario_environment(paths, scenario, folder / RAW_PROFILE_NAME),
+                scenario.argv, cwd=copy, env=scenario_environment(paths, scenario, folder / RAW_PROFILE_NAME),
                 timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"train-{scenario.name}.json",
             )
             profiles = sorted(folder.glob("*.profraw"))
@@ -653,40 +641,48 @@ def summarize(rounds: Sequence[Round]) -> dict[str, dict[str, float]]:
     }
 
 
-def _bench(paths: AddonPaths, argv: Sequence[str], name: str) -> tuple[dict, float]:
+def _bench(paths: AddonPaths, repository: pathlib.Path, argv: Sequence[str], name: str) -> tuple[dict, float]:
     environment = hermetic_environment(paths.home)
     environment["FX_SOUND"] = "0"
-    result = run_checked(argv, cwd=REPO_ROOT, env=environment, timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"{name}.json")
+    result = run_checked(argv, cwd=repository, env=environment, timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"{name}.json")
     return json.loads(result.stdout), result.elapsed_seconds * 1000
 
 
-def measure_round(paths: AddonPaths, addon: pathlib.Path, name: str) -> Round:
-    with InstalledAddon(addon):
-        report, _ = _bench(
-            paths,
-            ("node", "benchmarks/libfx/bench-runtime.mjs", "--backend", "native",
-             "--warm-samples", str(WARM_SAMPLES), "--stream-samples", str(STREAM_SAMPLES)),
-            f"{name}-runtime",
-        )
-        capacity, elapsed_ms = _bench(
-            paths,
-            ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", str(CAPACITY_AGENTS)),
-            f"{name}-capacity",
-        )
+def measure_round(paths: AddonPaths, repository: pathlib.Path, name: str) -> Round:
+    """One round of both benchmarks, run from `repository`, a copy that holds the addon to time."""
+    report, _ = _bench(
+        paths,
+        repository,
+        ("node", "benchmarks/libfx/bench-runtime.mjs", "--backend", "native",
+         "--warm-samples", str(WARM_SAMPLES), "--stream-samples", str(STREAM_SAMPLES)),
+        f"{name}-runtime",
+    )
+    capacity, elapsed_ms = _bench(
+        paths,
+        repository,
+        ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", str(CAPACITY_AGENTS)),
+        f"{name}-capacity",
+    )
     if capacity["failures"]:
         raise PgsoError(f"bench-capacity failed for {name}: {capacity['failures']}")
     return {**runtime_samples(report), "capacity_run_ms": [elapsed_ms]}
 
 
 def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: int, label: str) -> dict[str, list[Round]]:
-    """Time each addon once a round, in alternating order."""
+    """Time each addon once a round, in alternating order, each from its own
+    copy of the repository."""
     measured: dict[str, list[Round]] = {name: [] for name in addons}
     names = list(addons)
-    for round_index in range(rounds):
-        order = names if round_index % 2 == 0 else names[::-1]
-        for name in order:
-            measured[name].append(measure_round(paths, addons[name], f"{label}-{name}-{round_index}"))
-        emit_progress(f"{label}: round {round_index + 1} of {rounds}")
+    with contextlib.ExitStack() as copies:
+        repositories = {
+            name: copies.enter_context(repository_copy(REPO_ROOT, paths.root / f"repository-{label}-{name}", {ADDON_IN_REPOSITORY: addon}, LINKED_OUTPUTS))
+            for name, addon in addons.items()
+        }
+        for round_index in range(rounds):
+            order = names if round_index % 2 == 0 else names[::-1]
+            for name in order:
+                measured[name].append(measure_round(paths, repositories[name], f"{label}-{name}-{round_index}"))
+            emit_progress(f"{label}: round {round_index + 1} of {rounds}")
     return measured
 
 
@@ -736,7 +732,10 @@ def _parser() -> argparse.ArgumentParser:
     command = commands.add_parser("build", help="Train on this host, then build the ReleaseSafe control and the candidate")
     command.add_argument("--llvm-bin", required=True)
     command.add_argument("--output-dir", required=True, type=pathlib.Path)
-    command.add_argument("--target-flags", default="", help="the -Dtarget= and -Dcpu= flags publish-libfx.yml builds with")
+    command.add_argument(
+        "--target-flags", default="",
+        help="the -Dtarget= and -Dcpu= flags publish-libfx.yml builds with; write one flag as --target-flags=<flag>",
+    )
     command.add_argument("--update-channel", choices=("stable", "dev"), default="stable")
     command.add_argument("--zig", default="zig")
     command = commands.add_parser("measure", help="Fail when the candidate is too slow against the control")
@@ -749,7 +748,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]:
     tools = Tools.discover(arguments.zig, arguments.llvm_bin)
-    check_llvm_version(tools, paths)
+    check_llvm_version(tools)
     target_flags = parse_target_flags(arguments.target_flags)
     compile_argv = build_control(tools, paths, target_flags, arguments.update_channel)
     outline_helpers = outlines_helpers(paths.control.read_bytes())
@@ -768,19 +767,26 @@ def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
+    # SIGINT and SIGTERM end the run as an error, so each repository copy
+    # and child process is cleaned up as on any other failure.
     try:
-        paths = fresh_output(arguments.output_dir)
-        if arguments.command == "build":
-            write_manifest(paths, {"command": "build", **build(arguments, paths)})
-            return 0
-        result = measure(paths, arguments.control.resolve(), arguments.candidate.resolve(), arguments.rounds)
-        write_manifest(paths, {"command": "measure", **result})
-        if not result["passed"]:
-            raise PgsoError("the candidate is too slow: " + "; ".join(result["regressions"]))
-        return 0
+        with cancellation_guard():
+            return _run_command(arguments)
     except PgsoError as error:
         emit_progress(f"error: {error}")
         return 1
+
+
+def _run_command(arguments: argparse.Namespace) -> int:
+    paths = fresh_output(arguments.output_dir)
+    if arguments.command == "build":
+        write_manifest(paths, {"command": "build", **build(arguments, paths)})
+        return 0
+    result = measure(paths, arguments.control.resolve(), arguments.candidate.resolve(), arguments.rounds)
+    write_manifest(paths, {"command": "measure", **result})
+    if not result["passed"]:
+        raise PgsoError("the candidate is too slow: " + "; ".join(result["regressions"]))
+    return 0
 
 
 if __name__ == "__main__":

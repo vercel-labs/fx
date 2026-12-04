@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import shutil
+import signal
+import stat
 import struct
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
 from scripts.pgso import addon, qualify
 from scripts.pgso.model import PgsoError
+from scripts.pgso.repository_copy import repository_copy
+from scripts.pgso.toolchain import require_llvm_version
+
+SCRIPTS = pathlib.Path(__file__).resolve().parents[2]
 
 COMPILE = (
     "/opt/zig/zig build-lib -fstrip -fno-omit-frame-pointer -fno-unwind-tables -Osafe -target aarch64-macos -mcpu baseline "
@@ -378,6 +389,266 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(1, measure_once.call_count)
         self.assertTrue(manifest["passed"])
         self.assertEqual({"warm_first_text_ms": {"p50": 1.0, "p95": 1.0}}, manifest["median_round_ratios"])
+
+
+def git_repository(root: pathlib.Path, files: dict[str, bytes]) -> None:
+    """A repository at `root` whose index holds `files`."""
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    subprocess.run(("git", "init", "-q", str(root)), check=True)
+    subprocess.run(("git", "-C", str(root), "add", "--", *files), check=True)
+
+
+class RepositoryCopyTests(unittest.TestCase):
+    """A candidate runs from a copy of the repository; the repository's own
+    installed addon is never touched (scripts/pgso/README.md)."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = pathlib.Path(folder.name)
+        self.repo = self.root / "repo"
+        git_repository(self.repo, {"sdk/tests/a.mjs": b"tracked\n", "benchmarks/libfx/b.mjs": b"bench\n"})
+        os.symlink("sdk", self.repo / "linked")
+        subprocess.run(("git", "-C", str(self.repo), "add", "linked"), check=True)
+        (self.repo / "untracked.txt").write_bytes(b"not copied\n")
+        self.installed = self.repo / "zig-out" / "lib" / "libfx.node"
+        self.installed.parent.mkdir(parents=True)
+        self.installed.write_bytes(b"INSTALLED")
+        self.candidate = self.root / "candidate.node"
+        self.candidate.write_bytes(b"CANDIDATE")
+
+    def installed_state(self) -> tuple[bytes, int]:
+        return self.installed.read_bytes(), self.installed.stat().st_ino
+
+    def test_a_copy_holds_the_tracked_files_and_the_addon_and_leaves_the_repository_as_it_was(self) -> None:
+        before = self.installed_state()
+        folder = self.root / "copy"
+        with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: self.candidate}) as copy:
+            self.assertEqual(folder, copy)
+            self.assertEqual(b"CANDIDATE", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
+            self.assertEqual(b"tracked\n", (copy / "sdk/tests/a.mjs").read_bytes())
+            self.assertEqual(b"bench\n", (copy / "benchmarks/libfx/b.mjs").read_bytes())
+            self.assertTrue((copy / "linked").is_symlink())
+            self.assertEqual("sdk", os.readlink(copy / "linked"))
+            self.assertFalse((copy / "untracked.txt").exists())
+            self.assertEqual(before, self.installed_state())
+        self.assertFalse(folder.exists())
+        self.assertEqual(before, self.installed_state())
+
+    def test_the_other_build_outputs_are_links_to_the_repository_s_and_the_addon_its_own_file(self) -> None:
+        core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
+        core.parent.mkdir(parents=True)
+        core.write_bytes(b"CORE")
+        with repository_copy(self.repo, self.root / "copy", {addon.ADDON_IN_REPOSITORY: self.candidate}, addon.LINKED_OUTPUTS) as copy:
+            self.assertTrue((copy / "zig-out/bin/fx-core.wasm").is_symlink())
+            self.assertEqual(b"CORE", (copy / "zig-out/bin/fx-core.wasm").read_bytes())
+            placed = copy / addon.ADDON_IN_REPOSITORY
+            self.assertFalse(placed.is_symlink())
+            self.assertEqual(b"CANDIDATE", placed.read_bytes())
+        self.assertEqual(b"INSTALLED", self.installed.read_bytes())
+        self.assertEqual(b"CORE", core.read_bytes())
+
+    def test_the_copy_is_removed_when_its_run_fails(self) -> None:
+        folder = self.root / "copy"
+        with self.assertRaises(RuntimeError):
+            with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: self.candidate}):
+                raise RuntimeError("the run failed")
+        self.assertFalse(folder.exists())
+        self.assertEqual(b"INSTALLED", self.installed.read_bytes())
+
+    def test_a_missing_or_empty_addon_fails_before_anything_is_copied(self) -> None:
+        empty = self.root / "empty.node"
+        empty.write_bytes(b"")
+        for source in (self.root / "missing.node", empty, self.root):
+            with self.subTest(source=source.name):
+                folder = self.root / "copy"
+                with self.assertRaisesRegex(PgsoError, "missing or empty"):
+                    with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: source}):
+                        self.fail("the block ran")
+                self.assertFalse(folder.exists())
+                self.assertEqual(b"INSTALLED", self.installed.read_bytes())
+
+    def test_the_installed_addon_itself_can_be_the_addon_under_test(self) -> None:
+        before = self.installed_state()
+        with repository_copy(self.repo, self.root / "copy", {addon.ADDON_IN_REPOSITORY: self.installed}) as copy:
+            self.assertEqual(b"INSTALLED", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
+        self.assertEqual(before, self.installed_state())
+
+    def test_a_folder_an_earlier_run_left_is_refused(self) -> None:
+        folder = self.root / "copy"
+        folder.mkdir()
+        (folder / "stale").write_bytes(b"STALE")
+        with self.assertRaisesRegex(PgsoError, "already exists"):
+            with repository_copy(self.repo, folder, {addon.ADDON_IN_REPOSITORY: self.candidate}):
+                self.fail("the block ran")
+        self.assertEqual(b"STALE", (folder / "stale").read_bytes())
+
+    def test_a_placed_path_outside_the_copy_is_refused(self) -> None:
+        for relative in ("/etc/libfx.node", "../libfx.node", "zig-out/../../libfx.node"):
+            with self.subTest(relative=relative):
+                with self.assertRaisesRegex(PgsoError, "inside the copy"):
+                    with repository_copy(self.repo, self.root / "copy", {relative: self.candidate}):
+                        self.fail("the block ran")
+
+
+FAKE_NODE = """#!{python}
+# Stands in for node: notes which addon a benchmark found, relative to the
+# folder it runs in, as the libfx benchmarks do, and prints a report.
+import json, os, pathlib, signal, sys
+script = next(argument for argument in sys.argv[1:] if argument.endswith(".mjs"))
+installed = pathlib.Path.cwd() / "zig-out" / "lib" / "libfx.node"
+found = installed.read_bytes().decode() if installed.is_file() else "MISSING"
+with open({log!r}, "a") as log:
+    log.write(f"{{pathlib.Path(script).name}} {{found}}\\n")
+if os.path.exists({block!r}):
+    pathlib.Path({pid!r}).write_text(str(os.getpid()))
+    with open({started!r}, "w") as started:
+        started.write("started")
+    signal.pause()
+if script.endswith("bench-runtime.mjs"):
+    print(json.dumps({{
+        "warm_samples": [{{"prompt_at": 0, "first_text_at": 1, "completed_at": 2}}],
+        "streams": [{{"chunks": 1, "bytes": 1, "rows": [{{"completion_ms": 1}}]}}],
+    }}))
+else:
+    print(json.dumps({{"failures": []}}))
+"""
+
+
+class AddonRunTests(unittest.TestCase):
+    """The #4229 deep review's cases, each a run of `python3 -m
+    scripts.pgso.addon measure` in a repository of its own, so the test never
+    touches this checkout's addon."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = pathlib.Path(folder.name)
+        self.repo = self.root / "repo"
+        shutil.copytree(SCRIPTS, self.repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        git_repository(self.repo, {"benchmarks/libfx/bench-runtime.mjs": b"", "benchmarks/libfx/bench-capacity.mjs": b""})
+        self.installed = self.repo / "zig-out" / "lib" / "libfx.node"
+        self.installed.parent.mkdir(parents=True)
+        self.installed.write_bytes(b"INSTALLED")
+        self.control = self.root / "control.node"
+        self.control.write_bytes(b"CONTROL")
+        self.candidate = self.root / "candidate.node"
+        self.candidate.write_bytes(b"CANDIDATE")
+        self.output = self.root / "speed"
+        self.log = self.root / "node.log"
+        self.block = self.root / "block"
+        self.pid = self.root / "node.pid"
+        self.started = self.root / "started"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        node = bin_dir / "node"
+        node.write_text(FAKE_NODE.format(python=sys.executable, log=str(self.log), block=str(self.block), pid=str(self.pid), started=str(self.started)))
+        node.chmod(node.stat().st_mode | stat.S_IXUSR)
+        self.environment = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def start(self, control: pathlib.Path, candidate: pathlib.Path) -> subprocess.Popen[bytes]:
+        argv = (sys.executable, "-m", "scripts.pgso.addon", "measure", "--control", str(control), "--candidate", str(candidate),
+                "--output-dir", str(self.output), "--rounds", "1")
+        return subprocess.Popen(argv, cwd=self.repo, env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def run_measure(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str]:
+        """The exit code and what the run printed; its progress goes to stdout."""
+        process = self.start(control, candidate)
+        stdout, stderr = process.communicate(timeout=120)
+        return process.returncode, (stdout + stderr).decode()
+
+    def assert_measured(self, code: int, output: str) -> None:
+        """The run measured both addons; the gate's verdict on the fake
+        benchmarks' timings does not matter here."""
+        self.assertNotIn("Traceback", output)
+        self.assertIn(code, (0, 1), output)
+        self.assertIn("measure: round 1 of 1", output)
+
+    def assert_left_alone(self, expected: bytes | None) -> None:
+        if expected is None:
+            self.assertFalse(self.installed.exists())
+        else:
+            self.assertEqual(expected, self.installed.read_bytes())
+        self.assertEqual([], sorted(self.installed.parent.glob("*.pgso-saved")))
+        self.assertEqual([], sorted(self.output.glob("repository-*")))
+
+    def test_each_benchmark_loads_the_addon_under_test_and_the_installed_one_stays(self) -> None:
+        self.assert_measured(*self.run_measure(self.control, self.candidate))
+        self.assertEqual(
+            sorted(["bench-runtime.mjs CONTROL", "bench-capacity.mjs CONTROL", "bench-runtime.mjs CANDIDATE", "bench-capacity.mjs CANDIDATE"]),
+            sorted(self.log.read_text().splitlines()),
+        )
+        self.assert_left_alone(b"INSTALLED")
+
+    def test_the_installed_addon_as_the_control_is_measured_and_left_in_place(self) -> None:
+        self.assert_measured(*self.run_measure(self.installed, self.candidate))
+        self.assertIn("bench-runtime.mjs INSTALLED", self.log.read_text().splitlines())
+        self.assert_left_alone(b"INSTALLED")
+
+    def test_a_missing_candidate_fails_cleanly_and_leaves_the_installed_addon(self) -> None:
+        code, stderr = self.run_measure(self.control, self.root / "missing.node")
+        self.assertEqual(1, code, stderr)
+        self.assertIn("missing or empty", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assert_left_alone(b"INSTALLED")
+
+    def test_a_stale_backup_from_another_run_is_never_put_in_place(self) -> None:
+        self.installed.unlink()
+        stale = self.installed.with_name("libfx.node.pgso-saved")
+        stale.write_bytes(b"STALE")
+        self.assert_measured(*self.run_measure(self.control, self.candidate))
+        self.assertFalse(self.installed.exists())
+        # The backup is not this run's, so it stays where it was.
+        self.assertEqual(b"STALE", stale.read_bytes())
+
+    def test_sigterm_mid_run_ends_it_as_an_error_and_leaves_the_installed_addon(self) -> None:
+        self.block.write_text("block")
+        os.mkfifo(self.started)
+        process = self.start(self.control, self.candidate)
+        try:
+            # Opening the FIFO waits for the benchmark to open it, mid-run.
+            with open(self.started) as started:
+                self.assertEqual("started", started.read())
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        output = (stdout + stderr).decode()
+        self.assertEqual(1, process.returncode, output)
+        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_left_alone(b"INSTALLED")
+        # The benchmark the run started is gone with it.
+        benchmark = int(self.pid.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(benchmark, 0)
+
+
+class AddonInputTests(unittest.TestCase):
+    def test_target_flags_that_are_not_shell_words_fail_as_a_pipeline_error(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "--target-flags is not a list of shell words"):
+            addon.parse_target_flags("-Dcpu='baseline")
+
+    def test_one_target_flag_is_given_with_an_equals_sign(self) -> None:
+        arguments = addon._parser().parse_args(["build", "--llvm-bin", "/llvm", "--output-dir", "/out", "--target-flags=-Dcpu=baseline"])
+        self.assertEqual(["-Dcpu=baseline"], addon.parse_target_flags(arguments.target_flags))
+
+    def test_the_llvm_version_must_match_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            for printed, accepted in (("22.1.8", True), ("22.1.80", False), ("122.1.8", False), ("22.1.9", False)):
+                with self.subTest(printed=printed):
+                    tool = pathlib.Path(folder) / "opt"
+                    tool.write_text(f"#!/bin/sh\necho 'LLVM version {printed}'\n")
+                    tool.chmod(0o755)
+                    if accepted:
+                        self.assertEqual(printed, require_llvm_version(tool, "opt"))
+                    else:
+                        with self.assertRaisesRegex(PgsoError, "requires LLVM 22.1.8"):
+                            require_llvm_version(tool, "opt")
 
 
 if __name__ == "__main__":
