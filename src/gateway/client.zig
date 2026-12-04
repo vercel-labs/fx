@@ -12135,17 +12135,27 @@ test "API key validator GET keeps status 200 for a 200 body cut inside its Conte
 }
 
 test "API key validator GET wipes its client's blocks, the Authorization head included" {
-    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
-    const url = try server.url(std.testing.allocator, "/v1/models");
-    defer std.testing.allocator.free(url);
-    const env = try raw_answer_testing.Env.install(std.testing.allocator, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
-    defer env.deinit();
-    const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", "/v1/models");
-    try server.finish();
-    var result = try fetched;
-    result.deinit(scan.allocator());
-    try scan.expectWiped();
+    const cases = [_]struct { answer: []const u8, status: std.http.Status }{
+        .{ .answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}", .status = .ok },
+        .{ .answer = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .internal_server_error },
+    };
+    for (cases) |case| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        var server = try raw_answer_testing.AnswerServer.startCapturing(std.testing.allocator, case.answer, &head);
+        const url = try server.url(std.testing.allocator, "/v1/models");
+        defer std.testing.allocator.free(url);
+        const env = try raw_answer_testing.Env.install(std.testing.allocator, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+        defer env.deinit();
+        const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", "/v1/models");
+        try server.finish();
+        var result = try fetched;
+        const status = result.status;
+        result.deinit(scan.allocator());
+        try std.testing.expectEqual(case.status, status);
+        try std.testing.expect(std.mem.find(u8, head.bytes(), "authorization: Bearer SECRET_MARK") != null);
+        try scan.expectWiped();
+    }
 }
 
 fn readLoopbackGatewayRequest(zio: std.Io, stream: std.Io.net.Stream, fixture: *LoopbackGatewayFixture) !void {
@@ -13040,15 +13050,25 @@ test "non-streaming gateway request sends extended time header" {
 }
 
 test "gateway completion POST wipes its client's blocks, the Authorization head included" {
-    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-    const url = try server.url(std.testing.allocator, "/chat");
-    defer std.testing.allocator.free(url);
-    const posted = postGatewayCompletion(scan.allocator(), "SECRET_MARK", "test/model", 1, url, "");
-    try server.finish();
-    var result = try posted;
-    result.deinit(scan.allocator());
-    try scan.expectWiped();
+    const cases = [_]struct { answer: []const u8, status: std.http.Status }{
+        .{ .answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .ok },
+        .{ .answer = "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", .status = .bad_request },
+    };
+    for (cases) |case| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        var server = try raw_answer_testing.AnswerServer.startCapturing(std.testing.allocator, case.answer, &head);
+        const url = try server.url(std.testing.allocator, "/chat");
+        defer std.testing.allocator.free(url);
+        const posted = postGatewayCompletion(scan.allocator(), "SECRET_MARK", "test/model", 1, url, "");
+        try server.finish();
+        var result = try posted;
+        const status = result.status;
+        result.deinit(scan.allocator());
+        try std.testing.expectEqual(case.status, status);
+        try std.testing.expect(std.mem.find(u8, head.bytes(), "authorization: Bearer SECRET_MARK") != null);
+        try scan.expectWiped();
+    }
 }
 
 test "gateway chat request sends extended time, attribution, and agent trace headers" {
