@@ -4060,7 +4060,11 @@ pub const WorkerRuntime = struct {
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch break;
         }
         _ = self.permission_requests_in_line.fetchSub(1, .release);
-        if (self.pending_permission_waiting or self.worker_stop_requested) {
+        // A stop ended the wait while another request is still asked: this
+        // one is denied, and never takes the other's place. With none asked,
+        // a stopped worker's request goes on as before: it is registered,
+        // and the stop denies it at once below.
+        if (self.pending_permission_waiting) {
             shared_request.?.deinit(alloc);
             shared_request = null;
             return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
