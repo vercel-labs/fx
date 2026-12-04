@@ -523,17 +523,19 @@ const App = struct {
             .credits orelse gateway_provider.unavailable_credits_provider;
     }
 
-    pub fn agentStreamProvider(self: *const Self) agent_stream_provider.Provider {
+    /// The stream provider of `agent`'s provider. Each instance runs on its
+    /// own provider, so this never reads the first instance's.
+    pub fn agentStreamProvider(self: *const Self, agent: *const agents.Agent) agent_stream_provider.Provider {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.providerOf(self, agent))
             .agent_stream_or_unavailable();
     }
 
-    /// Fixed low-cost model the active provider uses for session title
+    /// Fixed low-cost model `agent`'s provider uses for session title
     /// generation; null when the provider does not support generated titles.
-    pub fn sessionTitleModel(self: *const Self) ?[]const u8 {
+    pub fn sessionTitleModel(self: *const Self, agent: *const agents.Agent) ?[]const u8 {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.providerOf(self, agent))
             .title_model;
     }
 
@@ -2642,9 +2644,10 @@ const App = struct {
         try app_permission_runtime.Runtime(App).allowForSession(self, agent, tool_name, target_path, shell_epoch);
     }
 
-    pub fn permissionReviewerProvider(self: *const App) ?permission_auto_classifier.Provider {
+    /// The safety reviewer of `agent`'s provider.
+    pub fn permissionReviewerProvider(self: *const App, agent: *const agents.Agent) ?permission_auto_classifier.Provider {
         return self.providerSet()
-            .select(self.provider_selection.selection().provider)
+            .select(provider_runtime.providerOf(self, agent))
             .permission_reviewer;
     }
 
@@ -13104,6 +13107,43 @@ test "credits: /credits asks the provider of the instance on show, not the first
 
     const gateway = app.providerCredits(.gateway) orelse return error.TestExpectedGatewayCredits;
     try std.testing.expect(gateway.fetch_fn == app.creditsProvider().fetch_fn);
+}
+
+test "an instance's title, image reads, and safety review use its own provider, not the first instance's" {
+    const alloc = std.testing.allocator;
+    const Permission = app_permission_runtime.Runtime(App);
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer Permission.deinitSessionGrants(&app, &app.main_agent);
+    const second = try addTestChildAgent(&app, "second");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    second.agent.role = .instance;
+    Permission.initMode(&app, &second.agent, .auto);
+    // `shutdownChildren` frees the preferences with the instance.
+    try giveTestPreferences(alloc, second, "openai/gpt-5");
+
+    const Case = struct { first: model_provider.ProviderId, first_model: []const u8, second: model_provider.ProviderId };
+    const Served = struct { agent: *agents.Agent, provider: model_provider.ProviderId };
+    for ([_]Case{
+        .{ .first = .codex, .first_model = "gpt-5.4-mini", .second = .gateway },
+        .{ .first = .gateway, .first_model = "openai/gpt-5", .second = .codex },
+    }) |case| {
+        try app.provider_selection.replaceSelection(case.first, case.first_model);
+        second.agent.session_persistence.session_preferences.?.provider = case.second;
+        for ([_]Served{
+            .{ .agent = &app.main_agent, .provider = case.first },
+            .{ .agent = &second.agent, .provider = case.second },
+        }) |served| {
+            const bundle = app.providerSet().select(served.provider);
+            try std.testing.expectEqualStrings(bundle.title_model.?, app.sessionTitleModel(served.agent).?);
+            try std.testing.expect(bundle.agent_stream_or_unavailable().stream_fn == app.agentStreamProvider(served.agent).stream_fn);
+            const ctx = tuiToolContext(&app, served.agent);
+            try std.testing.expect(bundle.agent_stream_or_unavailable().stream_fn == ctx.agent_stream_provider.stream_fn);
+            try std.testing.expect(bundle.permission_reviewer.?.review_fn == ctx.permission_reviewer_provider.?.review_fn);
+        }
+    }
 }
 
 test "wait card: a closed first instance reads no sign-in wait, and the instance on show still does" {
