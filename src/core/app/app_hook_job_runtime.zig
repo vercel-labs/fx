@@ -417,3 +417,39 @@ test "cancel does nothing to a /hook job that Esc cannot stop" {
     try testing.expect(!output.cancelled);
     state.finish();
 }
+
+test "/hook untrust after a plain /hook trust takes back the .mcp.json servers too, with no error" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "workspace/.fx/hooks.json",
+        .data = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"true\"}]}]}}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    // The settings store finds the profile through HOME, as the app does.
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_][:0]const u8{ "trust", "untrust" }) |verb| {
+        var state: State = .{};
+        defer state.deinit();
+        const words = [_][:0]const u8{verb};
+        try state.start(home, workspace, true, &words);
+        const output = try waitFinished(&state);
+        try testing.expectEqualStrings("", output.err);
+        if (std.mem.eql(u8, verb, "untrust")) {
+            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .mcp.json") != null);
+        }
+        state.finish();
+    }
+}

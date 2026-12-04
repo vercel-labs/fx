@@ -243,6 +243,33 @@ describe("fx hook", () => {
     expect(JSON.parse(again.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: false });
   });
 
+  test("untrust after a plain trust takes back the .mcp.json servers, and the settings file stays valid", async () => {
+    const root = createRoot();
+    const settingsFile = join(root.env.FX_HOME!, "settings.json");
+    const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+
+    // No per-server choice first: after trust the folder's entry is the flag alone.
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+
+    const untrusted = await hook(root, ["hook", "untrust"]);
+    expect(untrusted.stderr).toBe("");
+    expect(untrusted.code).toBe(0);
+    expect(untrusted.stdout).toContain("Removed the trust of this folder: its hooks and the servers in .mcp.json.");
+    expect(settings().workspaces?.[root.workspace]).toBeUndefined();
+
+    // The file still reads as settings: the hook list and the MCP list work, and docs waits for approval again.
+    const list = await hook(root, ["hook", "list"]);
+    expect(list.code).toBe(0);
+    expect(list.stdout).toMatch(statusRow("guard", "waits for trust"));
+    const mcp = await hook(root, ["mcp", "list"]);
+    expect(mcp.code).toBe(0);
+    expect(mcp.stdout).toMatch(/docs.*waiting for approval/);
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+  });
+
   test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
     const root = createRoot();
     const settingsFile = join(root.env.FX_HOME!, "settings.json");

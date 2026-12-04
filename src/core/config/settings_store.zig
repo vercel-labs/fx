@@ -2336,7 +2336,12 @@ fn validateCandidate(
     };
     const workspace_may_be_absent = switch (mutation) {
         .workspace_directory => |workspace| workspace.patch != .add,
-        .project_mcp => |project_mcp| project_mcp.action == .reset,
+        // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
+        // (removeWorkspaceIfEmpty), so its absence is the valid result.
+        .project_mcp => |project_mcp| switch (project_mcp.action) {
+            .reset, .revoke_all => true,
+            .approve, .reject, .approve_all => false,
+        },
         else => false,
     };
     const workspaces = parsed.value.object.get("workspaces") orelse {
