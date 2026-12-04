@@ -928,6 +928,44 @@ describe("Vision route fake Gateway", () => {
   );
 
   test(
+    "fx ask returns a tool failure and goes on when two Vision paths name the same file",
+    async () => {
+      const root = createIsolatedRoot();
+      copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+      const gateway = startImageGateway([
+        sseToolCall(
+          "vision",
+          { paths: ["logo.png", "./logo.png"], focus: "dup" },
+          "vision_duplicate_path",
+        ),
+        sseText("Duplicate path final answer"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--no-color", "Inspect logo.png twice."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway, GLM_MODEL),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        const json = parseFxJson(result);
+        expect(json.output).toContain("Duplicate path final answer");
+        expect(gateway.chatRequests).toHaveLength(2);
+        expect(toolResultText(gateway.chatRequests[1]!.body, "vision_duplicate_path")).toContain(
+          "Vision paths must reference different files; two paths resolve to the same file.",
+        );
+        expect(gateway.chatRequests[1]!.body).not.toContain('"type":"file"');
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "source replacement deletion and symlink retarget do not change captured Vision bytes",
     async () => {
       const cases: Array<{
