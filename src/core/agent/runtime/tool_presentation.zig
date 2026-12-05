@@ -1845,6 +1845,31 @@ test "shell lifecycle start and end carry command placement" {
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
 }
 
+// The wire carries a masked target; the leader TUI's own row and Ctrl+O
+// keep the full command, so core hands them the unmasked target in a field
+// that no message writes.
+test "a call's start and a streamed row keep their unmasked target for the leader's own screen only" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const shell = ToolCall{ .id = "shell", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo " ++ secret ++ "\"}" };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, shell, null, &.{}));
+    const started = capture.events.items[0].authoritative_started;
+    try std.testing.expectEqualStrings("echo [redacted]", started.target orelse "");
+    try std.testing.expectEqualStrings("echo " ++ secret, started.local_target orelse "");
+
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", null);
+    const provisional = capture.events.items[2].provisional;
+    try std.testing.expectEqualStrings("keys/[redacted]", provisional.target orelse "");
+    try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
+}
+
 // A front end words a card's row itself, from facts: what the call works on
 // at its start, and how it ended at its end. Both hosts send the same facts,
 // since core makes them, while each host words the summary its own way.

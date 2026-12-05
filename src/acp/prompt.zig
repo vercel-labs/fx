@@ -10218,6 +10218,23 @@ test "three clients of a session get a card's target with its secrets masked, as
     ++ "\n" ++ card ++
         \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"curl -H 'key: [redacted]' https://example.com"}}}}}
     ++ "\n", owner);
+
+    // A client that joins now gets the turn's copy. No client's bytes, and no
+    // joiner's, hold the secret or the leader's local target.
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner: server.ServerState = .{ .alloc = alloc, .host = &test_host, .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write), .connection_id = 9 };
+    defer joiner.deinit();
+    try server.joinMemberForTest(session, &joiner);
+    const member = session.members.items[session.members.items.len - 1];
+    member.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    try server.replayRunningCopy(member, alloc, session);
+    try std.testing.expect(std.mem.find(u8, joiner_wire.bytes.items, "keys/[redacted]") != null);
+    for ([_][]const u8{ owner_wire.bytes.items, wires[0].bytes.items, wires[1].bytes.items, joiner_wire.bytes.items }) |bytes| {
+        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget" }) |needle| {
+            try std.testing.expect(std.mem.find(u8, bytes, needle) == null);
+        }
+    }
 }
 
 /// The 32-character id that follows the first `key` at or after `from` in `bytes`.
