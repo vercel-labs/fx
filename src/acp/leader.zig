@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
+const session_join = @import("session_join.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 
@@ -153,10 +154,11 @@ pub const Leader = struct {
         return self;
     }
 
-    /// Stops the leader and frees it. It returns within `poll_ms` plus
-    /// `max_write_wait_ms`: each loop sees the stop flag at its next poll, and a
-    /// write that is blocked ends at its send time limit. Then the socket and
-    /// its folder are removed.
+    /// Stops the leader and frees it. It returns within `poll_ms` plus twice
+    /// `max_write_wait_ms`: each loop sees the stop flag at its next poll, and
+    /// each connection's drain sends what it holds for at most
+    /// `max_write_wait_ms`, a frame it started ending at its own send time limit.
+    /// Then the socket and its folder are removed.
     pub fn stop(self: *Leader, io: std.Io) void {
         self.stop_flag.store(true, .release);
         if (self.accept_task) |*task| task.await(io);
@@ -222,11 +224,24 @@ pub const Leader = struct {
     /// from the socket and writes its answers to it. Returns when the runner
     /// returns, which is when the client closed, the leader stopped, or a write
     /// failed.
+    /// Its frames go through a queue that a drain thread of this connection sends, so a thread
+    /// that offers a frame never waits on the client. At the end, after the runner has taken the
+    /// connection out of every audience, the drain is stopped and joined before the queue goes.
     fn serveConnection(self: *Leader, stream: std.Io.net.Stream) void {
         defer self.finishConnection(stream);
         const fd = stream.socket.handle;
         var sink: Sink = .{ .fd = fd };
-        const writer = frame_writer.Writer.initCallback(&sink, Sink.write);
+        var outbox = frame_writer.Outbox.init(self.alloc, session_join.RunningCopy.outbox_limit_bytes);
+        defer outbox.deinit();
+        const drain = std.Thread.spawn(.{}, frame_writer.Outbox.drain, .{ &outbox, sink.outboxSink() }) catch |err| {
+            debug_trace.logf("acp", "event=leader_connection_dropped err={s}", .{@errorName(err)});
+            return;
+        };
+        defer {
+            outbox.stop(max_write_wait_ms);
+            drain.join();
+        }
+        const writer = frame_writer.Writer.initQueued(&outbox);
         var source: SocketSource = .{ .stop_flag = &self.stop_flag, .fd = fd };
         const reader = transport.Reader.initCallback(&source, SocketSource.read);
         self.runner.run(self.runner.context, reader, writer);
@@ -320,10 +335,20 @@ const Sink = struct {
         sendAll(sink.fd, bytes, io_mod.milliTimestamp() + max_write_wait_ms) catch |err| {
             sink.broken = true;
             debug_trace.logf("acp", "event=leader_frame_cut err={s}", .{@errorName(err)});
-            // A failed shutdown means the socket is already gone, and its reader ends by itself.
-            _ = std.c.shutdown(sink.fd, std.c.SHUT.RDWR);
+            end(sink);
             return error.BrokenPipe;
         };
+    }
+
+    /// Ends the connection: its reader then sees the end, as when the client closed.
+    fn end(context: ?*anyopaque) void {
+        const sink: *Sink = @ptrCast(@alignCast(context.?));
+        // A failed shutdown means the socket is already gone, and its reader ends by itself.
+        _ = std.c.shutdown(sink.fd, std.c.SHUT.RDWR);
+    }
+
+    fn outboxSink(sink: *Sink) frame_writer.Outbox.Sink {
+        return .{ .context = sink, .write = write, .end = end };
     }
 };
 

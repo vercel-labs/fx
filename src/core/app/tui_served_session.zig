@@ -152,11 +152,9 @@ pub const Audience = struct {
     }
 
     /// A writer that stopped after a broken pipe returns no error for a notification, so this is
-    /// asked after each write. `dropping` is set under the writer's own lock.
+    /// asked after each write.
     fn writerStopped(writer: *frame_writer.Writer) bool {
-        writer.mutex.lockUncancelable(io_mod.getIo());
-        defer writer.mutex.unlock(io_mod.getIo());
-        return writer.dropping;
+        return writer.stopped();
     }
 };
 
@@ -806,10 +804,10 @@ test "served session: two joiners with different extensions get different replay
         try session_join.replayRunningCopy(plain.joiner(), alloc, entry.id, &entry.running_copy);
     }
     if (connection.follow_supported) {
-        try std.testing.expect(std.mem.indexOf(u8, listing_out.bytes.items, "\"with\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, listing_out.bytes.items, "\"without\"") == null);
-        try std.testing.expect(std.mem.indexOf(u8, plain_out.bytes.items, "\"without\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, plain_out.bytes.items, "\"with\"") == null);
+        try std.testing.expect(std.mem.find(u8, listing_out.bytes.items, "\"with\"") != null);
+        try std.testing.expect(std.mem.find(u8, listing_out.bytes.items, "\"without\"") == null);
+        try std.testing.expect(std.mem.find(u8, plain_out.bytes.items, "\"without\"") != null);
+        try std.testing.expect(std.mem.find(u8, plain_out.bytes.items, "\"with\"") == null);
     } else {
         try std.testing.expectEqual(@as(usize, 0), listing_out.bytes.items.len + plain_out.bytes.items.len);
     }

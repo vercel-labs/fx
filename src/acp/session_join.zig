@@ -63,6 +63,12 @@ pub const RunningCopy = struct {
     /// Past this many bytes the copy stops: a joiner is told that the earlier
     /// output is not shown, and no later update of the turn is kept.
     pub const limit_bytes: usize = 16 << 20;
+    /// What a leader-socket connection's queue (`frame_writer.Outbox`), and a joiner's outbox
+    /// while its join replays, may hold. A member past it is dropped and its connection ends. The
+    /// leader takes at most 16 connections, so the worst case is 16 x (4 + 4) MiB, the same order
+    /// as one copy at its limit; a client 4 MiB behind a live turn's previews and deltas has
+    /// stopped keeping up (s14a3 part 4).
+    pub const outbox_limit_bytes: usize = 4 << 20;
 
     pub const Entry = struct {
         /// A static method name: `session/update` or an `sh.fx` method.

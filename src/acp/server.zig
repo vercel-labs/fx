@@ -1507,13 +1507,9 @@ pub const Audience = struct {
         self.session.turn.running_copy.setProgress(mainLocked(self.session).?.alloc, params);
     }
 
-    /// Whether `member`'s writer has stopped writing. `writeFrame` sets
-    /// `dropping` under the writer's own lock, so it is read under that lock too.
+    /// Whether `member`'s writer has stopped writing: its client closed, or its queue was cut.
     fn memberStopped(member: *Member) bool {
-        const io = io_mod.getIo();
-        member.writer.mutex.lockUncancelable(io);
-        defer member.writer.mutex.unlock(io);
-        return member.writer.dropping;
+        return member.writer.stopped();
     }
 
     /// Whether every member's writer has stopped, the main's included: each client closed its
