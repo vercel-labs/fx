@@ -1303,7 +1303,7 @@ const UserStopFixture = struct {
     fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed, false);
+        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
     }
 };
 

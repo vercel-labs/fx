@@ -140,6 +140,10 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     // written.
     var parens: u64 = 0;
     var depth: usize = 0;
+    // How deep the scan is in a ksh pattern or a zsh glob qualifier, as in
+    // `@(#a|b)` or `test(N)`: a `#` in one starts no comment, and the word
+    // goes on after its `)`.
+    var pattern_depth: usize = 0;
     // Whether the byte before is an unquoted `<` or `>`. A removed pair
     // keeps it, as bash reads `<\<newline>(` as `<(`.
     var after_angle = false;
@@ -168,6 +172,18 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
             return command;
         } else if (quote == .double) {
             if (ch == '"') quote = .none;
+        } else if (pattern_depth > 0) {
+            switch (ch) {
+                '(' => pattern_depth += 1,
+                ')' => pattern_depth -= 1,
+                '\'' => quote = .single,
+                '"' => quote = .double,
+                else => {},
+            }
+            word_start = false;
+        } else if (ch == '(' and command_lex.opensPatternAt(command, i)) {
+            pattern_depth = 1;
+            word_start = false;
         } else {
             if (ch == '<' and command_lex.byteAfterContinuations(command, i + 1) == '<') return command;
             in_comment = ch == '#' and word_start;
@@ -1965,6 +1981,42 @@ test "command risk note reads words that line continuations split or separate" {
 test "safer path and exit note read words that line continuations split" {
     try std.testing.expectEqualStrings("safer: use read_file for file inspection", command_safer_alternative_for("cat \\\nREADME.md").?);
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("gr\\\nep foo \\\nbar", 1, "").?);
+}
+
+test "a # in a pattern or glob qualifier or right after its ) starts no comment, so the line continuations after it join" {
+    // bash with extglob reads `@(#a|b)` and `@(a|b)#2` as one word, and zsh
+    // reads `test(N)#2` so, so the `\<newline>` later on the line joins `gr`
+    // and `ep`.
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "echo @(#a|b); gr\\\nep foo bar", "echo @(#a|b); grep foo bar" },
+        .{ "echo @(a|b)#2; gr\\\nep foo bar", "echo @(a|b)#2; grep foo bar" },
+        .{ "echo test(N)#2; gr\\\nep foo bar", "echo test(N)#2; grep foo bar" },
+        .{ "echo @(a|*(#b)); gr\\\nep foo bar", "echo @(a|*(#b)); grep foo bar" },
+        .{ "echo @(a|')'#); gr\\\nep foo bar", "echo @(a|')'#); grep foo bar" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], joinLineContinuations(case[0], &buffer)) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+        try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(case[0], 1, "").?);
+    }
+    // An array's `(` and a function's empty `()` open no pattern, so a `#`
+    // after their `)` starts a comment, whose last `\` joins no line.
+    for ([_][]const u8{ "a=(1 2) #x\\\ngrep foo", "f()# x\\\ngrep foo" }) |command| {
+        try std.testing.expectEqualStrings(command, joinLineContinuations(command, &buffer));
+    }
+    // A removal after a pattern in `$( )` is the program the shell runs.
+    for ([_][]const u8{
+        "CI=$(printf %s @(a|b)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s test(N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(echo @(#a|b)) rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
 }
 
 test "command notes read a command as written when its line continuations cannot be joined" {

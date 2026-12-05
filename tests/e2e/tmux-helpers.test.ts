@@ -29,6 +29,7 @@ import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
 import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
@@ -39,6 +40,7 @@ import {
   isVolatileTokenStatusRow,
   lastComposerLine,
   localCreditsEnv,
+  MIRRORED_ENV_KEYS,
   paneExitMatches,
   paneStatusFromTmux,
   parseSingleChildPid,
@@ -546,6 +548,22 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     }
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
+  const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
+  const settings = new Set<string>();
+  for (const match of text.matchAll(/"(FX_[A-Z0-9_]+)"/g)) {
+    if (!match[1]!.startsWith("FX_TEST_")) settings.add(match[1]!);
+  }
+  expect(settings).toContain("FX_PROVIDER_ORDER");
+  expect(settings).toContain("FX_SOUND");
+  // Every launcher sets FX_SOUND=0 itself, so a test never plays sound.
+  settings.delete("FX_SOUND");
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
+  expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
+  // A pane would take an unset name back from this process.
+  expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
 });
 
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
@@ -1889,5 +1907,140 @@ tmuxTest("TmuxSession.create without stderrPath runs trailing statements in comp
     expect(pane).toContain("SECOND_PART 0");
   } finally {
     await session?.kill();
+  }
+});
+
+// A reply the test controls: `settle` resolves or rejects it.
+function controlledReply() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: Error) => void;
+  const reply = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { reply, resolve, reject };
+}
+
+test("untilStopped gives the reply when it settles first, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  expect(pending.size).toBe(1);
+  held.resolve(new Response("the answer", { status: 200 }));
+  const response = await raced;
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("the answer");
+  expect(pending.size).toBe(0);
+});
+
+test("untilStopped passes on a reply that rejects before a stop, and the reply leaves the pending set", async () => {
+  const pending = new Set<() => void>();
+  const held = controlledReply();
+  const raced = untilStopped(pending, held.reply, "stopped");
+  held.reject(new Error("handler failed"));
+  await expect(raced).rejects.toThrow("handler failed");
+  expect(pending.size).toBe(0);
+});
+
+test("endPending ends each held reply with its own 503 that carries the reason", async () => {
+  const pending = new Set<() => void>();
+  const raced = [1, 2, 3, 4].map(() => untilStopped(pending, new Promise<Response>(() => {}), "fake gateway stopped"));
+  expect(pending.size).toBe(4);
+  endPending(pending);
+  expect(pending.size).toBe(0);
+  const responses = await Promise.all(raced);
+  expect(new Set(responses).size).toBe(4);
+  for (const response of responses) {
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe("fake gateway stopped");
+  }
+});
+
+test("endPending leaves a settled reply alone, is safe to call twice, and a late settle changes nothing", async () => {
+  const pending = new Set<() => void>();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const done = controlledReply();
+    const answered = untilStopped(pending, done.reply, "stopped");
+    done.resolve(new Response("early", { status: 200 }));
+    expect((await answered).status).toBe(200);
+
+    const late = controlledReply();
+    const stopped = untilStopped(pending, late.reply, "stopped");
+    const lateReject = controlledReply();
+    const stoppedToo = untilStopped(pending, lateReject.reply, "stopped");
+    expect(pending.size).toBe(2);
+    endPending(pending);
+    endPending(pending);
+    expect(pending.size).toBe(0);
+    expect((await stopped).status).toBe(503);
+    expect((await stoppedToo).status).toBe(503);
+
+    late.resolve(new Response("too late", { status: 200 }));
+    lateReject.reject(new Error("too late"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(pending.size).toBe(0);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("the fake gateway's stop ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const gateway = startDynamicFakeGateway(() => {
+    arrived.resolve();
+    return new Promise<Response>(() => {});
+  });
+  let stopped = false;
+  try {
+    const call = fetch(gateway.chatUrl, { method: "POST", body: "{}" }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(gateway.requestCount()).toBe(1);
+    expect(gateway.heldReplyCount()).toBe(1);
+    gateway.stop();
+    gateway.stop();
+    stopped = true;
+    expect(gateway.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(gateway.chatUrl, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!stopped) gateway.stop();
+  }
+});
+
+test("the custom provider fixture's close ends a held reply, closes its connection with no 503, and is safe twice", async () => {
+  const arrived = Promise.withResolvers<void>();
+  const f = createConfiguredProviderFixture(() => {
+    arrived.resolve();
+    return neverAnswers();
+  });
+  let closed = false;
+  try {
+    const url = `${f.settings.providers.local.base_url}/chat/completions`;
+    const call = fetch(url, { method: "POST", body: JSON.stringify({ model: "local-model" }) }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await arrived.promise;
+    expect(f.requests.length).toBe(1);
+    expect(f.heldReplyCount()).toBe(1);
+    f.close();
+    f.close();
+    closed = true;
+    expect(f.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+    await expect(fetch(url, { method: "POST", body: "{}" })).rejects.toThrow();
+  } finally {
+    if (!closed) f.close();
   }
 });

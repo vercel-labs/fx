@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gc
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import signal
 import stat
@@ -11,7 +13,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
+import warnings
 from unittest import mock
 
 from scripts.pgso import addon, qualify
@@ -555,6 +559,56 @@ class RepositoryCopyTests(unittest.TestCase):
         self.assertEqual([], list(outside.iterdir()))
         self.assertEqual([], list(self.temp.iterdir()))
 
+    def test_the_archive_s_pipes_are_closed_after_each_snapshot(self) -> None:
+        # The deep review of #4267: both pipes of git archive stayed open.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with self.snapshot():
+                pass
+            gc.collect()
+        self.assertEqual([], [str(warning.message) for warning in caught if issubclass(warning.category, ResourceWarning)])
+
+    def test_a_linked_folder_that_is_a_tracked_link_out_of_the_snapshot_is_refused_and_writes_nothing_outside(self) -> None:
+        # The deep review of #4267: the outputs were linked through a tracked
+        # `out -> ../outside`, into a folder beside the snapshot, and left
+        # there; with no such folder, mkdir raised FileExistsError.
+        outputs = self.root / "outside"
+        outputs.mkdir()
+        (outputs / "a.wasm").write_bytes(b"A")
+        os.symlink("../outside", self.repo / "out")
+        subprocess.run(("git", "-C", str(self.repo), "add", "out"), check=True)
+        commit(self.repo)
+        # From the snapshot, ../outside is this folder beside it.
+        beside = self.temp / "outside"
+        for there in (True, False):
+            with self.subTest(beside_the_snapshot=there):
+                if there:
+                    beside.mkdir()
+                with self.assertRaisesRegex(PgsoError, r"^out leads outside the snapshot, so the outputs in it cannot be linked there$"):
+                    with self.snapshot(linked=("out",)):
+                        self.fail("the block ran")
+                if there:
+                    self.assertEqual([], list(beside.iterdir()))
+                    beside.rmdir()
+                self.assertEqual([], list(self.temp.iterdir()))
+
+    def test_an_untracked_output_beside_a_tracked_file_is_linked(self) -> None:
+        # The deep review of #4267: a tracked zig-out/bin/.gitkeep made the
+        # snapshot hold zig-out/bin, so the untracked files there were left out.
+        outputs = self.repo / "zig-out" / "bin"
+        (outputs / "sub").mkdir(parents=True)
+        (outputs / ".gitkeep").write_bytes(b"")
+        subprocess.run(("git", "-C", str(self.repo), "add", "-f", "zig-out/bin/.gitkeep"), check=True)
+        commit(self.repo)
+        (outputs / "fx-core.wasm").write_bytes(b"CORE")
+        (outputs / "sub" / "deep.wasm").write_bytes(b"DEEP")
+        with self.snapshot() as copy:
+            self.assertEqual(b"CORE", (copy / "zig-out/bin/fx-core.wasm").read_bytes())
+            self.assertEqual(b"DEEP", (copy / "zig-out/bin/sub/deep.wasm").read_bytes())
+            self.assertFalse((copy / "zig-out/bin/.gitkeep").is_symlink())
+            self.assertEqual(b"CANDIDATE", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
+        self.assertEqual(b"INSTALLED", self.installed.read_bytes())
+
 
 FAKE_NODE = """#!{python}
 # Stands in for node: notes which addon a benchmark found, relative to the
@@ -714,6 +768,57 @@ class AddonRunTests(unittest.TestCase):
                 os.kill(benchmark, signal.SIGKILL)
         # The benchmark the run started is gone with it.
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
+        output = (stdout + stderr).decode()
+        self.assertEqual(1, process.returncode, output)
+        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_left_alone(b"INSTALLED")
+
+    def test_sigterm_while_the_snapshot_is_written_stops_git_archive_too(self) -> None:
+        # The deep review of #4267: the cancel ended the run, and the git
+        # archive that wrote the snapshot ran on.
+        archive_pid = self.root / "archive.pid"
+        os.mkfifo(self.started)
+        # A git that, asked for an archive, notes its pid, says so, and writes
+        # nothing, so the run waits on it; any other command is the real git's.
+        git = pathlib.Path(self.environment["PATH"].split(os.pathsep)[0]) / "git"
+        git.write_text(
+            "#!/bin/sh\n"
+            'for argument in "$@"; do\n'
+            '  if [ "$argument" = archive ]; then\n'
+            f"    echo $$ > {shlex.quote(str(archive_pid))}\n"
+            f"    printf started > {shlex.quote(str(self.started))}\n"
+            "    exec sleep 600\n"
+            "  fi\n"
+            "done\n"
+            f'exec {shlex.quote(shutil.which("git") or "git")} "$@"\n'
+        )
+        git.chmod(0o755)
+        process = self.start(self.control, self.candidate)
+        archive = None
+        try:
+            # Opened without waiting, so a run that never gets there fails here.
+            reader = os.open(self.started, os.O_RDONLY | os.O_NONBLOCK)
+            said = b""
+            deadline = time.monotonic() + 60
+            while said != b"started" and time.monotonic() < deadline and process.poll() is None:
+                try:
+                    said += os.read(reader, 16)
+                except BlockingIOError:
+                    pass
+                time.sleep(0.05)
+            os.close(reader)
+            self.assertEqual(b"started", said)
+            archive = int(archive_pid.read_text())
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            outlived = archive is not None and running(archive)
+            if outlived:
+                os.kill(archive, signal.SIGKILL)
+        self.assertFalse(outlived, f"git archive {archive} outlived the run")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
         self.assertIn("cancelled by SIGTERM", output)

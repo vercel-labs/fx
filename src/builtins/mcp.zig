@@ -1036,6 +1036,7 @@ test "fx mcp approve saves the approval of a project server" {
         .home = home,
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = Hosts.get, .release = Hosts.release, .changed = Hosts.changed },
+        .agent_is_fx = false,
     }, &.{ "approve", "fixture" });
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expectEqualStrings("Approved fixture, which runs: fixture-server\n", out.written());

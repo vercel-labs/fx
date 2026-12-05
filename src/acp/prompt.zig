@@ -397,18 +397,32 @@ const AgentMessageKind = enum {
 /// How the agent text a request sent so far ends. A client without notices
 /// reads fx's notice as agent text, and many join every message into one
 /// text, so a notice is its own paragraph between the text before it and the
-/// text after it (`pushSystemNotice`).
+/// text after it (`AcpContext.sendAgentTextPart`).
 const AgentTextEnd = enum {
     none,
     open_line,
     line_break,
     blank_line,
-    notice,
 
-    fn of(text: []const u8) AgentTextEnd {
-        if (std.mem.endsWith(u8, text, "\n\n")) return .blank_line;
-        if (std.mem.endsWith(u8, text, "\n")) return .line_break;
-        return .open_line;
+    /// The line breaks that end text with a blank line.
+    const blank_line_breaks = "\n\n".len;
+
+    /// How the text ends once `text` follows text that ended at `end`. Text
+    /// streams in chunks, so a chunk of line breaks alone adds to the line
+    /// breaks before it. Line breaks before any text show nothing.
+    fn after(end: AgentTextEnd, text: []const u8) AgentTextEnd {
+        if (text.len == 0) return end;
+        const breaks = text.len - std.mem.trimEnd(u8, text, "\n").len;
+        if (breaks == text.len) return switch (end) {
+            .none => .none,
+            .open_line => if (breaks == 1) .line_break else .blank_line,
+            .line_break, .blank_line => .blank_line,
+        };
+        return switch (breaks) {
+            0 => .open_line,
+            1 => .line_break,
+            else => .blank_line,
+        };
     }
 
     /// What goes before the next text so that it starts a new paragraph.
@@ -416,7 +430,7 @@ const AgentTextEnd = enum {
         return switch (end) {
             .none, .blank_line => "",
             .line_break => "\n",
-            .open_line, .notice => "\n\n",
+            .open_line => "\n\n",
         };
     }
 };
@@ -534,6 +548,9 @@ const AcpContext = struct {
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
     text_end: AgentTextEnd = .none,
+    /// The last agent text with more than line breaks in it was fx's notice,
+    /// so the text after it starts a new paragraph.
+    after_notice: bool = false,
     stop_reason: acp_types.StopReason = .end_turn,
     /// The request ended on fx's content-filter status: the filter blocked
     /// the reply and every resend of it.
@@ -698,15 +715,37 @@ const AcpContext = struct {
     fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        const apart = plain.len > 0 and (part == .notice or self.text_end == .notice);
-        const lead = if (apart) self.text_end.paragraphBreak() else "";
-        const body = if (lead.len == 0) plain else try std.mem.concat(self.alloc, u8, &.{ lead, plain });
-        defer if (lead.len > 0) self.alloc.free(body);
+        const content = std.mem.trimStart(u8, plain, "\n");
+        const leading = plain[0 .. plain.len - content.len];
+        // Line breaks alone start no paragraph: they only add to how the text
+        // ends. fx sets the line breaks around its notice itself, so the
+        // notice sits one blank line from the text around it, however the
+        // agent loop framed it: a notice drops the line breaks it starts
+        // with, ends with at most a blank line, and a part of only line
+        // breaks sends no more than the text needs for a blank line.
+        const lead = if (content.len == 0)
+            ""
+        else if (part == .notice)
+            self.text_end.paragraphBreak()
+        else if (self.after_notice)
+            self.text_end.after(leading).paragraphBreak()
+        else
+            "";
+        const body = switch (part) {
+            .text => plain,
+            .notice => if (content.len == 0)
+                plain[0..@min(plain.len, self.text_end.paragraphBreak().len)]
+            else
+                content[0..@min(content.len, std.mem.trimEnd(u8, content, "\n").len + AgentTextEnd.blank_line_breaks)],
+        };
+        const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
+        defer if (lead.len > 0) self.alloc.free(chunk);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeAgentMessageChunk(&out.writer, message_id, body);
+        try acp_types.writeAgentMessageChunk(&out.writer, message_id, chunk);
         try self.sendUpdate(out.writer.buffered());
-        if (plain.len > 0) self.text_end = if (part == .notice) .notice else .of(plain);
+        self.text_end = self.text_end.after(chunk);
+        if (content.len > 0) self.after_notice = part == .notice;
     }
 
     /// A hook's notice as an ACP v1 Session Notice, with the tone as its severity.
@@ -1937,7 +1976,7 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
         debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
         return;
     } orelse return;
-    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendAgentText(ctx.operationalMessageId(), note);
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
     // A closed client or no memory drops the note; the compaction still answers its prompt.
     sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
 }
@@ -5257,19 +5296,22 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
     };
     if (text.len == 0) return;
-    // fx's own text about the turn is a notice for a client that shows them.
-    // Why a turn failed and the reply fx saves stay in the conversation: ACP
-    // v1 says an agent must not rely on a notice to report a fatal error,
-    // and session/load replays what fx saved (`tests/tla/acp/AcpNotices.tla`
-    // OperationalAsNotice, FailureReportIsMessage, ConversationStaysMessages).
+    // fx's own text about the turn is a notice for a client that shows them,
+    // and a paragraph of its own for one that does not. Why a turn failed and
+    // the reply fx saves stay in the conversation: ACP v1 says an agent must
+    // not rely on a notice to report a fatal error, and session/load replays
+    // what fx saved (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice,
+    // FailureReportIsMessage, ConversationStaysMessages).
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    switch (emission) {
-        .assistant_restarted, .operational => if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-            debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
-        },
-        else => {},
-    }
-    ctx.sendAgentText(message_id, text) catch |err| {
+    const notice = switch (emission) {
+        .assistant_restarted, .operational => true,
+        else => false,
+    };
+    if (notice and ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
+        debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+    };
+    const sent = if (notice) ctx.sendNoticeAsText(message_id, text) else ctx.sendAgentText(message_id, text);
+    sent catch |err| {
         debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
 }
@@ -7140,7 +7182,7 @@ const AgentTextCapture = struct {
     }
 };
 
-test "a system notice that a client without notices reads as text is its own paragraph" {
+test "fx's notice that a client without notices reads as text is its own paragraph" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
@@ -7166,6 +7208,41 @@ test "a system notice that a client without notices reads as text is its own par
         try pushSystemNotice(@ptrCast(&ctx), notice);
         if (case.after.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.after });
         try std.testing.expectEqualStrings(case.joined, capture.text.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.notices);
+
+    // A reply streams in chunks, and fx's operational text brings its own
+    // line breaks: the agent loop sends a "\n" after a notice line, and one
+    // before the notice that follows a cut reply. Either way a notice sits
+    // one blank line from the text around it.
+    const restarted = "\n\n↻ Restarted the answer\n\n";
+    const ultrafast = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
+    const Step = union(enum) { reply: []const u8, system: []const u8, operational: []const u8, restarted: []const u8 };
+    const Run = struct { steps: []const Step, joined: []const u8 };
+    const runs = [_]Run{
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .system = notice } }, .joined = "a line\n\n" ++ notice },
+        .{ .steps = &.{ .{ .system = notice }, .{ .system = notice } }, .joined = notice ++ "\n\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\x1b[0m" }, .{ .system = notice }, .{ .reply = "\x1b[1m" }, .{ .reply = "the reply" } }, .joined = "a line\n\n" ++ notice ++ "\n\nthe reply" },
+        .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\nthe reply" } }, .joined = notice ++ "\n\nthe reply" },
+        .{ .steps = &.{ .{ .reply = "ok" }, .{ .operational = ultrafast } }, .joined = "ok\n\n" ++ ultrafast },
+        .{ .steps = &.{ .{ .reply = "cut reply" }, .{ .operational = "\n" }, .{ .operational = "Asking the model to continue." }, .{ .operational = "\n" }, .{ .reply = "continued reply" } }, .joined = "cut reply\n\nAsking the model to continue.\n\ncontinued reply" },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .operational = "\n" }, .{ .operational = "Asking the model to continue." }, .{ .operational = "\n" }, .{ .reply = "continued reply" } }, .joined = "a line\n\nAsking the model to continue.\n\ncontinued reply" },
+        .{ .steps = &.{ .{ .operational = "Asking it to continue." }, .{ .operational = "\n" }, .{ .reply = "the reply" } }, .joined = "Asking it to continue.\n\nthe reply" },
+        .{ .steps = &.{ .{ .operational = "\n" }, .{ .operational = "Asking it to continue." } }, .joined = "Asking it to continue." },
+        .{ .steps = &.{ .{ .system = "a notice\n\n\n" }, .{ .reply = "the reply" } }, .joined = "a notice\n\nthe reply" },
+        .{ .steps = &.{ .{ .reply = "partial reply" }, .{ .restarted = restarted }, .{ .reply = "restarted reply" } }, .joined = "partial reply\n\n↻ Restarted the answer\n\nrestarted reply" },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .restarted = restarted } }, .joined = "a line\n\n↻ Restarted the answer\n\n" },
+    };
+    for (runs) |run| {
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        for (run.steps) |step| switch (step) {
+            .reply => |text| try pushText(@ptrCast(&ctx), .{ .assistant_source = text }),
+            .system => |text| try pushSystemNotice(@ptrCast(&ctx), text),
+            .operational => |text| try pushText(@ptrCast(&ctx), .{ .operational = text }),
+            .restarted => |text| try pushText(@ptrCast(&ctx), .{ .assistant_restarted = text }),
+        };
+        try std.testing.expectEqualStrings(run.joined, capture.text.items);
     }
     try std.testing.expectEqual(@as(usize, 0), capture.notices);
 
@@ -7278,9 +7355,11 @@ test "ACP stream adapter forwards raw Markdown and suppresses rendered duplicate
         source_spans[0],
         source_spans[1],
         source_spans[2],
-        "status\n[docs](https://example.com)\n",
-        "Response interrupted. Restarting.\n",
-        "Replacement response.",
+        // fx's operational text and the restart line are each a paragraph of
+        // their own for a client without notices, and so is the reply after them.
+        "\nstatus\n[docs](https://example.com)\n",
+        "\nResponse interrupted. Restarting.\n",
+        "\nReplacement response.",
     };
     const operational_span =
         "\x1b[1mstatus\x1b[22m\n" ++

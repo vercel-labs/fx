@@ -705,7 +705,7 @@ pub const State = struct {
         const a = std.heap.c_allocator;
         const job = try a.create(VerbJob);
         errdefer a.destroy(job);
-        job.* = .{ .state = self, .report = report };
+        job.* = .{ .state = self, .report = report, .agent_is_fx = hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT")) };
         errdefer job.free();
         const owned = try a.alloc([]const u8, args.len);
         @memset(owned, "");
@@ -725,6 +725,8 @@ pub const State = struct {
         args: []const []const u8 = &.{},
         home: []const u8 = "",
         workspace_root: []const u8 = "",
+        /// Whether the job starts inside fx's own agent (`AI_AGENT=fx`). Read on the UI thread when the job starts.
+        agent_is_fx: bool = false,
 
         fn free(job: *VerbJob) void {
             const a = std.heap.c_allocator;
@@ -755,6 +757,7 @@ pub const State = struct {
                 .home = job.home,
                 .workspace_root = job.workspace_root,
                 .hosts = .{ .context = self, .get = getHost, .release = putHost, .changed = configChanged, .sign_in_when_loaded = signInWhenLoaded },
+                .agent_is_fx = job.agent_is_fx,
                 .cancel = &self.host_closing,
             }, args);
             const sink = self.host_sink orelse return;

@@ -785,7 +785,7 @@ pub const DiscardedSignIn = struct {
     issuer: []u8,
     client_id: []u8,
 
-    fn copy(alloc: Allocator, access_token: []const u8, refresh_token: ?[]const u8, issuer: []const u8, client_id: []const u8) Allocator.Error!DiscardedSignIn {
+    pub fn copy(alloc: Allocator, access_token: []const u8, refresh_token: ?[]const u8, issuer: []const u8, client_id: []const u8) Allocator.Error!DiscardedSignIn {
         const access = try alloc.dupe(u8, access_token);
         errdefer secret.zeroAndFree(alloc, access);
         const refresh = if (refresh_token) |value| try alloc.dupe(u8, value) else null;
@@ -806,6 +806,18 @@ pub const DiscardedSignIn = struct {
             .chatgpt => |session| try copy(alloc, session.access_token, session.refresh_token, "", ""),
             .grok => |session| try copy(alloc, session.access_token, session.refresh_token, "", ""),
             .google => |account| try copy(alloc, account.access_token, account.refresh_token, "", account.client_id),
+        };
+    }
+
+    /// What `pending_revocation` keeps to revoke these tokens for `source`,
+    /// or null when they cannot be revoked: every source needs the refresh
+    /// token. The result borrows from `self`.
+    pub fn keptTokens(self: *const DiscardedSignIn, source: pending_revocation.Source) ?pending_revocation.Tokens {
+        const refresh = self.refresh_token orelse return null;
+        return switch (source) {
+            .fx_login => .{ .refresh_token = refresh, .access_token = self.access_token, .issuer = self.issuer, .client_id = self.client_id },
+            .codex, .grok, .google => .{ .refresh_token = refresh },
+            .mcp => null,
         };
     }
 
@@ -1024,6 +1036,21 @@ pub const SignInRuntime = struct {
         const discarded = self.discarded;
         self.discarded = null;
         return discarded;
+    }
+
+    /// Keeps the tokens of the sign-in that a cancel dropped, without a lease,
+    /// so the next `fx login`, `fx logout`, or TUI start revokes them. For a
+    /// caller that exits next, such as a CLI sign-in. Call it after `cancel`.
+    pub fn keepDiscarded(self: *Self, alloc: Allocator, source: pending_revocation.Source) void {
+        var discarded = self.takeDiscarded() orelse return;
+        defer discarded.deinit(alloc);
+        if (comptime host_target.is_wasm) return;
+        const tokens = discarded.keptTokens(source) orelse {
+            debug_trace.logf("auth", "cancelled sign-in tokens not kept source={t} reason=unrevocable", .{source});
+            return;
+        };
+        const kept = pending_revocation.keepUnleased(alloc, source, tokens);
+        debug_trace.logf("auth", "cancelled sign-in tokens kept to revoke later source={t} kept={}", .{ source, kept });
     }
 
     fn dropDiscarded(self: *Self, alloc: Allocator) void {
@@ -1449,7 +1476,9 @@ fn completeTeamSignIn(
         // A cancel stops the revocation too, so the session stays in the
         // completion, and the sign-in hands it to its caller to revoke.
         if (context.cancel_flag.load(.seq_cst)) return .{ .vercel = selection };
-        debug_trace.logf("auth", "team sign-in login not revoked err={s}", .{@errorName(err)});
+        // A revocation that could work later is kept for the next start.
+        const kept = pending_revocation.retryable(err) and pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(selection.session.?));
+        debug_trace.logf("auth", "team sign-in login not revoked err={s} kept={}", .{ @errorName(err), kept });
         sign_in_trace.record(.team_sso, true, "outcome=revoke_failed", .{});
     };
     var session = selection.session.?;
@@ -3817,6 +3846,8 @@ const TeamSignInTransport = struct {
     revocations: usize = 0,
     /// When set, a revocation sets this flag and fails, as Esc during it does.
     cancel_on_revoke: ?*std.atomic.Value(bool) = null,
+    /// When set, a revocation fails with it, as a lost connection does.
+    revoke_error: ?anyerror = null,
 
     fn provider(self: *TeamSignInTransport) oauth_transport.Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -3834,6 +3865,7 @@ const TeamSignInTransport = struct {
                 flag.store(true, .seq_cst);
                 return error.Cancelled;
             }
+            if (self.revoke_error) |err| return err;
             break :body "{}";
         } else return error.UnexpectedTestRequest;
         return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
@@ -3938,6 +3970,89 @@ test "a team sign-in cancelled during its revocation leaves its login to the cal
     try std.testing.expect(transport.revocations > 0);
     const session = completion.vercel.session orelse return error.TestExpectedSessionForCaller;
     try std.testing.expectEqualStrings("access", session.access_token);
+}
+
+test "a team sign-in whose revocation fails keeps the login for the next start to revoke" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var transport: TeamSignInTransport = .{
+        .teams_body =
+        \\{"teams":[{"id":"team_saml","slug":"playground","name":"Playground","saml":{"enforced":true}}]}
+        ,
+        .revoke_error = error.ConnectionRefused,
+    };
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} };
+    const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    defer TeamSignInContext.deinit(context, alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+
+    try std.testing.expect(completion.vercel.session == null);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"refresh"});
+}
+
+test "a CLI sign-in keeps the tokens a cancel dropped, unleased, for the next start to revoke" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.discarded = try DiscardedSignIn.copy(alloc, "granted-access", "granted-refresh", "", "");
+    runtime.keepDiscarded(alloc, .codex);
+    try std.testing.expect(runtime.takeDiscarded() == null);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.codex), &.{"granted-refresh"});
+
+    // No lease holds it back, so a retry in this very process sends it.
+    const Revoker = struct {
+        sent: usize = 0,
+        fn run(raw: *const anyopaque, _: Allocator, tokens: pending_revocation.Tokens) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            try std.testing.expectEqualStrings("granted-refresh", tokens.refresh_token);
+            self.sent += 1;
+        }
+    };
+    var revoker: Revoker = .{};
+    const outcome = pending_revocation.retry(alloc, .codex, .{ .context = &revoker, .run = Revoker.run }, null);
+    try std.testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try std.testing.expectEqual(@as(usize, 1), revoker.sent);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.codex), &.{});
+}
+
+test "dropped sign-in tokens without a refresh token cannot be kept to revoke" {
+    const alloc = std.testing.allocator;
+    var without_refresh = try DiscardedSignIn.copy(alloc, "access", null, "https://vercel.test", "client");
+    defer without_refresh.deinit(alloc);
+    try std.testing.expect(without_refresh.keptTokens(.fx_login) == null);
+    var with_refresh = try DiscardedSignIn.copy(alloc, "access", "refresh", "https://vercel.test", "client");
+    defer with_refresh.deinit(alloc);
+    const fx_login = with_refresh.keptTokens(.fx_login).?;
+    try std.testing.expectEqualStrings("access", fx_login.access_token);
+    try std.testing.expectEqualStrings("https://vercel.test", fx_login.issuer);
+    try std.testing.expectEqualStrings("", with_refresh.keptTokens(.grok).?.access_token);
+    try std.testing.expect(with_refresh.keptTokens(.mcp) == null);
 }
 
 test "a team check that fails waits for every other check of its batch before it returns" {

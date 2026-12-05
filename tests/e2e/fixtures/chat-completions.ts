@@ -95,6 +95,10 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
       settings,
       settingsPath,
       save,
+      // How many replies are still out: held by a test, or not sent yet.
+      heldReplyCount() {
+        return pending.size;
+      },
       close() {
         runTeardownSync([
           ["server.stop", () => activeServer.stop(true)],
