@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
@@ -738,10 +739,12 @@ function startFakeChatGptOAuth(
     contentType: string | null;
     body: string | null;
   }> = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const body = url.pathname === "/chatgpt/responses" || url.pathname === "/chatgpt/token" ||
           url.pathname === "/oauth/revoke"
@@ -804,7 +807,7 @@ function startFakeChatGptOAuth(
         );
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake OAuth server stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -834,6 +837,7 @@ function startFakeChatGptOAuth(
     },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
