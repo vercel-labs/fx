@@ -324,9 +324,13 @@ pub const Workspace = struct {
     skills: skill_runtime.Runtime = .{},
     /// Gathered again at each turn's start.
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
+    /// A session's own workspace holds its folder's permission rules, which the
+    /// session reads; the launch workspace holds none.
+    permission_rules: types.PermissionRuleSet = .{},
 
     pub fn deinit(self: *Workspace, alloc: Allocator) void {
         self.access.deinit(alloc);
+        self.permission_rules.deinit(alloc);
         if (self.root.len > 0) alloc.free(self.root);
         // libfx's kernel loads no skills, so its build leaves the skill runtime out.
         if (comptime !build_options.libfx_kernel) self.skills.deinit(alloc);
@@ -2215,15 +2219,27 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.toolbox_behind = state.toolbox_behind;
     session.auto_compact_percent = state.auto_compact_percent;
     session.context_enabled = state.context_enabled;
-    // A session in its own folder takes that folder's settings, as the TUI and `fx ask` do.
-    if (binding) |staged| {
-        session.agent_step_limit = staged.folder.agent_step_limit;
-        session.max_tool_result_bytes = staged.folder.max_tool_result_bytes;
-        session.context_enabled = staged.folder.context_enabled;
-    }
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
+    var hooks_enabled = state.experimental_hooks;
+    // A session in its own folder takes that folder's settings, as the TUI and `fx ask` do, under
+    // the same command line overrides as the connection's.
+    if (binding) |staged| {
+        const folder = staged.folder;
+        session.agent_step_limit = folder.agent_step_limit;
+        session.max_tool_result_bytes = folder.max_tool_result_bytes;
+        session.context_enabled = folder.context_enabled;
+        session.auto_compact_percent = folder.auto_compact_percent;
+        session.context_limits = folder.context_limits;
+        session.context_limits.applyCommandLine(state.host.cfg.context_limit_overrides);
+        session.toolbox_behind = config_runtime.tool_placement.behindToolbox(folder.tool_placement, state.host.cfg.tool_placement_overrides);
+        session.first_call_tool_choice = folder.first_call_tool_choice;
+        session.session_titles = folder.session_titles;
+        session.cache_warming = folder.cache_warming;
+        session.workspace_capture = folder.workspace_capture;
+        hooks_enabled = folder.experimental_hooks;
+    }
     session.turn.capture_home = if (!session.workspace_capture)
         null
     else if (sessionsStore(state.host)) |store|
@@ -2235,12 +2251,13 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
         session.own_workspace = .{};
         try workspace_binding.install(state.alloc, &session.own_workspace, staged);
         session.workspace = &session.own_workspace;
+        session.permission_rules = session.own_workspace.permission_rules;
     } else {
         session.workspace = &state.launch;
     }
     session.workspace_root = session.workspace.root;
     errdefer session.own_workspace.deinit(state.alloc);
-    openUserHooks(state, session);
+    openUserHooks(state, session, hooks_enabled);
     errdefer if (comptime !host_target.is_wasm) {
         if (session.user_hooks) |*rt| rt.deinit();
     };
@@ -2267,11 +2284,12 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
 }
 
 /// Opens `session`'s user hooks at the session's own workspace root, so its turns run that
-/// workspace's hooks. A runtime that cannot start leaves the session with no hooks.
-fn openUserHooks(state: *const ServerState, session: *ActiveSessionState) void {
+/// workspace's hooks, when `enabled` (its folder's `experimental.hooks`). A runtime that cannot
+/// start leaves the session with no hooks.
+fn openUserHooks(state: *const ServerState, session: *ActiveSessionState, enabled: bool) void {
     if (comptime host_target.is_wasm) return;
     session.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-        .enabled = state.experimental_hooks and !state.host.cfg.minimalKernel(),
+        .enabled = enabled and !state.host.cfg.minimalKernel(),
         .home = state.host.cfg.home_override orelse io_mod.homeDir(),
         .workspace_root = session.workspace_root,
     }) catch |err| blk: {
@@ -4866,12 +4884,22 @@ fn queueLibfxSteering(
     const id = input_id orelse return active.turn.steering.enqueue(state.alloc, text);
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    try active.turn.steering.enqueueInput(state.alloc, text, id);
+    active.turn.steering.enqueueInput(state.alloc, text, id) catch |err| switch (err) {
+        error.SteeringNotActive => if (keepsLateInputs(active)) try active.turn.steering.holdLateInput(state.alloc, text, id) else return err,
+        else => return err,
+    };
     const journal = if (active.journal) |*value| value else return;
     journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
         _ = active.turn.steering.withdraw(state.alloc, id);
         return err;
     };
+}
+
+/// Whether a libfx input that arrives after its turn stopped taking input is kept for the next turn. A host
+/// that runs withdrawn inputs itself (`hostRunsWithdrawnInputs`) takes the refusal instead.
+fn keepsLateInputs(active: *const ActiveSessionState) bool {
+    const journal = active.journal orelse return true;
+    return !journal.host_runs_withdrawn;
 }
 
 /// Takes back a libfx steer the running turn has not handed to the model:
@@ -5596,6 +5624,15 @@ fn handleKernelJournalOpen(
             .message = "Invalid journal params",
         }),
     } else false;
+    // A host that runs the inputs a turn ends with unplaced, as the durable layer does, gets them
+    // withdrawn at the turn's end to run next. Otherwise the turn keeps them for its next turn.
+    const host_runs_withdrawn = if (parsed.value.object.get("hostRunsWithdrawnInputs")) |value| switch (value) {
+        .bool => |runs| runs,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "Invalid journal params",
+        }),
+    } else false;
     // A host with an image store stores each prompt image before it sends
     // it, so the journal names stored images instead of holding their bytes.
     const image_store = if (parsed.value.object.get("imageStore")) |value| switch (value) {
@@ -5619,6 +5656,7 @@ fn handleKernelJournalOpen(
         events orelse "[]",
         snapshot,
         inputs_durable,
+        host_runs_withdrawn,
         &images,
         image_store,
         window,
@@ -7118,10 +7156,32 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// that has arrived, so the reader stays free for that prompt's cancel and EOF.
 /// A catalog with Token Pass marks answers for the team, so the catalog comes first.
 pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
+    return awaitTokenPassForSessionStart(state, state.token_pass_start != null);
+}
+
+/// `awaitTokenPassForNewSession` for a session whose start model may follow
+/// the answer when the connection's does not, such as one in a folder where
+/// nothing chose the model: it waits when `start_follows_answer`.
+pub fn awaitTokenPassForSessionStart(state: *ServerState, start_follows_answer: bool) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     try awaitFirstCatalogLoad(state);
-    const wait = state.token_pass_start != null and !connectionPromptRuns(state);
+    const wait = start_follows_answer and !connectionPromptRuns(state);
     settleTokenPassAnswer(state, if (wait) .wait else .take);
+}
+
+/// Whether the team of this connection's Gateway credential has Token Pass,
+/// by the answer the process's check has taken. False before it answers.
+pub fn teamHasTokenPass(state: *const ServerState) bool {
+    if (state.provider != .gateway) return false;
+    const check = tokenPassCheck(state.host) orelse return false;
+    return check.hasPass();
+}
+
+/// The model a session on `builtin_default` that nothing chose a model for
+/// starts on: the Token Pass default for a team with Token Pass, as
+/// `applyTokenPassStartModel` starts the connection's.
+pub fn tokenPassStartModel(builtin_default: []const u8, has_pass: bool) []const u8 {
+    return token_pass.startModelFor(builtin_default, builtin_default, has_pass) orelse builtin_default;
 }
 
 /// Whether a turn runs in a session this connection has open.
@@ -8811,7 +8871,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 });
             };
             pointWebSearchAtSession(session);
-            break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
+            break :blk if (std.mem.eql(u8, old_model, value)) true else dropSpeedsOnModelChange(state, alloc, msg, session);
         };
         // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
@@ -9417,6 +9477,26 @@ fn dropUnsupportedSpeeds(
     }
     if (session.fast_mode and !kept.fast) {
         debug_trace.logf("acp", "fast mode turned off: model={s} does not offer it", .{session.model});
+        if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
+    }
+    return true;
+}
+
+/// A real model change turns Fast and Ultrafast off, as the TUI's typed /model does, even when the new model
+/// offers them. The caller skips it when the model is unchanged. The PreModelSwitch check already decided the
+/// change, so it asks no ConfigChange of its own. Returns false after writing the error response.
+fn dropSpeedsOnModelChange(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+) !bool {
+    if (session.ultrafast_mode) {
+        debug_trace.logf("acp", "ultrafast mode turned off: model changed to {s}", .{session.model});
+        if (!try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+    }
+    if (session.fast_mode) {
+        debug_trace.logf("acp", "fast mode turned off: model changed to {s}", .{session.model});
         if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
     }
     return true;
