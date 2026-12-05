@@ -1831,11 +1831,28 @@ function launchWith(env: Record<string, string | undefined>, inherited: Record<s
   });
 }
 
-test("buildTmuxLaunchCommand refuses a copy of the runner's environment and names what it copied", () => {
+test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environment", () => {
   const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
-  expect(() => launchWith({ ...inherited, FOO: "1" }, inherited)).toThrow(
-    "TmuxSession env copies this process's value of FX_DEBUG_RECORD, FX_TEST_RUNNER_CANARY.",
-  );
+  const copies: Record<string, Record<string, string | undefined>> = {
+    spread: { ...inherited },
+    assign: Object.assign({}, inherited),
+    clone: structuredClone(inherited),
+    spreadWithOwnValues: { ...inherited, HOME: "/Users/example", FX_AUTO_UPGRADE: "0" },
+  };
+  for (const [form, env] of Object.entries(copies)) {
+    expect(() => launchWith(env, inherited), form).toThrow(
+      "TmuxSession env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+    );
+  }
+});
+
+test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
+  const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
+  const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ HOME: "/Users/example", ...own }, inherited);
+  for (const [key, value] of Object.entries(own)) {
+    expect(built.launchScript).toContain(shellQuote(`${key}=${value}`));
+  }
 });
 
 test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
@@ -1853,13 +1870,13 @@ test("buildTmuxLaunchCommand takes a test's own FX_MODEL over the runner's", () 
 });
 
 test("buildTmuxLaunchCommand passes a credential at the runner's value", () => {
-  const inherited = { AI_GATEWAY_API_KEY: "runner-key" };
+  const inherited = { AI_GATEWAY_API_KEY: "runner-key", FX_TEST_RUNNER_CANARY: "1" };
   const built = launchWith({ AI_GATEWAY_API_KEY: "runner-key" }, inherited);
   expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=runner-key"]);
 });
 
 test("buildTmuxLaunchCommand takes an explicit unset of a runner's name", () => {
-  const inherited = { FX_DEBUG_RECORD: "1" };
+  const inherited = { FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
   const built = launchWith({ FX_DEBUG_RECORD: undefined }, inherited);
   expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
 });

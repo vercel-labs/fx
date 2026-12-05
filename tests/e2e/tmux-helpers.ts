@@ -16,6 +16,7 @@ import {
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   REPO_ROOT,
+  RUNNER_CANARY_ENV_KEY,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 
@@ -872,25 +873,22 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
-/// Throws when `env` gives a name on `DEFAULT_UNSET_ENV_KEYS` the value that
-/// `inherited` holds. That is a copy of this process's environment, such as
-/// `{ ...process.env }`, and the launch does not unset a name the test sets,
-/// so the copy would hand the pane every name that list keeps from a test's
-/// fx. An unset (`undefined`) and a value of the test's own are fine, and so
-/// is a credential at the runner's value, which a test passes on purpose.
+/// Throws when `env` carries `RUNNER_CANARY_ENV_KEY` at the value `inherited`
+/// holds. Only a copy of this process's environment, such as
+/// `{ ...process.env }`, carries it, since no test sets it. The launch does not
+/// unset a name the test sets, so the copy would hand the pane every name on
+/// `DEFAULT_UNSET_ENV_KEYS` that the developer's or the runner's shell holds.
+/// A test's own value of such a name passes, even when the shell holds the
+/// same value.
 function refuseCopiedEnv(
   env: Record<string, string | undefined>,
   inherited: Record<string, string | undefined>,
 ): void {
-  const credentials = new Set<string>(CREDENTIAL_ENV_KEYS);
-  const copied = DEFAULT_UNSET_ENV_KEYS.filter((key) =>
-    !credentials.has(key) && env[key] !== undefined && env[key] === inherited[key]
-  );
-  if (copied.length === 0) return;
+  const canary = inherited[RUNNER_CANARY_ENV_KEY];
+  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
   throw new Error(
-    `TmuxSession env copies this process's value of ${copied.join(", ")}. ` +
-      "A test's fx gets these names only from the test: set the value the test needs, " +
-      "or leave them out (fxChildEnv removes them).",
+    `TmuxSession env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ` +
+      "Build it with fxChildEnv(...), or set only the names the test needs.",
   );
 }
 
