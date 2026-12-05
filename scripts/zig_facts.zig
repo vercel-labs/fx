@@ -10,7 +10,9 @@
 //!
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
-//!      "tests": [[FIRST, LAST], ...],      the lines of each top-level test
+//!      "tests": [[FIRST, LAST, NAME], ...], each top-level test: its lines,
+//!                                          and its name as Zig names it,
+//!                                          HEX, or null for an unnamed test
 //!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
@@ -120,6 +122,10 @@ const Value = union(enum) {
     other,
 };
 
+/// One top-level test: its first and last tokens, and its name token, a
+/// string literal or an identifier, or null for an unnamed test.
+const Test = struct { first: Ast.TokenIndex, last: Ast.TokenIndex, name: ?Ast.TokenIndex };
+
 /// One parsed file. Every allocation is the caller's arena's.
 const Source = struct {
     gpa: Allocator,
@@ -127,8 +133,8 @@ const Source = struct {
     line_starts: []const u32,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
-    /// The token spans of the top-level test blocks.
-    tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
+    /// The top-level test blocks.
+    tests: std.ArrayList(Test) = .empty,
 
     fn line(source: *const Source, token: Ast.TokenIndex) u32 {
         const offset = source.tree.tokenStart(token);
@@ -153,6 +159,19 @@ const Source = struct {
         };
     }
 
+    /// The name a test's name token gives it, as Zig names the test: a
+    /// string's text with its escapes decoded, or an identifier's name. A
+    /// string Zig rejects, which fails the build, reads as written between
+    /// its quotes.
+    fn testName(source: *const Source, token: Ast.TokenIndex) Allocator.Error![]const u8 {
+        if (source.tree.tokenTag(token) != .string_literal) return source.name(token);
+        const slice = source.tree.tokenSlice(token);
+        return std.zig.string_literal.parseAlloc(source.gpa, slice) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => slice[1 .. slice.len - 1],
+        };
+    }
+
     fn declare(source: *Source, name_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
         const entry = try source.decls.getOrPut(source.gpa, try source.name(name_token));
         if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -171,8 +190,8 @@ const Source = struct {
     }
 
     fn inTest(source: *const Source, token: Ast.TokenIndex) bool {
-        for (source.tests.items) |span| {
-            if (span[0] <= token and token <= span[1]) return true;
+        for (source.tests.items) |found| {
+            if (found.first <= token and token <= found.last) return true;
         }
         return false;
     }
@@ -365,7 +384,11 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }.lessThan);
 
     for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{
+            .first = tree.firstToken(decl),
+            .last = tree.lastToken(decl),
+            .name = tree.nodeData(decl).opt_token_and_node[0].unwrap(),
+        });
     }
 
     // The nodes that can name a value, by their main token, so the ones in
@@ -391,13 +414,15 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeByte(']');
     }
     try out.writeAll("],\"tests\":[");
-    for (source.tests.items, 0..) |span, n| {
+    for (source.tests.items, 0..) |found, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("[{d},{d}]", .{ source.line(span[0]), source.line(span[1]) });
+        try out.print("[{d},{d},", .{ source.line(found.first), source.line(found.last) });
+        if (found.name) |name| try writeHex(out, try source.testName(name)) else try out.writeAll("null");
+        try out.writeByte(']');
     }
     try out.writeAll("],\"tests_start\":");
     if (source.tests.items.len > 0) {
-        try out.print("{d}", .{tree.tokenStart(source.tests.items[0][0])});
+        try out.print("{d}", .{tree.tokenStart(source.tests.items[0].first)});
     } else {
         try out.writeAll("null");
     }

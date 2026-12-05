@@ -1,11 +1,14 @@
-//! What a running tool call lends the `fx mcp call` bridge
-//! (`src/core/mcp_host/mcp_call_bridge.zig`): the permission check and the
-//! MCP call of that tool call's own context. A shell command's `fx mcp call`
-//! therefore meets the same rules, prompt, automatic review, and MCP access
-//! as a direct call by the agent that ran the command, a subagent included.
+//! What an agent lends the `fx mcp call` bridge
+//! (`src/core/mcp_host/mcp_call_bridge.zig`) for its whole life: a permission
+//! check and an MCP call built from the agent's state at the moment of each
+//! request. A shell command's `fx mcp call` therefore meets the same rules,
+//! prompt, automatic review, and MCP access as a direct call the same agent
+//! makes then, a subagent included, whether or not a shell call follows the
+//! command or a turn runs.
 //!
-//! `tool_runtime` builds one for each tool call it dispatches. It is valid
-//! only while that tool call runs.
+//! The surface that owns the agent (the terminal app, an ACP session,
+//! `fx ask`, a subagent's run) makes its `AgentCapability`, and the bridge
+//! opens one `Capability` for each request.
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
@@ -29,6 +32,10 @@ pub const Authorization = union(enum) {
     allow: struct { binding: ?types.McpToolBinding = null },
     /// Why not, for the client: a denial, a held review, or an unknown tool.
     deny: []const u8,
+    /// The check needs a person, and none can answer until a turn of the
+    /// agent starts: an editor that asks only in a prompt turn, or a
+    /// subagent whose parent answers only in the subagent's turn.
+    needs_turn,
 };
 
 /// How a call ended. `busy`: its MCP server already ran as many calls as it
@@ -78,14 +85,58 @@ pub const Lookup = union(enum) {
     help: []const u8,
 };
 
+/// Where a call's row shows: the group of the shell call that follows its
+/// command, as a direct call's row shows in its own. A call made while no
+/// shell call follows shows no row.
+pub const RowTarget = struct {
+    shell_call: types.ToolLifecycleId,
+    group: ?types.ToolPresentationGroupId = null,
+};
+
+var next_agent_id: std.atomic.Value(u32) = .init(1);
+
+/// A new agent's id, unique in this process and never reused, so a turn of
+/// an agent that ended can never wake another's requests.
+pub fn nextAgentId() u32 {
+    return next_agent_id.fetchAdd(1, .monotonic);
+}
+
+/// What an agent lends the bridge for its life. `context` outlives every
+/// command the agent runs, and so every registration that holds this; an
+/// agent that ends before its commands, such as an ACP session that closes,
+/// fails each later open with `error.AgentEnded`.
+pub const AgentCapability = struct {
+    context: *anyopaque,
+    /// From `nextAgentId`.
+    id: u32,
+    /// Builds the permission check and call one request uses, from the
+    /// agent's state now. Valid until `arena` is freed. Allocates in `arena`.
+    open_fn: *const fn (context: *anyopaque, arena: Allocator, opening: Opening) anyerror!Capability,
+
+    pub fn open(self: AgentCapability, arena: Allocator, opening: Opening) anyerror!Capability {
+        return self.open_fn(self.context, arena, opening);
+    }
+};
+
+/// What one request's open is given besides the agent.
+pub const Opening = struct {
+    /// The agent's id, so an agent that serves several in turn, such as an
+    /// ACP server's sessions, can tell an ended one.
+    agent_id: u32,
+    /// Where the call's row shows; null while no shell call follows.
+    row: ?RowTarget = null,
+    /// The user's requests as the turn that started the command saw them,
+    /// which automatic review trusts as a direct call in that turn would.
+    root_user_intent_context: []const u8 = "",
+};
+
+/// The permission check and call of one request, as `AgentCapability.open`
+/// built them.
 pub const Capability = struct {
     context: *anyopaque,
-    /// The agent whose tool call lends this capability: empty for the main
-    /// agent, else the subagent's child session id, the same on each of its
-    /// turns. Borrowed for the tool call.
-    agent: []const u8,
     /// Decides `tool` with `arguments_json` as call `request_id`. May prompt
-    /// the user and block until they answer. Allocates in `arena`.
+    /// the user and block until they answer, or answer `needs_turn` when no
+    /// one can now. Allocates in `arena`.
     authorize_fn: *const fn (
         context: *anyopaque,
         arena: Allocator,

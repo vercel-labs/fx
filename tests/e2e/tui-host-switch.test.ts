@@ -22,7 +22,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -2612,7 +2612,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return toolCall("main_stop", "subagent", { action: "stop", agent: "writer" });
         }
         return text("main_done", "SWITCH_MAIN_DONE");
-      }, async (session, { workspace }) => {
+      }, async (session, { workspace, home }) => {
         await session.sendText("SWITCH_USER");
         await session.waitForText("SWITCH_MAIN_STOPPED", 60_000);
         // fx answered and stays up: it quits from the composer, cleanly.
@@ -2620,8 +2620,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
         // The refused command never ran.
         expect(existsSync(join(workspace, "stopped.txt"))).toBe(false);
-        // The stop refused the request with its ids and counts in the trace.
-        expect(readFileSync(tracePath, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
+        // The stop cancelled the child's turn before anything answered its
+        // request, so the child saved the call as cancelled, with no result
+        // (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled).
+        const spawned = mainSessionLog(home).find((line) => line.kind === "child_spawned") as { child?: string } | undefined;
+        expect(spawned?.child).toBeDefined();
+        const childLog = JSON.stringify(logLines(home, spawned!.child!));
+        expect(childLog).toContain("child_shell");
+        expect(childLog).toContain("turn_interrupted");
+        expect(childLog).not.toContain("tool_result");
+        // On the child's own agent the cancel itself declines the request, so
+        // the stop's refusal then finds it answered, or the child's end has
+        // already dropped it. The trace accounts for it either way.
+        expect(readFileSync(tracePath, "utf8")).toMatch(/approval requests (refused child=\S+ refused=0 gone=1 ids=\S+|dropped child=\S+ count=1 reason=worker_detached)/);
       }, (home) => {
         const folder = join(home, ".fx", "agents", "writer");
         mkdirSync(folder, { recursive: true });

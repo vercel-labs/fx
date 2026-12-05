@@ -2,6 +2,7 @@
 //! (`trust.decide`), and tells whether any file it read has changed since.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const io_mod = @import("../shared/io.zig");
@@ -116,7 +117,7 @@ pub const Snapshot = struct {
     /// nothing either way.
     /// The caller frees the returned slice (not the hooks).
     pub fn runnable(self: *const Snapshot, alloc: std.mem.Allocator, trust_required: bool) std.mem.Allocator.Error![]*const hooks.config.Hook {
-        var list: std.ArrayList(*const hooks.config.Hook) = .empty;
+        var list: collections.List(*const hooks.config.Hook) = .empty;
         errdefer list.deinit(alloc);
         for (self.hooks, 0..) |hook, index| {
             if (self.trust_refused or self.disabled[index]) continue;
@@ -385,19 +386,19 @@ const SeenId = struct { id: []const u8, path: []const u8 };
 const Builder = struct {
     alloc: std.mem.Allocator,
     paths: Paths,
-    files: std.ArrayList(hooks.config.File) = .empty,
+    files: collections.List(hooks.config.File) = .empty,
     /// Parallel to `files`: the watched path each file came from.
-    file_paths: std.ArrayList([]const u8) = .empty,
+    file_paths: collections.List([]const u8) = .empty,
     /// Parallel to `files`: the layer each file was read as.
-    file_layers: std.ArrayList(hooks.config.Layer) = .empty,
-    hook_files: std.ArrayList(HookFile) = .empty,
-    hooks: std.ArrayList(*const hooks.config.Hook) = .empty,
-    hook_file_of: std.ArrayList(usize) = .empty,
+    file_layers: collections.List(hooks.config.Layer) = .empty,
+    hook_files: collections.List(HookFile) = .empty,
+    hooks: collections.List(*const hooks.config.Hook) = .empty,
+    hook_file_of: collections.List(usize) = .empty,
     /// Parallel to `hooks`: whether the person disabled each hook for this workspace.
-    disabled: std.ArrayList(bool) = .empty,
-    sources: std.ArrayList([]const u8) = .empty,
-    problems: std.ArrayList(Problem) = .empty,
-    watched: std.ArrayList(Watched) = .empty,
+    disabled: collections.List(bool) = .empty,
+    sources: collections.List([]const u8) = .empty,
+    problems: collections.List(Problem) = .empty,
+    watched: collections.List(Watched) = .empty,
     claude_settings: bool = false,
     folder_trusted: bool = false,
     trust_refused: bool = false,
@@ -511,7 +512,7 @@ const Builder = struct {
 
     /// Hooks whose id another file already used are skipped with a problem.
     fn collectHooks(self: *Builder) std.mem.Allocator.Error!void {
-        var seen: std.ArrayList(SeenId) = .empty;
+        var seen: collections.List(SeenId) = .empty;
         defer seen.deinit(self.alloc);
 
         for (self.files.items, 0..) |*file, file_index| {
@@ -575,7 +576,7 @@ const Builder = struct {
 };
 
 /// Claims `id` for a file, or returns the first file that already claimed it.
-fn claimId(seen: *std.ArrayList(SeenId), id: []const u8) ?[]const u8 {
+fn claimId(seen: *collections.List(SeenId), id: []const u8) ?[]const u8 {
     for (seen.items) |entry| {
         if (std.mem.eql(u8, entry.id, id)) return entry.path;
     }
