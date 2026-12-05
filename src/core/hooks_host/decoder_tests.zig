@@ -94,9 +94,12 @@ fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
 }
 
 test "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes" {
-    try testing.fuzz({}, fuzzCompile, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_matcher_compile.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each pattern with an empty name, a name in a list, and a tool name a pattern can match.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Edit" }}, &.{.{ .bytes = "mcp__fs__write" }} };
+    const seeds = fuzz_seed.slicesThen(.{ "", "Bash|Edit", "mcp__.*__write" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCompile, &seeds);
+    try testing.fuzz({}, fuzzCompile, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_matcher_compile.*) });
 }
 
 test "every saved input of the hook_matcher_compile fuzz target starts with the length of the bytes it holds" {
@@ -134,9 +137,13 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
 }
 
 test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {
-    try testing.fuzz({}, fuzzReadOutput, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_output_read.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each stdout with no stderr and the first of each choice, then with stderr, a block on failure,
+    // exit code 2 and one level less, then with empty stderr, a Stop and the larger limit.
+    const tails: []const []const fuzz_seed.Read = comptime &.{ &.{}, &.{ .{ .bytes = "oops\nmore" }, fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 2), fuzz_seed.value(u8, 1) }, &.{ .{ .bytes = "" }, fuzz_seed.value(u8, 1), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 0), fuzz_seed.value(u8, 2) } };
+    const seeds = fuzz_seed.slicesThen(.{ "", "{\"decision\":\"block\",\"reason\":\"no\"}", "plain context" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzReadOutput, &seeds);
+    try testing.fuzz({}, fuzzReadOutput, .{ .corpus = &(seeds ++ @import("fuzz_corpus").hook_output_read.*) });
 }
 
 test "every saved input of the hook_output_read fuzz target starts with the length of the bytes it holds" {

@@ -1186,9 +1186,14 @@ fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a Grok access token gives its Team, none, or a refusal on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzTeamPrincipal, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").grok_access_token.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each id as the whole token, as the payload of a three-part token, and as the principal_id of a
+    // Team in claims spelled either way, of a lowercase team, and of a User. The id with a space is
+    // refused for a Team.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .int = 1 }}, &.{ .{ .int = 2 }, .{ .int = 0 }, .{ .int = 0 } }, &.{ .{ .int = 2 }, .{ .int = 0 }, .{ .int = 1 } }, &.{ .{ .int = 2 }, .{ .int = 2 }, .{ .int = 0 } }, &.{ .{ .int = 2 }, .{ .int = 1 }, .{ .int = 0 } } };
+    const seeds = fuzz_seed.slicesThen(.{ "", "team_42", "team 42" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzTeamPrincipal, &seeds);
+    try std.testing.fuzz({}, fuzzTeamPrincipal, .{ .corpus = &(seeds ++ @import("fuzz_corpus").grok_access_token.*) });
 }
 
 test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds" {
