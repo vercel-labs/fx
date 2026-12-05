@@ -18450,6 +18450,47 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after an assignment or a redirection whose word holds a pattern gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pattern-word-note-");
+      // bash with extglob and zsh read `@(a|b)` and `test(N)` as part of their word, so each command runs `rm`.
+      const commands = [
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`pattern_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a removal on the line after an su -c script's line with no program gets its note",
     async () => {
       const root = createIsolatedRoot("fx-acp-su-next-line-note-");

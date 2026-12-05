@@ -1084,11 +1084,11 @@ test "an array's ( follows its name and = past line continuations" {
 /// Pieces of generated commands, weighted toward the quoting, escapes, and
 /// operators where two readings of a command can disagree.
 const fuzz_fragments = [_][]const u8{
-    " ",    "\t",   "a",    "-x", "=",  "'",    "\"",     "\\",
-    "\\ ",  "''",   "\"\"", "|",  "||", "&",    "&&",     ";",
-    "(",    ")",    ">",    ">>", "<",  "2>&1", "&>",     "<<<",
-    ">|",   "$",    "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
-    "\xff", "\\\n", "\\\t",
+    " ",    "\t",   "a",    "-x", "=",   "'",    "\"",     "\\",
+    "\\ ",  "''",   "\"\"", "|",  "||",  "&",    "&&",     ";",
+    "(",    ")",    ">",    ">>", "<",   "2>&1", "&>",     "<<<",
+    ">|",   "$",    "`",    "#",  "\n",  "\r",   "\u{e9}", "\x00",
+    "\xff", "\\\n", "\\\t", "@(", "a=(",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1111,6 +1111,20 @@ fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
         error.WriteFailed => {},
     };
     const command = writer.buffered();
+
+    // Each `(` is read inside the command. A `(` that the look-back finds
+    // right after a word opens a pattern when no array's `(` is there, and an
+    // array's `(` opens none.
+    for (command, 0..) |byte, open| {
+        if (byte != '(') continue;
+        const before = endBeforeContinuations(command, open);
+        const after_word = opensPatternAfterWordAt(command, open);
+        if (opensArrayAt(command, before)) {
+            try std.testing.expect(!after_word);
+        } else if (qualifiesWordAt(command, before, open + 1)) {
+            try std.testing.expect(after_word);
+        }
+    }
 
     var argv = tokenize_argv(alloc, command) catch |err| {
         // Both read quotes and escapes the same way, so both reject it.

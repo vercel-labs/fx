@@ -2052,6 +2052,24 @@ test "a ( after a comment's last \\ or after a quoted blank, a $( ), or a qualif
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp\\ (N)#2; gr\\\nep foo bar", 1, "").?);
 }
 
+test "a removal after an assignment or a redirection whose word holds a pattern gets its note" {
+    // bash with extglob and zsh read each pattern as part of its word, so
+    // they run `rm`.
+    for ([_][]const u8{
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=@(a|b)#2 rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
 test "command notes read a command as written when its line continuations cannot be joined" {
     // A here-document and a `$'...'` quote keep their pairs, so nothing is joined.
     try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
