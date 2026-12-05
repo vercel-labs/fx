@@ -493,7 +493,7 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     }
     if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
     if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
 }
