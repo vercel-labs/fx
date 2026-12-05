@@ -35,7 +35,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts import zig_facts
+from scripts import zig_facts, zig_text
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
@@ -353,11 +353,11 @@ class Tree:
         return list(sources)
 
     def text(self, path: str) -> str:
-        """The text of the file `path` with its line breaks as written, and
-        bytes that are not UTF-8 kept as they are. It is read when asked, so
-        the check never holds the whole tree's text at once."""
+        """The text of the file `path`, as `zig_text.read` gives it. It is
+        read when asked, so the check never holds the whole tree's text at
+        once."""
         try:
-            return (self.root / path).read_bytes().decode("utf-8", "surrogateescape")
+            return zig_text.read(self.root / path)
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 

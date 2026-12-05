@@ -26,6 +26,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts import zig_text
 from scripts.zig_imports import string_value
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -55,9 +56,10 @@ class Facts:
     path: str
     error: str | None
     imports: tuple[tuple[int, str], ...] = ()
-    # The first and last lines of each top-level test, and the byte the
-    # first one starts at.
-    tests: tuple[tuple[int, int], ...] = ()
+    # The first and last lines of each top-level test and its name as Zig
+    # names it, a string's text with its escapes decoded or an identifier's
+    # name, or None for an unnamed test; and the byte the first test starts at.
+    tests: tuple[tuple[int, int, str | None], ...] = ()
     tests_start: int | None = None
     # Each container-level var: its line, and the byte its declaration
     # starts at.
@@ -67,7 +69,7 @@ class Facts:
 
 
 def text(hex_bytes: str) -> str:
-    return bytes.fromhex(hex_bytes).decode("utf-8", "surrogateescape")
+    return zig_text.decode(bytes.fromhex(hex_bytes))
 
 
 _tool: Path | None = None
@@ -186,7 +188,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
             path,
             None,
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
-            tests=tuple((first, last) for first, last in entry["tests"]),
+            tests=tuple((first, last, None if name is None else text(name)) for first, last, name in entry["tests"]),
             tests_start=entry["tests_start"],
             globals=tuple(map(tuple, entry["globals"])),
             eql=tuple(
