@@ -609,7 +609,7 @@ async function firstMismatch(observations: Observation[], model: Model, parent: 
 
 async function main(): Promise<number> {
   if (!existsSync(binary)) {
-    console.log(`TOOL_ERROR: missing ${binary}; run zig build first or set FX_BIN`);
+    console.log(`TOOL_ERROR: missing ${binary}; run zig build first or set FX_TLA_BIN`);
     return 2;
   }
   const helpers = await targetHelpers();

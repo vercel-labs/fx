@@ -12,7 +12,7 @@
 //
 //   bun test ./tests/tla/drivers/tui_close/hangup.test.ts
 //
-// Needs tmux, python3, Java with tla2tools.jar, and a built fx (FX_BIN or
+// Needs tmux, python3, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or
 // zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";

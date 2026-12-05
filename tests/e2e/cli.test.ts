@@ -8235,6 +8235,52 @@ describe("cli: ask input validation", () => {
       }
     }
   }, 180_000);
+
+  test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+    const version = spawnSync(FX_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    expect(version.length).toBeGreaterThan(0);
+    for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
+      const home = realpathSync(createIsolatedTestHome());
+      const report = join(home, "fx-bin-report");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("fx_bin", "shell", {
+          request: {
+            action: "run",
+            command: `{ printf 'BIN=%s\\n' "\${FX_BIN-unset}"; printf 'VERSION=%s\\n' "$("$FX_BIN" --version)"; } > '${report}'`,
+            ...options,
+          },
+        }),
+        fakeGatewayFinalText("FX_BIN_DONE\n"),
+      ]);
+      try {
+        const env = fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "fx-bin-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          // The outer fx's, which no command may see.
+          FX_BIN: "/outer/fx",
+        });
+        const result = await runFx(["ask", "--json", "Report the fx binary."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
+        const output = readFileSync(report, "utf8");
+        const bin = /^BIN=(.*)$/m.exec(output)?.[1] ?? "";
+        expect({ options, absolute: bin.startsWith("/") }).toEqual({ options, absolute: true });
+        expect({ options, same: existsSync(bin) && realpathSync(bin) === realpathSync(FX_BIN) }).toEqual({ options, same: true });
+        expect({ options, output }).toEqual({ options, output: `BIN=${bin}\nVERSION=${version}\n` });
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 180_000);
 });
 
 describe("cli: session", () => {

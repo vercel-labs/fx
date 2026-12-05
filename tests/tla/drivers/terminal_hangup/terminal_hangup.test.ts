@@ -8,7 +8,7 @@
 // open turn saved for resume) matches the model.
 //
 //   bun test ./tests/tla/drivers/terminal_hangup/
-//   FX_BIN=/path/to/fx bun test ./tests/tla/drivers/terminal_hangup/
+//   FX_TLA_BIN=/path/to/fx bun test ./tests/tla/drivers/terminal_hangup/
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

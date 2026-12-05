@@ -17,7 +17,7 @@
 //  11. traceability: DESIGN.md, the configs, the tests, and the bugs agree;
 //  12. binary to spec: the built fx binary through three compaction cycles,
 //      Ctrl+O, and a resume, its traced window steps replayed on the core and
-//      checked by TLC (binary-to-spec.ts). FX_BIN picks the binary.
+//      checked by TLC (binary-to-spec.ts). FX_TLA_BIN picks the binary.
 //
 // With --ci, CI's TLA+ transcript window job leaves out steps 9, 10, and 12:
 // the planted bugs measure the checks rather than the code, and the binary
@@ -141,7 +141,7 @@ try {
 
   if (!ci) {
     at = performance.now();
-    const fx = process.env.FX_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
+    const fx = process.env.FX_TLA_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
     const binary = await binaryToSpec({ bin: fx, dir: join(out, "binary-to-spec") });
     report.binaryToSpec = { ...binary, tlc: binary.tlc ? { verdict: binary.tlc.verdict, property: binary.tlc.property, distinct: binary.tlc.distinct } : null };
     stage("binary to spec", binary.problem === null,
