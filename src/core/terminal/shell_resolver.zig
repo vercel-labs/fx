@@ -992,7 +992,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
     );
@@ -1008,7 +1008,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(empty_session);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         empty_session,
     );
@@ -1020,11 +1020,12 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
-        .{ .session_id = "chat'1", .agent = "reviewer/helper" },
+        .{ .session_id = "chat'1", .agent = "reviewer/helper", .parent_session_id = "outer'chat" },
     );
     defer std.testing.allocator.free(with_session);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; " ++
+            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         with_session,
     );

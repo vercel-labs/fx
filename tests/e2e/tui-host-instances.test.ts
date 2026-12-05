@@ -635,6 +635,58 @@ function mcpCallCommand(n: number, wait: boolean): string {
   return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
 }
 
+// One `fx mcp call` of the fixture's tool that records how it ended in
+// `mcp-exit-<n>.txt`, after it waits for the file `go<n>` when `wait` names it.
+// It holds no bracket, so a task's `[...]` never cuts it.
+function mcpCallStep(n: number, wait?: string): string {
+  const hold = wait ? `until test -f ${wait}; do sleep 0.1; done; ` : "";
+  return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
+}
+
+// The model for a subagent of main's whose command calls the fixture's MCP
+// tool with `fx mcp call`. The person types SUBCALL_1, and main starts alpha
+// with the `caller` profile and the task SUBCALL_TASK_1. Alpha runs `command`
+// with a short yield, so its run call returns while the command goes on, and
+// its next request waits for `hold`, so its run stays in flight until the test
+// releases it. `seen` records what happened: alpha's last request answered, and
+// main's turn that alpha's report started.
+function subagentCalls(command: string, hold: Gate, seen: { childDone: boolean; reported: boolean }) {
+  return async (body: string): Promise<Response> => {
+    const texts = userTexts(body);
+    // Alpha's conversation starts with main's message; main's report from
+    // alpha may quote the task, so only the first message tells them apart.
+    if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+      if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+        return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
+      }
+      await hold.promise;
+      seen.childDone = true;
+      return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+    }
+    if (resultsSince(body, /SUBCALL_1 /) === 0) {
+      return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run the command" } });
+    }
+    if (texts.some((value) => value.includes("SUBCALL_CHILD_DONE_1"))) seen.reported = true;
+    return text("sent_1", "SUBCALL_SENT_1");
+  };
+}
+
+// Registers the fixture MCP server, and a subagent profile whose commands call
+// it with `fx mcp call`.
+function useMcpCallFixture(home: string) {
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
+    mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
+  }));
+  writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"], permission_mode: "auto" });
+}
+
+const MCP_PROMPT = "Allow this MCP tool call?";
+const exitOf = (workspace: string, n: number) => {
+  const path = join(workspace, `mcp-exit-${n}.txt`);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+};
+
 // Which prompt of main's an open approval is: the MCP tool's, or the one of
 // the command whose file `mcp-exit-<n>.txt` it names.
 const mainPromptOf = (pane: string) => (pane.includes("Allow this MCP tool call?") ? "mcp" : (pane.match(/mcp-exit-(\d)/)?.[1] ?? "?"));
@@ -1753,6 +1805,69 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // The next command's call asks too.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call asks the person on main's screen in a run main started and after it ends, and Allow for this session lets its next call run with no prompt",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
+      // In auto the reviewer clears the command, and the rule makes each call
+      // of the tool need a person.
+      await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } } }, async ({ home, workspace, session }) => {
+        useMcpCallFixture(home);
+        await session.waitForComposer(15_000);
+        await session.sendText("SUBCALL_1 start alpha");
+        await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
+        // Alpha's run is in flight: its next request waits for `hold`. Its
+        // command's first call asks the person, on main's screen, and never
+        // main's model.
+        writeFileSync(join(workspace, "go1"), "");
+        await waitShows(session, "alpha's call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+        expect(seen.childDone).toBe(false);
+        await session.sendKeys("1");
+        await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
+        expect(exitOf(workspace, 1)).toBe("exit=0");
+        // The run ends, and main hears alpha's report.
+        hold.release();
+        await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
+        // The command's next call comes after the run ended: it asks the
+        // person on main's screen again, through alpha's own worker.
+        writeFileSync(join(workspace, "go2"), "");
+        await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+        await session.sendKeys("2");
+        await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
+        expect(exitOf(workspace, 2)).toBe("exit=0");
+        // Allow for this session holds for the command's next call.
+        expect(exitOf(workspace, 3)).toBe("exit=0");
+        expect(approvalOpen(await session.capturePane())).toBe(false);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent that shares main's sign-in reviews its command's fx mcp call with main's credential, and the call runs with no prompt",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      await withHost(subagentCalls(mcpCallStep(1), hold, seen), {}, async ({ home, workspace, session, classifierRequests }) => {
+        useMcpCallFixture(home);
+        await session.waitForComposer(15_000);
+        await session.sendText("SUBCALL_1 start alpha");
+        await waitUntil("the call", () => exitOf(workspace, 1) !== "", 45_000, session);
+        expect(exitOf(workspace, 1)).toBe("exit=0");
+        expect(approvalOpen(await session.capturePane())).toBe(false);
+        hold.release();
+        // The call's own review, apart from the review of the command that
+        // makes it, went out with main's key.
+        const reviews = classifierRequests.filter((request) => request.body.includes("mcp_fixture_echo") && !/target_tool_call_id: [\\"]+child_call_1/.test(request.body));
+        expect(reviews.length).toBeGreaterThanOrEqual(1);
+        for (const review of reviews) expect(review.headers.get("authorization")).toBe("Bearer fake-host-key");
       });
     },
     TIMEOUT,
@@ -3834,12 +3949,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's commands name the chat in FX_SESSION_ID and the subagent in FX_AGENT, at every depth",
+    "a subagent's commands name the chat in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID, at every depth",
     async () => {
-      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
       const report = (label: string, options: object = { profile: "clean" }) => ({
         action: "run",
-        command: "printf '" + label + "=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+        command:
+          "printf '" + label + "=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
         ...options,
       });
       const results: string[] = [];
@@ -3870,8 +3986,16 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           }
           return text("root_ids_done", "ROOT_IDS_SENT");
         },
-        // An outer fx's values, which no command may see.
-        { env: { FX_PERMISSION_MODE: "full-access", FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } },
+        // The outer fx's values: its chat reaches every command only as
+        // FX_PARENT_SESSION_ID, and its subagent's names reach none.
+        {
+          env: {
+            FX_PERMISSION_MODE: "full-access",
+            FX_SESSION_ID: "outer-session",
+            FX_AGENT: "outer-agent",
+            FX_PARENT_SESSION_ID: "outer-parent",
+          },
+        },
         async ({ home, session }) => {
           await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
           await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
@@ -3886,11 +4010,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
           const chat = rootIds[0];
           const all = results.join("\n");
-          expect(all).toContain(`ROOT_IDS=${chat}/unset`);
-          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer`);
-          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper`);
-          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper`);
-          expect(all).not.toContain("outer-");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset/outer-session`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer/outer-session`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).not.toContain("outer-agent");
+          expect(all).not.toContain("outer-parent");
         },
       );
     },
