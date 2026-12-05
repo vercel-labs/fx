@@ -211,12 +211,6 @@ pub fn Runtime(comptime App: type) type {
             return agent.context_snapshot.modelVisibleBytes();
         }
 
-        fn childToolContext(root_context: tool_runtime.Context) tool_runtime.Context {
-            var child_context = root_context;
-            child_context.tracker = null;
-            return child_context;
-        }
-
         pub fn toolContext(
             app: *App,
             agent: *AppAgent,
@@ -571,7 +565,6 @@ pub fn Runtime(comptime App: type) type {
                     .prompt => .prompt,
                 } else .none,
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider() else null,
-                .tracker = &agent.change_tracker,
                 .mcp_progress_ctx = @ptrCast(agent),
                 .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,
                 .tool_progress_ctx = @ptrCast(agent),
@@ -2926,9 +2919,6 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expect(ctx.subagent_host == null);
     try std.testing.expect(ctx.subagent_caller_id == null);
     try std.testing.expectEqual(&app.agent().session, ctx.session);
-    try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
-    const child_ctx = Runtime(FakeApp).childToolContext(ctx);
-    try std.testing.expect(child_ctx.tracker == null);
     try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted));
 
     const result = try ctx.mcp_call_tool.?(
