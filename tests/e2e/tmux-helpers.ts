@@ -15,6 +15,8 @@ import {
   CREDENTIAL_ENV_KEYS,
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
+  fxChildEnv,
+  fxEnvChanges,
   REPO_ROOT,
   RUNNER_CANARY_ENV_KEY,
 } from "../evals/eval-helpers";
@@ -943,7 +945,7 @@ export function buildTmuxLaunchCommand(opts: {
   const defaultArgs = [
     ["FX_DISABLE_KEYCHAIN", "1"],
     ["FX_TEST_SKIP_ONBOARDING", "1"],
-    ["FX_SOUND", "0"],
+    ...Object.entries(fxEnvChanges().set),
     // fx panics if it makes a network request on the input loop.
     ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
   ].flatMap(([key, value]) =>
@@ -1072,12 +1074,9 @@ export class TmuxSession {
       launchScriptPath,
       startGate: gatedLaunch ? startGate : undefined,
     });
-    const processEnv = {
-      ...process.env,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: process.env.FX_SOUND ?? "0",
-    };
-    for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
+    // The tmux client's environment is the environment of a server it
+    // starts, which later panes start from, so it is muted as fx is.
+    const processEnv = fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" });
 
     const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;

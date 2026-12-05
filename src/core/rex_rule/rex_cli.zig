@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const apply = @import("apply.zig");
@@ -81,17 +83,19 @@ pub const Cli = struct {
     /// stopped. Every path kills the child's process group and reaps the child.
     fn capture(self: *Cli, argv: []const []const u8, out: []u8) ?[]const u8 {
         const io = io_mod.getIo();
-        var child = std.process.spawn(io, .{
+        const spawned = process_group.spawn(io, .{
             .argv = argv,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
             .pgid = 0,
-        }) catch |err| {
+        }, .{}) catch |err| {
             traceFailure("spawn", err);
             return null;
         };
+        var child = spawned.child;
         defer reap(io, &child);
+        defer process_group.release(spawned.slot);
 
         const pid = child.id orelse return null;
         const stdout = child.stdout orelse return null;
@@ -436,4 +440,18 @@ test "rex resume cli stops a rex that closed stdout and then hangs, at its deadl
     try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
 
     try expectGone(try fake.readPid("pid"));
+}
+
+test "rex resume cli holds at the process door once a close saved" {
+    var fake = try Fake.create(answer_script);
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    const Call = struct {
+        fn run(rex_cli: *Cli) void {
+            var r = rex_cli.rex();
+            _ = r.reload(r.ctx);
+        }
+    };
+    try testing.expect(try testing_close_hold.heldAfterSave(Call.run, .{&cli}));
 }
