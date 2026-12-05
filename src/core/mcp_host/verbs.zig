@@ -355,13 +355,13 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
     const p = surface.prog();
     const json = if (surface == .cli) " [--json]" else "";
     const v = verb orelse {
-        try fmt_rt.print(w, "usage: {s} COMMAND\n\n", .{p});
+        try w.print("usage: {s} COMMAND\n\n", .{p});
         for (overview, 0..) |row, k| {
             var buffer: [48]u8 = undefined;
-            const left = if (k < 2) fmt_rt.bufPrint(&buffer, "{s}{s}", .{ row[0], json }) catch row[0] else row[0];
-            try fmt_rt.print(w, "  {s:<28}{s}\n", .{ left, row[1] });
+            const left = if (k < 2) std.mem.print(&buffer, "{s}{s}", .{ row[0], json }) catch row[0] else row[0];
+            try w.print("  {s:<28}{s}\n", .{ left, row[1] });
         }
-        return fmt_rt.print(w, "\nRun '{s} COMMAND -h' for a command's flags.\n", .{p});
+        return w.print("\nRun '{s} COMMAND -h' for a command's flags.\n", .{p});
     };
     switch (v) {
         .list => try fmt_rt.print(w, "usage: {s} list{s}\n", .{ p, json }),
