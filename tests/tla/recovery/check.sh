@@ -176,6 +176,22 @@
 #   wait-skips-reserved  the close's wait skips a start that took its slot,
 #                       so fx ends while it spawns                         ChildrenStopped
 #
+# SessionHold.tla splits two of those steps into the steps the session's
+# code takes, with the closer's begin and its scan of the open sessions
+# between them: Session.close, which marks its turn, leaves the closer's
+# list, and only then reads whether the marks began, and a turn end that
+# needs a blob, which Session.admit decides once before any line or blob
+# lands. session-hold-close.cfg and session-hold-write.cfg are the design
+# and must pass. session-hold-*-current.cfg are fx before it: the close read
+# the marks before it left the list (NoEndAfterMark), and the write put the
+# turn's start and its blob before it decided (RefusedWritesNothing). Each
+# session-hold-mutation-*.cfg plants one defect:
+#
+#   leave-before-mark   the close leaves the list before its own mark, so a
+#                       close that holds leaves no close mark      HeldIsMarked
+#   admit-each-batch    the write decides again before its last batch
+#                                                                  RefusedWritesNothing
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -309,4 +325,10 @@ HeadlessClose headless-close-mutation-close-kills-launcher StopsByKind
 HeadlessClose headless-close-mutation-cancel-stops-process-entry CancelScope
 HeadlessClose headless-close-mutation-reserve-then-check NoStepAfterClose
 HeadlessClose headless-close-mutation-wait-skips-reserved ChildrenStopped
+SessionHold session-hold-close -
+SessionHold session-hold-write -
+SessionHold session-hold-close-current NoEndAfterMark
+SessionHold session-hold-write-current RefusedWritesNothing
+SessionHold session-hold-mutation-leave-before-mark HeldIsMarked
+SessionHold session-hold-mutation-admit-each-batch RefusedWritesNothing
 EOF

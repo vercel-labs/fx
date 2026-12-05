@@ -21,18 +21,27 @@ pub const Identity = struct {
     /// <id>/<agent>` takes them: `reviewer`, or `reviewer/helper` for the
     /// subagent that `reviewer` started. Null for the agent at the top.
     agent: ?[]const u8 = null,
+    /// The chat of the outer fx, when a command of another fx started this
+    /// fx: the `session_id` that this fx itself started with. Null for an fx
+    /// that no other fx started. Only the direct outer chat; never its names.
+    parent_session_id: ?[]const u8 = null,
 
     pub fn eql(self: Identity, other: Identity) bool {
-        return optionalEql(self.session_id, other.session_id) and optionalEql(self.agent, other.agent);
+        return optionalEql(self.session_id, other.session_id) and
+            optionalEql(self.agent, other.agent) and
+            optionalEql(self.parent_session_id, other.parent_session_id);
     }
 
     /// A copy whose slices `alloc` owns; `free` releases it.
     pub fn dupe(self: Identity, alloc: std.mem.Allocator) std.mem.Allocator.Error!Identity {
-        const session_id = if (self.session_id) |id| try alloc.dupe(u8, id) else null;
+        const session_id = try dupeOptional(alloc, self.session_id);
         errdefer if (session_id) |id| alloc.free(id);
+        const agent = try dupeOptional(alloc, self.agent);
+        errdefer if (agent) |names| alloc.free(names);
         return .{
             .session_id = session_id,
-            .agent = if (self.agent) |names| try alloc.dupe(u8, names) else null,
+            .agent = agent,
+            .parent_session_id = try dupeOptional(alloc, self.parent_session_id),
         };
     }
 
@@ -40,6 +49,7 @@ pub const Identity = struct {
     pub fn free(self: Identity, alloc: std.mem.Allocator) void {
         if (self.session_id) |id| alloc.free(id);
         if (self.agent) |names| alloc.free(names);
+        if (self.parent_session_id) |id| alloc.free(id);
     }
 };
 
@@ -55,16 +65,19 @@ pub const Variable = struct {
 pub const session_id_name = "FX_SESSION_ID";
 /// The variable that holds `Identity.agent`.
 pub const agent_name = "FX_AGENT";
+/// The variable that holds `Identity.parent_session_id`. fx never reads it.
+pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
-pub fn variables(identity: Identity) [3]Variable {
+pub fn variables(identity: Identity) [4]Variable {
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
         .{ .name = "AI_AGENT", .value = "fx" },
         .{ .name = session_id_name, .value = nonEmpty(identity.session_id) },
         .{ .name = agent_name, .value = nonEmpty(identity.agent) },
+        .{ .name = parent_session_id_name, .value = nonEmpty(identity.parent_session_id) },
     };
 }
 
@@ -94,6 +107,10 @@ pub fn apply(environment: *std.process.Environ.Map, identity: Identity) std.mem.
 fn nonEmpty(value: ?[]const u8) ?[]const u8 {
     const text = value orelse return null;
     return if (text.len == 0) null else text;
+}
+
+fn dupeOptional(alloc: std.mem.Allocator, value: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    return if (value) |text| try alloc.dupe(u8, text) else null;
 }
 
 fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -144,14 +161,39 @@ test "a subagent's program gets the chat and the subagent's names, and the top a
     try std.testing.expect(environment.get("FX_AGENT") == null);
 }
 
+test "a program gets the outer chat, and no inherited one when fx has none" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
+
+    try apply(&environment, .{ .session_id = "inner-chat", .parent_session_id = "outer-chat" });
+    try std.testing.expectEqualStrings("inner-chat", environment.get("FX_SESSION_ID").?);
+    try std.testing.expectEqualStrings("outer-chat", environment.get("FX_PARENT_SESSION_ID").?);
+
+    // A run with no chat of its own, as `fx ask --no-save`, still names the outer one.
+    try apply(&environment, .{ .parent_session_id = "outer-chat" });
+    try std.testing.expect(environment.get("FX_SESSION_ID") == null);
+    try std.testing.expectEqualStrings("outer-chat", environment.get("FX_PARENT_SESSION_ID").?);
+
+    try apply(&environment, .{ .session_id = "inner-chat" });
+    try std.testing.expect(environment.get("FX_PARENT_SESSION_ID") == null);
+
+    try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
+    try apply(&environment, .{ .parent_session_id = "" });
+    try std.testing.expect(environment.get("FX_PARENT_SESSION_ID") == null);
+}
+
 test "an identity's copy owns its names and equals the original" {
-    const original: Identity = .{ .session_id = "chat-1", .agent = "reviewer" };
+    const original: Identity = .{ .session_id = "chat-1", .agent = "reviewer", .parent_session_id = "outer-chat" };
     const copy = try original.dupe(std.testing.allocator);
     defer copy.free(std.testing.allocator);
     try std.testing.expect(copy.eql(original));
     try std.testing.expect(copy.agent.?.ptr != original.agent.?.ptr);
-    try std.testing.expect(!copy.eql(.{ .session_id = "chat-1" }));
-    try std.testing.expect(!copy.eql(.{ .session_id = "chat-2", .agent = "reviewer" }));
+    try std.testing.expect(copy.parent_session_id.?.ptr != original.parent_session_id.?.ptr);
+    try std.testing.expect(!copy.eql(.{ .session_id = "chat-1", .parent_session_id = "outer-chat" }));
+    try std.testing.expect(!copy.eql(.{ .session_id = "chat-1", .agent = "reviewer" }));
+    try std.testing.expect(!copy.eql(.{ .session_id = "chat-1", .agent = "reviewer", .parent_session_id = "other-chat" }));
+    try std.testing.expect(!copy.eql(.{ .session_id = "chat-2", .agent = "reviewer", .parent_session_id = "outer-chat" }));
     // `terminal/contracts.zig` "owned action request cleans every allocation
     // failure" runs `dupe` through every allocation failure.
 }

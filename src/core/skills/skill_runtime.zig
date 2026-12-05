@@ -436,6 +436,44 @@ pub fn loadDiscoveryWithMods(
     return discovery;
 }
 
+/// Tests only: the slow skill directory every discovery waits on
+/// (`SlowDiscovery.install`).
+var test_slow_discovery: ?*SlowDiscovery = null;
+
+/// Tests only: makes each skill discovery wait as a slow skill directory
+/// would, until the test releases it or `hold_limit_ms` passes.
+pub const SlowDiscovery = struct {
+    released: std.Io.Event = .unset,
+    /// Set when a discovery gave up waiting before the test released it.
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    /// Long enough that no discovery outwaits a test that releases it.
+    pub const hold_limit_ms: i64 = 5_000;
+
+    /// `self` must stay in place until `uninstall`.
+    pub fn install(self: *SlowDiscovery) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        test_slow_discovery = self;
+    }
+
+    pub fn uninstall() void {
+        test_slow_discovery = null;
+    }
+
+    pub fn release(self: *SlowDiscovery) void {
+        self.released.set(io_mod.getIo());
+    }
+
+    fn hold(self: *SlowDiscovery) void {
+        self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            .raw = .fromMilliseconds(hold_limit_ms),
+            .clock = .awake,
+        } }) catch {
+            self.timed_out.store(true, .release);
+        };
+    }
+};
+
 pub fn loadVisibleSkills(
     alloc: Allocator,
     workspace_root: ?[]const u8,
@@ -457,6 +495,9 @@ pub fn loadVisibleSkillsWithMods(
     root_policy: skill_contract.RootPolicy,
     mod_roots: []const ModSkillRoot,
 ) !SkillDiscovery {
+    if (comptime @import("builtin").is_test) {
+        if (test_slow_discovery) |slow| slow.hold();
+    }
     var skills: std.ArrayList(Skill) = .empty;
     errdefer {
         for (skills.items) |skill| freeSkill(alloc, skill);
@@ -2591,6 +2632,22 @@ pub const Runtime = struct {
         }
         try self.startPendingRefresh(alloc, workspace_root, root_policy);
         return completion;
+    }
+
+    /// Waits for the running refresh to end, then takes its result as
+    /// `pollRefresh` does. Returns `.none` when no refresh runs.
+    pub fn awaitRefresh(
+        self: *Runtime,
+        alloc: Allocator,
+        workspace_root: []const u8,
+        root_policy: skill_contract.RootPolicy,
+    ) !RefreshCompletion {
+        const task = self.refresh_task orelse return .none;
+        if (task.thread) |thread| {
+            thread.join();
+            task.thread = null;
+        }
+        return self.pollRefresh(alloc, workspace_root, root_policy);
     }
 
     fn startPendingRefresh(

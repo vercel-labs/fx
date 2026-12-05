@@ -373,7 +373,7 @@ ToolSend ==
 \* a host drops a turn it leaves out and as fx drops a resumed continuation
 \* that failed (`Session.dropOpenTurn`, `Session.endFailedContinuation`).
 \* Each is one write, under the session's lock, that reads the closer's
-\* flag there (`Session.writeHeld`): before the closer marked the session
+\* flag there (`Session.admit`): before the closer marked the session
 \* the end comes first and stands, and after it the write is refused, so
 \* the turn stays open for the next launch. late_end_skips_hold plants fx
 \* before any check, failed_end_skips_check plants the drop of a failed
