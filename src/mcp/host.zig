@@ -18,8 +18,23 @@ pub const Proxy = struct {
 /// refused the tunnel or its credentials.
 pub const RequestError = std.http.Client.RequestError || error{ ProxyAuthenticationRequired, ProxyConnectFailed };
 
+/// Sends one request straight to its server, the engine's own way, for a
+/// host that hands in none, such as the dev lab. Plain http to `[::1]`,
+/// which `std.http` cannot open itself, gets its connection here, the one
+/// place the engine opens a socket (`http.isIpv6Loopback`). fx's host hands
+/// in `net_proxy.open`, which opens `[::1]` the same way after it holds
+/// every request once a close saved the turns.
 fn directRequest(client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request {
-    return client.request(method, uri, options);
+    var with = options;
+    const fresh = if (options.connection == null and http.isIpv6Loopback(uri))
+        try client.connectTcp(http.ipv6_loopback, uri.port orelse 80, .plain)
+    else
+        null;
+    if (fresh) |connection| with.connection = connection;
+    return client.request(method, uri, with) catch |err| {
+        if (fresh) |connection| client.connection_pool.release(connection, client.io);
+        return err;
+    };
 }
 
 pub const Host = struct {

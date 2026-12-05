@@ -122,6 +122,9 @@ pub fn saveAndStop() usize {
     // This thread ends fx after the save, so it must never hold for it.
     close_latch.enterClose();
     const saved = request_recovery.RequestRecovery.closeActive();
+    // Before the first mark, so no session takes an unfinished end from here
+    // on, also one the marks skip (`Session.writeHeld`).
+    close_latch.beginMarks();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
     // After the save, so a helper killed here cannot change the saved

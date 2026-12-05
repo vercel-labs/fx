@@ -50,6 +50,9 @@ NAMED_FILES = (
     "src/mcp/host.zig",
     "src/core/shared/net_connect.zig",
     "src/tools/web/http_fetch.zig",
+    "src/core/session/session_adapter.zig",
+    # The session log's owner, a folder the session-log-writer rule allows.
+    "src/core/session_manager/api.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -122,7 +125,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -648,6 +651,78 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"send.zig:8:", result.stderr)
         self.assertNotIn(b"net_proxy.zig:", result.stderr)
         self.assertNotIn(b"fake.zig", result.stderr)
+
+    def test_a_request_or_socket_split_over_lines_is_found(self) -> None:
+        # The deep review of #4263 found a zig fmt-wrapped request and fetch,
+        # and a connectTcp, missed: the check read lines, not calls.
+        text = (
+            "fn send(client: *Client, c: *Client) !void {\n"
+            "    var req = try client.request(\n"
+            "        .POST,\n"
+            "        uri,\n"
+            "        .{},\n"
+            "    );\n"
+            "    _ = try client.fetch(\n"
+            "        .{ .location = .{ .url = url } },\n"
+            "    );\n"
+            "    const fresh = try c.http.connectTcp(host, port, .plain);\n"
+            "    const open = try client.connectTcpOptions(.{ .host = host, .port = port, .protocol = .plain });\n"
+            "    const direct = try client.connect(host, port, .tls);\n"
+            "    var other = try client.request( // a note\n"
+            "        verb,\n"
+            "        target_uri,\n"
+            "        .{},\n"
+            "    );\n"
+            "    var stream = try address.connect(io, .{ .mode = .stream });\n"
+            "    _ = .{ req, fresh, open, direct, other, stream };\n"
+            "}\n"
+            'test "x" {\n'
+            "    _ = try client.connectTcp(host, port, .plain);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/gateway/send.zig": text})
+        result = repo.check("request-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (
+            b"src/gateway/send.zig:2:     var req = try client.request(",
+            b"src/gateway/send.zig:7:     _ = try client.fetch(",
+            b"src/gateway/send.zig:10:     const fresh = try c.http.connectTcp(host, port, .plain);",
+            b"src/gateway/send.zig:11:     const open = try client.connectTcpOptions(",
+            b"src/gateway/send.zig:12:     const direct = try client.connect(host, port, .tls);",
+            b"src/gateway/send.zig:13:     var other = try client.request( // a note",
+        ):
+            self.assertIn(line, result.stderr)
+        # A local socket to fx's own listener, and a call in a test, open no
+        # request.
+        self.assertNotIn(b"send.zig:18:", result.stderr)
+        self.assertNotIn(b"send.zig:22:", result.stderr)
+
+    def test_only_session_write_held_appends_to_a_session_log(self) -> None:
+        text = (
+            "const Session = struct {\n"
+            "    fn writeHeld(self: *Session, events: []const Event) !u64 {\n"
+            "        return self.handle.append(events);\n"
+            "    }\n"
+            "    fn commitAround(self: *Session, events: []const Event) !u64 {\n"
+            "        return self.handle.appendAt(\n"
+            "            events,\n"
+            "            ts,\n"
+            "        );\n"
+            "    }\n"
+            "};\n"
+            'test "x" {\n'
+            "    _ = try s.handle.append(&.{});\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/session/session_adapter.zig": text, "src/core/session_manager/api.zig": "fn f(h: *Handle) !void {\n    _ = try h.handle.append(&.{});\n}\n"})
+        result = repo.check("session-log-writer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/session_adapter.zig:6:         return self.handle.appendAt(", result.stderr)
+        self.assertNotIn(b"session_adapter.zig:3:", result.stderr)
+        self.assertNotIn(b"session_adapter.zig:13:", result.stderr)
+        self.assertNotIn(b"api.zig", result.stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):

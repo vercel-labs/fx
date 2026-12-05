@@ -6,8 +6,8 @@ scripts/check-<name>-boundary.sh runs this check for it:
     python3 -B -m scripts.check_boundaries NAME...
 
 Every rule reads Zig source the way Zig does: each fact about a file, its
-imports, tests, container-level variables, std.mem.eql calls, and which of
-its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
+imports, tests, container-level variables, std.mem.eql calls, its calls, and
+which of its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
 rule reads a path as its exact bytes and applies to the file Zig reads: each
 import path is resolved by its rule, from the folder of the importing file
 as written (`import_path`), and as the file it really is when it is a link
@@ -31,7 +31,7 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,6 +93,60 @@ class Scan:
     code_only: bool = True
     globals: bool = False
     allowed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CallScan:
+    """No call above the first top-level test of the files of `sources`, a
+    folder or a list of files, is one that `matches` names. Zig's own parser
+    reads the calls, so a call that zig fmt splits over lines, or that holds
+    a comment, is still one call. The files and folders `allowed`, each of
+    which must be in the tree, may hold them, and so may each function that
+    `allowed_in` names with its file."""
+
+    sources: str | tuple[str, ...]
+    matches: Callable[[zig_facts.Call], bool]
+    message: str
+    allowed: tuple[str, ...] = ()
+    allowed_in: tuple[tuple[str, str], ...] = ()
+
+
+# A literal HTTP method, as std.http.Client.request's first argument.
+REQUEST_METHOD = re.compile(r"\.[A-Z]+")
+# A name that ends in uri, such as uri, target_uri, targetUri, or std.Uri.
+NAMES_URI = re.compile(r"(?:\b|_)uri\b|Uri\b")
+
+
+def opens_socket(call: zig_facts.Call) -> bool:
+    """Whether `call` opens a connection or looks up a host name:
+    std.http.Client's request, which takes a method and a URI (a literal
+    method, or any method with the URI next), its fetch, which opens
+    through it, its connect on a client (host, port, protocol) and its
+    connectTcp forms; a raw connect(2) through posix, system, or std.c; and
+    a DNS lookup of fx's own. A local socket, such as an IpAddress.connect
+    to fx's own listener or a Unix socket to a local helper, sends nothing
+    off the machine and is not one."""
+    parts = call.callee.split(".")
+    name = parts[-1]
+    args = call.args
+    if name in ("connectTcp", "connectTcpOptions"):
+        return True
+    if name == "connect" and len(parts) > 1 and len(args) == 3 and (args[2] in (".plain", ".tls") or "rotocol" in args[2]):
+        return True
+    if name == "connect" and (parts[-2:-1] in (["posix"], ["system"]) or parts[-3:-1] == ["std", "c"]):
+        return True
+    if name == "lookup" and "HostName" in call.callee.split("."):
+        return True
+    if name == "getaddrinfo":
+        return True
+    if name == "request" and args:
+        return bool(REQUEST_METHOD.fullmatch(args[0]) or (len(args) > 1 and NAMES_URI.search(args[1])))
+    return name == "fetch" and bool(args) and args[0].startswith(".{")
+
+
+def appends_session_log(call: zig_facts.Call) -> bool:
+    """Whether `call` appends lines to a session's log through its handle."""
+    return call.callee.endswith((".handle.append", ".handle.appendAt"))
 
 
 @dataclass(frozen=True)
@@ -206,23 +260,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
     "request-door": (
-        Scan(
+        CallScan(
             "src",
-            (
-                # std.http.Client.request, which takes a method and a URI:
-                # a literal method, or any method with the URI next, and
-                # std.http.Client.fetch, which opens through it.
-                r"\.request\(\s*\.[A-Z]+\s*,",
-                r"\.request\(\s*[^,()]+,\s*[^,]*\b(?:uri|Uri)\b",
-                r"\.fetch\(\.\{",
-                # A raw connect(2) or a DNS lookup of fx's own.
-                r"(?:posix|system|std\.c)\.connect\(",
-                r"HostName\.lookup\(",
-                r"getaddrinfo\(",
-            ),
+            opens_socket,
             "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
             "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
-            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests there, not with std.http.Client or a raw socket:",
+            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests and connections there, not with "
+            "std.http.Client or a raw connect(2):",
             allowed=(
                 "src/core/shared/net_proxy.zig",
                 "src/core/shared/ipv6_loopback.zig",
@@ -234,9 +278,21 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
                 "src/tools/web/http_fetch.zig",
                 # The MCP engine imports only std. Its host hands in how a
                 # request opens, and fx's hands in net_proxy.open; this is
-                # the default for the engine's own lab.
+                # the default for the engine's own lab, and the one place the
+                # engine opens a socket.
                 "src/mcp/host.zig",
             ),
+        ),
+    ),
+    "session-log-writer": (
+        CallScan(
+            "src",
+            appends_session_log,
+            "Only Session.writeHeld appends to a session's log: once a close reached the session, it refuses every "
+            "end of a turn that did not complete, so the turn stays open for the next launch "
+            "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
+            allowed=("src/core/session_manager",),
+            allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
         ),
     ),
     "toolbox": (
@@ -361,20 +417,32 @@ class Tree:
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
-    def load(self, paths: Iterable[str], code: bool = False) -> None:
+    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False) -> None:
         """Reads the facts of each file of `paths` not read yet, all in one run
-        of Zig's parser; with `code`, each file's code view too."""
-        missing = [path for path in dict.fromkeys(paths) if path not in self.facts or (code and self.facts[path].code is None and self.facts[path].error is None)]
+        of Zig's parser; with `code`, each file's code view too, and with
+        `calls`, its calls. A file read again keeps the facts it had."""
+
+        def lacks(path: str) -> bool:
+            facts = self.facts.get(path)
+            if facts is None:
+                return True
+            if facts.error is not None:
+                return False
+            return (code and facts.code is None) or (calls and facts.calls is None)
+
+        missing = [path for path in dict.fromkeys(paths) if lacks(path)]
         if not missing:
             return
+        had_code = any(path in self.facts and self.facts[path].code is not None for path in missing)
+        had_calls = any(path in self.facts and self.facts[path].calls is not None for path in missing)
         try:
-            self.facts.update(zig_facts.read(self.root, missing, code))
+            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls))
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
 
-    def facts_of(self, path: str, code: bool = False) -> zig_facts.Facts:
+    def facts_of(self, path: str, code: bool = False, calls: bool = False) -> zig_facts.Facts:
         """What Zig reads in the file `path`; a file Zig cannot read fails the check."""
-        self.load([path], code)
+        self.load([path], code, calls)
         facts = self.facts[path]
         if facts.error is not None:
             raise CheckError(f"{path}: {facts.error}")
@@ -484,6 +552,30 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     return found
 
 
+def call_scan(tree: Tree, rule: CallScan) -> list[str]:
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    for path, _ in rule.allowed_in:
+        tree.need(path)
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, calls=True)
+    for source in sources:
+        facts = tree.facts_of(source, calls=True)
+        end = facts.tests[0][0] - 1 if facts.tests else None
+        hits = sorted(
+            {
+                call.line
+                for call in facts.calls or ()
+                if (end is None or call.line <= end) and (source, call.function) not in rule.allowed_in and rule.matches(call)
+            }
+        )
+        if hits:
+            lines = tree.text(source).split("\n")
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
+    return found
+
+
 def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFrontDoor) -> bool:
     """Whether `value`, one value an argument of a std.mem.eql call in
     `source` names, is the module's constant or its text."""
@@ -527,6 +619,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken += [(rule.message, direct), (rule.step_message, one_step)]
         elif isinstance(rule, NameFrontDoor):
             broken.append((rule.message, name_front_door(tree, rule)))
+        elif isinstance(rule, CallScan):
+            broken.append((rule.message, call_scan(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]
