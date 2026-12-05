@@ -1,4 +1,5 @@
 const std = @import("std");
+const cold_blob = @import("../shared/cold_blob.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
@@ -419,70 +420,6 @@ pub const snapshot_marker_prefix = "FXSNAP:";
 // helper that a startup file defines, such as the one a `pnpm` wrapper
 // calls, is replayed. zsh before 5.4 has no `functions_source`, so it leaves
 // out every `_` function.
-const zsh_capture_script =
-    \\{
-    \\\builtin zmodload zsh/parameter 2>/dev/null
-    \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
-    \\/usr/bin/env -0
-    \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
-    \\\builtin printf '%s\0' ${(k)aliases} ${(k)galiases} ${(k)saliases} ${(k)functions}
-    \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\\builtin print -r -- '\builtin unalias -a; \builtin unalias -as'
-    \\\builtin typeset -p fpath
-    \\for __fx_snapshot_name in ${(ko)functions}; do
-    \\  case $__fx_snapshot_name in (prompt_*|__fx_snapshot_*) continue;; esac
-    \\  if [[ $__fx_snapshot_name == _* ]]; then
-    \\    __fx_snapshot_file=${functions_source[$__fx_snapshot_name]-}
-    \\    if [[ -z $__fx_snapshot_file || ${__fx_snapshot_file:t} == "$__fx_snapshot_name" ]]; then continue; fi
-    \\  fi
-    \\  \builtin functions -- $__fx_snapshot_name
-    \\done
-    \\\builtin alias -L
-    \\\builtin alias -sL
-    \\for __fx_snapshot_name in extendedglob globdots nullglob nomatch kshglob shglob globstarshort bareglobqual caseglob numericglobsort rcexpandparam shwordsplit ksharrays magicequalsubst braceccl rcquotes shortloops cshnullglob globsubst; do
-    \\  if [[ -o $__fx_snapshot_name ]]; then
-    \\    \builtin print -r -- "\\builtin setopt $__fx_snapshot_name"
-    \\  else
-    \\    \builtin print -r -- "\\builtin unsetopt $__fx_snapshot_name"
-    \\  fi
-    \\done
-    \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
-    \\} 2>/dev/null
-;
-
-// bash has no autoload. bash-completion and git's completion script define
-// their `_` functions in files whose path contains `completion`, so the
-// replay leaves out a `_` function only when `declare -F`, with `extdebug`
-// on, reports such a file; the name alone does not decide. Under `extdebug`
-// a DEBUG trap that fails skips the next command, so the trap is cleared
-// first. bash parses a function's patterns when it reads the definition, so
-// the replay sets options such as `extglob` before the functions that use
-// them.
-const bash_capture_script =
-    \\{
-    \\\unset -f builtin
-    \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
-    \\/usr/bin/env -0
-    \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
-    \\\builtin printf '%s\0' $(\builtin compgen -a) $(\builtin compgen -A function)
-    \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\for __fx_snapshot_name in extglob nullglob dotglob globstar nocaseglob failglob nocasematch globasciiranges; do
-    \\  \builtin shopt -p "$__fx_snapshot_name" 2>/dev/null
-    \\done
-    \\\builtin trap - DEBUG
-    \\\builtin shopt -s extdebug
-    \\__fx_snapshot_sources=$(\builtin declare -F $(\builtin compgen -A function))
-    \\\builtin shopt -u extdebug
-    \\while \builtin read -r __fx_snapshot_name __fx_snapshot_line __fx_snapshot_file; do
-    \\  case $__fx_snapshot_name in __fx_snapshot_*|'') continue;; esac
-    \\  case $__fx_snapshot_name in _*) case $__fx_snapshot_file in *completion*) continue;; esac;; esac
-    \\  \builtin declare -f -- "$__fx_snapshot_name"
-    \\done <<< "$__fx_snapshot_sources"
-    \\\builtin alias -p
-    \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
-    \\} 2>/dev/null
-;
-
 /// Builds the script a login shell runs once to capture its state as a
 /// NUL-delimited payload: exported environment, alias and function names, and
 /// a replay of functions, aliases, and selected options. Every section marker
@@ -494,10 +431,10 @@ pub fn snapshotCaptureScript(
     nonce: []const u8,
 ) Allocator.Error![]u8 {
     for (nonce) |byte| std.debug.assert(std.ascii.isHex(byte));
-    const template = switch (kind) {
-        .zsh => zsh_capture_script,
-        .bash => bash_capture_script,
-    };
+    const template = cold_blob.shell_capture.slice(switch (kind) {
+        .zsh => 0,
+        .bash => 1,
+    });
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
 
@@ -1173,4 +1110,9 @@ test "the runner launch is /bin/sh -c with the exec text unchanged, without a lo
     try std.testing.expectEqualStrings("-c", argv[1]);
     try std.testing.expectEqualStrings(text, argv[2]);
     for (argv) |word| try std.testing.expect(!std.mem.eql(u8, word, "-l"));
+}
+
+test "shell_resolver capture scripts inflate byte for byte" {
+    try std.testing.expectEqualStrings(@embedFile("capture_zsh.sh"), cold_blob.shell_capture.slice(0));
+    try std.testing.expectEqualStrings(@embedFile("capture_bash.sh"), cold_blob.shell_capture.slice(1));
 }
