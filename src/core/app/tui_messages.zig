@@ -394,10 +394,10 @@ pub fn finishUnrunCall(reads: Reads, how: turn_messages.UnrunCall, call: ToolCal
 }
 
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
-pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) void {
+pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
-    _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text });
+    _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text }, display_path);
 }
 
 /// A chunk of a command's output.

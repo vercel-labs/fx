@@ -3800,7 +3800,7 @@ fn publishCommittedFileHandoff(
         .path = handoff.tracker.raw_path,
         .old_text = handoff.tracker.previous_content,
         .new_text = view.after_content,
-    })) return .{ .diff = .skipped, .tracker = .skipped };
+    }, null)) return .{ .diff = .skipped, .tracker = .skipped };
     return .{ .diff = .published, .tracker = .skipped };
 }
 
@@ -9973,8 +9973,10 @@ test "six clients of a session get the same bytes for a context notice and a ses
 
 // Pins the bytes each client of a shared session gets for an edit's
 // completion: only the client that lists `sh.fx/toolPresentation` gets the
-// file change as facts, its counts, preview and review rows, after the
-// completed update every client gets as before.
+// file change as facts, its counts, preview and review rows, with the path
+// fx's terminal shows beside the absolute one. It comes when the file is
+// committed, where fx's terminal draws the change, before the completed
+// update every client gets as before (R-S14c2-draw G5).
 test "three clients of a session get the same bytes for an edit's completion, and only the client that lists sh.fx/toolPresentation gets its file change" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
@@ -10023,7 +10025,7 @@ test "three clients of a session get the same bytes for an edit's completion, an
         .arguments_json = "{\"path\":\"main.ts\",\"old_string\":\"b\",\"new_string\":\"c\"}",
         .target = "main.ts",
     } } } });
-    try std.testing.expect(turn_messages.keepCommittedDiff(&ctx.updates, "call_1", .{ .path = "/tmp/workspace/main.ts", .old_text = "a\nb\nd\n", .new_text = "a\nc\nd\n" }));
+    try std.testing.expect(turn_messages.keepCommittedDiff(&ctx.updates, "call_1", .{ .path = "/tmp/workspace/main.ts", .old_text = "a\nb\nd\n", .new_text = "a\nc\nd\n" }, "main.ts"));
     try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_1", .content_text = "Edited main.ts" }));
 
     const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
@@ -10045,9 +10047,9 @@ test "three clients of a session get the same bytes for an edit's completion, an
     ++ "\n" ++ completed ++ "\n", only_tool_call);
     try std.testing.expectEqualStrings(card ++
         \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"edit","target":"main.ts"}}}}}
-    ++ "\n" ++ completed ++ "\n" ++
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"diff":{"path":"/tmp/workspace/main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}],"review":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}]}}}}}}
-    ++ "\n", owner);
+    ++ "\n" ++
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"diff":{"path":"/tmp/workspace/main.ts","displayPath":"main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}],"review":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}]}}}}}}
+    ++ "\n" ++ completed ++ "\n", owner);
 }
 
 /// An old and a new text of `lines` lines that each change, so a file change's review holds one
@@ -10080,7 +10082,7 @@ fn completeTestWrite(ctx: *AcpContext, call_id: []const u8, old_text: []const u8
         .tool_name = "write_file",
         .activity_kind = .write,
     } } } });
-    _ = turn_messages.keepCommittedDiff(&ctx.updates, call_id, .{ .path = "/tmp/workspace/big.txt", .old_text = old_text, .new_text = new_text });
+    _ = turn_messages.keepCommittedDiff(&ctx.updates, call_id, .{ .path = "/tmp/workspace/big.txt", .old_text = old_text, .new_text = new_text }, "big.txt");
     _ = turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = call_id, .content_text = "Wrote big.txt" });
 }
 

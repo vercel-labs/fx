@@ -583,7 +583,10 @@ pub fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.Too
 
 /// Keeps a committed file's diff for its call's completed update, which the
 /// turn sends right after (`publishDeferredCompletion`). Whether it kept one.
-pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) bool {
+/// `display_path` is the path fx's terminal shows for the file, as the call
+/// named it.
+pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff, display_path: ?[]const u8) bool {
+    _ = display_path;
     const fits = fittingDiff(call_id, diff) != null;
     // A member that lists `sh.fx/toolPresentation` gets the file change even when ACP's own
     // `diff` content cannot carry its texts.
