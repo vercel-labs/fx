@@ -56,6 +56,8 @@
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
 #   fail-open           a turn that failed for good left open              CancelNeverResumes
+#   unanswered-open     fx acp left the turn of an unanswered question     KeptAfterFailedQuestion
+#                       open, so the same process cannot resume it
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel, with
@@ -158,6 +160,7 @@ Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopAsks
 Resume resume-mutation-fail-open CancelNeverResumes
+Resume resume-mutation-unanswered-open KeptAfterFailedQuestion
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting

@@ -1786,9 +1786,10 @@ pub fn handlePromptWithInputId(
         if (err == error.NonInteractivePermissionRequired) {
             ctx.applyRefusalStopReason();
         } else if (err == error.ResumeQuestionUnanswered) {
-            // fx closed the request with its question, and the turn stays open
-            // in the log, so it is not dropped. Closing the session ends it as
-            // closed, and a later continueRecovery asks again.
+            // fx closed the request with its question, and the turn that holds
+            // them ends as closed, so a later continueRecovery in this process
+            // asks again, as one in a new process does.
+            endUnansweredResumeTurn(session);
             return if (ctx.resume_question_failed) resumeQuestionFailed(.crash_loop) else resumeQuestionUnanswered(.crash_loop);
         } else if (err == error.Cancelled and session.turn.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
@@ -4449,6 +4450,22 @@ test "a failed ACP prompt drops its open turn only on native fx acp, never over 
         .{ .minimal_kernel = false, .err = error.AccessDenied, .drops = true },
     };
     for (rows) |row| try std.testing.expectEqual(row.drops, dropsFailedV2Turn(row.minimal_kernel, row.err));
+}
+
+/// Ends the v2 turn that a resume question nobody answered left open, as a
+/// closed window ends it (`session_adapter.Session.endOpenTurnAsClosed`). The
+/// agent loop saved the turn with the question's record before it asked, so
+/// this process then finds the kept request as a new process finds it once its
+/// reopen ends the turn (`tests/tla/recovery/Resume.tla` KeptAfterFailedQuestion).
+fn endUnansweredResumeTurn(session: *server.ActiveSessionState) void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const v2 = session.v2 orelse return;
+    v2.endOpenTurnAsClosed() catch |err| {
+        debug_trace.logf("recovery", "resume question turn kept open err={s}", .{@errorName(err)});
+        return;
+    };
+    debug_trace.logf("recovery", "resume question turn ended reason=closed kept=request", .{});
 }
 
 /// Ends a journaled turn in the libfx journal as it ended in the session. One
