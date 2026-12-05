@@ -53,7 +53,9 @@ function sessionRows(path: string, folders: string[]): Record<string, string[]> 
   if (!existsSync(path)) return byCall;
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
-    const row = JSON.parse(line) as Row;
+    const row = JSON.parse(line) as Row & { source?: string };
+    // Where a card event came from is for tests/e2e/tui-card-source.test.ts.
+    if (row.source !== undefined) continue;
     const text = row.end === undefined ? `progress ${row.progress ?? ""}` : `end ${row.end} ${row.row ?? ""}`;
     const texts = (byCall[row.call] ??= []);
     const normalized = normalize(text, folders);

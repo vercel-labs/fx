@@ -886,6 +886,7 @@ pub fn Bindings(comptime App: type) type {
                 "{s}● {s}{s}",
                 .{ ui_render.bold_style, text, reset_style },
             ) catch ui_render.bold_style ++ "● MCP progress" ++ reset_style;
+            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = lifecycle_id, .text = label } }, "engine");
             app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, .{ .progress = .{
                 .id = lifecycle_id,
                 .text = label,
@@ -964,6 +965,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) tui_messages.webSearchProgress(call_id, progress);
+            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = .{ .turn_id = 0, .call_id = call_id }, .text = "" } }, "engine");
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -971,6 +973,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) tui_messages.webFetchProgress(call_id, progress);
+            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = .{ .turn_id = 0, .call_id = call_id }, .text = "" } }, "engine");
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -1622,6 +1625,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushEvent(ctx: *anyopaque, event: WorkerEvent) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            if (event == .tool_lifecycle) if (messageReads(agent) != null) tui_messages.testSource(event.tool_lifecycle, "engine");
             if (event == .finish_prompt) {
                 var finished = event.finish_prompt;
                 // The turn's end capture runs here, on the agent's worker,

@@ -67,8 +67,9 @@ const State = struct {
     /// The test file each message is written to, when `FX_TEST_TUI_MESSAGES` names one.
     file: ?std.Io.File = null,
     /// The test file each card row and progress text is written to, when `FX_TEST_TUI_ROWS`
-    /// names one. Only the screen thread writes it.
+    /// names one, with where each card event the screen draws came from. Held with `rows_mutex`.
     rows_file: ?std.Io.File = null,
+    rows_mutex: std.Io.Mutex = .init,
     write_mutex: std.Io.Mutex = .init,
     turn_mutex: std.Io.Mutex = .init,
     /// The running turn's messages, made at its first hook.
@@ -337,6 +338,8 @@ fn nextCompactionNumber(context: *anyopaque) usize {
 pub fn testRow(event: types.ToolLifecycleEvent) void {
     const self = active() orelse return;
     const file = self.rows_file orelse return;
+    self.rows_mutex.lockUncancelable(io_mod.getIo());
+    defer self.rows_mutex.unlock(io_mod.getIo());
     var line: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer line.deinit();
     const written = switch (event) {
@@ -347,6 +350,28 @@ pub fn testRow(event: types.ToolLifecycleEvent) void {
     written catch |err| return traced("test_row", err);
     line.writer.writeByte('\n') catch |err| return traced("test_row", err);
     file.writeStreamingAll(io_mod.getIo(), line.written()) catch |err| traced("test_row", err);
+}
+
+/// Writes where a card event of the main agent's that the screen will draw
+/// came from, `source`, to the file `FX_TEST_TUI_ROWS` names: one JSON line,
+/// `{"call":...,"event":...,"source":...}`, as it is queued.
+pub fn testSource(event: types.ToolLifecycleEvent, source: []const u8) void {
+    const self = active() orelse return;
+    const file = self.rows_file orelse return;
+    const call_id = switch (event) {
+        .provisional => |value| value.id.call_id,
+        .authoritative_started => |value| value.id.call_id,
+        .progress => |value| value.id.call_id,
+        .terminal => |value| value.id.call_id,
+        .turn_finished => return,
+    };
+    var line: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer line.deinit();
+    std.json.Stringify.value(.{ .call = call_id, .event = @tagName(event), .source = source }, .{}, &line.writer) catch |err| return traced("test_source", err);
+    line.writer.writeByte('\n') catch |err| return traced("test_source", err);
+    self.rows_mutex.lockUncancelable(io_mod.getIo());
+    defer self.rows_mutex.unlock(io_mod.getIo());
+    file.writeStreamingAll(io_mod.getIo(), line.written()) catch |err| traced("test_source", err);
 }
 
 fn traced(what: []const u8, err: anyerror) void {
