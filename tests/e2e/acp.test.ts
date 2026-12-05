@@ -14835,6 +14835,67 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP reports a safety review's retry with the attempt its message names, after a malformed answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-auto-review-retry-attempt-");
+      try {
+        const target = join(root.external, "retried.txt");
+        writeFileSync(target, "before");
+        const reviewerBusy = () => new Response(
+          JSON.stringify({ error: { message: "reviewer busy" } }),
+          { status: 503, headers: { "content-type": "application/json", "retry-after": "1" } },
+        );
+        // A text answer is asked again once outside the retry plan, so the
+        // decision's own send count runs one ahead of the plan's tries.
+        const gateway = startFakeGateway([
+          fileToolCall("write_review_retried", target, "FX_ACP_REVIEW_RETRIED"),
+          finalText("ACP review retried"),
+        ], {
+          classifierResponses: [
+            () => finalText("Looks safe."),
+            reviewerBusy,
+            () => fakeGatewayPermissionDecision("clear", "retried_clear"),
+          ],
+        });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await startAutoSession(client);
+          const result = await runPrompt(
+            client,
+            `Use only the write_file tool to overwrite ${target}.`,
+            TIMEOUT,
+          );
+          expect(JSON.stringify(result)).toContain("ACP review retried");
+          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_REVIEW_RETRIED");
+          expect(gateway.classifierRequests).toHaveLength(3);
+          const reports = result.messages
+            .map((message: any) => message.params?.update?._meta?.fx?.modelResponseRecovery)
+            .filter((report: any) => report?.message?.startsWith("Waiting for safety review"));
+          expect(reports.map((report: any) => report.state)).toEqual(["waiting", "retrying"]);
+          // A wait for try N comes after N - 1 sends; try N on the wire is
+          // send N, as a model request reports it.
+          for (const report of reports) {
+            const named = Number(/\(try (\d+)\)/.exec(report.message)?.[1]);
+            expect(report.attempt, JSON.stringify(reports)).toBe(report.state === "waiting" ? named - 1 : named);
+          }
+          expect(reports[0]).toMatchObject({ state: "waiting", attempt: 1, message: "Waiting for safety review · retrying in 1s (try 2)" });
+          expect(reports[1]).toMatchObject({ state: "retrying", attempt: 2, message: "Waiting for safety review · retrying (try 2)" });
+          expect(client.stderr).toBe("");
+        } finally {
+          gateway.stop();
+        }
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP automatic ask returns to the agent before requesting permission",
     async () => {
       const acceptedRoot = createIsolatedRoot("fx-acp-auto-file-accepted-");
