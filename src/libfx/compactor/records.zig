@@ -16,9 +16,9 @@
 //! that match best.
 
 const std = @import("std");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const trace = @import("trace.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

@@ -1,7 +1,7 @@
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const assistant_wrap = @import("assistant_wrap.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 pub const WalkResult = struct {
     end_row: u32,

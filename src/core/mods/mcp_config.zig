@@ -4,11 +4,11 @@ const mod_pins = @import("mod_pins.zig");
 const store = @import("store.zig");
 const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
 const project_config = @import("../../libfx/mcp/mcp.zig").project_config;
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const mod_program = @import("../shared/mod_program.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const mod_program = @import("shared").mod_program;
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 pub const McpServerConfig = mcp_contract.McpServerConfig;

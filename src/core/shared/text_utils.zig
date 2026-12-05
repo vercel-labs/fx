@@ -2205,6 +2205,10 @@ fn writeTerminalSafeToken(writer: *std.Io.Writer, raw: []const u8, index: usize)
     try writer.writeAll(token.bytes);
 }
 
+/// `jsonrpc.writeJsonStr` keeps the same `\xNN` rule for frames, since
+/// `src/protocol/` imports only std; the test "a frame string shows each byte
+/// that is not UTF-8 as the terminal does" in `src/acp/transport.zig` pins the
+/// two together.
 fn writeByteEscape(buf: *[12]u8, byte: u8) []const u8 {
     buf[0] = '\\';
     buf[1] = 'x';

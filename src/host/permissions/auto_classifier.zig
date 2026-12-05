@@ -1,19 +1,19 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const observation = @import("../../core/agent/runtime/observation.zig");
+const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
 const auto_classifier_context = @import("auto_classifier_context.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const diff_mod = @import("../../core/output/diff.zig");
-const model_tool_schema = @import("../../core/tooling/tooling.zig").model_tool_schema;
-const io_mod = @import("../../core/shared/io.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
+const debug_trace = @import("shared").debug_trace;
+const diff_mod = @import("shared").diff;
+const model_tool_schema = @import("../../libfx/tools/tools.zig").model_tool_schema;
+const io_mod = @import("shared").io;
+const json_decode = @import("shared").json_decode;
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const review_record = @import("../../libfx/permissions/permissions.zig").review_record;
 const review_retry = @import("../../libfx/permissions/permissions.zig").review_retry;
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 pub const tool_name = "permission_decision";
 const max_rationale_bytes: usize = 240;
@@ -5180,7 +5180,7 @@ test "review response retries malformed completion once on the same deadline" {
         }
     };
     var fixture = Fixture{};
-    var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "pending" };
+    var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "pending" };
     var observer = capture.observer();
     defer if (fixture.first_payload) |payload| std.testing.allocator.free(payload);
     var result = try Reviewer.withTransport(.{
@@ -5279,7 +5279,7 @@ test "review response recovery is bounded and releases every completion" {
         };
         for (0..cycles) |_| {
             var fixture = Fixture{ .mode = mode };
-            var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "pending" };
+            var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "pending" };
             var observer = capture.observer();
             var observed_request = request;
             observed_request.review_turn.observer = &observer;

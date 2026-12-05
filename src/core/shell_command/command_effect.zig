@@ -1944,7 +1944,7 @@ test "planner native ls policy preserves reviewed target behavior" {
     try tmp.dir.symLink(std.testing.io, "file", "file-link", .{ .is_directory = false });
     try tmp.dir.symLink(std.testing.io, "real-dir", "dir-link", .{ .is_directory = true });
 
-    const cwd = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const cwd = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(cwd);
     var environment = std.process.Environ.Map.init(alloc);
     defer environment.deinit();
@@ -2262,7 +2262,7 @@ fn runParityShell(
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "cwd", "empty", "home" }) |name| try tmp.dir.createDirPath(io, name);
-    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, ".");
+    const root = try @import("shared").io.dirRealpathAlloc(arena, tmp.dir, ".");
     const recorder = try std.Io.Dir.path.join(arena, &.{ root, "record" });
     {
         var file = try tmp.dir.createFile(io, "record", .{ .truncate = true });

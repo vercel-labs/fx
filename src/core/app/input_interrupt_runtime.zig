@@ -1,5 +1,6 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
+const agent_prompts = @import("agent_prompts.zig");
+const debug_trace = @import("shared").debug_trace;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -68,7 +69,7 @@ pub fn InterruptRuntime(comptime App: type) type {
             if (comptime !@hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) return false;
             const observed = agent.worker.compactionActivitySnapshot();
             const op = observed.operation orelse return false;
-            if (!op.visible(@import("../shared/io.zig").milliTimestamp())) return false;
+            if (!op.visible(@import("shared").io.milliTimestamp())) return false;
             if (!agent.worker.dismissCompactionActivity(op.id, observed.revision)) return false;
             app.shell.render_requests.request(.footer);
             return true;
@@ -158,8 +159,8 @@ pub fn InterruptRuntime(comptime App: type) type {
         }
 
         pub fn traceInterruptRequested(app: *App, agent: *AppAgent, source: []const u8) void {
-            const approval_active = agent.approval_prompt.isActive();
-            const question_active = agent.question_prompt.isActive();
+            const approval_active = agent_prompts.of(app, agent).approval.isActive();
+            const question_active = agent_prompts.of(app, agent).question.isActive();
             const tool_status_count = activeToolStatusCount(app);
             const pending_tool_call = approval_active or tool_status_count > 0;
             const running_tool = tool_status_count > 0 and !approval_active and !question_active;
@@ -254,8 +255,8 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
         .model = try alloc.dupe(u8, "model"),
         .api_key = try alloc.dupe(u8, "key"),
         .permission_mode = .auto,
-        .history = try alloc.alloc(@import("../shared/types.zig").HistoryTurn, 0),
-        .grants = try alloc.alloc(@import("../shared/types.zig").PermissionGrant, 0),
+        .history = try alloc.alloc(@import("shared").types.HistoryTurn, 0),
+        .grants = try alloc.alloc(@import("shared").types.PermissionGrant, 0),
     });
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!InterruptRuntime(FakeApp).turnCancelled((&app).agent()));
@@ -265,7 +266,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
 
 test "a cancel drops the finished turn the pacer held, so a later report is not held" {
     const alloc = std.testing.allocator;
-    const types = @import("../shared/types.zig");
+    const types = @import("shared").types;
     const Prompt = struct {
         fn isActive(_: *const @This()) bool {
             return false;
@@ -276,8 +277,10 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
         main_agent: struct {
             worker: worker_runtime.WorkerRuntime = .{},
             stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
-            approval_prompt: Prompt = .{},
-            question_prompt: Prompt = .{},
+        } = .{},
+        main_prompts: struct {
+            question: Prompt = .{},
+            approval: Prompt = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {

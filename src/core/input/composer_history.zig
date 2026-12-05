@@ -6,9 +6,9 @@ const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const entity_spans = @import("../shared/entity_spans.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const entity_spans = @import("shared").entity_spans;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

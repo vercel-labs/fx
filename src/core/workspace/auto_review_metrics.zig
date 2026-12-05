@@ -7,8 +7,8 @@
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 pub const recent_capacity: usize = 64;
 pub const held_capacity: usize = 32;

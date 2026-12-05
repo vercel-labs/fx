@@ -27,13 +27,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
-const host_target = @import("../hosts/target.zig");
+const debug_trace = @import("shared").debug_trace;
+const host_target = @import("shared").target;
 const native_keychain = @import("../hosts/native_keychain.zig");
-const io_mod = @import("../shared/io.zig");
-const leased_lock = @import("../shared/leased_lock.zig");
+const io_mod = @import("shared").io;
+const leased_lock = @import("shared").leased_lock;
 const process_tree = @import("../execution/process_tree.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const oauth = @import("oauth.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
@@ -1404,7 +1404,7 @@ test "the retry notice runs once and only when something is kept" {
 }
 
 test "keeping and forgetting a sign-out gives back no block that still holds its tokens" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     // A short token, and one long enough to outgrow a buffer that grows.
     var long: [1200]u8 = @splat('x');
     @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");

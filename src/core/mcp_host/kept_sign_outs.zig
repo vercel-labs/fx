@@ -13,7 +13,7 @@
 
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const auth_oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const credentials = @import("credentials.zig");

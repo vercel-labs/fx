@@ -2,8 +2,8 @@
 //! clock and owns every effect, so tests choose the time.
 
 const std = @import("std");
-const agent_frame = @import("../shared/agent_frame.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const agent_frame = @import("shared").agent_frame;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

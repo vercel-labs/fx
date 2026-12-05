@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 pub const ToolLifecyclePhase = enum {
     provisional,

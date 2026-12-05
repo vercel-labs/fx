@@ -18,10 +18,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const poll_once = @import("shared").poll_once;
+const text_utils = @import("shared").text_utils;
 const shell_resolver = @import("shell_resolver.zig");
 const command_runner = @import("../execution/command_runner.zig");
 

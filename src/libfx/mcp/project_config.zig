@@ -5,12 +5,12 @@
 //! moved into `McpRuntime`.
 
 const std = @import("std");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const profile_paths = @import("shared").profile_paths;
+const testing_allocator = @import("shared").testing_allocator;
 const mcp_contract = @import("mcp_contract.zig");
 const http_config = @import("http_config.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
+const text_utils = @import("shared").text_utils;
+const mem_utils = @import("shared").mem_utils;
 
 const Allocator = std.mem.Allocator;
 const McpAuthConfig = mcp_contract.McpAuthConfig;

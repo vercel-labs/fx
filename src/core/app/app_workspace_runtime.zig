@@ -4,7 +4,7 @@ const file_index = @import("../workspace/file_index.zig");
 const path_completion = @import("../workspace/path_completion.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const directory_completion_job = @import("../workspace/directory_completion_job.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 pub const Access = workspace_access.WorkspaceAccess;
 pub const AccessScope = workspace_access.AccessScope;

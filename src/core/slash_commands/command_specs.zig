@@ -1,8 +1,8 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const display_width = @import("../shared/display_width.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const list_window = @import("../shared/list_window.zig");
+const io_mod = @import("shared").io;
+const display_width = @import("shared").display_width;
+const fuzzy_match = @import("shared").fuzzy_match;
+const list_window = @import("shared").list_window;
 const mod_registry = @import("../mods/registry.zig");
 
 const Allocator = std.mem.Allocator;

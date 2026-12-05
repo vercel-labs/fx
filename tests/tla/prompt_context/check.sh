@@ -2,7 +2,7 @@
 # Model-check PromptCache with TLC and require each config's expected verdict.
 #
 # PromptCache: how fx lays out a model request
-# (src/core/agent/runtime/prompt_context.zig, orchestrator.zig
+# (src/libfx/agent/runtime/prompt_context.zig, orchestrator.zig
 # appendStablePromptContext) and how an explicit-caching provider reuses it
 # through AI Gateway with caching "auto". proposed.cfg is fx: the two stable
 # markers and workspace-relative paths in the toolbox menu and project rules;

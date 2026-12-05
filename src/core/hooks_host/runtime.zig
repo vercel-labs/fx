@@ -5,14 +5,14 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const loader = @import("loader.zig");
 const NativeHost = @import("native.zig").NativeHost;
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const trust = @import("trust.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
 const test_signal = @import("test_signal.zig");
-const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_fifo = @import("shared").testing_fifo;
 
 pub const Options = struct {
     /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.

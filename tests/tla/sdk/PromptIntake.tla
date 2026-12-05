@@ -30,6 +30,15 @@
 (* running goes on until the log holds nothing more for it; no new one     *)
 (* starts.                                                                 *)
 (*                                                                         *)
+(* A close settles every prompt whose result is still pending as           *)
+(* cancelled in this process, and stops the worker: after its hand-off     *)
+(* budget, close() cuts the turns it waited for off, and the log keeps     *)
+(* them for a later open. A prompt refused after the close keeps that      *)
+(* cancelled result. With CloseCutsOff = FALSE the close leaves results    *)
+(* pending and a running worker goes on, as before the budget              *)
+(* (PromptIntake-NoCutOff.cfg); PromptIntake-drive-today.cfg is that       *)
+(* code, which drive-intake.mjs --model today walks.                       *)
+(*                                                                         *)
 (* `act` names each step and its prompt, so                                *)
 (* tests/tla/drivers/drive-intake.mjs can replay any path of the state graph *)
 (* against the real code.                                                  *)
@@ -42,10 +51,12 @@ CONSTANTS
     Gate,                  \* whether a prompt waits for earlier image prompts
     CloseCheck,            \* whether a prompt ready after close is refused
     GateReleasesOnFailure, \* whether a failed prompt lets later ones go
-    AbortWithdraws         \* whether an abort before the send withdraws the prompt
+    AbortWithdraws,        \* whether an abort before the send withdraws the prompt
+    CloseCutsOff           \* whether a close settles pending results as cancelled
 
 ASSUME N \in Nat /\ MaxFaults \in Nat
 ASSUME Gate \in BOOLEAN /\ CloseCheck \in BOOLEAN /\ GateReleasesOnFailure \in BOOLEAN /\ AbortWithdraws \in BOOLEAN
+ASSUME CloseCutsOff \in BOOLEAN
 
 Prompts == 1..N
 Kinds == {"text", "image"}
@@ -136,11 +147,12 @@ Ready(i) ==
          THEN \A j \in 1..before[i] : (kind[j] = "image" /\ ~early[j]) => acc[j] # "pending"
          ELSE acc[before[i]] = "resolved"
 
-\* A prompt that cannot be stored: both of its promises reject.
+\* A prompt that cannot be stored: both of its promises reject, unless a
+\* close already settled its result.
 Reject(i, phase) ==
     /\ ph' = [ph EXCEPT ![i] = phase]
     /\ acc' = [acc EXCEPT ![i] = "rejected"]
-    /\ res' = [res EXCEPT ![i] = "rejected"]
+    /\ res' = [res EXCEPT ![i] = IF @ = "pending" THEN "rejected" ELSE @]
 
 Make(i, k, e) ==
     /\ ~closed
@@ -226,12 +238,19 @@ CancelStore(i) ==
     /\ act' = Act("CancelStore", i)
     /\ UNCHANGED <<made, kind, early, before, ph, acc, res, aborted, log, ran, open, done, active, closed, faults, prepAtClose>>
 
+\* With CloseCutsOff, the close settles each pending result as cancelled and
+\* stops the worker; a cut turn stays in the log, not in `done`.
 Close ==
     /\ ~closed
     /\ closed' = TRUE
     /\ prepAtClose' = {i \in Prompts : ph[i] = "preparing"}
+    /\ IF CloseCutsOff
+         THEN /\ res' = [i \in Prompts |-> IF i <= made /\ res[i] = "pending" THEN "cancelled" ELSE res[i]]
+              /\ open' = 0
+              /\ active' = FALSE
+         ELSE UNCHANGED <<res, open, active>>
     /\ act' = Act("Close", 0)
-    /\ UNCHANGED <<made, kind, early, before, ph, acc, res, aborted, cancel, log, ran, open, done, active, faults>>
+    /\ UNCHANGED <<made, kind, early, before, ph, acc, aborted, cancel, log, ran, done, faults>>
 
 \* The worker. A new one starts only while the agent is open.
 CanRun == open = 0 /\ (~closed \/ active) /\ Pending(done) # <<>>
@@ -321,8 +340,11 @@ NeverStoredTwice == \A a, b \in 1..Len(log) : a # b => log[a] # log[b]
 \* A prompt still preparing when the agent closed is never stored.
 ClosedStopsPreparing == prepAtClose \cap Stored = {}
 
-\* Only a prompt's own signal cancels it.
-CancelledOnlyOwn == \A i \in Prompts : res[i] = "cancelled" => (aborted[i] \/ early[i])
+\* Only a prompt's own signal cancels it, or a close that cuts it off.
+CancelledOnlyOwn == \A i \in Prompts : res[i] = "cancelled" => (aborted[i] \/ early[i] \/ (CloseCutsOff /\ closed))
+
+\* After a close, no prompt made before it waits on a result.
+ClosedLeavesNothingPending == closed => \A i \in 1..made : res[i] # "pending"
 
 \* A prompt that could not be stored never runs.
 NoRunAfterRejected == \A i \in Prompts : ran[i] => acc[i] = "resolved"

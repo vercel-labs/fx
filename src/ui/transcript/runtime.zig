@@ -1,22 +1,22 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
 const transcript_window_shell = @import("transcript_window_shell.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
-const agent_tool_presentation = @import("../../core/agent/runtime/tool_presentation.zig");
+const agent_tool_presentation = @import("../../libfx/agent/agent.zig").runtime_tool_presentation;
 const file_mutation_execution = @import("../../host/tools/file_mutation_execution.zig");
-const tool_result_display = @import("../../core/tooling/tooling.zig").tool_result_display;
-const display_width = @import("../../core/shared/display_width.zig");
+const tool_result_display = @import("../../libfx/tools/tools.zig").tool_result_display;
+const display_width = @import("shared").display_width;
 const input_action = @import("../../core/input/input_action.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
+const io_mod = @import("shared").io;
+const shared_theme = @import("shared").theme;
 const activity_status = @import("../../core/output/activity_status.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("shared").diff;
 const worker_status = @import("../../core/output/worker_status.zig");
 const footer_viewport_runtime = @import("../footer/viewport.zig");
 const render_request = @import("../render_request.zig");
@@ -36,16 +36,16 @@ const full_transcript_screen = @import("../full_transcript_screen.zig");
 const transcript_viewport_runtime = @import("viewport_runtime.zig");
 const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
-const types = @import("../../core/shared/types.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 
-const command_output_content = @import("../../core/tooling/tooling.zig").command_output_content;
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
-const captured_command = @import("../../core/tooling/tooling.zig").captured_command;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
+const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
+const captured_command = @import("../../libfx/tools/tools.zig").captured_command;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const result_store = @import("../../core/session/result_store.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
+const result_store = @import("../../libfx/session/session.zig").result_store;
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
@@ -2828,7 +2828,7 @@ test "full transcript opening follows the tail instead of consuming its compact 
 }
 
 test "synchronous full transcript paint keeps pinned command line past row cap" {
-    const command_replay_store = @import("../../core/session/command_replay_store.zig");
+    const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -7446,7 +7446,7 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Attaches the detail of a row that shows a subagent's report or
-    /// message to main (src/core/subagent/reports.zig, Row), marked so the
+    /// message to main (src/libfx/subagent/reports.zig, Row), marked so the
     /// compact projection never takes it for a call main made.
     pub fn attachSubagentReportDetail(
         self: *TranscriptRuntime,
@@ -8598,7 +8598,7 @@ pub const TranscriptRuntime = struct {
     pub fn appendAssistantTableOwned(
         self: *TranscriptRuntime,
         alloc: Allocator,
-        table: @import("../../core/agent/assistant_presentation.zig").TablePayload,
+        table: @import("../../host/agent/assistant_presentation.zig").TablePayload,
     ) !u32 {
         return transcript_store.appendAssistantTableOwned(self, alloc, table);
     }
@@ -8607,7 +8607,7 @@ pub const TranscriptRuntime = struct {
     pub fn appendAssistantCodeBlockOwned(
         self: *TranscriptRuntime,
         alloc: Allocator,
-        block: @import("../../core/agent/assistant_presentation.zig").CodeBlockPayload,
+        block: @import("../../host/agent/assistant_presentation.zig").CodeBlockPayload,
     ) !u32 {
         return transcript_store.appendAssistantCodeBlockOwned(self, alloc, block);
     }

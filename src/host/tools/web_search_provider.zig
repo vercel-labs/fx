@@ -1,7 +1,7 @@
 const std = @import("std");
 const web_search_contract = @import("web_search_contract.zig");
 const web_search_policy = @import("web_search_policy.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

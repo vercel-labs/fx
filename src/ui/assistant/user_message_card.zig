@@ -1,17 +1,17 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
+const display_width = @import("shared").display_width;
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const visual_layout = @import("../input/visual_layout.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
 
-const shared_theme = @import("../../core/shared/theme.zig");
+const shared_theme = @import("shared").theme;
 
 const reset_style = "\x1b[0m";
 const prompt_text_style = "\x1b[1m";
