@@ -9,6 +9,7 @@
 const std = @import("std");
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
+const trace_sink = @import("../../libfx/lib.zig").trace_sink;
 
 pub const recent_capacity: usize = 64;
 pub const held_capacity: usize = 32;
@@ -26,52 +27,17 @@ pub const max_rationale_len: usize = 1024;
 /// more, so the last kept send is the newest, and `attempts_omitted` counts
 /// the rest.
 pub const max_attempts: usize = 16;
-/// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
-pub const max_error_name_len: usize = 40;
+pub const max_error_name_len = trace_sink.auto_review_max_error_name_len;
 
-/// What one send to the reviewer returned.
-pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+pub const AttemptResult = trace_sink.AutoReviewAttemptResult;
 
-/// One send to the reviewer: its result, how long it took, and for a failed
-/// send what failed.
-pub const Attempt = struct {
-    result: AttemptResult,
-    elapsed_ms: u32,
-    error_name_buf: [max_error_name_len]u8 = @splat(0),
-    error_name_len: u8 = 0,
-    /// The reviewer's HTTP status, or 0 when none came.
-    http_status: u16 = 0,
+pub const Attempt = trace_sink.AutoReviewAttempt;
 
-    pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16) Attempt {
-        var attempt: Attempt = .{ .result = result, .elapsed_ms = elapsed_ms, .http_status = http_status };
-        attempt.error_name_len = @intCast(copyInto(&attempt.error_name_buf, error_name));
-        return attempt;
-    }
+pub const Outcome = trace_sink.AutoReviewOutcome;
 
-    /// The error or condition that failed the send; empty otherwise.
-    pub fn errorName(self: *const Attempt) []const u8 {
-        return self.error_name_buf[0..self.error_name_len];
-    }
-};
+pub const Origin = trace_sink.AutoReviewOrigin;
 
-pub const Outcome = enum(u8) {
-    /// The reviewer cleared the action, and fx ran it.
-    clear,
-    /// The reviewer cautioned, and fx held the action.
-    caution,
-    /// No decision: no reviewer, no review context, a spent review budget,
-    /// or a reviewer request that failed. fx held the action.
-    unavailable,
-    /// The reviewer couldn't check the evidence, and fx held the action.
-    held,
-    /// The review ended with an error, such as a cancel.
-    @"error",
-};
-
-pub const Origin = enum(u8) { root, subagent };
-
-/// The reviewer's risk, or `none` when it gave no decision.
-pub const Risk = enum(u8) { none, low, medium, high, critical };
+pub const Risk = trace_sink.AutoReviewRisk;
 
 pub const Review = struct {
     at_ms: i64 = 0,
@@ -134,22 +100,7 @@ pub const Review = struct {
     }
 };
 
-pub const Record = struct {
-    outcome: Outcome,
-    risk: Risk = .none,
-    origin: Origin = .root,
-    reused: bool = false,
-    elapsed_ms: u32 = 0,
-    call_id: []const u8,
-    tool_name: []const u8,
-    action_kind: []const u8 = "",
-    action: []const u8 = "",
-    reason: []const u8 = "",
-    rationale: []const u8 = "",
-    attempts: []const Attempt = &.{},
-    attempts_omitted: u16 = 0,
-    at_ms: i64,
-};
+pub const Record = trace_sink.AutoReviewRecord;
 
 /// Reviews this session, kept or not. `reviews` counts the reviews fx made or
 /// tried; the outcome counts split them. A reused hold counts only in

@@ -43,7 +43,6 @@ const model_tool_schema = @import("../../tools/tools.zig").model_tool_schema;
 const command_result_mapping = @import("../../tools/tools.zig").command_result_mapping;
 const tooling_presentation = @import("../../tools/tools.zig").tool_presentation;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
-const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
 const file_mutation_preparation = @import("../file_mutation_preparation.zig");
 const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_args = @import("../../tools/tools.zig").tool_args;
@@ -13319,7 +13318,7 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
+                        runtime_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
@@ -14362,7 +14361,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
+                if (preserved_review_hold) |hold| runtime_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }

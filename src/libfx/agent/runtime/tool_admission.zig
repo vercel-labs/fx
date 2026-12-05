@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const review_verdict = @import("../../permissions/permissions.zig").review_verdict;
 const review_contract = @import("review_contract.zig");
+const trace_records = @import("trace_records.zig");
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
 const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../../core/terminal/shell_snapshot.zig");
@@ -940,6 +941,39 @@ fn dynamicToolReviewSchema(
         return schema_json;
     }
     return null;
+}
+
+/// Records, for `/trace`, a hold the turn's review cache returned for `call`
+/// with no new review. Its arguments stand in for the reviewed action. The
+/// record goes through the host's trace sink.
+pub fn recordReusedReviewHold(
+    call: ToolCall,
+    hold: command_admission.PermissionOutcome,
+    from_subagent: bool,
+) void {
+    const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
+    const caution = hold.auto_review_result;
+    trace_records.recordAutoReview(.{
+        .outcome = if (evidence_incomplete) .held else .caution,
+        .risk = if (caution) |result| traceRisk(result.risk) else .none,
+        .origin = if (from_subagent) .subagent else .root,
+        .reused = true,
+        .call_id = call.id,
+        .tool_name = call.name,
+        .action = call.arguments_json,
+        .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
+        .rationale = if (caution) |result| result.rationale else "",
+        .at_ms = io_mod.milliTimestamp(),
+    });
+}
+
+fn traceRisk(risk: review_verdict.Risk) trace_records.AutoReviewRisk {
+    return switch (risk) {
+        .low => .low,
+        .medium => .medium,
+        .high => .high,
+        .critical => .critical,
+    };
 }
 
 pub fn requestToolPermissionTraced(

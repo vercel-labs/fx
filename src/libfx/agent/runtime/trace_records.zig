@@ -266,6 +266,78 @@ pub const model_catalog_detail_bytes: usize = 256;
 
 /// Where the records go. Each function copies what it keeps before it
 /// returns.
+/// An automatic review's `/trace` record: the engine sends one when the turn
+/// reuses a hold from an earlier review (the host records its own reviews).
+/// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
+pub const auto_review_max_error_name_len: usize = 40;
+
+/// What one send to the reviewer returned.
+pub const AutoReviewAttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+
+/// One send to the reviewer: its result, how long it took, and for a failed
+/// send what failed.
+pub const AutoReviewAttempt = struct {
+    result: AutoReviewAttemptResult,
+    elapsed_ms: u32,
+    error_name_buf: [auto_review_max_error_name_len]u8 = @splat(0),
+    error_name_len: u8 = 0,
+    /// The reviewer's HTTP status, or 0 when none came.
+    http_status: u16 = 0,
+
+    pub fn init(result: AutoReviewAttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16) AutoReviewAttempt {
+        var attempt: AutoReviewAttempt = .{ .result = result, .elapsed_ms = elapsed_ms, .http_status = http_status };
+        attempt.error_name_len = @intCast(autoReviewCopyInto(&attempt.error_name_buf, error_name));
+        return attempt;
+    }
+
+    /// The error or condition that failed the send; empty otherwise.
+    pub fn errorName(self: *const AutoReviewAttempt) []const u8 {
+        return self.error_name_buf[0..self.error_name_len];
+    }
+};
+
+pub const AutoReviewOutcome = enum(u8) {
+    /// The reviewer cleared the action, and fx ran it.
+    clear,
+    /// The reviewer cautioned, and fx held the action.
+    caution,
+    /// No decision: no reviewer, no review context, a spent review budget,
+    /// or a reviewer request that failed. fx held the action.
+    unavailable,
+    /// The reviewer couldn't check the evidence, and fx held the action.
+    held,
+    /// The review ended with an error, such as a cancel.
+    @"error",
+};
+
+pub const AutoReviewOrigin = enum(u8) { root, subagent };
+
+/// The reviewer's risk, or `none` when it gave no decision.
+pub const AutoReviewRisk = enum(u8) { none, low, medium, high, critical };
+
+pub const AutoReviewRecord = struct {
+    outcome: AutoReviewOutcome,
+    risk: AutoReviewRisk = .none,
+    origin: AutoReviewOrigin = .root,
+    reused: bool = false,
+    elapsed_ms: u32 = 0,
+    call_id: []const u8,
+    tool_name: []const u8,
+    action_kind: []const u8 = "",
+    action: []const u8 = "",
+    reason: []const u8 = "",
+    rationale: []const u8 = "",
+    attempts: []const AutoReviewAttempt = &.{},
+    attempts_omitted: u16 = 0,
+    at_ms: i64,
+};
+
+fn autoReviewCopyInto(buf: []u8, value: []const u8) usize {
+    const kept = @import("shared").text_utils.utf8PrefixByBytes(value, buf.len);
+    @memcpy(buf[0..kept.len], kept);
+    return kept.len;
+}
+
 pub const Sink = struct {
     network_call: *const fn (call: NetworkCall) void,
     subagent_turn_start: *const fn (start: SubagentTurnStart) void,
@@ -274,6 +346,7 @@ pub const Sink = struct {
     /// `model_catalog_detail_bytes`; `cut` is true when the text did not fit.
     model_catalog_event: *const fn (failed: bool, kind: ModelCatalogKind, detail: []const u8, cut: bool) void,
     output_limit_stop: *const fn (stop: OutputLimitRecord) void,
+    auto_review: *const fn (record: AutoReviewRecord) void,
 };
 
 const NoSink = struct {
@@ -282,6 +355,7 @@ const NoSink = struct {
     fn subagentTurnEnd(_: u64, _: []const u8) void {}
     fn modelCatalogEvent(_: bool, _: ModelCatalogKind, _: []const u8, _: bool) void {}
     fn outputLimitStop(_: OutputLimitRecord) void {}
+    fn autoReview(_: AutoReviewRecord) void {}
 };
 
 const no_sink = Sink{
@@ -290,6 +364,7 @@ const no_sink = Sink{
     .subagent_turn_end = NoSink.subagentTurnEnd,
     .model_catalog_event = NoSink.modelCatalogEvent,
     .output_limit_stop = NoSink.outputLimitStop,
+    .auto_review = NoSink.autoReview,
 };
 
 var installed: std.atomic.Value(*const Sink) = .init(&no_sink);
@@ -335,4 +410,8 @@ pub fn recordModelCatalogEvent(failed: bool, kind: ModelCatalogKind, comptime fm
 
 pub fn recordOutputLimitStop(stop: OutputLimitRecord) void {
     current().output_limit_stop(stop);
+}
+
+pub fn recordAutoReview(record: AutoReviewRecord) void {
+    current().auto_review(record);
 }

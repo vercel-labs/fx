@@ -40,7 +40,6 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_attachments.zi
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/output/compaction_activity.zig
-src/libfx/agent/runtime/orchestrator.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/parallel_execution.zig -> src/host/tools/host_tool_runtime.zig
 src/libfx/agent/runtime/request_image_budget.zig -> src/core/config/context_limits.zig
 src/libfx/agent/runtime/request_image_budget.zig -> src/core/images/image_attachments.zig
@@ -70,7 +69,6 @@ src/libfx/agent/runtime/tests/support.zig -> src/tools/filesystem/edit_file.zig
 src/libfx/agent/runtime/tests/support.zig -> src/tools/filesystem/write_file.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/workspace/diagnostics.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/tool_admission.zig

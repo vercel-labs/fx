@@ -57,6 +57,15 @@ pub const OutputLimitStop = struct {
     }
 };
 
+pub const AutoReview = struct {
+    record: trace_records.AutoReviewRecord,
+    call_id: Text,
+    tool_name: Text,
+    action: Text,
+    reason: Text,
+    rationale: Text,
+};
+
 var mutex: std.Io.Mutex = .init;
 var network_calls: [capacity]trace_records.NetworkCall = undefined;
 var network_count: usize = 0;
@@ -68,6 +77,8 @@ var catalog_events: [capacity]CatalogEvent = undefined;
 var catalog_count: usize = 0;
 var output_limit_stops: [capacity]OutputLimitStop = undefined;
 var output_limit_count: usize = 0;
+var auto_reviews: [capacity]AutoReview = undefined;
+var auto_review_count: usize = 0;
 
 fn lock() void {
     mutex.lockUncancelable(io_mod.getIo());
@@ -117,12 +128,24 @@ fn outputLimitStop(record: trace_records.OutputLimitRecord) void {
     });
 }
 
+fn autoReview(record: trace_records.AutoReviewRecord) void {
+    keep(AutoReview, &auto_reviews, &auto_review_count, .{
+        .record = record,
+        .call_id = Text.of(record.call_id),
+        .tool_name = Text.of(record.tool_name),
+        .action = Text.of(record.action),
+        .reason = Text.of(record.reason),
+        .rationale = Text.of(record.rationale),
+    });
+}
+
 const sink = trace_records.Sink{
     .network_call = networkCall,
     .subagent_turn_start = subagentTurnStart,
     .subagent_turn_end = subagentTurnEnd,
     .model_catalog_event = modelCatalogEvent,
     .output_limit_stop = outputLimitStop,
+    .auto_review = autoReview,
 };
 
 /// Installs the recording sink with nothing kept, and returns the sink to put
@@ -134,6 +157,7 @@ pub fn start() *const trace_records.Sink {
     turn_end_count = 0;
     catalog_count = 0;
     output_limit_count = 0;
+    auto_review_count = 0;
     unlock();
     return trace_records.install(&sink);
 }
@@ -160,4 +184,8 @@ pub fn catalogEvents() []const CatalogEvent {
 
 pub fn outputLimitStops() []const OutputLimitStop {
     return output_limit_stops[0..output_limit_count];
+}
+
+pub fn autoReviews() []const AutoReview {
+    return auto_reviews[0..auto_review_count];
 }

@@ -272,4 +272,34 @@ pub const sink = trace_sink.Sink{
     .subagent_turn_end = recordSubagentTurnEnd,
     .model_catalog_event = recordFormattedModelCatalogEvent,
     .output_limit_stop = recordOutputLimitStop,
+    .auto_review = recordAutoReview,
 };
+
+test "the trace sink stores the engine's reused review hold as /trace shows it" {
+    const std = @import("std");
+    resetSession();
+    defer resetSession();
+    sink.auto_review(.{
+        .outcome = .caution,
+        .risk = .high,
+        .origin = .subagent,
+        .reused = true,
+        .call_id = "blocked-2",
+        .tool_name = "run_command",
+        .action = "{\"command\":\"touch blocked\"}",
+        .rationale = "The requested action needs a safer alternative.",
+        .at_ms = 7,
+    });
+    var held: [auto_review_held_capacity]AutoReview = undefined;
+    const n = snapshotHeldAutoReviews(&held);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("blocked-2", held[0].callId());
+    try std.testing.expect(held[0].reused);
+    try std.testing.expectEqual(AutoReviewOutcome.caution, held[0].outcome);
+    try std.testing.expectEqual(AutoReviewRisk.high, held[0].risk);
+    try std.testing.expectEqual(AutoReviewOrigin.subagent, held[0].origin);
+    try std.testing.expectEqualStrings("run_command", held[0].toolName());
+    try std.testing.expectEqualStrings("{\"command\":\"touch blocked\"}", held[0].action());
+    try std.testing.expectEqualStrings("The requested action needs a safer alternative.", held[0].rationale());
+    try std.testing.expectEqual(AutoReviewCounts{ .reused = 1 }, autoReviewCounts());
+}

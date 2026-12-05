@@ -51,9 +51,7 @@ IS_TEST_BRANCH = re.compile(r"\bif\s*\(\s*(?:@import\(\s*\"builtin\"\s*\)|[A-Za-
 CLOSED = "src/core/workspace/"
 # The imports of the closed folder that stay until their slice removes them
 # (plan row L18c). The slice that removes the last entry deletes this list.
-CLOSED_STILL_ALLOWED = {
-    "src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/workspace/diagnostics.zig": "L18d",
-}
+CLOSED_STILL_ALLOWED: dict[str, str] = {}
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (

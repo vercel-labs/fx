@@ -1077,29 +1077,6 @@ fn recordAutoReview(
     });
 }
 
-/// Records, for `/trace`, a hold the turn's review cache returned for `call`
-/// with no new review. Its arguments stand in for the reviewed action.
-pub fn recordReusedReviewHold(
-    call: ToolCall,
-    hold: command_admission.PermissionOutcome,
-    from_subagent: bool,
-) void {
-    const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
-    const caution = hold.auto_review_result;
-    diagnostics.recordAutoReview(.{
-        .outcome = if (evidence_incomplete) .held else .caution,
-        .risk = if (caution) |result| traceRisk(result.risk) else .none,
-        .origin = if (from_subagent) .subagent else .root,
-        .reused = true,
-        .call_id = call.id,
-        .tool_name = call.name,
-        .action = call.arguments_json,
-        .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
-        .rationale = if (caution) |result| result.rationale else "",
-        .at_ms = io_mod.milliTimestamp(),
-    });
-}
-
 /// An unavailable or invalid automatic review never executes anything. It is
 /// returned to the primary model as neutral advisory unavailability.
 fn traceReviewerUnavailable(

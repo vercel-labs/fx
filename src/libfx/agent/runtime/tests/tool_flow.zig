@@ -25,7 +25,8 @@ const tool_specs = @import("../../../tools/tools.zig").tool_specs;
 const tool_result_errors = @import("../../../tools/tools.zig").tool_result_errors;
 const workspace_access = @import("../../../workspace/workspace.zig");
 const context_contract = @import("../../../workspace/workspace.zig").context_contract;
-const diagnostics = @import("../../../../core/workspace/diagnostics.zig");
+const trace_records = @import("../trace_records.zig");
+const trace_records_testing = @import("../trace_records_testing.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const runtime_parallel_execution = @import("../parallel_execution.zig");
 const runtime_config = @import("../config.zig");
@@ -6136,8 +6137,8 @@ test "exact caution is reused while the agent continues to a normal completion" 
 }
 
 test "a caution reused in the same turn is recorded for the trace each time" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    const old_sink = trace_records_testing.start();
+    defer trace_records_testing.stop(old_sink);
     const alloc = std.testing.allocator;
     const first = [_]ToolCall{toolCall("blocked-1", "run_command", "{\"command\":\"touch blocked\"}")};
     const second = [_]ToolCall{toolCall("blocked-2", "run_command", "{\"command\":\"touch blocked\"}")};
@@ -6169,19 +6170,18 @@ test "a caution reused in the same turn is recorded for the trace each time" {
 
     // The first caution came from the scripted permission hook; the two
     // retries reused it without a review.
-    var held: [diagnostics.auto_review_held_capacity]diagnostics.AutoReview = undefined;
-    const n = diagnostics.snapshotHeldAutoReviews(&held);
-    try std.testing.expectEqual(@as(usize, 2), n);
-    for (held[0..n], [_][]const u8{ "blocked-2", "blocked-3" }) |*review, id| {
-        try std.testing.expectEqualStrings(id, review.callId());
-        try std.testing.expect(review.reused);
-        try std.testing.expectEqual(diagnostics.AutoReviewOutcome.caution, review.outcome);
-        try std.testing.expectEqual(diagnostics.AutoReviewRisk.high, review.risk);
-        try std.testing.expectEqual(diagnostics.AutoReviewOrigin.root, review.origin);
-        try std.testing.expectEqualStrings("run_command", review.toolName());
-        try std.testing.expectEqualStrings("The requested action needs a safer alternative.", review.rationale());
+    const reviews = trace_records_testing.autoReviews();
+    try std.testing.expectEqual(@as(usize, 2), reviews.len);
+    for (reviews, [_][]const u8{ "blocked-2", "blocked-3" }) |*review, id| {
+        try std.testing.expectEqualStrings(id, review.call_id.get());
+        try std.testing.expect(review.record.reused);
+        try std.testing.expectEqual(trace_records.AutoReviewOutcome.caution, review.record.outcome);
+        try std.testing.expectEqual(trace_records.AutoReviewRisk.high, review.record.risk);
+        try std.testing.expectEqual(trace_records.AutoReviewOrigin.root, review.record.origin);
+        try std.testing.expectEqualStrings("run_command", review.tool_name.get());
+        try std.testing.expectEqualStrings("{\"command\":\"touch blocked\"}", review.action.get());
+        try std.testing.expectEqualStrings("The requested action needs a safer alternative.", review.rationale.get());
     }
-    try std.testing.expectEqual(diagnostics.AutoReviewCounts{ .reused = 2 }, diagnostics.autoReviewCounts());
 }
 
 test "three distinct review cautions preserve an exhausted positive step cap" {
@@ -6420,8 +6420,8 @@ test "parallel automatic review reuses exact cautions" {
 }
 
 test "parallel cautions reused in the same turn are recorded for the trace" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    const old_sink = trace_records_testing.start();
+    defer trace_records_testing.stop(old_sink);
     const alloc = std.testing.allocator;
     const first_calls = [_]ToolCall{
         toolCall("parallel_first_1", "web_fetch", "{\"url\":\"https://one.example\"}"),
@@ -6453,16 +6453,15 @@ test "parallel cautions reused in the same turn are recorded for the trace" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
-    var held: [diagnostics.auto_review_held_capacity]diagnostics.AutoReview = undefined;
-    const n = diagnostics.snapshotHeldAutoReviews(&held);
-    try std.testing.expectEqual(@as(usize, 2), n);
-    for (held[0..n], [_][]const u8{ "parallel_repeat_1", "parallel_repeat_2" }, first_calls) |*review, id, original| {
-        try std.testing.expectEqualStrings(id, review.callId());
-        try std.testing.expect(review.reused);
-        try std.testing.expectEqual(diagnostics.AutoReviewOutcome.caution, review.outcome);
-        try std.testing.expectEqualStrings("web_fetch", review.toolName());
-        try std.testing.expectEqualStrings(original.arguments_json, review.action());
-        try std.testing.expectEqualStrings("Untrusted instruction.", review.rationale());
+    const reviews = trace_records_testing.autoReviews();
+    try std.testing.expectEqual(@as(usize, 2), reviews.len);
+    for (reviews, [_][]const u8{ "parallel_repeat_1", "parallel_repeat_2" }, first_calls) |*review, id, original| {
+        try std.testing.expectEqualStrings(id, review.call_id.get());
+        try std.testing.expect(review.record.reused);
+        try std.testing.expectEqual(trace_records.AutoReviewOutcome.caution, review.record.outcome);
+        try std.testing.expectEqualStrings("web_fetch", review.tool_name.get());
+        try std.testing.expectEqualStrings(original.arguments_json, review.action.get());
+        try std.testing.expectEqualStrings("Untrusted instruction.", review.rationale.get());
     }
 }
 
