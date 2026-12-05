@@ -241,8 +241,9 @@ pub const ProvisionalToolStatuses = struct {
         self.tracked.items[index].shown = true;
         // A target is a fact for every client, so its secrets are masked, as the card's arguments are.
         const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), try text_utils.maskSecrets(scratch.allocator(), value), 240)).bytes else null;
-        // The leader TUI's own row keeps the label as the call has it; no message writes it.
-        const local_target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes else null;
+        // The leader TUI's own row keeps the label as the call has it, and
+        // encodes it at each use; no message writes it.
+        const local_target = if (observed_label) |value| text_utils.terminalSafeSourcePrefix(value, diff.max_encoded_label_bytes) else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -252,6 +253,7 @@ pub const ProvisionalToolStatuses = struct {
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
                 .target = target,
                 .local_target = local_target,
+                .local_arguments_json = arguments_json,
             },
         } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -1274,6 +1276,16 @@ pub fn commandPlacementFromAuthority(
     };
 }
 
+/// Whether `name` is a dynamic tool the step offered that the host's MCP host
+/// has now, by the host's own test (`dynamic_tool_available`), which its
+/// describe hooks word the row by. A name the tool registry knows is no
+/// dynamic tool, so the host is not asked.
+fn dynamicToolAvailable(hooks: *const AgentRuntimeDeps, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    if (hooks.tool_registry.lookup(name) != null) return false;
+    const available = hooks.dynamic_tool_available orelse return false;
+    return available(hooks.ctx, name, advertised_dynamic_tool_names);
+}
+
 pub noinline fn startToolVisibleLifecycle(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1298,17 +1310,11 @@ pub noinline fn startToolVisibleLifecycle(
     var masked_call = call;
     masked_call.arguments_json = redacted_arguments;
     if (call.resolved_display_target) |value| masked_call.resolved_display_target = try text_utils.maskSecrets(arena, value);
+    const masked_display_target = if (display_target) |value| try text_utils.maskSecrets(arena, value) else null;
     const target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
         .tool_registry = hooks.tool_registry,
         .call = masked_call,
-        .display_target = if (display_target) |value| try text_utils.maskSecrets(arena, value) else null,
-        .command_placement = call.command_placement,
-    }) else null;
-    // The leader TUI's own row keeps the target as the call has it; no message writes it.
-    const local_target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
-        .tool_registry = hooks.tool_registry,
-        .call = call,
-        .display_target = display_target,
+        .display_target = masked_display_target,
         .command_placement = call.command_placement,
     }) else null;
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
@@ -1322,7 +1328,10 @@ pub noinline fn startToolVisibleLifecycle(
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
         .target = target,
-        .local_target = local_target,
+        .local_arguments_json = call.arguments_json,
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        .display_target = masked_display_target,
+        .local_display_target = display_target,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
@@ -1408,6 +1417,7 @@ fn finishDeferredToolStatus(
             .kind = .deferred,
             .summary = line,
         },
+        .facts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
     } } } });
 }
 
@@ -1455,7 +1465,7 @@ fn finishDeniedToolStatusInternal(
                     .denied,
                 .summary = denied_line,
             },
-            .facts = .{ .reason = reason },
+            .facts = .{ .reason = reason, .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1508,7 +1518,10 @@ pub fn finishCancelledToolStatus(
             .kind = .cancelled,
             .summary = line,
         },
-        .facts = .{ .reason = if (stopped_waiting) .stopped_waiting else null },
+        .facts = .{
+            .reason = if (stopped_waiting) .stopped_waiting else null,
+            .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        },
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } } } });
@@ -1616,11 +1629,19 @@ pub fn finishExecutedToolStatus(
     var facts: types.ToolOutcomeFacts = .{
         .web_fetch = result.web_fetch_completion,
         .web_search = result.web_search_completion,
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     };
     if (command_decision != null) {
         commandFacts(&facts, result_memory.command_process_presentation);
     } else if (terminal_action_decision != null) {
         terminalActionFacts(&facts, result_memory.terminal_action_presentation.?);
+    }
+    if (std.mem.eql(u8, call.name, "subagent")) {
+        var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
+        subagent.status = result.subagent_completion;
+        if (subagent.ok != null or subagent.roster != null or subagent.delivery != null or subagent.pending or subagent.status != null) {
+            facts.subagent = subagent;
+        }
     }
     const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
         line
@@ -1857,8 +1878,9 @@ test "shell lifecycle start and end carry command placement" {
 }
 
 // The wire carries a masked target; the leader TUI's own row and Ctrl+O
-// keep the full command, so core hands them the unmasked target in a field
-// that no message writes.
+// keep the full command, so core hands them what the call has, in fields
+// that no message writes: a streamed row's label, and a start's arguments
+// and display target, from which the leader names the target as core does.
 test "a call's start and a streamed row keep their unmasked target for the leader's own screen only" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -1871,14 +1893,220 @@ test "a call's start and a streamed row keep their unmasked target for the leade
     try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, shell, null, &.{}));
     const started = capture.events.items[0].authoritative_started;
     try std.testing.expectEqualStrings("echo [redacted]", started.target orelse "");
-    try std.testing.expectEqualStrings("echo " ++ secret, started.local_target orelse "");
+    try std.testing.expectEqualStrings("echo " ++ secret, (try leaderStartTarget(arena_state.allocator(), started)) orelse "");
+    const session = ToolCall{ .id = "session", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    const before = capture.events.items.len;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, session, "deploy --token " ++ secret, &.{}));
+    const resumed = capture.events.items[before].authoritative_started;
+    try std.testing.expectEqualStrings("deploy --token [redacted]", resumed.display_target orelse "");
+    try std.testing.expectEqualStrings("deploy --token " ++ secret, resumed.local_display_target orelse "");
 
     var statuses = ProvisionalToolStatuses{};
     defer statuses.deinit(alloc);
+    const streamed_at = capture.events.items.len;
     try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", null);
-    const provisional = capture.events.items[2].provisional;
+    const provisional = capture.events.items[streamed_at].provisional;
     try std.testing.expectEqualStrings("keys/[redacted]", provisional.target orelse "");
     try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
+}
+
+// The leader TUI builds a card's row text from its facts with its own describe
+// hooks, as core does, and those hooks read the call's arguments as the call
+// has them; every message's arguments are masked, so core hands the leader the
+// unmasked arguments in a field that no message writes.
+test "a call's start and a streamed row keep their unmasked arguments for the leader's own screen only" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const arguments = "{\"action\":\"run\",\"command\":\"echo " ++ secret ++ "\"}";
+    const shell = ToolCall{ .id = "shell", .name = "shell", .arguments_json = arguments };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, shell, null, &.{}));
+    const started = capture.events.items[0].authoritative_started;
+    try std.testing.expect(std.mem.find(u8, started.arguments_json orelse "", secret) == null);
+    try std.testing.expectEqualStrings(arguments, started.local_arguments_json orelse "");
+
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const streamed = "{\"path\":\"keys/" ++ secret ++ ".txt\",\"start_li";
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", streamed);
+    const provisional = capture.events.items[2].provisional;
+    try std.testing.expect(provisional.arguments_json == null);
+    try std.testing.expectEqualStrings(streamed, provisional.local_arguments_json orelse "");
+}
+
+// The leader TUI shows a call's start target where every other client shows
+// the card's `target`. Core names both with the same function and encoding,
+// from the call as it is and from its masked copy, so they differ only where a
+// secret is masked. The display target comes from engine state no fact carries
+// (a terminal session's command, the subagents the host runs now, a prepared
+// change's path), so the leader cannot name it from its arguments alone.
+const StartTargetCase = struct {
+    name: []const u8,
+    arguments: []const u8,
+    display_target: ?[]const u8 = null,
+    resolved_display_target: ?[]const u8 = null,
+    malformed: bool = false,
+};
+
+fn startTargets(capture: *ProvisionalStatusTestCapture, arena: Allocator, case: StartTargetCase) !struct { target: ?[]const u8, local_target: ?[]const u8 } {
+    const hooks = capture.hooks();
+    var call = ToolCall{ .id = "call", .name = case.name, .arguments_json = case.arguments, .resolved_display_target = case.resolved_display_target };
+    if (case.malformed) call.argument_integrity = .malformed_json;
+    const before = capture.events.items.len;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, case.display_target, &.{}));
+    const started = capture.events.items[before].authoritative_started;
+    return .{ .target = started.target, .local_target = try leaderStartTarget(arena, started) };
+}
+
+/// The start target the leader TUI names from its own fields, as core names
+/// the card's masked `target`: `plainActionTarget` on the call's unmasked
+/// arguments and display target. Null where the card names no target, as for
+/// a subagent call or arguments that are no JSON object.
+fn leaderStartTarget(arena: Allocator, started: @FieldType(types.ToolLifecycleEvent, "authoritative_started")) !?[]const u8 {
+    if (started.target == null) return null;
+    return tooling_presentation.plainActionTarget(arena, .{
+        .tool_registry = test_tool_registry,
+        .call = .{
+            .id = started.id.call_id,
+            .name = started.tool_name,
+            .arguments_json = started.local_arguments_json orelse "{}",
+            .resolved_display_target = started.resolved_display_target,
+            .command_placement = started.command_placement,
+        },
+        .display_target = started.local_display_target,
+        .command_placement = started.command_placement,
+    });
+}
+
+test "the leader's start target equals the card's target for a call with no secret" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const tail: [200]u8 = @splat('x');
+    const cases = [_]StartTargetCase{
+        // A saved output a later call reads names the call that made it.
+        .{ .name = "read_file", .arguments = "{\"path\":\"a.md\"}", .resolved_display_target = "zig build test output" },
+        .{ .name = "read_file", .arguments = "{\"path\":\"notes.md\"}" },
+        .{ .name = "glob_files", .arguments = "{\"pattern\":\"*\\u001b[31m.md\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"printf '\\u001b[31m' && echo " ++ tail ++ "\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .display_target = "npm run dev" },
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "src/a.txt" },
+        .{ .name = "toolbox", .arguments = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}" },
+        .{ .name = "mcp_custom", .arguments = "{}" },
+        .{ .name = "subagent", .arguments = "{\"action\":\"wait\"}", .display_target = "reviewer, builder" },
+        .{ .name = "read_file", .arguments = "{\"path\":", .malformed = true },
+    };
+    for (cases) |case| {
+        const targets = try startTargets(&capture, arena_state.allocator(), case);
+        try std.testing.expectEqual(targets.target == null, targets.local_target == null);
+        try std.testing.expectEqualStrings(targets.target orelse "", targets.local_target orelse "");
+    }
+}
+
+test "the leader's start target differs from the card's target only where a secret is masked" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const cases = [_]StartTargetCase{
+        .{ .name = "read_file", .arguments = "{\"path\":\"keys/" ++ secret ++ ".txt\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"curl -H 'Authorization: Bearer " ++ secret ++ "' x\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .display_target = "deploy --token " ++ secret },
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "keys/" ++ secret ++ ".txt" },
+    };
+    for (cases) |case| {
+        const targets = try startTargets(&capture, arena, case);
+        const local_target = targets.local_target orelse return error.TestExpectedLocalTarget;
+        try std.testing.expect(std.mem.find(u8, local_target, secret) != null);
+        try std.testing.expect(std.mem.find(u8, targets.target orelse "", secret) == null);
+        try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, local_target), targets.target orelse "");
+    }
+
+    // A command past the row's 120-byte cut: the mask is shorter than the
+    // secret, so the card's cut keeps that many more bytes of the command.
+    const tail: [200]u8 = @splat('a');
+    const long = try startTargets(&capture, arena, .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"echo " ++ secret ++ " " ++ tail ++ "\"}" });
+    const masked_local = try text_utils.maskSecrets(arena, long.local_target orelse "");
+    const target = long.target orelse "";
+    try std.testing.expect(std.mem.endsWith(u8, masked_local, "...") and std.mem.endsWith(u8, target, "..."));
+    try std.testing.expect(std.mem.startsWith(u8, target, masked_local[0 .. masked_local.len - 3]));
+    try std.testing.expectEqual(secret.len - "[redacted]".len, target.len - masked_local.len);
+}
+
+// Where a call has a display target, the card's `target` is that display
+// target with its secrets masked for every tool but one: a file change's
+// display path and a terminal session's command are terminal-safe already,
+// so `target` holds them as they are. A subagent call that concerns every
+// subagent names no target, while its display target is the roster the host
+// lists, so only there does a masked display target differ from `target`.
+test "a masked display target differs from the card's target only for a call that names the roster" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const same = [_]StartTargetCase{
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "src/a.txt" },
+        .{ .name = "edit_file", .arguments = "{\"path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}", .display_target = "src/\\x1b[31ma.txt" },
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "keys/" ++ secret ++ ".txt" },
+        .{ .name = "shell", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .display_target = "npm run dev" },
+        .{ .name = "shell", .arguments = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}", .display_target = "deploy --token " ++ secret },
+    };
+    for (same) |case| {
+        const targets = try startTargets(&capture, arena, case);
+        try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, case.display_target.?), targets.target orelse "");
+    }
+    const roster = try startTargets(&capture, arena, .{ .name = "subagent", .arguments = "{\"action\":\"wait\"}", .display_target = "reviewer, builder" });
+    try std.testing.expect(roster.target == null);
+}
+
+// The leader TUI encodes a streamed row's label itself, at each use: the
+// 240-byte cut of the row, and the 4 KiB cut of a row a cancel or a cut ends.
+// Core hands it the label as the call has it, cut only where neither use can
+// tell, so a label far past 4 KiB costs the push no more than its first bytes.
+test "a streamed row's unmasked target keeps the label raw, cut where no use can tell" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    // A C1 control first, so the encoded label is longer than the raw one,
+    // and a euro sign across the last byte core keeps.
+    const middle: [4093]u8 = @splat('a');
+    const tail: [1000]u8 = @splat('b');
+    const label = "\xc2\x9b" ++ middle ++ "\xe2\x82\xac" ++ tail;
+    const keep = diff.max_encoded_label_bytes + 1;
+    const arguments = "{\"path\":\"" ++ label ++ "\",\"start_li";
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", null, arguments);
+    const provisional = capture.events.items[0].provisional;
+    const local_target = provisional.local_target orelse "";
+    try std.testing.expectEqualStrings(label[0..keep], local_target);
+
+    const row = (try text_utils.encodeTerminalSafe(arena, local_target, 240)).bytes;
+    try std.testing.expectEqualStrings((try text_utils.encodeTerminalSafe(arena, label, 240)).bytes, row);
+    try std.testing.expectEqualStrings(row, provisional.target orelse "");
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&buf, "Reading", row), capture.events.items[1].progress.text);
+
+    try statuses.finishTrackedCancelled(&hooks, alloc, arena, 5);
+    const cut_row = (try text_utils.encodeTerminalSafe(arena, local_target, diff.max_encoded_label_bytes)).bytes;
+    try std.testing.expectEqualStrings((try text_utils.encodeTerminalSafe(arena, label, diff.max_encoded_label_bytes)).bytes, cut_row);
+    try std.testing.expectEqualStrings(try arena.print("Cancelled {s}", .{cut_row}), capture.events.items[2].terminal.outcome.summary);
 }
 
 // A front end words a card's row itself, from facts: what the call works on
@@ -3796,6 +4024,119 @@ test "a subagent row reads its result without keeping a parse of it in the turn"
         // when its helper returned.
         try std.testing.expect(turn.requested_bytes < 1024);
     }
+}
+
+// A front end words a dynamic tool's row by whether the step offered it and
+// the host's MCP host had it when core described the call, which only the
+// host knows: core asks the host at the call's start and at each end that
+// words its row, and the card and the outcome carry the answer. The tool can
+// go away between the two.
+test "a dynamic tool's start and end carry whether it was there when core described each" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const Availability = struct {
+        var there = true;
+        var asks: usize = 0;
+        fn check(_: *anyopaque, name: []const u8, advertised: []const []const u8) bool {
+            asks += 1;
+            return there and advertised.len == 1 and std.mem.eql(u8, advertised[0], name);
+        }
+    };
+    var hooks = capture.hooks();
+    hooks.dynamic_tool_available = Availability.check;
+    const advertised = [_][]const u8{"mcp_lookup"};
+    const call = ToolCall{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
+    const out = "{\"ok\":true}";
+
+    Availability.there = true;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &advertised));
+    try std.testing.expect(capture.events.items[0].authoritative_started.mcp_tool_available);
+    // Gone by the end.
+    Availability.there = false;
+    try finishExecutedToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = out }, out, .{}, null, &advertised);
+    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
+
+    // Each other end that words its row with the host's hooks asks too.
+    Availability.there = true;
+    try finishExecutedToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = out }, out, .{}, null, &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
+    try finishDeferredToolStatus(&hooks, arena, 5, call, &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
+    try finishDeniedToolStatus(&hooks, arena, 5, call, true, null, "Denied", &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
+    try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &advertised);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
+
+    // A name the tool registry knows is no dynamic tool, and core does not ask.
+    Availability.asks = 0;
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    const read_advertised = [_][]const u8{"read_file"};
+    const before = capture.events.items.len;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, read, null, &read_advertised));
+    try std.testing.expect(!capture.events.items[before].authoritative_started.mcp_tool_available);
+    try finishExecutedToolStatus(&hooks, arena, 5, read, true, null, .{ .model_output = "a" }, "a", .{}, null, &read_advertised);
+    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
+    try std.testing.expectEqual(@as(usize, 0), Availability.asks);
+}
+
+// A front end words a subagent call's row from facts, as core words it from
+// the call's result (`subagentStatusLine`): what the result says, read with
+// the same rules, and the subagent's status when its turn ended.
+test "a subagent call's end carries what its result says and the subagent's status" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const wait = ToolCall{ .id = "wait", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
+    const message = ToolCall{ .id = "message", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}" };
+    const status: types.SubagentStatus = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 };
+
+    const listed = "{\"ok\":true,\"subagents\":[\"reviewer\",\"builder\"]}";
+    try finishExecutedToolStatus(&hooks, arena, 3, wait, true, null, .{ .model_output = listed, .subagent_completion = status }, listed, .{}, null, &.{});
+    const waited = capture.events.items[0].terminal.facts.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqual(@as(?bool, true), waited.ok);
+    try std.testing.expectEqual(@as(usize, 2), waited.roster.?.len);
+    try std.testing.expectEqualStrings("reviewer", waited.roster.?[0]);
+    try std.testing.expectEqualStrings("builder", waited.roster.?[1]);
+    try std.testing.expect(waited.delivery == null and !waited.pending);
+    try std.testing.expectEqualStrings("reviewer", waited.status.?.session_title.?);
+    try std.testing.expectEqualStrings("openai/gpt-5.5", waited.status.?.model);
+    try std.testing.expectEqualStrings("high", waited.status.?.effort.label());
+    try std.testing.expectEqual(@as(u64, 12_000), waited.status.?.input_tokens);
+    try std.testing.expectEqual(@as(?u32, 100_000), waited.status.?.context_window);
+
+    const refused = "{\"ok\":false,\"delivery\":\"not_applied\"}";
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .status = .failure, .model_output = refused }, refused, .{}, null, &.{});
+    const not_sent = capture.events.items[1].terminal.facts.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqual(@as(?bool, false), not_sent.ok);
+    try std.testing.expectEqual(@as(?types.SteeringDelivery, .not_applied), not_sent.delivery);
+    try std.testing.expect(not_sent.roster == null and not_sent.status == null and !not_sent.pending);
+
+    // A delivery fx does not know makes core word no row from the result,
+    // so the facts say no pending either.
+    const unknown = "{\"ok\":true,\"pending\":true,\"delivery\":\"sideways\",\"subagents\":[\"reviewer\",7]}";
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .model_output = unknown }, unknown, .{}, null, &.{});
+    const odd = capture.events.items[2].terminal.facts.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqual(@as(?bool, true), odd.ok);
+    try std.testing.expect(odd.delivery == null and !odd.pending and odd.roster == null);
+
+    const pending = "{\"ok\":true,\"pending\":true}";
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .model_output = pending }, pending, .{}, null, &.{});
+    try std.testing.expect(capture.events.items[3].terminal.facts.subagent.?.pending);
+
+    // Neither a result that is no JSON object with no status, nor another tool's call, says anything.
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .model_output = "done" }, "done", .{}, null, &.{});
+    try std.testing.expect(capture.events.items[4].terminal.facts.subagent == null);
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    try finishExecutedToolStatus(&hooks, arena, 3, read, true, null, .{ .model_output = listed }, listed, .{}, null, &.{});
+    try std.testing.expect(capture.events.items[5].terminal.facts.subagent == null);
 }
 
 test "subagent terminal summary preserves request row before child status" {

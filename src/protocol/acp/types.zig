@@ -335,6 +335,10 @@ pub const ToolPresentation = struct {
     path: ?[]const u8 = null,
     /// Where an admitted shell command runs: `local`, `remote` or `isolated`.
     placement: ?[]const u8 = null,
+    /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call.
+    mcp_tool_available: bool = false,
+    /// The display target fx resolved for the call, with its secrets masked, whenever it has one.
+    display_target: ?[]const u8 = null,
 };
 
 /// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
@@ -352,6 +356,12 @@ fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, firs
             try writeJsonStr(value, w);
         }
     }
+    if (presentation.display_target) |value| {
+        try w.writeAll(if (wrote_any) ",\"displayTarget\":" else "\"displayTarget\":");
+        wrote_any = true;
+        try writeJsonStr(value, w);
+    }
+    if (presentation.mcp_tool_available) try w.writeAll(if (wrote_any) ",\"mcpToolAvailable\":true" else "\"mcpToolAvailable\":true");
 }
 
 /// The update that gives a card new facts of its presentation, such as the
@@ -426,6 +436,9 @@ pub const ToolOutcome = struct {
     command_ended: bool = false,
     fetch: ?ToolFetch = null,
     search: ?ToolSearch = null,
+    subagent: ?ToolSubagent = null,
+    /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call's end.
+    mcp_tool_available: bool = false,
     /// The name under which fx saved a `shell` call's whole output in the session's store, as
     /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
     output_file: ?[]const u8 = null,
@@ -451,6 +464,71 @@ pub const ToolSearch = struct {
     searches: u32,
     duration_ms: u64,
 };
+
+/// What a `subagent` call's result says, as the facts fx's terminal words the
+/// call's row from. Each field is left out when the result does not say it.
+pub const ToolSubagent = struct {
+    ok: ?bool = null,
+    /// The subagents a successful result lists.
+    roster: ?[]const []const u8 = null,
+    /// Where a message went: `queued`, `applied`, or `notApplied`.
+    delivery: ?[]const u8 = null,
+    /// The subagent still runs.
+    pending: bool = false,
+    status: ?ToolSubagentStatus = null,
+};
+
+/// The subagent's session title, model, effort and context use when its turn ended.
+pub const ToolSubagentStatus = struct {
+    title: ?[]const u8 = null,
+    model: []const u8,
+    effort: []const u8,
+    input_tokens: u64,
+    context_window: ?u32 = null,
+};
+
+fn writeToolSubagent(w: *std.Io.Writer, subagent: ToolSubagent) !void {
+    try w.writeAll(",\"subagent\":{");
+    var comma = false;
+    if (subagent.ok) |ok| {
+        try w.writeAll(if (ok) "\"ok\":true" else "\"ok\":false");
+        comma = true;
+    }
+    if (subagent.roster) |names| {
+        try w.writeAll(if (comma) ",\"roster\":[" else "\"roster\":[");
+        for (names, 0..) |name, index| {
+            if (index > 0) try w.writeByte(',');
+            try writeJsonStr(name, w);
+        }
+        try w.writeByte(']');
+        comma = true;
+    }
+    if (subagent.delivery) |delivery| {
+        try w.writeAll(if (comma) ",\"delivery\":" else "\"delivery\":");
+        try writeJsonStr(delivery, w);
+        comma = true;
+    }
+    if (subagent.pending) {
+        try w.writeAll(if (comma) ",\"pending\":true" else "\"pending\":true");
+        comma = true;
+    }
+    if (subagent.status) |status| {
+        try w.writeAll(if (comma) ",\"status\":{" else "\"status\":{");
+        if (status.title) |title| {
+            try w.writeAll("\"title\":");
+            try writeJsonStr(title, w);
+            try w.writeByte(',');
+        }
+        try w.writeAll("\"model\":");
+        try writeJsonStr(status.model, w);
+        try w.writeAll(",\"effort\":");
+        try writeJsonStr(status.effort, w);
+        try w.print(",\"inputTokens\":{d}", .{status.input_tokens});
+        if (status.context_window) |window| try w.print(",\"contextWindow\":{d}", .{window});
+        try w.writeByte('}');
+    }
+    try w.writeByte('}');
+}
 
 /// The update that gives a tool card its outcome, for a client that lists
 /// `sh.fx/toolPresentation`: how the call ended, as facts, and the path fx
@@ -487,6 +565,8 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
         try w.writeByte('}');
     }
     if (outcome.search) |search| try w.print(",\"search\":{{\"searches\":{d},\"durationMs\":{d}}}", .{ search.searches, search.duration_ms });
+    if (outcome.subagent) |subagent| try writeToolSubagent(w, subagent);
+    if (outcome.mcp_tool_available) try w.writeAll(",\"mcpToolAvailable\":true");
     if (outcome.output_file) |name| {
         try w.writeAll(",\"outputFile\":");
         try writeJsonStr(name, w);

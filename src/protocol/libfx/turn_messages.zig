@@ -238,6 +238,8 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 .group = started.presentation_group_id,
                 .replaces = started.reconciles_provisional_call_id,
                 .target = started.target,
+                .mcp_tool_available = started.mcp_tool_available,
+                .display_target = started.display_target,
             });
         },
         .terminal => |terminal| {
@@ -310,6 +312,10 @@ pub const CardPresentation = struct {
     replaces: ?[]const u8 = null,
     /// What the call works on, as core names it.
     target: ?[]const u8 = null,
+    /// The call's tool is a dynamic tool the step offered that the host's MCP host had.
+    mcp_tool_available: bool = false,
+    /// The display target the host resolved for the call, masked, as core names it.
+    display_target: ?[]const u8 = null,
 };
 
 /// How a call ended, as the facts `sh.fx/toolCall`'s `outcome` carries,
@@ -342,6 +348,21 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
             },
         } else null,
         .search = if (facts.web_search) |search| .{ .searches = search.searches, .duration_ms = search.duration_ms } else null,
+        .mcp_tool_available = facts.mcp_tool_available,
+        .subagent = if (facts.subagent) |subagent| .{
+            .ok = subagent.ok,
+            .roster = subagent.roster,
+            .delivery = if (subagent.delivery) |delivery| try camelName(arena, @tagName(delivery)) else null,
+            .pending = subagent.pending,
+            .status = if (subagent.status) |status| .{
+                .title = status.session_title,
+                .model = status.model,
+                // The effort's name is held in the value itself, so it is copied out of this frame.
+                .effort = try arena.dupe(u8, status.effort.label()),
+                .input_tokens = status.input_tokens,
+                .context_window = status.context_window,
+            } else null,
+        } else null,
     };
 }
 
@@ -399,9 +420,12 @@ fn toolPresentation(arena: Allocator, call: ToolCall, card: CardPresentation) Al
         .target = card.target,
         .path = call.resolved_display_target,
         .placement = if (call.command_placement) |placement| @tagName(placement) else null,
+        .mcp_tool_available = card.mcp_tool_available,
+        .display_target = card.display_target,
     };
     const known = presentation.provisional or presentation.activity != null or presentation.group != null or presentation.replaces != null or
-        presentation.target != null or presentation.path != null or presentation.placement != null;
+        presentation.target != null or presentation.path != null or presentation.placement != null or presentation.mcp_tool_available or
+        presentation.display_target != null;
     return if (known) presentation else null;
 }
 

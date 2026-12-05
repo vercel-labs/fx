@@ -2939,6 +2939,7 @@ fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
             .describe_tool_action = describeToolAction,
             .describe_tool_action_completed = describeToolActionCompleted,
             .describe_tool_action_denied = describeToolActionDenied,
+            .dynamic_tool_available = dynamicToolAvailableHook,
             // Bound on every turn: a member that does not list session.compaction still gets the done line.
             .compaction_activity = .{
                 .begin = compactionBegin,
@@ -3600,6 +3601,19 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
 
 fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // A wait, or a status that names no agent, concerns every subagent this
+    // session runs, so its row names them as its host lists them now, as the
+    // TUI's does: `waiting for reviewer, builder`.
+    if (try tool_presentation.subagentRoster(call)) |roster| {
+        const subagent_host = ctx.session.subagent_host orelse return null;
+        return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={s}", .{ call.id, @errorName(err) });
+                break :blk null;
+            },
+        };
+    }
     const main_record = server.holdMain(ctx.session);
     defer main_record.drop();
     return tool_presentation.resolveTerminalDisplayTarget(
@@ -3643,6 +3657,12 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+/// Core's question for a card's facts: the same test the describe hooks word an MCP row by.
+fn dynamicToolAvailableHook(raw_ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return lifecycleDynamicMcpToolAvailable(ctx, name, advertised_dynamic_tool_names);
 }
 
 fn lifecycleDynamicMcpToolAvailable(ctx: *AcpContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -8285,6 +8305,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
+        .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
@@ -9915,6 +9936,194 @@ test "three clients of a session get the same bytes for a shell call with a noti
     ++ "\n", owner);
 }
 
+// Pins what a subagent call's result says, which fx's terminal words the
+// call's row from (`subagentStatusLine`): only the client that lists
+// `sh.fx/toolPresentation` gets it in `outcome.subagent`, with the subagent's
+// status when its turn ended; the others keep their bytes (R-S14c2-draw, row
+// text A).
+test "three clients of a session get the same bytes for subagent calls, and only the client that lists sh.fx/toolPresentation gets what their results say" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const ends = [_]struct { id: []const u8, arguments: []const u8, kind: types.ToolOutcomeKind, subagent: types.SubagentOutcomeFacts }{
+        .{ .id = "call_1", .arguments = "{\"action\":\"wait\"}", .kind = .completed, .subagent = .{
+            .ok = true,
+            .roster = &roster,
+            .status = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+        } },
+        .{ .id = "call_2", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}", .kind = .failed, .subagent = .{ .ok = false, .delivery = .not_applied } },
+        .{ .id = "call_3", .arguments = "{\"action\":\"message\",\"agent\":\"builder\",\"message\":\"Build it\"}", .kind = .completed, .subagent = .{
+            .ok = true,
+            .pending = true,
+            .status = .{ .model = "openai/gpt-5.5", .effort = .auto, .input_tokens = 0, .context_window = null },
+        } },
+    };
+    for (ends) |end| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "subagent",
+            .activity_kind = .subagent,
+            .arguments_json = end.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .outcome = .{ .kind = end.kind, .summary = "subagent" },
+            .facts = .{ .subagent = end.subagent },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","subagent":{"ok":true,"roster":["reviewer","builder"],"status":{"title":"reviewer","model":"openai/gpt-5.5","effort":"high","inputTokens":12000,"contextWindow":100000}}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","subagent":{"ok":false,"delivery":"notApplied"}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins whether a dynamic tool was there when fx described its call, at the
+// start and at the end, which fx's terminal words the row by ("Running MCP"
+// or "Working"): only the client that lists `sh.fx/toolPresentation` gets it,
+// as `mcpToolAvailable` on the card and on the outcome, and the tool can go away
+// between the two. The others keep their bytes (R-S14c2-draw, row text A).
+test "three clients of a session get the same bytes for dynamic tool calls, and only the client that lists sh.fx/toolPresentation learns whether each tool was there" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // There at the start and gone at the end; then there at both.
+    const calls = [_]struct { id: []const u8, at_end: bool }{ .{ .id = "call_1", .at_end = false }, .{ .id = "call_2", .at_end = true } };
+    for (calls) |call| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "mcp_lookup",
+            .activity_kind = .mcp,
+            .arguments_json = "{}",
+            .target = "mcp_lookup",
+            .mcp_tool_available = true,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .outcome = .{ .kind = .completed, .summary = "Ran MCP mcp_lookup" },
+            .facts = .{ .mcp_tool_available = call.at_end },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpToolAvailable":true}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpToolAvailable":true}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","mcpToolAvailable":true}}}}}}
+    ++ "\n", owner);
+}
+
 /// What a client that joins a card's result text in order reads in `wire` for `call_id`: the
 /// parts' frames, the text they hold (owned), and whether the last part ended the text. No
 /// frame passes the 8 MiB of fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig).
@@ -10983,6 +11192,107 @@ test "three clients of a session get the same bytes for a command's output end, 
     ++ "\n", owner);
 }
 
+// Pins the display target a front end words a card's row with, as fx's
+// terminal does: the client that lists `sh.fx/toolPresentation` gets it in
+// `displayTarget` whenever fx has one, with its secrets masked, even where it
+// equals `target`, and gets none when fx has none. A file change denied before
+// it was prepared has none, and its row names the path from its arguments; once
+// prepared, it has its display path. A terminal session has its command once fx
+// finds it. A subagent call that concerns every subagent names no target, and
+// its display target is the roster. The others keep their bytes.
+test "three clients of a session get the same bytes for calls with and without a display target, and only the client that lists sh.fx/toolPresentation gets it" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const starts = [_]struct { call: ToolCall, display_target: ?[]const u8 }{
+        // A file change denied before it was prepared, then one prepared.
+        .{ .call = .{ .id = "call_1", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" }, .display_target = null },
+        .{ .call = .{ .id = "call_2", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" }, .display_target = "src/a.txt" },
+        // A terminal session whose command fx does not know, then one whose command it found.
+        .{ .call = .{ .id = "call_3", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }, .display_target = null },
+        .{ .call = .{ .id = "call_4", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }, .display_target = "deploy --token sk-abcdefghijklmnopqrstuvwxyz123456" },
+        // A subagent call that concerns every subagent.
+        .{ .call = .{ .id = "call_5", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" }, .display_target = "reviewer, builder" },
+    };
+    for (starts) |start| {
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, start.call, start.display_target, &.{});
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const cards = [_][]const u8{
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{"path":"a.txt","content":"x"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{"path":"a.txt","content":"x"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"shell","title":"Waiting for","kind":"execute","status":"pending","rawInput":{"action":"interact","session_id":"shell-1"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"shell","title":"Waiting for","kind":"execute","status":"pending","rawInput":{"action":"interact","session_id":"shell-1"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"}
+        ,
+    };
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(cards[0] ++ "}}}\n" ++ cards[1] ++ "}}}\n" ++ cards[2] ++ "}}}\n" ++ cards[3] ++ "}}}\n" ++ cards[4] ++ "}}}\n", neither);
+    const listed = ",\"_meta\":{\"sh.fx/toolCall\":{\"internal\":false}}}}}\n";
+    try std.testing.expectEqualStrings(cards[0] ++ listed ++ cards[1] ++ listed ++ cards[2] ++ listed ++ cards[3] ++ listed ++ cards[4] ++ listed, only_tool_call);
+    try std.testing.expectEqualStrings(cards[0] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write","target":"file"}}}}}
+    ++ "\n" ++ cards[1] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write","target":"src/a.txt","displayTarget":"src/a.txt"}}}}}
+    ++ "\n" ++ cards[2] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"shell-1"}}}}}
+    ++ "\n" ++ cards[3] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"deploy --token [redacted]","displayTarget":"deploy --token [redacted]"}}}}}
+    ++ "\n" ++ cards[4] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent","displayTarget":"reviewer, builder"}}}}}
+    ++ "\n", owner);
+}
+
 // A card's target is a fact every client that lists sh.fx/toolPresentation
 // gets, so a secret in a command or a streamed path is masked in it, as it
 // is in the card's arguments (X161). The bytes come from core's own start
@@ -11073,7 +11383,7 @@ test "three clients of a session get a card's target with its secrets masked, as
     try server.replayRunningCopy(member, alloc, session);
     try std.testing.expect(std.mem.find(u8, joiner_wire.bytes.items, "keys/[redacted]") != null);
     for ([_][]const u8{ owner_wire.bytes.items, wires[0].bytes.items, wires[1].bytes.items, joiner_wire.bytes.items }) |bytes| {
-        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget" }) |needle| {
+        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget", "local_arguments", "localArguments", "local_display", "localDisplay" }) |needle| {
             try std.testing.expect(std.mem.find(u8, bytes, needle) == null);
         }
     }
@@ -11588,6 +11898,61 @@ test "a turn's save empties its running copy, a later update waits for the turn'
 
     server.releaseRunningCopy(session, .turn_ended);
     try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
+}
+
+// A wait, or a status that names no agent, concerns every subagent, so the
+// display target of its call names them as the host lists them now. fx acp
+// reads its own subagent host for that, as the TUI does, so the card's
+// displayTarget is the same in every host.
+test "fx acp names the subagents a call that concerns them all works on, as the TUI does" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, workspace, .auto);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    // A subagent's lines go only into a session that is on disk, with a turn.
+    try session.v2.?.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("delegated") } }, types.ConversationLanguage.default());
+    server.enableSubagentHost(session);
+    const subagents = session.subagent_host.?;
+    const child_state = @import("../core/subagent/child_state.zig");
+    var registry = try subagents.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-lander"), .message = try alloc.dupe(u8, "Land block B."), .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "1786460757753-lander", "lander", "", work);
+    try subagents.managed.state_store.save(alloc, registry);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all: ToolCall = .{ .id = "status_all", .name = "subagent", .arguments_json = "{\"action\":\"status\"}" };
+    try std.testing.expectEqualStrings("lander", (try resolveToolActionDisplayTarget(&ctx, arena, all)) orelse "");
+    // A call about one subagent names it itself.
+    const one: ToolCall = .{ .id = "status_one", .name = "subagent", .arguments_json = "{\"action\":\"status\",\"agent\":\"lander\"}" };
+    try std.testing.expect((try resolveToolActionDisplayTarget(&ctx, arena, one)) == null);
 }
 
 test "a report turn that yields stops as yielded and leaves its journal turn open" {

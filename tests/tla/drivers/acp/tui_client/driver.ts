@@ -28,8 +28,12 @@
 // a shell command whose output holds an escape sequence and a byte that is
 // not UTF-8 and that exits 2, a shell request with an invalid field, a
 // call that a deny rule refuses, a read whose arguments stream in first, so
-// its provisional row shows before the call starts, an MCP call, a web fetch that fails, and a
-// file edit with its committed diff and deferred completion), command
+// its provisional row shows before the call starts, an MCP call, a web fetch that fails, a
+// subagent call that starts lander, whose work never ends by itself, then a status call that
+// concerns every subagent, whose card names lander as its display target, then a call that
+// stops lander, so it owes no report (each subagent call's outcome says what its result
+// says), and a file edit with its committed diff and deferred
+// completion), command
 // output, MCP progress, web fetch progress, a compaction and the turn's end.
 // The story runs in ask mode, with rules that allow each call but the
 // refused one, so no call asks a person. Not covered: web search progress,
@@ -77,6 +81,9 @@ const EXIT_ID = "tui_client_exit_1";
 const INVALID_ID = "tui_client_invalid_1";
 const DENIED_ID = "tui_client_denied_1";
 const STREAM_ID = "tui_client_stream_1";
+const SUBAGENT_ID = "tui_client_subagent_1";
+const LANDER_ID = "tui_client_lander_1";
+const STOP_ID = "tui_client_stop_1";
 // The MCP fixture's echo tool, in its mode that sends one progress message before its result.
 const MCP_FIXTURE = join(import.meta.dir, "..", "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
@@ -90,8 +97,10 @@ const PROMPTS = ["Write the long reply.", "Read the note, fix the answer, then f
 const FINAL = "TUI_CLIENT_DONE";
 
 /// The story's replies, in order: the long reply, then (after the turn
-/// compacts first) a shell call, an edit, and the last reply.
-async function replies() {
+/// compacts first) a shell call, an edit, and the last reply. The status
+/// call waits for `landerWorking`, so both hosts list and stop a lander that
+/// is in its turn, not one whose message still waits.
+async function replies(landerWorking: Promise<void>) {
   const helpers = await targetHelpers();
   const usage = { inputTokens: { total: 900, noCache: 900, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 12, text: 12, reasoning: 0 } };
   const text = (delta: string, withUsage: boolean) => helpers.fakeGatewaySse([
@@ -111,6 +120,15 @@ async function replies() {
     helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
     // The settings' deny rule refuses every glob.
     helpers.fakeGatewayToolCall(DENIED_ID, "glob_files", { pattern: "*.md" }),
+    // Starts lander, whose work never ends by itself, so the status call after it names it.
+    helpers.fakeGatewayToolCall(LANDER_ID, "subagent", { action: "message", agent: "lander", message: "Land block B." }),
+    // A status call that concerns every subagent: its card names lander, and its outcome says ok.
+    async () => {
+      await landerWorking;
+      return helpers.fakeGatewayToolCall(SUBAGENT_ID, "subagent", { action: "status" });
+    },
+    // Stops lander's work, which then owes no report: a report is no turn hook point's (see above).
+    helpers.fakeGatewayToolCall(STOP_ID, "subagent", { action: "stop", agent: "lander" }),
     // A read whose arguments stream in first, so its row shows before the call starts.
     helpers.fakeGatewaySse([
       { type: "tool-input-start", id: STREAM_ID, toolName: "read_file" },
@@ -170,7 +188,18 @@ async function environment(folder: Folder, gateway: any, extra: Record<string, s
 
 async function startGateway() {
   const helpers = await targetHelpers();
-  return helpers.startFakeGateway(await replies(), {
+  let working = () => {};
+  const queue = await replies(new Promise<void>((resolve) => (working = resolve)));
+  return helpers.startDynamicFakeGateway(async (body: string) => {
+    // Lander works until main stops it: its requests get no answer.
+    if (body.includes("You are the subagent")) {
+      working();
+      return new Promise<Response>(() => {});
+    }
+    const next = queue.shift();
+    if (!next) return new Response("unexpected request", { status: 500 });
+    return typeof next === "function" ? await next(body) : next;
+  }, {
     models: [{ id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
   });
 }
@@ -362,6 +391,21 @@ try {
   const acp = sent.filter((message) => !fromSessionCode(message)).map((message) => acpWalk(message));
   const built = await tuiMessages(folder);
   const tui = built.messages.map((message) => tuiWalk(message));
+  // The subagent calls' outcomes say what their results say, and the status call's card names
+  // lander as its display target, on both sides, so the lists compare them.
+  for (const [side, list] of [["fx acp", acp], ["the TUI", tui]] as const) {
+    const said = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.outcome?.subagent).filter((value) => value !== undefined);
+    if (said.length !== 3 || said.some((value) => value.ok !== true)) {
+      failed = true;
+      console.log(`${side}: the subagent calls' outcomes say ${JSON.stringify(said)}, not three subagent outcomes with ok`);
+    } else console.log(`${side}: the subagent calls' outcomes say ${JSON.stringify(said)}`);
+    const status = list.find((message) => message.params?.update?.sessionUpdate === "tool_call" && message.params.update.rawInput?.action === "status");
+    const target = status?.params.update._meta?.["sh.fx/toolCall"]?.displayTarget;
+    if (target !== "lander") {
+      failed = true;
+      console.log(`${side}: the status call's card names ${JSON.stringify(target)} as its display target, not "lander"`);
+    } else console.log(`${side}: the status call's card names "lander" as its display target`);
+  }
   // The shadow changes nothing the TUI shows: no warning for an edit it could not report.
   if (built.screen.includes(UNREPORTED_EDIT)) {
     failed = true;

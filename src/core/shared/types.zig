@@ -316,7 +316,8 @@ pub const ToolOutcomeReason = enum {
 
 /// What core knows about how a call ended, as facts, on the terminal event
 /// beside the summary it words for fx's terminal. Each field is null when
-/// it does not apply. Borrowed for this push only; copies own `message`.
+/// it does not apply. Borrowed for this push only; copies own `message` and
+/// the strings of `subagent`.
 pub const ToolOutcomeFacts = struct {
     reason: ?ToolOutcomeReason = null,
     /// Why a `shell` action failed, in place of `reason`.
@@ -330,6 +331,31 @@ pub const ToolOutcomeFacts = struct {
     invalid_fields: ?usize = null,
     web_fetch: ?WebFetchCompletion = null,
     web_search: ?WebSearchCompletion = null,
+    /// What a `subagent` call's result says, for its row.
+    subagent: ?SubagentOutcomeFacts = null,
+    /// The call's tool is a dynamic tool the step offered that the host's MCP
+    /// host had when core described the call's end (`dynamic_tool_available`).
+    mcp_tool_available: bool = false,
+};
+
+/// What a `subagent` call's result says, as facts, for a front end that
+/// words the call's row itself, as core does (`subagentStatusLine`), with
+/// the same rules. Each field is null or false when the result does not
+/// say it.
+pub const SubagentOutcomeFacts = struct {
+    /// `ok`, when it is a bool.
+    ok: ?bool = null,
+    /// The subagents a result with `ok` true lists in `subagents`, in
+    /// order, when it lists at least one and each is a string.
+    roster: ?[]const []const u8 = null,
+    /// `delivery`, when it names a delivery fx knows.
+    delivery: ?SteeringDelivery = null,
+    /// `pending` is true. False too when `delivery` names one that fx does
+    /// not know, since core words no row from such a result.
+    pending: bool = false,
+    /// The subagent's session title, model, effort and context use when
+    /// its turn ended (the call's `subagent_completion`).
+    status: ?SubagentStatus = null,
 };
 
 /// The MCP server a call's tool is on, by its configured name, and the tool's
@@ -378,12 +404,22 @@ pub const ToolLifecycleEvent = union(enum) {
         /// file a read opens, with control bytes written as visible text;
         /// null until its arguments name it. Borrowed for this push only.
         target: ?[]const u8 = null,
-        /// Local to the leader TUI's own screen, never encoded: `target` with
-        /// its secrets as the call has them, which the TUI's own row and
-        /// Ctrl+O show, as they did before `target` was masked. No message
-        /// writes it, as no message writes the reply's staged source.
-        /// Borrowed for this push only.
+        /// Local to the leader TUI's own screen, never encoded: the label
+        /// `target` names, with its secrets and control bytes as the call has
+        /// them, which the TUI's own row and Ctrl+O show, as they did before
+        /// `target` was masked. Each use encodes it as core does: the row at
+        /// 240 bytes, a row a cancel or a cut ends at `max_encoded_label_bytes`.
+        /// Core keeps only its first `max_encoded_label_bytes + 1` bytes
+        /// (`text_utils.terminalSafeSourcePrefix`), which every such use encodes
+        /// as it encodes the whole label. No message writes it, as no message
+        /// writes the reply's staged source. Borrowed for this push only.
         local_target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: the call's
+        /// arguments as streamed so far, whole or not, with their secrets, for
+        /// the row text the TUI builds from the card's facts with its own
+        /// describe hooks, as core does. Every message's `rawInput` masks them.
+        /// Borrowed for this push only.
+        local_arguments_json: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,
@@ -404,14 +440,33 @@ pub const ToolLifecycleEvent = union(enum) {
         command_placement: ?CommandPlacement = null,
         /// What the call works on, as core's shared presentation names it
         /// (`tool_presentation.plainActionTarget`), with control bytes
-        /// written as visible text. Borrowed for this push only.
+        /// written as visible text. The leader TUI names its own, with the
+        /// secrets the call has, from `local_arguments_json` and
+        /// `local_display_target` with the same function. Borrowed for this
+        /// push only.
         target: ?[]const u8 = null,
-        /// Local to the leader TUI's own screen, never encoded: `target` with
-        /// its secrets as the call has them, which the TUI's own row and
-        /// Ctrl+O show, as they did before `target` was masked. No message
-        /// writes it, as no message writes the reply's staged source.
+        /// Local to the leader TUI's own screen, never encoded: the call's
+        /// arguments as the call has them, with their secrets, for the row text
+        /// the TUI builds from the card's facts with its own describe hooks, as
+        /// core does. `arguments_json` and every message's `rawInput` mask them.
         /// Borrowed for this push only.
-        local_target: ?[]const u8 = null,
+        local_arguments_json: ?[]const u8 = null,
+        /// The call's tool is a dynamic tool the step offered that the host's
+        /// MCP host had when core described the call's start
+        /// (`dynamic_tool_available`).
+        mcp_tool_available: bool = false,
+        /// The display target the host resolved for the call, such as a
+        /// prepared file change's path, a terminal session's command, or the
+        /// subagents a call that concerns them all names, with its secrets
+        /// masked; null when the call has none. Every message's card carries it,
+        /// even where it equals `target`, since a front end words the row from
+        /// whether there is one. Borrowed for this push only.
+        display_target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: the display
+        /// target as the host resolved it, with its secrets, which the TUI's
+        /// rows and its start target read with `local_arguments_json`, as core
+        /// does. Borrowed for this push only.
+        local_display_target: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,
