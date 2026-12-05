@@ -153,15 +153,16 @@ pub const RequestRecovery = struct {
     responded: bool = false,
     /// The host's status line holds a module status right now.
     host_showing: bool = false,
-    /// The try number of the module's latest send when it made that send on
-    /// its own after a failure: at the end of a wait, or at once for a
-    /// blocked or refused reply (`recovery.nextAutomaticTry`). Null for any
+    /// The try number and cause of the module's latest send when it made
+    /// that send on its own after a failure: at the end of a wait, or at
+    /// once for a blocked or refused reply (`types.OwnResend.of`). The cause
+    /// is a copy, since the state names the next failure later. Null for any
     /// other send, including a sign-in wait's own resend, since the request
     /// still waits for the user, and the resend after the user signs in. The
-    /// turn loop's next send takes it (`takeOwnResendTry`), so a resend of
+    /// turn loop's next send takes it (`takeOwnResend`), so a resend of
     /// fx's own inside it, such as after a compaction, is none, and the
     /// send's failure, answer or cancel drops one no send took.
-    own_resend_try: ?u16 = null,
+    own_resend: ?types.OwnResend = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The kind and attempt of the last status saved in the session log.
@@ -173,10 +174,10 @@ pub const RequestRecovery = struct {
     inner_pulse: ?agent_stream_provider.CooperativePulse = null,
     /// The module's newest save, and whether it reached the turn.
     record: ?recovery.Record = null,
-    /// The try of the send `record` goes with when the module made that
-    /// send on its own after a failure (`own_resend_try` then); null for any
-    /// other save.
-    record_own_resend_try: ?u16 = null,
+    /// The try and cause of the send `record` goes with when the module made
+    /// that send on its own after a failure (`own_resend` then); null for
+    /// any other save.
+    record_own_resend: ?types.OwnResend = null,
     record_written: bool = false,
     /// A record on disk says a send is or was in flight; a completed
     /// response or the request's end clears it.
@@ -216,7 +217,7 @@ pub const RequestRecovery = struct {
 
     pub const Resume = types.RecoveryResume;
 
-    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record, record_own_resend_try: ?u16 };
+    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record, record_own_resend: ?types.OwnResend };
 
     /// A new request, or one resumed. `fast` is the request's Fast
     /// selection, which makes "retrying without Fast" a real option.
@@ -261,7 +262,7 @@ pub const RequestRecovery = struct {
         const record = self.record orelse return .keep;
         self.record_written = true;
         self.record_live = true;
-        return .{ .save = .{ .record = record, .own_resend_try = self.record_own_resend_try } };
+        return .{ .save = .{ .record = record, .own_resend = self.record_own_resend } };
     }
 
     /// The record for the write that saves a response: a complete response
@@ -402,7 +403,7 @@ pub const RequestRecovery = struct {
         if (self.closed) return false;
         const state_before = self.state;
         const record_before = self.record;
-        const own_resend_try_before = self.record_own_resend_try;
+        const own_resend_before = self.record_own_resend;
         const written_before = self.record_written;
         _ = self.stepLocked(.closing) catch |err| {
             debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
@@ -410,12 +411,12 @@ pub const RequestRecovery = struct {
         if (!self.record_written) {
             self.state = state_before;
             self.record = record_before;
-            self.record_own_resend_try = own_resend_try_before;
+            self.record_own_resend = own_resend_before;
             self.record_written = written_before;
             debug_trace.eventf("recovery", "yield_close_failed", self.trace_ctx, "reason=clean_record_not_saved", .{});
             return false;
         }
-        self.before_yield = .{ .state = state_before, .record = record_before, .record_own_resend_try = own_resend_try_before };
+        self.before_yield = .{ .state = state_before, .record = record_before, .record_own_resend = own_resend_before };
         self.closed = true;
         debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=true", .{});
         return true;
@@ -439,7 +440,7 @@ pub const RequestRecovery = struct {
         self.before_yield = null;
         self.state = before.state;
         self.record = before.record;
-        self.record_own_resend_try = before.record_own_resend_try;
+        self.record_own_resend = before.record_own_resend;
         self.record_written = false;
         self.closed = false;
         self.writeRecordLocked();
@@ -721,25 +722,27 @@ pub const RequestRecovery = struct {
     }
 
     /// The try number of the module's latest send while no send of the
-    /// turn loop has taken it (`own_resend_try`).
+    /// turn loop has taken it (`own_resend`).
     pub fn ownResendTry(self: *RequestRecovery) ?u16 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.own_resend_try;
+        const resend = self.own_resend orelse return null;
+        return resend.try_number;
     }
 
-    /// For a send the turn loop makes now: its try number when it is the
-    /// module's own resend after a failure, and null when it is the first
-    /// send, the user's answer, a resume, or a resend of fx's own inside the
-    /// module's send. A call's record keeps it, so a replay can tell a
-    /// failure fx retried from one it did not.
-    pub fn takeOwnResendTry(self: *RequestRecovery) ?u16 {
+    /// For a send the turn loop makes now: its try number and cause when it
+    /// is the module's own resend after a failure, and null when it is the
+    /// first send, the user's answer, a resume, or a resend of fx's own
+    /// inside the module's send. A call's record keeps them, so a replay can
+    /// tell a failure fx retried from one it did not, and name it as the
+    /// status line did.
+    pub fn takeOwnResend(self: *RequestRecovery) ?types.OwnResend {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const taken = self.own_resend_try;
-        self.own_resend_try = null;
+        const taken = self.own_resend;
+        self.own_resend = null;
         return taken;
     }
 
@@ -894,15 +897,15 @@ pub const RequestRecovery = struct {
         // A failure, an answer or a cancel ends the latest send, and with it
         // a resend of fx's own that no send of the turn loop took.
         switch (value) {
-            .failed, .succeeded, .user_cancel => self.own_resend_try = null,
+            .failed, .succeeded, .user_cancel => self.own_resend = null,
             else => {},
         }
         if (plan.send) |send| {
             self.attempts +|= 1;
             self.send = send;
             self.responded = false;
-            self.own_resend_try = switch (value) {
-                .tick, .failed => recovery.nextAutomaticTry(&self.state),
+            self.own_resend = switch (value) {
+                .tick, .failed => types.OwnResend.of(&self.state),
                 else => null,
             };
         }
@@ -920,7 +923,7 @@ pub const RequestRecovery = struct {
         }
         if (plan.save) |record| {
             self.record = record;
-            self.record_own_resend_try = if (plan.send != null) self.own_resend_try else null;
+            self.record_own_resend = if (plan.send != null) self.own_resend else null;
             self.record_written = false;
             // A save with a send travels in the write before that send.
             if (plan.send == null) self.writeRecordLocked();
@@ -965,7 +968,7 @@ pub const RequestRecovery = struct {
     fn writeRecordLocked(self: *RequestRecovery) void {
         if (self.record_written) return;
         const record = self.record orelse return;
-        if (self.saveLocked(.{ .save = .{ .record = record, .own_resend_try = self.record_own_resend_try } })) {
+        if (self.saveLocked(.{ .save = .{ .record = record, .own_resend = self.record_own_resend } })) {
             self.record_written = true;
             self.record_live = true;
         }
@@ -1586,6 +1589,40 @@ test "a too long request's hook hears only the answer after the repeated report"
     try std.testing.expect(!hook.retries_on_its_own);
 }
 
+fn tryOf(resend: ?types.OwnResend) ?u16 {
+    const value = resend orelse return null;
+    return value.try_number;
+}
+
+test "fx's own resend keeps the status row's cause, as it was when the module sent it" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    _ = (try request.waitForSend()).?;
+    // The write before the send carries the cause with the try.
+    const saved = request.sendRecord().save.own_resend.?;
+    try std.testing.expectEqual(@as(u16, 2), saved.try_number);
+    try std.testing.expectEqualStrings("Gateway error", saved.recordCause().?);
+    const taken = request.takeOwnResend().?;
+    // The next failure names another cause; the taken copy keeps its own.
+    try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
+    try std.testing.expectEqualStrings("Gateway error", taken.recordCause().?);
+    const blocked = request.takeOwnResend().?;
+    try std.testing.expectEqual(@as(u16, 3), blocked.try_number);
+    try std.testing.expectEqualStrings("Blocked by the content filter", blocked.recordCause().?);
+    // A resend the status line names no failure for keeps the try alone.
+    try std.testing.expect(try request.failed(.{ .kind = .rejected, .updates_refused = true }) != null);
+    const refused = request.takeOwnResend().?;
+    try std.testing.expectEqual(@as(u16, 4), refused.try_number);
+    try std.testing.expectEqual(@as(?[]const u8, null), refused.recordCause());
+}
+
 test "only a send the module makes on its own after a failure counts as its own resend, once" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1595,27 +1632,27 @@ test "only a send the module makes on its own after a failure counts as its own 
     defer request.deinit();
 
     _ = try request.start(false, null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     _ = try request.failed(.{ .kind = .dropped });
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(?u16, 2), request.ownResendTry());
-    try std.testing.expectEqual(@as(?u16, 2), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, 2), tryOf(request.takeOwnResend()));
     // A send fx makes inside the module's send, such as after a compaction,
     // finds it taken.
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     // A blocked reply goes again at once, on fx's own.
     try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
-    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, 3), tryOf(request.takeOwnResend()));
     // The user's answer sends it again, which is no resend of fx's own.
     _ = try request.failed(.{ .kind = .rejected });
     _ = (try request.userContinue()).?;
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     // Nor is the resend a wait for a sign-in makes on its own: the request
     // still waits for the user, as its status line says.
     _ = try request.failed(.{ .kind = .sign_in });
     _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
     try std.testing.expect(try request.event(.tick) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
 }
 
 test "no resend of fx's own outlives the send it was for" {
@@ -1654,11 +1691,11 @@ test "a resend after a sign-in that finished on the wire is the user's, not fx's
     _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
     // The wait's own resend goes out with the old login.
     try std.testing.expect(try request.event(.tick) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     // The user signs in while it is on the wire, and it fails.
     continue_flag.store(true, .seq_cst);
     try std.testing.expect(try request.failed(.{ .kind = .sign_in }) != null);
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
 }
 
 test "a resumed request names its tries from the try that was cut off" {
@@ -1675,11 +1712,11 @@ test "a resumed request names its tries from the try that was cut off" {
     try std.testing.expect(try request.start(false, .{ .record = on_the_wire }) != null);
     try std.testing.expectEqual(@as(u16, 2), request.tryNumber());
     try std.testing.expectEqual(@as(u16, 1), request.attempt());
-    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.takeOwnResend()));
     _ = try request.failed(.{ .kind = .server });
     _ = (try request.waitForSend()).?;
     try std.testing.expectEqual(@as(u16, 3), request.tryNumber());
-    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
+    try std.testing.expectEqual(@as(?u16, 3), tryOf(request.takeOwnResend()));
 }
 
 test "a failure past the retry budget makes no try of its own" {
@@ -1813,23 +1850,23 @@ test "only the record that goes before fx's own resend names its try" {
     defer request.deinit();
 
     _ = (try request.start(false, null)).?;
-    try std.testing.expectEqual(@as(?u16, null), request.sendRecord().save.own_resend_try);
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.sendRecord().save.own_resend));
     // The wait's record goes at once, and it goes before no send.
     _ = try request.failed(.{ .kind = .dropped });
-    try std.testing.expectEqual(@as(?u16, null), fake.recovery_own_resend_try);
+    try std.testing.expectEqual(@as(?u16, null), tryOf(fake.recovery_own_resend));
     _ = (try request.waitForSend()).?;
-    try std.testing.expectEqual(@as(?u16, 2), request.sendRecord().save.own_resend_try);
-    _ = request.takeOwnResendTry();
+    try std.testing.expectEqual(@as(?u16, 2), tryOf(request.sendRecord().save.own_resend));
+    _ = request.takeOwnResend();
     // A blocked reply goes again at once; a provider with no write before
     // its send flushes the record, with the try.
     try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
     request.flushRecord();
-    try std.testing.expectEqual(@as(?u16, 3), fake.recovery_own_resend_try);
-    _ = request.takeOwnResendTry();
+    try std.testing.expectEqual(@as(?u16, 3), tryOf(fake.recovery_own_resend));
+    _ = request.takeOwnResend();
     // The user's answer is no resend of fx's own.
     _ = try request.failed(.{ .kind = .rejected });
     _ = (try request.userContinue()).?;
-    try std.testing.expectEqual(@as(?u16, null), request.sendRecord().save.own_resend_try);
+    try std.testing.expectEqual(@as(?u16, null), tryOf(request.sendRecord().save.own_resend));
 }
 
 test "a success whose response write never ran clears through the host" {

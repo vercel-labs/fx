@@ -3527,12 +3527,13 @@ const session_tests = struct {
         t.fault.fail_next_sync = true;
         try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
         // The failed sync's bytes stay unknown, so the close neither adds a
-        // line after them nor syncs them again.
-        const closed = s.close();
+        // line after them nor syncs them again, and it reports the session
+        // as not live.
+        const was_live = s.closeReport();
         s.destroy();
         const unsynced = t.fault.closed_unsynced;
         t.fault.closed_unsynced = 0;
-        try closed;
+        try testing.expect(!(try was_live));
         try testing.expectEqual(@as(usize, 1), unsynced);
         try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed });
     }
@@ -3559,6 +3560,12 @@ const session_tests = struct {
         // cleared, but the bytes the failed sync left stay unknown, so it
         // reports that sync's cause and does not sync them again.
         try testing.expectError(error.ReadOnlyFileSystem, s.syncThrough(s.state.last_seq));
+        // A sequence the log already holds needs no sync, so it still
+        // returns at once.
+        try s.syncThrough(s.synced_seq);
+        // The close then leaves the failed sync's bytes unsynced.
+        try testing.expect(!(try s.closeReport()));
+        try testing.expectEqual(@as(usize, 1), t.fault.closed_unsynced);
     }
 
     test "a blob stored after a failed sync reports the sync's cause and writes nothing (D40)" {

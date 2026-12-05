@@ -385,14 +385,18 @@ pub const ReviewRequest = struct {
 /// status line. fx calls it on the thread that runs the review.
 pub const WaitStatus = struct {
     context: *anyopaque,
-    /// Shows `text` while the review waits for try `try_number`.
-    show_fn: *const fn (context: *anyopaque, text: []const u8, try_number: usize) void,
+    /// Shows the recovery module's `status` for try `try_number`: the wait
+    /// with its countdown, refreshed each second, then the resend's live
+    /// line while it is on the wire (`review_retry.Retry.takeStatus`).
+    show_fn: *const fn (context: *anyopaque, status: ReviewStatus, try_number: usize) void,
     /// Removes the text when the review ends.
     clear_fn: *const fn (context: *anyopaque) void,
 };
 
 /// Why one review send failed (`review_retry.zig`).
 pub const TransportFailure = review_retry.Failure;
+/// The status line a review's wait shows (`WaitStatus.show_fn`).
+pub const ReviewStatus = review_retry.Status;
 
 /// The sends one review made, in order: each send's result, how long it
 /// took, and what failed. A review and its confirming second review share
@@ -584,15 +588,12 @@ const Retries = struct {
         };
     }
 
-    /// Waits until the plan sends try `try_number`, and shows that it waits.
-    /// Esc, through `cancel_flag`, ends the wait and the review
+    /// Waits until the plan sends try `try_number`, and shows that it waits
+    /// with its countdown, then that it sends again. Esc, through
+    /// `cancel_flag`, ends the wait and the review
     /// (`tests/tla/auto_classifier/ReviewWait.tla` EscEnds).
     fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool), try_number: usize) error{Cancelled}!void {
-        if (self.status) |status| {
-            var buf: [review_retry.max_status_bytes]u8 = undefined;
-            status.show_fn(status.context, review_retry.statusText(&buf, try_number), try_number);
-            self.shown = true;
-        }
+        self.showPlanned(try_number);
         var next_tick_ms = retryNowMs() +| retry_tick_ms;
         while (true) {
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -602,8 +603,18 @@ const Retries = struct {
                 continue;
             }
             next_tick_ms = now_ms +| retry_tick_ms;
-            if (self.plan.due(now_ms)) return;
+            const sends = self.plan.due(now_ms);
+            self.showPlanned(try_number);
+            if (sends) return;
         }
+    }
+
+    /// Shows the status line the plan asked for since the last one, if any.
+    fn showPlanned(self: *Retries, try_number: usize) void {
+        const planned = self.plan.takeStatus() orelse return;
+        const status = self.status orelse return;
+        status.show_fn(status.context, planned, try_number);
+        self.shown = true;
     }
 
     /// Removes the wait line, once the review ends.
@@ -4962,11 +4973,20 @@ const RetryFixture = struct {
     cancel_before_send: ?usize = null,
     cancel: std.atomic.Value(bool) = .init(false),
     calls: [1]types.ToolCall = undefined,
-    shown: [8]usize = undefined,
+    shown: [16]Shown = undefined,
     shown_len: usize = 0,
-    last_text: [review_retry.max_status_bytes]u8 = undefined,
-    last_text_len: usize = 0,
     cleared: usize = 0,
+
+    const Shown = struct { try_number: usize, status: review_retry.Status };
+
+    fn expectShown(self: *const RetryFixture, expected: []const struct { usize, review_retry.Status.Kind, []const u8 }) !void {
+        try std.testing.expectEqual(expected.len, self.shown_len);
+        for (expected, self.shown[0..expected.len]) |want, got| {
+            try std.testing.expectEqual(want[0], got.try_number);
+            try std.testing.expectEqual(want[1], got.status.kind);
+            try std.testing.expectEqualStrings(want[2], got.status.text.slice());
+        }
+    }
 
     fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
         const self: *RetryFixture = @ptrCast(@alignCast(raw));
@@ -4976,12 +4996,10 @@ const RetryFixture = struct {
         return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
     }
 
-    fn show(raw: *anyopaque, text: []const u8, try_number: usize) void {
+    fn show(raw: *anyopaque, status: review_retry.Status, try_number: usize) void {
         const self: *RetryFixture = @ptrCast(@alignCast(raw));
-        if (self.shown_len < self.shown.len) self.shown[self.shown_len] = try_number;
+        if (self.shown_len < self.shown.len) self.shown[self.shown_len] = .{ .try_number = try_number, .status = status };
         self.shown_len += 1;
-        @memcpy(self.last_text[0..text.len], text);
-        self.last_text_len = text.len;
         if (self.cancel_before_send) |number| if (number == try_number) self.cancel.store(true, .seq_cst);
     }
 
@@ -5015,9 +5033,13 @@ test "a review that cannot reach its reviewer waits, shows the try it waits for,
     try std.testing.expect(outcome == .valid);
     try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
     try std.testing.expectEqual(@as(usize, 3), fixture.sends);
-    try std.testing.expectEqual(@as(usize, 2), fixture.shown_len);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, fixture.shown[0..2]);
-    try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 3)", fixture.last_text[0..fixture.last_text_len]);
+    // Each wait counts down to its try, and each resend is a live line.
+    try fixture.expectShown(&.{
+        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
+        .{ 3, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
+    });
     try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
     // /trace names what failed on each send.
     const sends = log.slice();
@@ -5026,6 +5048,21 @@ test "a review that cannot reach its reviewer waits, shows the try it waits for,
     try std.testing.expectEqualStrings("ConnectionSetupTimedOut", sends[0].error_name);
     try std.testing.expectEqual(@as(u16, 503), sends[1].http_status);
     try std.testing.expectEqual(AttemptLog.Result.answered, sends[2].result);
+}
+
+test "a review's wait refreshes its countdown each second until it sends again" {
+    const failures = [_]TransportFailure{TransportFailure.ofHttpStatus(503, 3)};
+    var fixture = RetryFixture{ .failures = &failures };
+    var log: AttemptLog = .{};
+    var outcome = try fixture.review(&log);
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expect(outcome == .valid);
+    try fixture.expectShown(&.{
+        .{ 2, .waiting, "Waiting for safety review · retrying in 3s (try 2)" },
+        .{ 2, .waiting, "Waiting for safety review · retrying in 2s (try 2)" },
+        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
+    });
 }
 
 test "Esc while a review waits to try again ends the review" {

@@ -95,6 +95,13 @@ pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Prov
     return pending_revocation.retryIn(alloc, placeOf(store), .{ .context = &transport, .run = revokeKept }, before);
 }
 
+/// Puts back dropped MCP sign-outs that a retry took but nobody told the
+/// person about (`pending_revocation.restoreDroppedIn`).
+pub fn restoreDropped(alloc: Allocator, home: []const u8, count: u32) void {
+    const store = credentials.Store.detect(alloc, home);
+    pending_revocation.restoreDroppedIn(alloc, placeOf(store), count);
+}
+
 fn revokeKept(context: *const anyopaque, alloc: Allocator, tokens: Tokens) anyerror!void {
     const transport: *const oauth_transport.Provider = @ptrCast(@alignCast(context));
     return revoke(alloc, transport.*, tokens);

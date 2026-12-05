@@ -13,6 +13,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const owner_client = @import("owner_client.zig");
+const process_door = @import("process_door.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -70,6 +72,15 @@ const refresh_retry_ms: u32 = 20;
 pub fn signalServersForExit() void {
     if (comptime host_target.is_wasm) return;
     mcp.stdio.signalAllForExit(io_mod.getIo());
+}
+
+/// For a close, after its save: every connection to the shared MCP owner
+/// ends, so the owner drops this process's calls and stops each server only
+/// this process held. The servers this process runs itself are the process
+/// door's children, and its stop ends them. Nothing waits.
+pub fn endOwnerConnectionsForClose() void {
+    if (comptime host_target.is_wasm) return;
+    owner_client.endEveryConnection(io_mod.getIo());
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
@@ -952,7 +963,7 @@ pub const Runtime = struct {
         try r.pin_tracker.prepare(gpa, io, options.mod_pins, options.mods_root, local_engine.items, r.resolved.engine_server, r.resolved.servers, null);
         errdefer r.pin_tracker.deinit(gpa);
         const proxies = net_proxy.proxies();
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .slot_destroyed = onSlotDestroyed, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
