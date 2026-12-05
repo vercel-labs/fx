@@ -240,17 +240,17 @@ test "the turn clock keeps its laws on fuzzed event sequences" {
     const short_gap = comptime [_]fuzz_seed.Read{ step, .{ .int = 0 }, .{ .int = 1 }, fuzz_seed.ranged(i64, 1_500) };
     const ten_minutes = comptime [_]fuzz_seed.Read{ step, .{ .int = 0 }, .{ .int = 2 }, fuzz_seed.ranged(i64, 10 * 60_000) };
     const now = comptime [_]fuzz_seed.Read{fuzz_seed.ranged(i64, 1_000_000)};
-    try testing.fuzz({}, fuzzClock, .{
-        .corpus = &([_][]const u8{
-            "",
-            // A turn that waits on a prompt between two stretches of work, then compacts.
-            fuzz_seed.encode(&(now ++ start ++ short_gap ++ sync_marks ++ prompt ++ sync_marks ++ ten_minutes ++ prompt ++ sync_marks ++ short_gap ++ sync_marks ++
-                [_]fuzz_seed.Read{ step, .{ .int = 5 }, .{ .int = 1 }, step, .{ .int = 6 }, .{ .int = 1 } } ++ short_gap ++
-                [_]fuzz_seed.Read{ step, .{ .int = 8 } } ++ sync_marks ++ stop)),
-            // A compaction that stops and fails with no turn, then is dismissed, and a turn after it.
-            fuzz_seed.encode(&(now ++ [_]fuzz_seed.Read{ step, .{ .int = 5 }, .{ .int = 2 }, step, .{ .int = 7 } } ++
-                [_]fuzz_seed.Read{ step, .{ .int = 0 }, .{ .int = 3 }, fuzz_seed.ranged(i64, 24 * 3_600_000) } ++
-                [_]fuzz_seed.Read{ step, .{ .int = 9 }, step, .{ .int = 10 } } ++ start ++ short_gap ++ sync_marks ++ stop)),
-        } ++ @import("fuzz_corpus").turn_clock.*),
-    });
+    const seeds = [_][]const u8{
+        "",
+        // A turn that waits on a prompt between two stretches of work, then compacts.
+        fuzz_seed.encode(&(now ++ start ++ short_gap ++ sync_marks ++ prompt ++ sync_marks ++ ten_minutes ++ prompt ++ sync_marks ++ short_gap ++ sync_marks ++
+            [_]fuzz_seed.Read{ step, .{ .int = 5 }, .{ .int = 1 }, step, .{ .int = 6 }, .{ .int = 1 } } ++ short_gap ++
+            [_]fuzz_seed.Read{ step, .{ .int = 8 } } ++ sync_marks ++ stop)),
+        // A compaction that stops and fails with no turn, then is dismissed, and a turn after it.
+        fuzz_seed.encode(&(now ++ [_]fuzz_seed.Read{ step, .{ .int = 5 }, .{ .int = 2 }, step, .{ .int = 7 } } ++
+            [_]fuzz_seed.Read{ step, .{ .int = 0 }, .{ .int = 3 }, fuzz_seed.ranged(i64, 24 * 3_600_000) } ++
+            [_]fuzz_seed.Read{ step, .{ .int = 9 }, step, .{ .int = 10 } } ++ start ++ short_gap ++ sync_marks ++ stop)),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzClock, &seeds);
+    try testing.fuzz({}, fuzzClock, .{ .corpus = &(seeds ++ @import("fuzz_corpus").turn_clock.*) });
 }

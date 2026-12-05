@@ -959,23 +959,23 @@ test "MCP search pages agree with the schemas they load under fuzzed tools and l
     // A limit is its kind (0 off, 1 the default, 3 a byte count) and, for a byte count, the bytes.
     const default_limit = [_]Read{.{ .int = 1 }};
     const wide_tool = comptime [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("\x01", 1);
-    try std.testing.fuzz({}, fuzzSearchPage, .{
-        .corpus = &([_][]const u8{
-            "",
-            // Three tools under server instructions: the schema budget loads the first, whose
-            // description is past the description limit, and the others are cut.
-            fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
-                [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
-                [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
-                [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
-                [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
-            // Six tools with no instructions and the widest schemas, under budgets that load none: each
-            // one-byte description, encoded as \u0001, is one byte past the description limit.
-            fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
-                wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
-                [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
-        } ++ @import("fuzz_corpus").mcp_search_page.*),
-    });
+    const seeds = [_][]const u8{
+        "",
+        // Three tools under server instructions: the schema budget loads the first, whose
+        // description is past the description limit, and the others are cut.
+        fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
+            [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
+            [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
+            [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
+        // Six tools with no instructions and the widest schemas, under budgets that load none: each
+        // one-byte description, encoded as \u0001, is one byte past the description limit.
+        fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
+            wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzSearchPage, &seeds);
+    try std.testing.fuzz({}, fuzzSearchPage, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_search_page.*) });
 }
 
 fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: context_limits.Values) !tool_mcp_runtime.SearchResult {

@@ -849,6 +849,8 @@ pub fn Runtime(comptime App: type) type {
         /// Google Account disconnection.
         pub fn collectRemoteRevocationFacts(app: *App) !void {
             while (app.auth.takeRemoteRevocation()) |outcome| {
+                // A cancelled sign-in's revocation; the trace has it.
+                if (outcome.quiet) continue;
                 if (outcome.failed) {
                     try writeRemoteRevocationWarning(app, outcome.source, outcome.retry_kept);
                 } else if (outcome.source == .google_subscription) {
@@ -2131,7 +2133,12 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .failed => |failure| {
                     debug_trace.logf("auth", "configured switch credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
-                    const reason = try credentialFailureText(app.alloc, failure);
+                    // A connection edited or removed after fx loaded the settings is named as such,
+                    // in this switch's words, not a resumed session's.
+                    const reason = if (config_runtime.switchConnectionNotice(failure.err)) |notice|
+                        try app.alloc.print("{s}: {s}", .{ target.label(), notice })
+                    else
+                        try credentialFailureText(app.alloc, failure);
                     defer app.alloc.free(reason);
                     const body = try app.alloc.print("{s} The current provider is unchanged.", .{reason});
                     defer app.alloc.free(body);
@@ -2170,7 +2177,9 @@ pub fn Runtime(comptime App: type) type {
             if (classified.source == .google_subscription and classified.damaged_google_session) {
                 return alloc.dupe(u8, credentials.google_session_damaged_message);
             }
-            const message = if (auth_runtime.preparationError(classified)) |err|
+            const message = if (failure.err == error.ConfiguredProviderChanged or failure.err == error.ConfiguredProviderRemoved)
+                auth_runtime.preparationFailureNotice(failure.err).?
+            else if (auth_runtime.preparationError(classified)) |err|
                 auth_runtime.preparationFailureNotice(err).?
             else
                 "Authentication is unavailable. Run /provider to repair this source.";
@@ -6112,4 +6121,66 @@ test "a configured connection whose bearer variable is unset is refused and chan
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+const configured_switch_settings_local_moved =
+    "{\"provider\":\"gateway\",\"providers\":{" ++
+    "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:2/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"local-model\":{}}}," ++
+    "\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_VAULT_TOKEN\"},\"model_metadata\":{\"vault-model\":{}}}}," ++
+    "\"models\":{\"local\":\"local-model\"}}";
+
+const configured_switch_settings_local_removed = "{\"provider\":\"gateway\",\"providers\":{},\"models\":{}}";
+
+test "a configured switch after the connection's base_url changed on disk names the change and keeps the provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const local = try bindConfiguredTest(&app, "local");
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings_local_moved,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "local: This custom connection changed in") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "after fx started") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "session was saved") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+}
+
+test "a configured switch after the connection was removed from settings names the removal and keeps the provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const local = try bindConfiguredTest(&app, "local");
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings_local_removed,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "local: This custom connection is no longer in") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Restart fx") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "start a new session") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
 }

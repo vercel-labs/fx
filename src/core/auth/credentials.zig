@@ -2049,7 +2049,10 @@ fn loginTokenSeed(comptime token: []const u8) [1 + token.len]@import("fuzz_seed"
     return comptime reads: {
         var reads: [1 + token.len]fuzz_seed.Read = undefined;
         reads[0] = .{ .int = token.len };
-        for (token, reads[1..]) |byte, *read| read.* = fuzz_seed.value(bool, byte == 'a');
+        for (token, reads[1..]) |byte, *read| {
+            if (byte != 'a' and byte != 'b') @compileError("a login token seed holds only a and b: " ++ token);
+            read.* = fuzz_seed.value(bool, byte == 'a');
+        }
         break :reads reads;
     };
 }
@@ -2114,6 +2117,7 @@ fn fuzzFxLoginReplaceRejected(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzFxLoginReplaceRejected, &fxLoginSeeds());
     try std.testing.fuzz({}, fuzzFxLoginReplaceRejected, .{
         .corpus = &(fxLoginSeeds() ++ @import("fuzz_corpus").fx_login_replace_rejected.*),
     });
@@ -2234,6 +2238,7 @@ fn fuzzSubscriptionReplaceRejected(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzSubscriptionReplaceRejected, &subscriptionSeeds());
     try std.testing.fuzz({}, fuzzSubscriptionReplaceRejected, .{
         .corpus = &(subscriptionSeeds() ++ @import("fuzz_corpus").subscription_replace_rejected.*),
     });

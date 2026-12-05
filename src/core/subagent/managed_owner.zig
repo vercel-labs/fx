@@ -62,15 +62,16 @@ const Slot = struct {
     /// `tests/tla/subagent/StopMessage.tla` NoSilentLoss).
     unstarted: usize = 0,
     /// How many of the parent's messages `unstarted` held when the hosted
-    /// turn began (`hostedTurnBegins`), so a start the child's worker then
-    /// refuses, as it does while fx waits to restart for an upgrade, reports
-    /// them as never run. Guarded by the owner's lock.
+    /// turn's start took them (`hostedTurnBegins`), so a start the child's
+    /// worker then refuses, as it does while fx waits to restart for an
+    /// upgrade, reports them as never run. Guarded by the owner's lock.
     begun_messages: usize = 0,
     /// Set once the work's turn begins: at the attach of a plain turn, or
-    /// when the child's own agent begins a hosted one (`hostedTurnBegins`),
-    /// and cleared when the host chooses the slot's next work (`markNext`).
-    /// Until then, and until the work's end is saved, its start is in
-    /// flight (`startInFlight`). Guarded by the owner's lock.
+    /// once the child's worker took a hosted one (`hostedTurnTaken`), never
+    /// for a start that failed, and cleared when the host chooses the slot's
+    /// next work (`markNext`). Until then, and until the work's end is
+    /// saved, its start is in flight (`startInFlight`). Guarded by the
+    /// owner's lock.
     turn_begun: bool = false,
     /// Set by the host once it has no next work for the slot, which then
     /// finishes. A start for the child waits for that.
@@ -606,10 +607,11 @@ pub const Owner = struct {
 
     /// Whether a work this owner started has not begun its turn and its end
     /// is not saved yet: from the host's choice of the work until the
-    /// child's worker takes the turn or refuses it, as it refuses another
-    /// agent's message while fx waits to restart for an upgrade. An
-    /// upgrade's restart waits for it, so the start reaches the worker and a
-    /// refusal reaches the parent with its cause, not as the quit's
+    /// child's worker takes the turn, or until the end of a start that
+    /// failed is saved, as when the worker refuses another agent's message
+    /// while fx waits to restart for an upgrade. An upgrade's restart waits
+    /// for it, so the start reaches the worker and a refusal or failure
+    /// reaches the parent with its cause, not as the quit's
     /// (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
     pub fn startInFlight(self: *Owner) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -1374,8 +1376,11 @@ test "a work's start is in flight from the host's choice until its turn begins o
 
     // The host started the work, whose turn has not begun.
     try std.testing.expect(owner.startInFlight());
-    // The child's own agent begins the hosted turn.
+    // The child's own agent starts the hosted turn: until its worker takes
+    // it, a start that fails is still in flight.
     try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(owner.startInFlight());
+    hostedTurnTaken(slot);
     try std.testing.expect(!owner.startInFlight());
 
     // The work ended, and the host chose the slot's next work.
@@ -1647,6 +1652,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     turn.phase_fn = Owner.phaseTransition;
     turn.begin_context = slot;
     turn.begin_fn = hostedTurnBegins;
+    turn.taken_fn = hostedTurnTaken;
     // A run main started is noted, whether this host runs the turn in a session
     // of its own (fx ask, ACP) or on the child's agent (the app). A turn the
     // person typed on the child's screen is not: its approval stays with the
@@ -2027,7 +2033,8 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
 /// (`execution.TurnContext.hostedTurnBegins`). The work's unread messages
 /// stay counted until here: a stop or close that came first has counted them
 /// and set the cancel, so the turn must not begin; otherwise the turn takes
-/// them from now on, and a later stop counts none of them.
+/// them from now on, and a later stop counts none of them. The start is
+/// still in flight until the worker takes the turn (`hostedTurnTaken`).
 fn hostedTurnBegins(raw: *anyopaque) bool {
     const slot: *Slot = @ptrCast(@alignCast(raw));
     const owner = slot.owner;
@@ -2036,8 +2043,17 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     if (slot.cancel.load(.seq_cst)) return false;
     slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
-    slot.turn_begun = true;
     return true;
+}
+
+/// The child's worker took the hosted turn
+/// (`execution.TurnContext.hostedTurnTaken`), so it has begun.
+fn hostedTurnTaken(raw: *anyopaque) void {
+    const slot: *Slot = @ptrCast(@alignCast(raw));
+    const owner = slot.owner;
+    owner.mutex.lockUncancelable(io_mod.getIo());
+    defer owner.mutex.unlock(io_mod.getIo());
+    slot.turn_begun = true;
 }
 
 /// Stops the slot's turn: `.cancel` interrupts it, and `.shutdown` also ends

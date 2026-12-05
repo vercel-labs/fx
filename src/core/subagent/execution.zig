@@ -325,6 +325,10 @@ pub const TurnContext = struct {
     /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    /// Called by that host once the child's worker took the hosted turn, and
+    /// never for a start that failed: from then on the turn has begun.
+    /// Shares `begin_context`; null where no slot owns the turn.
+    taken_fn: ?*const fn (*anyopaque) void = null,
     /// Called once a child's approval request is registered, so its parent
     /// hears that the child waits on it. Null when nothing listens.
     approval_note_context: ?*anyopaque = null,
@@ -421,6 +425,12 @@ pub const TurnContext = struct {
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
         return begin(self.begin_context orelse return true);
+    }
+
+    /// The child's worker took the hosted turn (`taken_fn`).
+    pub fn hostedTurnTaken(self: *TurnContext) void {
+        const taken = self.taken_fn orelse return;
+        taken(self.begin_context orelse return);
     }
 
     pub fn deinit(self: *TurnContext) void {

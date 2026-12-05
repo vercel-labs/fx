@@ -332,10 +332,7 @@ fn checkGeneration(ctx: *Context, session: *Session) Error!Generation {
 /// A fs/write of one tar.gz body into R (V5). `x-cwd` names R, and the body goes with its
 /// length. The answer comes back unread, so the caller decides what it means.
 pub fn writeArchive(ctx: *Context, session: *Session, length: u64, source: *std.Io.Reader) Error!transport.Response {
-    const path = try ctx.alloc.print("/v2/sandboxes/sessions/{s}/fs/write?teamId={s}", .{
-        try escaped(ctx, session.state.session_id),
-        try escaped(ctx, ctx.team_id),
-    });
+    const path = sessionPath(ctx.alloc, ctx.team_id, session.state.session_id, "fs/write", "") catch |err| return refuseError(ctx, "push", err);
     const headers = [_]std.http.Header{.{ .name = "x-cwd", .value = ctx.repo_root }};
     return stream.callBuffered(ctx.alloc, ctx.cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "push",
@@ -468,16 +465,19 @@ pub fn extendBeforeExec(ctx: *Context, session: *Session) (stream.StreamError ||
 }
 
 fn extendOnce(ctx: *Context, session: *Session) (stream.StreamError || Error)!u16 {
-    const status = try extendTime(ctx.alloc, ctx.cancel, ctx.base, ctx.token, ctx.trace, ctx.team_id, session.state.session_id);
+    const status = extendTime(ctx.alloc, ctx.cancel, ctx.base, ctx.token, ctx.trace, ctx.team_id, session.state.session_id) catch |err| switch (err) {
+        error.UnsafePathSegment => return refuse(ctx, "extend", 0, api.unsafe_segment_detail),
+        else => |other| return other,
+    };
     if (status == 404 or status == 410) markGone(ctx);
     return status;
 }
 
 /// The path of one call on a session: `/v2/sandboxes/sessions/{session}/{rest}?{query}teamId={team}`.
-/// `rest` is already escaped, and `query` is empty or ends in `&`. Every session call builds
-/// its path here, so the shape is written once (R1.8).
-pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) Allocator.Error![]u8 {
-    const session = try api.escapeComponent(alloc, session_id);
+/// `rest` is fixed text or built by `commandIdPath`, and `query` is empty or ends in `&`. Every
+/// session call builds its path here, so the shape is written once (R1.8).
+pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
+    const session = try api.pathSegment(alloc, session_id);
     defer alloc.free(session);
     const team = try api.escapeComponent(alloc, team_id);
     defer alloc.free(team);
@@ -485,8 +485,19 @@ pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8
 }
 
 /// The `cmd` path of one session, shared by every command request (V4, V6, V9).
-pub fn commandPath(ctx: *Context, session_id: []const u8) Allocator.Error![]u8 {
+pub fn commandPath(ctx: *Context, session_id: []const u8) api.PathError![]u8 {
     return sessionPath(ctx.alloc, ctx.team_id, session_id, "cmd", "");
+}
+
+/// The path of one call on one command of a session: `…/cmd/{command}` when `tail` is empty, else
+/// `…/cmd/{command}/{tail}` (V8, V10).
+pub fn commandIdPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, command_id: []const u8, tail: []const u8, query: []const u8) api.PathError![]u8 {
+    const command = try api.pathSegment(alloc, command_id);
+    defer alloc.free(command);
+    const separator: []const u8 = if (tail.len == 0) "" else "/";
+    const rest = try alloc.print("cmd/{s}{s}{s}", .{ command, separator, tail });
+    defer alloc.free(rest);
+    return sessionPath(alloc, team_id, session_id, rest, query);
 }
 
 /// The manifest's temp files start with this name prefix (V5), for stale cleanup.
@@ -503,7 +514,7 @@ const ExtendBody = struct {
 
 /// `POST …/extend-timeout` (V12). Returns the status; a caller reports a failure as one `fx:` line.
 /// An ordinary call: its deadline is the buffered call's (V11).
-pub fn extendTime(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8) stream.StreamError!u16 {
+pub fn extendTime(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8) (stream.StreamError || api.PathError)!u16 {
     const path = try sessionPath(alloc, team_id, session_id, "extend-timeout", "");
     defer alloc.free(path);
     const body = try encodeJson(alloc, ExtendBody{ .duration = extend_duration_ms });
@@ -525,12 +536,8 @@ const KillBody = struct {
 };
 
 /// `POST …/cmd/{id}/kill` with `signal` (V10). Returns the status.
-pub fn killCommand(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8, id: []const u8, signal: u8, limits: stream.Limits) stream.StreamError!u16 {
-    const escaped_id = try api.escapeComponent(alloc, id);
-    defer alloc.free(escaped_id);
-    const rest = try alloc.print("cmd/{s}/kill", .{escaped_id});
-    defer alloc.free(rest);
-    const path = try sessionPath(alloc, team_id, session_id, rest, "");
+pub fn killCommand(alloc: Allocator, cancel: *std.atomic.Value(bool), base: transport.BaseUrl, token: credentials.Token, trace: credentials.Trace, team_id: []const u8, session_id: []const u8, id: []const u8, signal: u8, limits: stream.Limits) (stream.StreamError || api.PathError)!u16 {
+    const path = try commandIdPath(alloc, team_id, session_id, id, "kill", "");
     defer alloc.free(path);
     const body = try encodeJson(alloc, KillBody{ .signal = signal });
     defer alloc.free(body);
@@ -547,7 +554,7 @@ pub fn killCommand(alloc: Allocator, cancel: *std.atomic.Value(bool), base: tran
 }
 
 fn execCommand(ctx: *Context, session_id: []const u8, command: Command) Error!Output {
-    const path = try commandPath(ctx, session_id);
+    const path = commandPath(ctx, session_id) catch |err| return refuseError(ctx, command.step, err);
     const body = try encodeJsonOmitNulls(ctx.alloc, CommandBody{
         .command = command.command,
         .args = command.args,
@@ -641,7 +648,7 @@ fn createSandbox(ctx: *Context) Error!State {
 
 fn resumeSandbox(ctx: *Context) Error!State {
     const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&resume=true&teamId={s}", .{
-        try escaped(ctx, ctx.name),
+        try segment(ctx, "resume", ctx.name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
     });
@@ -652,7 +659,7 @@ fn resumeSandbox(ctx: *Context) Error!State {
 fn patchSize(ctx: *Context, wanted: u32) Error!Answer {
     if (wanted < 1 or wanted > max_vcpus) return refuse(ctx, "size", 0, "the size is out of range");
     const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
-        try escaped(ctx, ctx.name),
+        try segment(ctx, "size", ctx.name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
     });
@@ -739,7 +746,7 @@ fn parseSandbox(arena: Allocator, bytes: []const u8, problem: *reply.Problem) re
     if (sandbox.get("expiresAt")) |value| answer.expires_at_ms = try reply.integerField(value, "sandbox.expiresAt", problem);
     if (root.get("session")) |session_value| {
         const session = try reply.objectField(session_value, "session", problem);
-        answer.session_id = try reply.textField(arena, session.get("id"), "session.id", api.max_id_bytes, problem);
+        answer.session_id = try api.idField(arena, session.get("id"), "session.id", api.max_id_bytes, problem);
         if (answer.expires_at_ms == null) {
             const started = try reply.integerField(session.get("startedAt"), "session.startedAt", problem);
             const timeout = try reply.integerField(session.get("timeout"), "session.timeout", problem);
@@ -774,7 +781,7 @@ fn parseState(arena: Allocator, bytes: []const u8) reply.ParseError!State {
     } else null;
     return .{
         .name = try reply.requiredText(arena, object.get("name"), api.max_name_bytes),
-        .session_id = try reply.requiredText(arena, object.get("session_id"), api.max_id_bytes),
+        .session_id = try api.idField(arena, object.get("session_id"), "session_id", api.max_id_bytes, &problem),
         .expires_at_ms = expires,
         .vcpus = try vcpuCount(object.get("vcpus"), "vcpus", &problem),
         .vcpus_requested = requested,
@@ -793,8 +800,14 @@ fn callJson(ctx: *Context, step: []const u8, method: std.http.Method, path: []co
     }) catch |err| return refuseError(ctx, step, err);
 }
 
+/// `text` as one query value.
 fn escaped(ctx: *Context, text: []const u8) Allocator.Error![]u8 {
     return api.escapeComponent(ctx.alloc, text);
+}
+
+/// `text` as one path segment. When `api.pathSegment` refuses it, `step` is refused and nothing is sent.
+fn segment(ctx: *Context, step: []const u8, text: []const u8) Error![]u8 {
+    return api.pathSegment(ctx.alloc, text) catch |err| refuseError(ctx, step, err);
 }
 
 /// A failure that is not an HTTP answer: an allocation failure passes up, anything else is refused.
@@ -802,6 +815,7 @@ pub fn refuseError(ctx: *Context, step: []const u8, err: anyerror) Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (err == error.Refused) return error.Refused;
     if (err == error.Canceled) return refuse(ctx, step, 0, "Cancelled");
+    if (err == error.UnsafePathSegment) return refuse(ctx, step, 0, api.unsafe_segment_detail);
     return refuse(ctx, step, 0, @errorName(err));
 }
 
@@ -863,7 +877,7 @@ pub fn createIsolated(ctx: *Context, network: NetworkBody) Error!State {
 /// I4 and I1: deletes one sandbox of this project by name. A refused delete is an error.
 pub fn deleteSandboxNamed(ctx: *Context, name: []const u8) Error!void {
     const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
-        try escaped(ctx, name),
+        try segment(ctx, "delete", name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
     });
@@ -2187,6 +2201,118 @@ test "a malformed sandbox.json is rebuilt through create, and the rebuilt file i
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     const rebuilt = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
     try std.testing.expectEqualStrings("sess_1", (try parseState(arena, rebuilt)).session_id);
+}
+
+test "a create answer whose session id is . or .. is refused by its field, with one request and nothing written (V3, N1)" {
+    for ([_][]const u8{ ".", ".." }) |session_id| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+
+        const body = try arena.print("{{\"sandbox\":{{\"name\":\"fx-test\",\"vcpus\":4}},\"session\":{{\"id\":\"{s}\",\"startedAt\":1000,\"timeout\":2700000}}}}", .{session_id});
+        var server: test_server.Server = .{ .replies = &.{
+            .{ .body = body },
+            .{ .mode = .lines_then_close, .body = user_out },
+        } };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+
+        const failure = try expectFailed(Session, ensure(&ctx));
+        try std.testing.expectEqualStrings("create", failure.step);
+        try std.testing.expectEqualStrings("create: the answer is malformed: session.id is . or ..", failure.detail);
+        server.close();
+        try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+        try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
+    }
+}
+
+test "a sandbox.json whose session id is . or .. is rebuilt through create, and no request names it (V3)" {
+    for ([_][]const u8{ ".", ".." }) |session_id| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        var seeded = existingState(arena);
+        seeded.session_id = session_id;
+        try seedState(arena, &state_dir, seeded);
+
+        var server: test_server.Server = .{ .replies = &.{
+            .{ .body = create_answer },
+            .{ .mode = .lines_then_close, .body = user_out },
+            .{ .mode = .lines_then_close, .body = exit_zero },
+            .{ .mode = .lines_then_close, .body = exit_zero },
+            .{ .mode = .lines_then_close, .body = marker_fresh },
+        } };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+
+        const session = try expectOk(Session, ensure(&ctx));
+        try std.testing.expectEqualStrings("sess_1", session.state.session_id);
+        server.close();
+        try std.testing.expect(std.mem.find(u8, server.head(0), "POST /v3/sandboxes?teamId=team_fake") != null);
+        for (1..server.servedCount()) |index| {
+            try std.testing.expect(std.mem.find(u8, server.head(index), "POST /v2/sandboxes/sessions/sess_1/cmd?teamId=team_fake") != null);
+        }
+        const rebuilt = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
+        try std.testing.expectEqualStrings("sess_1", (try parseState(arena, rebuilt)).session_id);
+    }
+}
+
+test "a session or command id of . or .. is refused by every session call before any request (V6, V10, V12)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var server: test_server.Server = .{ .replies = &.{.{ .body = "{}" }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
+
+    for ([_][]const u8{ ".", ".." }) |bad| {
+        try std.testing.expectError(error.UnsafePathSegment, sessionPath(arena, "team_fake", bad, "cmd", ""));
+        try std.testing.expectError(error.UnsafePathSegment, commandPath(&ctx, bad));
+        try std.testing.expectError(error.UnsafePathSegment, extendTime(arena, &cancel, base, ctx.token, ctx.trace, "team_fake", bad));
+        try std.testing.expectError(error.UnsafePathSegment, killCommand(arena, &cancel, base, ctx.token, ctx.trace, "team_fake", bad, "cmd_1", 15, stream.buffered_limits));
+        try std.testing.expectError(error.UnsafePathSegment, killCommand(arena, &cancel, base, ctx.token, ctx.trace, "team_fake", "sess_1", bad, 15, stream.buffered_limits));
+        try std.testing.expectError(error.UnsafePathSegment, commandIdPath(arena, "team_fake", "sess_1", bad, "logs", ""));
+
+        var session: Session = .{ .state = existingState(arena), .generation = .kept, .size_note = .none };
+        session.state.session_id = bad;
+        var source: std.Io.Reader = .fixed("");
+        try std.testing.expectError(error.Refused, writeArchive(&ctx, &session, 0, &source));
+        try std.testing.expectEqualStrings("push", ctx.failure.step);
+        try std.testing.expectEqualStrings(api.unsafe_segment_detail, ctx.failure.detail);
+    }
+    server.close();
+    try std.testing.expectEqual(@as(usize, 0), server.servedCount());
 }
 
 test "a size that differs is patched with memory 2048 MiB per vCPU, and the note says it applies next session (V3, N18)" {
