@@ -174,7 +174,7 @@ Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
          "drop_on_failure", "own_credential", "authority_kept", "engine_hooks",
          "engine_stats", "engine_resolves", "engine_grant_stat",
-         "engine_walks_change", "engine_reviews"}
+         "engine_walks_change", "engine_reviews", "engine_reads_profile"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -214,7 +214,8 @@ VARIABLES
     authAsked,      \* history: the calls the engine asked the host's authority for
     ownHooks,       \* history: the calls the engine ran a user hook for without the hooks socket
     wsReads,        \* history: who read the workspace for the engine, "host" or "engine"
-    reviewHands     \* history: who made an automatic review or its record, "host" or "engine"
+    reviewHands,    \* history: who made an automatic review or its record, "host" or "engine"
+    profileReads    \* history: who read an agent profile's files for the engine, "host" or "engine"
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
@@ -223,7 +224,7 @@ hookVars == <<hooksOn, hookLog, req, stepCalls>>
 leaseVars == <<lease, tracked, write, writes, turn>>
 providerVars == <<via, refused, reads>>
 authVars == <<holds, authAsked>>
-wsVars == <<wsReads, reviewHands>>
+wsVars == <<wsReads, reviewHands, profileReads>>
 vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The lease part runs only when a config overrides these (MCSocketsLease.tla).
@@ -260,6 +261,13 @@ EngineWalksChangeToday == FALSE
 \* (sockets-review-today.cfg).
 ReviewOn == FALSE
 EngineReviewsToday == FALSE
+\* The profiles part runs only when a config overrides ProfilesOn
+\* (MCSocketsProfiles.tla). EngineReadsProfileToday is the engine's own read
+\* of a child's profile files, through the host's profiles.load and
+\* profiles.loadFromMod that authority.zig's ProfileCache imported, as the
+\* code did it before L18e (sockets-profiles-today.cfg).
+ProfilesOn == FALSE
+EngineReadsProfileToday == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -329,6 +337,7 @@ TypeOK ==
     /\ ownHooks \subseteq Ids
     /\ wsReads \subseteq {"host", "engine"}
     /\ reviewHands \subseteq {"host", "engine"}
+    /\ profileReads \subseteq {"host", "engine"}
 
 Init ==
     /\ registry = InitRegistry
@@ -367,6 +376,7 @@ Init ==
     /\ ownHooks = {}
     /\ wsReads = {}
     /\ reviewHands = {}
+    /\ profileReads = {}
 
 HostRegister(t) ==
     /\ t \in Names
@@ -719,7 +729,7 @@ StampSource ==
     /\ power = "on"
     /\ nextId > 0
     /\ wsReads' = wsReads \cup {IF Bug = "engine_stats" \/ EngineStatsToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads>>
 
 \* Before a ready call runs, the engine needs the paths it acts on, resolved
 \* on disk, and asks the host for them through the socket. The planted defect
@@ -731,7 +741,7 @@ ResolveTargets(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_resolves" \/ EngineResolvesToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads>>
 
 \* When the engine offers an always grant for a path outside the workspace,
 \* the grant's root depends on whether the target is an existing folder, which
@@ -744,7 +754,7 @@ GrantRoot(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_grant_stat" \/ EngineGrantStatToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads>>
 
 \* Before a typed file change (write_file, edit_file) runs, the engine needs
 \* the host's walk of its target on disk, and asks for it through the socket
@@ -757,7 +767,7 @@ PrepareChange(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_walks_change" \/ EngineWalksChangeToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads>>
 
 \* The review part. An automatic review runs only in the host's answer to a
 \* permission question (Socket.request_tool_permission), so the engine never
@@ -772,7 +782,34 @@ ReuseReviewHold(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ reviewHands' = reviewHands \cup {IF Bug = "engine_reviews" \/ EngineReviewsToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, wsReads>>
+    /\ UNCHANGED <<NotWorkspace, wsReads, profileReads>>
+
+\* The profiles part. A subagent call runs under the child's agent profile.
+\* The first time its authority is resolved, the engine needs the profile the
+\* child names, loaded from the user's agents folder, enabled mods, the
+\* repository and fx's own (LoadChildProfile); a child saved with what its
+\* profile set needs only its prompt again, from its saved source alone
+\* (RestoreChildProfile). Both come from the host's answer to the socket's
+\* profile loader (Socket.load_profile). The planted defect
+\* engine_reads_profile makes the engine read the profile files itself, as
+\* authority.zig's ProfileCache did before L18e (EngineReadsProfileToday).
+ProfileRead == IF Bug = "engine_reads_profile" \/ EngineReadsProfileToday THEN "engine" ELSE "host"
+
+LoadChildProfile(c) ==
+    /\ ProfilesOn
+    /\ power = "on"
+    /\ c \in pending
+    /\ Ready(c)
+    /\ profileReads' = profileReads \cup {ProfileRead}
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands>>
+
+RestoreChildProfile(c) ==
+    /\ ProfilesOn
+    /\ power = "on"
+    /\ c \in pending
+    /\ Ready(c)
+    /\ profileReads' = profileReads \cup {ProfileRead}
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands>>
 
 PowerOff ==
     /\ power = "on"
@@ -815,6 +852,8 @@ Next ==
     \/ \E c \in Ids : GrantRoot(c)
     \/ \E c \in Ids : PrepareChange(c)
     \/ \E c \in Ids : ReuseReviewHold(c)
+    \/ \E c \in Ids : LoadChildProfile(c)
+    \/ \E c \in Ids : RestoreChildProfile(c)
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -942,5 +981,10 @@ WorkspaceThroughSocket == wsReads \subseteq {"host"}
 \* record the engine makes goes through the trace sink the host fills. The
 \* planted defect engine_reviews breaks it and no other rule.
 ReviewThroughSocket == reviewHands \subseteq {"host"}
+
+\* 16. The engine reads an agent profile only through the socket: a child's
+\* profile, and a saved child's prompt, come from the host's profile loader.
+\* The planted defect engine_reads_profile breaks it and no other rule.
+ProfilesThroughSocket == profileReads \subseteq {"host"}
 
 ====

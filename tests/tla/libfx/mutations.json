@@ -150,6 +150,14 @@
       "breaks": "The engine makes an automatic review or its /trace record itself instead of through the host's permission socket and trace sink.",
       "change": "ReuseReviewHold records the hand as \"engine\" instead of \"host\" (only when Bug is engine_reviews)",
       "expect": "ReviewThroughSocket"
+    },
+    {
+      "id": "engine_reads_profile",
+      "config": "sockets-mutation-engine-reads-profile.cfg",
+      "others": "sockets-mutation-engine-reads-profile-others.cfg",
+      "breaks": "The engine reads a child's agent profile files itself instead of asking the host's profile loader through the socket.",
+      "change": "LoadChildProfile and RestoreChildProfile record the read as \"engine\" instead of \"host\" (only when Bug is engine_reads_profile)",
+      "expect": "ProfilesThroughSocket"
     }
   ]
 }
