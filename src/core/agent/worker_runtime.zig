@@ -156,6 +156,8 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "selected_model", .reason = "the session's selection; the job carries it" },
     .{ .field = "configured_model", .reason = "the saved model preference behind the selection" },
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
+    .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
+    .{ .field = "seed_model", .reason = "the model a new session starts with" },
     .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },

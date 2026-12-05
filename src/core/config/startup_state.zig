@@ -56,6 +56,15 @@ pub const StartupState = struct {
     /// default and the settings name no model for it. A session keeps a
     /// flagged provider with this model (`session_codec.runChoices`).
     durable_provider_model: ?[]u8 = null,
+    /// The provider and model a new session starts with: the provider the
+    /// settings files name, else AI Gateway, with its model from the
+    /// settings files or its own default. Never a flag, an environment
+    /// value or `--config`, which a session keeps only as the run's choices
+    /// (`session_codec.runChoices`). A provider with neither, such as Codex
+    /// with no saved model, gives AI Gateway and its default, since a
+    /// session keeps a provider only with a model of that provider.
+    seed_provider: model_provider.ProviderId = .gateway,
+    seed_model: []u8 = &.{},
     model_source: config_runtime.ModelSource = .compiled_default,
     permission_mode: PermissionMode = default_permission_mode,
     yolo_acknowledged: bool = false,
@@ -139,6 +148,7 @@ pub const StartupState = struct {
         if (self.selected_model.len > 0) alloc.free(self.selected_model);
         if (self.configured_model.len > 0) alloc.free(self.configured_model);
         if (self.durable_provider_model) |model| alloc.free(model);
+        if (self.seed_model.len > 0) alloc.free(self.seed_model);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         if (self.sandbox_team.len > 0) alloc.free(self.sandbox_team);
         if (self.sandbox_project.len > 0) alloc.free(self.sandbox_project);
@@ -695,6 +705,10 @@ fn loadStartupStateWithKeychainRead(
         const selection = config_runtime.selectProviderModel(default_model, &detailed.settings, bound, null) catch break :durable null;
         break :durable try alloc.dupe(u8, selection.model);
     } else null;
+    const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, detailed.profile_provider orelse .gateway, null) catch
+        try config_runtime.selectProviderModel(default_model, &detailed.settings, .gateway, null);
+    state.seed_provider = seed.provider;
+    state.seed_model = try alloc.dupe(u8, seed.model);
     try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a

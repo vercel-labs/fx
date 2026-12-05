@@ -839,6 +839,9 @@ const AskContext = struct {
     /// This run's turn captures, when `workspace_capture` is on (D98).
     turn_capture: turn_capture.TurnCapture = .{},
     requested_resume: ?ResumeTarget = null,
+    /// What a new session starts with (`StartupState.seed_provider`); the
+    /// run's flags then join it as its choices.
+    seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []const u8 = "",
     command_timeout_ms: ?usize = null,
     session: SessionRuntime,
@@ -1147,7 +1150,7 @@ const AskContext = struct {
         }
         const store = &self.v2_store.?;
         const seed_preferences = session_codec.DurableSessionPreferences{
-            .provider = self.provider,
+            .provider = self.seed_provider,
             .model = @constCast(self.seed_model),
             .effort = self.turn_settings.effort,
             .fast_mode = self.turn_settings.fast_mode,
@@ -2104,7 +2107,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.command_timeout_ms = options.command_timeout_ms;
     ctx.model = startup.selected_model;
     ctx.provider = startup.provider;
-    ctx.seed_model = startup.configured_model;
+    ctx.seed_provider = startup.seed_provider;
+    ctx.seed_model = startup.seed_model;
     ctx.requested_resume = options.resume_target;
     ctx.agent_step_limit = startup.agent_step_limit;
     ctx.context_limits = startup.context_limits;
@@ -5846,6 +5850,7 @@ fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provi
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.configured_model = try alloc.dupe(u8, default_model);
+    state.seed_model = try alloc.dupe(u8, default_model);
     return state;
 }
 

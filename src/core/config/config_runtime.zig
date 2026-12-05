@@ -362,6 +362,9 @@ pub const DetailedSettings = struct {
     diagnostics: []ConfigDiagnostic = &.{},
     model_source: ?ModelSource = null,
     sources: ConfigSources = .{},
+    /// The provider the settings files name, bound to its connection, before
+    /// `FX_PROVIDER`; null when they name none or one that does not bind.
+    profile_provider: ?model_provider.ProviderId = null,
     /// Process-only override; null leaves the profile preference in effect.
     ultrafast_mode_env_override: ?bool = null,
     permission_sources: PermissionSourceViews = .{},
@@ -1133,6 +1136,7 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, &diagnostics);
     }
 
+    const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
     try resolve_provider_selection(&settings);
     if (providerEnvOverride() != null) sources.provider = .process_override;
     if (modelEnvOverride() != null) {
@@ -1170,6 +1174,7 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         .diagnostics = try diagnostics.toOwnedSlice(alloc),
         .model_source = sources.models.get(model_provider.NameKey.fromProvider(settings.provider orelse .gateway)),
         .sources = sources,
+        .profile_provider = profile_provider,
         .ultrafast_mode_env_override = ultrafast_mode_env_override,
         .permission_sources = permission_sources,
         .prompt_history_store_allowed = prompt_history_store_allowed,

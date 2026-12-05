@@ -806,7 +806,9 @@ describe("configured providers", () => {
       (f.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
       f.save();
       const env = { ...f.env, FX_TEST_LOCAL_TOKEN: "local-only-token" };
-      const first = await runFx(["ask", "--json", "remember remote"], { cwd: f.workspace, env: { ...env, FX_PROVIDER: "remote" }, timeoutMs: 20000 });
+      // A session keeps a --provider flag with that connection's saved
+      // model; FX_PROVIDER would apply to the one run.
+      const first = await runFx(["ask", "--json", "--provider", "remote", "remember remote"], { cwd: f.workspace, env, timeoutMs: 20000 });
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const id = JSON.parse(first.stdout).session_id;
       const resumed = await runFx(["ask", "--json", "--resume", id, "continue"], { cwd: f.workspace, env, timeoutMs: 20000 });
@@ -3235,6 +3237,22 @@ describe("a custom connection as a run's choice", () => {
       const after = await ask(["--resume", "last", "fifth"]);
       expect(after.code).toBe(0);
       expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+
+      // A new session started that way starts from the settings' provider
+      // and model, so a resume goes on with those.
+      const fresh = await ask(["--provider", "remote", "new session"], { FX_MODEL: "remote-model" });
+      expect(fresh.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(fresh.stderr).toContain("fx ask: note: --provider remote is not kept for this session: no remote model is set outside FX_MODEL\n");
+      expect((await ask(["--resume", "last", "after the new session"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      // So does a new session that the environment alone pointed elsewhere.
+      const fromEnv = await ask(["environment session"], { FX_PROVIDER: "remote", FX_MODEL: "remote-model" });
+      expect(fromEnv.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect((await ask(["--resume", "last", "after the environment session"])).code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
     } finally { f.close(); }
   });
 });
