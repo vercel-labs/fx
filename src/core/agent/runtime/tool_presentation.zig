@@ -389,6 +389,22 @@ pub const ProvisionalToolStatuses = struct {
         );
     }
 
+    /// Ends a call that a check stopped just before it ran: its row reads
+    /// "Not executed", and its outcome carries the reason `not_executed`
+    /// with the check's `cause`.
+    pub fn settleNotExecutedCall(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+        call: ToolCall,
+        cause: types.NotExecutedCause,
+        advertised_dynamic_tool_names: []const []const u8,
+    ) !bool {
+        return self.finishDeniedCallFor(hooks, alloc, arena, turn_id, call, false, null, types.deferred_tool_result_output, .not_executed, cause, advertised_dynamic_tool_names);
+    }
+
     pub fn settleDeferredCall(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
@@ -436,7 +452,7 @@ pub const ProvisionalToolStatuses = struct {
         label: []const u8,
         advertised_dynamic_tool_names: []const []const u8,
     ) !bool {
-        return self.finishDeniedCallFor(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, label, null, advertised_dynamic_tool_names);
+        return self.finishDeniedCallFor(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, label, null, null, advertised_dynamic_tool_names);
     }
 
     /// Ends a call that a permission check denied for `reason`, as
@@ -463,6 +479,7 @@ pub const ProvisionalToolStatuses = struct {
             display_target,
             runtime_tool_admission.permissionDeniedStatusLabel(reason),
             runtime_tool_admission.deniedOutcomeReason(reason),
+            null,
             advertised_dynamic_tool_names,
         );
     }
@@ -478,6 +495,7 @@ pub const ProvisionalToolStatuses = struct {
         display_target: ?[]const u8,
         label: []const u8,
         reason: ?types.ToolOutcomeReason,
+        not_executed_cause: ?types.NotExecutedCause,
         advertised_dynamic_tool_names: []const []const u8,
     ) !bool {
         const recorded_terminal = try self.recordTerminal(alloc, call.id);
@@ -504,6 +522,7 @@ pub const ProvisionalToolStatuses = struct {
             display_target,
             label,
             reason,
+            not_executed_cause,
             advertised_dynamic_tool_names,
             null,
             null,
@@ -1363,6 +1382,7 @@ pub fn finishPermissionDeniedToolStatus(
         display_target,
         runtime_tool_admission.permissionDeniedStatusLabel(reason),
         runtime_tool_admission.deniedOutcomeReason(reason),
+        null,
         advertised_dynamic_tool_names,
         null,
         null,
@@ -1388,6 +1408,7 @@ pub fn finishDeniedToolStatus(
         status_started,
         display_target,
         label,
+        null,
         null,
         advertised_dynamic_tool_names,
         null,
@@ -1430,6 +1451,7 @@ fn finishDeniedToolStatusInternal(
     display_target: ?[]const u8,
     label: []const u8,
     reason: ?types.ToolOutcomeReason,
+    not_executed_cause: ?types.NotExecutedCause,
     advertised_dynamic_tool_names: []const []const u8,
     safe_result: ?[]const u8,
     result_memory: ?types.ToolResultMemory,
@@ -1465,7 +1487,11 @@ fn finishDeniedToolStatusInternal(
                     .denied,
                 .summary = denied_line,
             },
-            .facts = .{ .reason = reason, .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+            .facts = .{
+                .reason = reason,
+                .not_executed_cause = not_executed_cause,
+                .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+            },
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,

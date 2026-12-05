@@ -330,6 +330,7 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
     return .{
         .kind = @tagName(kind),
         .reason = reason,
+        .cause = if (facts.not_executed_cause) |cause| try camelName(arena, @tagName(cause)) else null,
         .exit_code = facts.exit_code,
         .signal = facts.signal,
         .message = facts.message,

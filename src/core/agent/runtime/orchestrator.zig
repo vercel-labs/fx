@@ -3481,7 +3481,7 @@ const LateTargetResolution = enum {
 const NotExecutedReason = struct {
     result_kind: []const u8,
     model_output: []const u8,
-    cause: ?types.NotExecutedCause = null,
+    cause: types.NotExecutedCause,
 };
 
 fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedReason {
@@ -3490,26 +3490,32 @@ fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedRea
         .scoped_instructions_pending => .{
             .result_kind = "scoped_instructions_pending",
             .model_output = types.scoped_instructions_pending_tool_result_output,
+            .cause = .scoped_instructions_pending,
         },
         .target_changed => .{
             .result_kind = "applicable_targets_changed",
             .model_output = types.target_changed_tool_result_output,
+            .cause = .target_changed,
         },
         .target_unavailable => .{
             .result_kind = "applicable_targets_unavailable",
             .model_output = types.target_unavailable_tool_result_output,
+            .cause = .target_unavailable,
         },
         .file_mutation_target_changed => .{
             .result_kind = "file_mutation_target_changed",
             .model_output = types.file_mutation_target_changed_tool_result_output,
+            .cause = .file_mutation_target_changed,
         },
         .non_file_mutation => .{
             .result_kind = "not_file_mutation",
             .model_output = types.non_file_mutation_tool_result_output,
+            .cause = .not_file_mutation,
         },
         .file_mutation_decode_failed => .{
             .result_kind = "file_mutation_decode_failed",
             .model_output = types.deferred_tool_result_output,
+            .cause = .file_mutation_decode_failed,
         },
     };
 }
@@ -3520,6 +3526,7 @@ fn liveAuthorityNotExecutedReason(decision: runtime_deps.LiveToolAuthorityDecisi
     return .{
         .result_kind = if (decision == .deny) "live_authority_denied" else "live_authority_unavailable",
         .model_output = types.deferred_tool_result_output,
+        .cause = if (decision == .deny) .live_authority_denied else .live_authority_unavailable,
     };
 }
 
@@ -3883,16 +3890,16 @@ fn appendNotExecutedToolResult(
     within_turn_suffix: *std.ArrayList(ChatMessage),
     completed_tool_names: *std.ArrayList([]u8),
     batch: *runtime_tool_batch.StepBatchState,
-    result_kind: []const u8,
-    model_output: []const u8,
+    not_executed: NotExecutedReason,
 ) !void {
-    _ = try provisional_statuses.settleAdmittedCall(
+    const model_output = not_executed.model_output;
+    _ = try provisional_statuses.settleNotExecutedCall(
         deps,
         provisional_alloc,
         arena,
         turn_id,
         call,
-        types.deferred_tool_result_output,
+        not_executed.cause,
         advertised_dynamic_tool_names,
     );
     debug_trace.eventf(
@@ -3900,7 +3907,7 @@ fn appendNotExecutedToolResult(
         "execution_result",
         step_ctx,
         "call_id={s} name={s} result_kind={s} model_output_bytes={d}",
-        .{ call.id, call.name, result_kind, model_output.len },
+        .{ call.id, call.name, not_executed.result_kind, model_output.len },
     );
     try runtime_tool_batch.appendToolResultContent(
         arena,
@@ -14177,8 +14184,7 @@ fn processQueuedPromptLoop(
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
-                    not_executed.result_kind,
-                    not_executed.model_output,
+                    not_executed,
                 );
                 continue;
             }
@@ -14244,11 +14250,7 @@ fn processQueuedPromptLoop(
                         &within_turn_suffix,
                         &completed_tool_names,
                         &step_batch,
-                        if (decided.decision == .deny)
-                            "live_authority_denied"
-                        else
-                            "live_authority_unavailable",
-                        types.deferred_tool_result_output,
+                        liveAuthorityNotExecutedReason(decided.decision),
                     );
                     continue;
                 }
