@@ -16,7 +16,7 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const close_latch = @import("../shared/close_latch.zig");
+const process_group = @import("../shared/process_group.zig");
 const net_connect = @import("../shared/net_connect.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -286,25 +286,22 @@ pub const Client = struct {
                 return .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
             }
         }
-        // Once a close saved, no owner starts: the session runs without one,
-        // and no server starts in it either (`mcp.stdio.refuseStarts`).
-        if (close_latch.isClosing()) {
-            debug_trace.logf("mcp-owner", "owner not started reason=closing", .{});
-            return null;
-        }
         const exe = self_exe.pathForPeerReexec(c.gpa) catch |err| {
             debug_trace.logf("mcp-owner", "owner not started reason=self path err={s}", .{@errorName(err)});
             return null;
         };
         defer c.gpa.free(exe);
         var argv = [_][]const u8{ exe, owner.mode, c.fx_home };
-        const child = std.process.spawn(c.io, .{
+        // The owner serves every session on the profile, so it outlives this
+        // one; it still starts through the process door, which holds from a
+        // close's save.
+        const child = process_group.spawnOutliving(c.io, .{
             .argv = &argv,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
             .pgid = 0,
-        }) catch |err| {
+        }, .mcp_owner) catch |err| {
             debug_trace.logf("mcp-owner", "owner not started err={s}", .{@errorName(err)});
             return null;
         };

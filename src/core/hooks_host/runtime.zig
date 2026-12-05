@@ -13,6 +13,7 @@ const trust = @import("trust.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
+const process_group = @import("../shared/process_group.zig");
 const test_signal = @import("test_signal.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
@@ -2299,14 +2300,14 @@ test "deinit stops a background run at once, and its group is gone" {
     try std.testing.expect(test_signal.groupGone(pid));
 }
 
-fn spawnGroupSleeper(io: std.Io) !std.process.Child {
-    return std.process.spawn(io, .{
+fn spawnGroupSleeper(io: std.Io, owner: live_groups.Owner) !process_group.Spawned {
+    return process_group.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
         .pgid = 0,
-    });
+    }, .{ .owner = owner });
 }
 
 fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG) !void {
@@ -2323,23 +2324,21 @@ test "a second runtime's deinit leaves the first runtime's live hook running" {
     var first_live = true;
     defer if (first_live) first.deinit();
 
-    var kept = try spawnGroupSleeper(io);
-    const kept_slot = try live_groups.add(kept.id.?, first.native.owner);
+    var kept = try spawnGroupSleeper(io, first.native.owner);
     var second = try Runtime.init(alloc, .{ .enabled = false, .home = null, .workspace_root = "/tmp" });
     second.deinit();
     // deinit sends its SIGKILL before it returns, so had it reached the first runtime's group, the group would
     // end by SIGKILL, not by the SIGTERM sent now. The exit signal proves it without a wait on the clock.
-    _ = std.c.kill(-kept.id.?, std.c.SIG.TERM);
-    try expectEndedBy(io, &kept, .TERM);
-    live_groups.remove(kept_slot);
+    _ = std.c.kill(-kept.child.id.?, std.c.SIG.TERM);
+    try expectEndedBy(io, &kept.child, .TERM);
+    process_group.release(kept.slot);
 
     // The first runtime still stops its own group.
-    var owned = try spawnGroupSleeper(io);
-    const owned_slot = try live_groups.add(owned.id.?, first.native.owner);
-    defer live_groups.remove(owned_slot);
+    var owned = try spawnGroupSleeper(io, first.native.owner);
+    defer process_group.release(owned.slot);
     first.deinit();
     first_live = false;
-    try expectEndedBy(io, &owned, .KILL);
+    try expectEndedBy(io, &owned.child, .KILL);
 }
 
 test "a SessionEnd hook that outlives the exit budget is stopped at it, and its group is gone" {

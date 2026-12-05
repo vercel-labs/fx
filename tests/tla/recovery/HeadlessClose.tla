@@ -18,10 +18,10 @@
 (* so one action sends them all: the turn's next request, the same request *)
 (* sent again once a refresh got a new sign-in after the gateway refused   *)
 (* the first (the auth replay), and the safety review of a reply's tools.  *)
-(* Every hook process starts at one place too (`hooks_host` `process.run`),*)
-(* and a step's matching hooks run one after another, so one action runs   *)
-(* the next hook before each send and before the tools. A running tool can *)
-(* send on its own, as web_fetch does, and a turn ends                     *)
+(* Every child fx starts goes through one door (`process_group.spawn`),    *)
+(* hooks included, and a step's matching hooks run one after another, so   *)
+(* one action runs the next hook before each send and before the tools. A  *)
+(* running tool can send on its own, as web_fetch does, and a turn ends    *)
 (* where every host saves its end (`session_adapter` `Session.commitTurn`).*)
 (* The process ends in one of these ways:                                  *)
 (* - Interrupt: SIGINT. In `fx ask` a Ctrl+C cancels the turn, as Esc      *)
@@ -317,10 +317,10 @@ LateEnd ==
 \* The tools end, and their results are saved. A tool can end on its own
 \* after the close's save, until the close stops its process. One whose
 \* process the close stopped, a command or the server an MCP call waits
-\* on, saves no end: its thread holds (`close_latch.holdToolEnd`,
-\* `command_stop.leave`), so the log keeps the call running, and the next
-\* launch tells the model it may have partly run. stopped_tool_saves plants
-\* a stopped command whose cancelled result is saved.
+\* on, saves no end: its thread holds (`close_latch.holdToolEnd`), so the
+\* log keeps the call running, and the next launch tells the model it may
+\* have partly run. stopped_tool_saves plants a stopped command whose
+\* cancelled result is saved.
 ToolsEnd ==
     /\ ended = "no"
     /\ phase = "tool"
@@ -397,9 +397,9 @@ CloseSave ==
     /\ UNCHANGED <<phase, sent, turn, replayed, taken, claimed, stepped, ended,
                    endedIn, beside, processes>>
 
-\* The closer's step after the save: it stops every process fx started,
-\* the running tools' commands, terminals, hooks, servers, and helper
-\* groups, and waits for the commands to be gone (`closer.stopEveryProcess`).
+\* The closer's step after the save: it stops every child the process door
+\* lists, the running tools' commands, terminals, hooks, servers, and helper
+\* groups, and waits for them to be gone (`closer.stopEveryProcess`).
 \* close_skips_stop plants fx before this change, where the stop reached
 \* only the helper groups fx lists, and a running shell command ran on.
 CloseStop ==

@@ -4,8 +4,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
-const command_stop = @import("command_stop.zig");
-const close_latch = @import("../shared/close_latch.zig");
+const process_group = @import("../shared/process_group.zig");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -139,6 +138,12 @@ const foreground_session_replace_failure_marker_bytes =
     foreground_session_replace_failure_prefix.len +
     foreground_session_failure_nonce_hex_bytes + 1;
 const foreground_session_force_signal = std.posix.SIG.USR1;
+comptime {
+    // A close's stop asks a supervisor to stop through the process door.
+    if (supports_foreground_session) {
+        std.debug.assert(foreground_session_force_signal == process_group.supervisor_stop_signal);
+    }
+}
 const ForegroundSessionTerminationRequest = enum(std.c.sig_atomic_t) {
     none,
     graceful,
@@ -492,6 +497,9 @@ const ChildWaiter = struct {
     /// Set with `ready`, so a loop that waits on it wakes when the child exits.
     done: std.Io.Event = .unset,
     result: std.process.Child.WaitError!std.process.Child.Term = undefined,
+    /// The child's entry in the process door, released as soon as the wait
+    /// reaps it.
+    door_slot: ?process_group.Slot = null,
     /// When the wait returned. Valid once `ready` is observed.
     completed_ms: i64 = 0,
     future: ?std.Io.Future(void) = null,
@@ -513,6 +521,8 @@ const ChildWaiter = struct {
 
     fn waitMain(self: *ChildWaiter) void {
         self.result = self.child.wait(self.io);
+        // Right after the reap, so no stop names the id once it is free.
+        if (self.door_slot) |slot| process_group.release(slot);
         self.completed_ms = io_mod.milliTimestamp();
         self.ready.store(true, .release);
         self.done.set(self.io);
@@ -1256,11 +1266,7 @@ fn foreground_supervisor_fallback_deadline_ms(deadline_ms: ?i64) ?i64 {
     return deadline +| foreground_supervisor_handoff_ms;
 }
 
-/// Reads a command's cancel or force flag. Once a close stopped the commands,
-/// both read set, so every command stops as a forced cancel stops it
-/// (`command_stop`).
 fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
-    if (command_stop.requested()) return true;
     return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
 }
 
@@ -1637,10 +1643,7 @@ fn executeProcessWithInput(
     var environment = try io_mod.cloneEnvironMap(scratch);
     defer environment.deinit();
     try applyCommandEnvironment(&environment, cfg);
-    // Released after the cleanup below, once the process is gone.
-    try command_stop.enter();
-    defer command_stop.leave();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = if (closed_input) .pipe else .ignore,
         .stdout = .pipe,
@@ -1648,7 +1651,10 @@ fn executeProcessWithInput(
         .cwd = .{ .path = cwd },
         .environ_map = &environment,
         .pgid = if (isolate_process_group and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
-    });
+    }, .{});
+    // Released at the end, after the cleanup below reaped the process.
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
     if (child.stdin) |input| {
         input.close(io_mod.getIo());
         child.stdin = null;
@@ -1674,6 +1680,7 @@ fn executeProcessWithInput(
         null,
         process_group_id,
         .process_group,
+        spawned.slot,
     );
     const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
 
@@ -1764,20 +1771,21 @@ fn executeProcessWithDetachedSession(
     try helper_argv.append(scratch, control_text);
     try helper_argv.appendSlice(scratch, argv);
 
-    // Released after the cleanup below, once the supervisor is gone, and
-    // with it the command's tree.
-    try command_stop.enter();
-    defer command_stop.leave();
     const started_ms = io_mod.milliTimestamp();
-    // The supervisor passes its environment through to the target shell.
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    // The supervisor passes its environment through to the target shell. A
+    // close's stop gives it its force request, and it stops the command's
+    // tree.
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    });
+    }, .{ .supervisor = true });
+    // Released at the end, after the cleanup below reaped the supervisor.
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
 
     var output = OutputCollector.init(scratch, cfg);
     defer output.deinit();
@@ -1817,6 +1825,7 @@ fn executeProcessWithDetachedSession(
         &launch_failure_probe,
         process_group_id,
         .foreground_supervisor,
+        spawned.slot,
     );
     // Judge the deadline at the supervisor's exit, not after the output drain.
     collected.source = reconcileForegroundTerminationSource(
@@ -1844,31 +1853,30 @@ fn executeProcessWithDetachedSession(
 /// has no controlling terminal: an interactive login shell can neither stop
 /// on nor draw over the terminal fx runs in. The target's stdin is empty;
 /// stdout and stderr are pipes. `child.stdin` stays open as the supervisor's
-/// lifeline: closing it ends the session. The caller owns the child and ends
-/// the session with `finishDetachedSession`.
+/// lifeline: closing it ends the session. The caller owns the session and
+/// ends it with `finishDetachedSession`.
 pub fn spawnDetachedSession(
     scratch: Allocator,
     argv: []const []const u8,
     cwd: []const u8,
     environ_map: ?*const std.process.Environ.Map,
-) !std.process.Child {
+) !DetachedSession {
     if (comptime !supports_foreground_session) return error.OperationUnsupported;
-    // Once a close saved, no session starts, as no command does
-    // (`command_stop.enter`).
-    close_latch.holdWhileClosing("command_session");
     const executable = try foregroundSessionExecutable(scratch);
     var helper_argv: std.ArrayList([]const u8) = .empty;
     try helper_argv.appendSlice(scratch, &.{ executable, foreground_session_token, "none" });
     try helper_argv.appendSlice(scratch, argv);
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = helper_argv.items,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    });
+    }, .{ .supervisor = true });
+    errdefer process_group.release(spawned.slot);
+    var child = spawned.child;
     debug_trace.logf("core", "detached session supervisor spawned pid={?d} elapsed_ms={d}", .{
         child.id,
         io_mod.milliTimestamp() - started_ms,
@@ -1900,8 +1908,15 @@ pub fn spawnDetachedSession(
         child.id,
         io_mod.milliTimestamp() - started_ms,
     });
-    return child;
+    return .{ .child = child, .slot = spawned.slot };
 }
+
+/// A session from `spawnDetachedSession`: its supervisor, and the entry the
+/// process door lists it in until `finishDetachedSession` reaps it.
+pub const DetachedSession = struct {
+    child: std.process.Child,
+    slot: process_group.Slot,
+};
 
 /// Ends a live session from `spawnDetachedSession` and returns how its
 /// supervisor exited. Closing the lifeline makes the supervisor stop the
@@ -1911,8 +1926,11 @@ pub fn spawnDetachedSession(
 /// process group is killed only if it is still running after
 /// `detached_session_exit_wait_ms`.
 pub fn finishDetachedSession(
-    child: *std.process.Child,
+    session: *DetachedSession,
 ) std.process.Child.WaitError!std.process.Child.Term {
+    // After the wait below reaped the supervisor.
+    defer process_group.release(session.slot);
+    const child = &session.child;
     const io = io_mod.getIo();
     const pid = child.id.?;
     if (child.stdin) |lifeline| {
@@ -1921,6 +1939,7 @@ pub fn finishDetachedSession(
     }
     debug_trace.logf("core", "detached session lifeline closed pid={d}", .{pid});
     var waiter = ChildWaiter.init(child);
+    waiter.door_slot = session.slot;
     waiter.start() catch |err| {
         // The supervisor still exits on its own, so wait for it here.
         debug_trace.logf("core", "detached session exit watch unavailable pid={d} err={s}", .{ pid, @errorName(err) });
@@ -2043,11 +2062,8 @@ fn executeProcessWithScriptUnisolated(
     script: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !CollectedProcess {
-    // Released after the cleanup below, once the process is gone.
-    try command_stop.enter();
-    defer command_stop.leave();
     const started_ms = io_mod.milliTimestamp();
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .pipe,
@@ -2055,7 +2071,10 @@ fn executeProcessWithScriptUnisolated(
         .cwd = .{ .path = cwd },
         .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
         .environ_map = environ_map,
-    });
+    }, .{});
+    // Released at the end, after the cleanup below reaped the process.
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
 
     var output = OutputCollector.init(scratch, cfg);
     defer output.deinit();
@@ -2081,6 +2100,7 @@ fn executeProcessWithScriptUnisolated(
         null,
         process_group_id,
         .process_group,
+        spawned.slot,
     );
     const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
 
@@ -4022,11 +4042,13 @@ fn collectSpawnedProcess(
     launch_failure_probe: ?*ForegroundLaunchFailureProbe,
     process_group_id: ?std.posix.pid_t,
     termination_protocol: TerminationProtocol,
+    door_slot: ?process_group.Slot,
 ) !CollectedTermination {
     var observer = ProcessObserver.init(child) catch |err| {
         cleanupChild(child);
         return err;
     };
+    observer.waiter.door_slot = door_slot;
     defer observer.deinit();
     observer.start() catch |err| {
         debug_trace.logf(
@@ -7611,6 +7633,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
         null,
         pgid,
         .process_group,
+        null,
     );
 
     try std.testing.expectEqual(command_contract.CommandStatus.indeterminate, collected.status);
@@ -7672,6 +7695,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
             null,
             unwind_pgid,
             .process_group,
+            null,
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), unwind.started_count);

@@ -98,6 +98,8 @@ class ShellScriptTests(unittest.TestCase):
                     # A scan's allowed places, a file or a folder.
                     for place in getattr(rule, "allowed", ()):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
+                    # The files whose functions a start-door rule names.
+                    names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")

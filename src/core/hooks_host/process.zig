@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
+const process_group = @import("../shared/process_group.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const test_markers = @import("../shared/test_markers.zig");
@@ -43,12 +44,8 @@ pub fn run(
         if (flag.load(.acquire)) return .cancelled;
     }
 
-    // Every hook process starts here, so once a close saved, none starts:
-    // not even the next hook of a chain whose first one ended after the save
-    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
-    close_latch.holdWhileClosing("hook_start");
-    // A hook that would be past the registry's size does not start. The check is only a hint: `add` decides below.
-    if (!live_groups.hasRoom()) return refuseFull(alloc, request.argv);
+    // A hook that would be past the list's size does not start. The check is only a hint: the door decides below.
+    if (!process_group.hasRoom()) return refuseFull(alloc, request.argv);
 
     var env = if (base_env) |map|
         try map.clone(alloc)
@@ -61,7 +58,12 @@ pub fn run(
     try child_env.apply(&env);
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
-    var child = std.process.spawn(io, .{
+    // The door lists the group at once, so a signal handler or a close can
+    // stop it, and from a close's save on no hook starts: not even the next
+    // hook of a chain whose first one ended after the save
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). fx does not
+    // run a hook it could not stop.
+    const spawned = process_group.spawn(io, .{
         .argv = request.argv,
         .cwd = .{ .path = request.cwd },
         .environ_map = &env,
@@ -69,31 +71,13 @@ pub fn run(
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    }) catch |err| {
-        return .{ .spawn_failed = try alloc.print("{s}: {s}", .{ request.argv[0], @errorName(err) }) };
+    }, .{ .owner = owner }) catch |err| switch (err) {
+        error.TooManyChildren => return refuseFull(alloc, request.argv),
+        else => return .{ .spawn_failed = try alloc.print("{s}: {s}", .{ request.argv[0], @errorName(err) }) },
     };
+    var child = spawned.child;
+    const slot = spawned.slot;
     const pid = child.id.?;
-    // The group is registered at once, so a signal handler can stop it. A group that cannot be
-    // registered is stopped here, because fx does not run a hook it cannot stop.
-    const slot = live_groups.add(pid, owner) catch {
-        stopGroup(pid, request.argv[0], "refused: too many live groups");
-        closeChildPipes(io, &child);
-        var refused_tasks: std.Io.Group = .init;
-        _ = reap(io, &child, &refused_tasks);
-        return refuseFull(alloc, request.argv);
-    };
-    // A close that saved between the hold above and the registration may
-    // have stopped the hook groups already and missed this one, so it stops
-    // here, before it reads its input.
-    if (close_latch.isClosing()) {
-        stopGroup(pid, request.argv[0], "a close saved as it started");
-        closeChildPipes(io, &child);
-        var closing_tasks: std.Io.Group = .init;
-        _ = reap(io, &child, &closing_tasks);
-        live_groups.remove(slot);
-        close_latch.holdWhileClosing("hook_start");
-        return .cancelled;
-    }
 
     const stdin_file = child.stdin.?;
     child.stdin = null;
@@ -104,7 +88,7 @@ pub fn run(
         } else {
             stdin_file.close(io);
             stopGroup(pid, request.argv[0], "no task to write its input");
-            live_groups.remove(slot);
+            process_group.release(slot);
             _ = reap(io, &child, &tasks);
             debug_trace.logf("hooks", "could not start a task to write hook input err={s}", .{@errorName(err)});
             return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start a task to write the hook's input") };
@@ -165,8 +149,8 @@ pub fn run(
     if (stop != .none) {
         stopGroup(pid, request.argv[0], @tagName(stop));
     }
-    // The group has ended or is about to be stopped, so the registry lets go before the reap.
-    live_groups.remove(slot);
+    // The group has ended or is about to be stopped, so the list lets go before the reap.
+    process_group.release(slot);
     // Pending reads point into the reader buffers, so they must stop before the
     // buffers move and before the pipes close.
     multi_reader.batch.cancel(io);
@@ -651,11 +635,7 @@ test "a hook is stopped when it is cancelled while running" {
     try std.testing.expect(watch.pid != null);
 }
 
-/// Runs a hook that writes its pid to `pid` in `dir`, closes its output, and then sleeps 5 s.
-/// A pid no process has, for the test that fills the registry. No test signals it.
-const registry_fill_pid: std.posix.pid_t = 0x7ffffff0;
-
-test "a hook that finds the registry full does not start" {
+test "a hook that finds the list full does not start" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var env = try testEnv(alloc);
@@ -669,12 +649,9 @@ test "a hook that finds the registry full does not start" {
     const script = try alloc.print("touch '{s}'", .{marker});
     defer alloc.free(script);
 
-    var taken: [live_groups.max_live_groups]live_groups.Slot = undefined;
-    var count: usize = 0;
-    defer for (taken[0..count]) |slot| live_groups.remove(slot);
-    while (live_groups.hasRoom()) : (count += 1) {
-        taken[count] = try live_groups.add(registry_fill_pid, live_groups.newOwner());
-    }
+    var taken: [process_group.capacity]process_group.Slot = undefined;
+    const count = process_group.fillForTest(&taken);
+    defer for (taken[0..count]) |slot| process_group.release(slot);
 
     const result = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{ "/bin/sh", "-c", script },
@@ -697,7 +674,7 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
     const io = std.testing.io;
     var env = try testEnv(alloc);
     defer env.deinit();
-    const before = live_groups.liveCount();
+    const before = process_group.listedCount();
 
     const exited = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{ "/bin/sh", "-c", "exit 0" },
@@ -711,7 +688,7 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
     });
     defer freeResult(alloc, exited);
     try std.testing.expect(exited == .exited);
-    try std.testing.expectEqual(before, live_groups.liveCount());
+    try std.testing.expectEqual(before, process_group.listedCount());
 
     const timed_out = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
@@ -724,7 +701,7 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
         .cancel = null,
     });
     try std.testing.expect(timed_out == .timed_out);
-    try std.testing.expectEqual(before, live_groups.liveCount());
+    try std.testing.expectEqual(before, process_group.listedCount());
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -750,9 +727,10 @@ test "a hook run frees its group slot on success, on timeout, and on cancel" {
     });
     try std.testing.expect(cancelled == .cancelled);
     try std.testing.expect(watch.pid != null);
-    try std.testing.expectEqual(before, live_groups.liveCount());
+    try std.testing.expectEqual(before, process_group.listedCount());
 }
 
+/// Runs a hook that writes its pid to `pid` in `dir`, closes its output, and then sleeps 5 s.
 fn runOutputClosingHook(
     alloc: std.mem.Allocator,
     io: std.Io,

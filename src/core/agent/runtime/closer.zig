@@ -22,8 +22,6 @@ const build_options = @import("build_options");
 const request_recovery = @import("request_recovery.zig");
 const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
-const command_stop = @import("../../execution/command_stop.zig");
-const live_groups = @import("../../hooks_host/live_groups.zig");
 const mcp_host = @import("../../mcp_host/host.zig");
 const terminal_client = @import("../../terminal/client.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -126,10 +124,8 @@ fn claimOrHold(claim: i32) void {
 pub fn saveAndStop() usize {
     // This thread ends fx after the save, so it must never hold for it.
     close_latch.enterClose();
-    // From the save on, no process starts: the core's doors hold on the
-    // latch that `closeActive` sets, and the MCP engine, which cannot read
-    // it, refuses its server starts.
-    mcp_host.refuseServerStartsForClose();
+    // From here on no child starts: the process door holds on the latch
+    // that `closeActive` sets.
     const saved = request_recovery.RequestRecovery.closeActive();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
@@ -137,29 +133,27 @@ pub fn saveAndStop() usize {
     return saved;
 }
 
-/// How long the close waits for the commands it stopped to be gone.
-const command_stop_wait_ms: u32 = 2_000;
+/// How long the close waits for the children it stopped to be gone.
+const child_stop_wait_ms: u32 = 2_000;
 
-/// Stops what a normal exit stops, so nothing fx started acts after the
-/// close's save: every command, foreground or background, every terminal,
-/// every hook, every stdio MCP server this process runs, every connection to
-/// the shared MCP owner, which then stops each server only this process
-/// held, and every helper group. It runs after the save, so nothing it ends
-/// can change what the close saved (`tests/tla/recovery/HeadlessClose.tla`
-/// CloseStop, `tests/tla/process_group/ProcessGroup.tla` `OwnerStop`). The
-/// commands stop first and are waited for last, so their stops run while the
-/// rest end. A process that left its session with setsid outside a command's
-/// supervisor is not fx's to find, and runs on.
+/// Stops every child fx started, through the process door's one list: each
+/// stops by the stop it was listed with, a command's supervisor by its force
+/// request, so nothing fx started acts after the close's save. It runs after
+/// the save, so nothing it ends can change what the close saved
+/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop,
+/// `tests/tla/process_group/ProcessGroup.tla` `OwnerStop`). Then the
+/// connections to the shared MCP owner end, so it stops the servers only
+/// this process held, and the terminals' records are marked ended. A process
+/// that left its session with setsid outside a command's supervisor is not
+/// fx's to find, and runs on.
 fn stopEveryProcess() void {
     close_latch.stopProcesses();
-    command_stop.stop();
-    live_groups.killAll();
-    mcp_host.stopServersForClose();
-    process_group.stopAll();
+    process_group.beginStopForClose();
+    mcp_host.endOwnerConnectionsForClose();
     terminal_client.closeEveryTerminal();
-    const left = command_stop.waitGone(command_stop_wait_ms);
-    // Each one's supervisor stops it once fx is gone.
-    if (left != 0) debug_trace.logf("app", "event=close_commands_left count={d} reason=stop_wait_ended", .{left});
+    const left = process_group.waitReleased(child_stop_wait_ms);
+    // Each command's supervisor stops it once fx is gone.
+    if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }
 
 /// Starts the closer thread once per process, with the first host's
@@ -305,8 +299,6 @@ fn resetAll() void {
     resetForTest();
     request_recovery.RequestRecovery.resetClosingForTest();
     process_group.resetStopForTest();
-    command_stop.resetForTest();
-    mcp_host.resetServersExitForTest();
     TestFinish.signal.store(0, .seq_cst);
     TestFinish.calls.store(0, .seq_cst);
 }

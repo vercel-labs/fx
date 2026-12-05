@@ -338,12 +338,12 @@ async function closeAcross(host: Host, kind: Kind) {
     writeFileSync(join(artifacts, "close-stops-processes", `${host}-${kind}.trace.log`), lines(run.trace).join("\n"));
     expect({ rule: "ToolsStopped", ranOn, ranAfterEnd }).toEqual({ rule: "ToolsStopped", ranOn: false, ranAfterEnd: false });
     if (kind === "foreground" || kind === "background" || kind === "tty") {
-      expect(lines(run.trace).some((line) => line.includes("event=close_commands_stopped left=0"))).toBe(true);
+      expect(lines(run.trace).some((line) => line.includes("event=close_children_stopped left=0"))).toBe(true);
     }
     if (kind === "foreground" || kind === "mcp") {
       expect({ rule: "StoppedToolUnsaved", ...(await callPieces(run)) }).toEqual({ rule: "StoppedToolUnsaved", running: true, results: 0 });
     }
-    if (kind === "foreground") expect(lines(run.trace).some((line) => line.includes("event=close_hold step=command_stopped"))).toBe(true);
+    if (kind === "foreground") expect(lines(run.trace).some((line) => line.includes("event=close_hold step=tool_end"))).toBe(true);
     // The interactive app's end shows only as its process gone.
     if (host !== "tui") expect(end.signal).toBe("SIGTERM");
     expect(fx.stderr()).not.toContain("panic");
@@ -416,7 +416,7 @@ test("fx ask starts no next hook of a chain once its close saved", async () => {
     // The first hook may end now; the second must not start.
     writeFileSync(firstRelease, "");
     const secondRan = await eventually(() => lines(hookLog).includes("second"), 3_000);
-    const holds = lines(trace).some((line) => line.includes("event=close_hold step=hook_start"));
+    const holds = lines(trace).some((line) => line.includes("event=close_hold step=process_start"));
     writeFileSync(release, "");
     const end = await within(started.exited, "the closer to end fx");
     mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });

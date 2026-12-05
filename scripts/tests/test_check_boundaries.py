@@ -50,6 +50,10 @@ NAMED_FILES = (
     "src/mcp/host.zig",
     "src/core/shared/net_connect.zig",
     "src/tools/web/http_fetch.zig",
+    # The process door's own files and the files its rule names.
+    *dict.fromkeys(
+        (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
+    ),
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -122,7 +126,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "process-door"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -679,6 +683,55 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"send.zig:8:", result.stderr)
         self.assertNotIn(b"net_proxy.zig:", result.stderr)
         self.assertNotIn(b"fake.zig", result.stderr)
+
+
+class StartDoorTests(unittest.TestCase):
+    def test_a_process_started_past_the_door_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/run.zig": (
+                    'const std = @import("std");\n'
+                    "const process = std.process;\n"
+                    "const c = std.c;\n"
+                    "fn start(io: std.Io) !void {\n"
+                    '    _ = try std.process.spawn(io, .{ .argv = &.{"x"} });\n'
+                    '    _ = try process.run(gpa, io, .{ .argv = &.{"x"} });\n'
+                    "    _ = c.fork();\n"
+                    "    _ = std.posix.execveZ(path, argv, envp);\n"
+                    "    _ = std.c.posix_spawnp(&pid, file, null, null, argv, envp);\n"
+                    "}\n"
+                    "fn spawnForTest(io: std.Io) !void {\n"
+                    '    _ = try std.process.spawn(io, .{ .argv = &.{"x"} });\n'
+                    "}\n"
+                    "fn helper() !void {\n"
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{"x"} });\n'
+                    "}\n"
+                    'test "x" {\n'
+                    '    _ = try std.process.spawn(io, .{ .argv = &.{"x"} });\n'
+                    "}\n"
+                ),
+                # The door itself, and a function the rule names.
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+                "src/core/app/app_entry_runtime.zig": 'const std = @import("std");\nfn replaceProcessDefault(io: std.Io) !void {\n    return std.process.replace(io, .{});\n}\nfn other(io: std.Io) !void {\n    return std.process.replace(io, .{});\n}\n',
+            }
+        )
+        result = repo.check("process-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (
+            b'src/tools/run.zig:5: _ = try std.process.spawn(io, .{ .argv = &.{"x"} });',
+            b'src/tools/run.zig:6: _ = try process.run(gpa, io, .{ .argv = &.{"x"} });',
+            b"src/tools/run.zig:7: _ = c.fork();",
+            b"src/tools/run.zig:8: _ = std.posix.execveZ(path, argv, envp);",
+            b"src/tools/run.zig:9: _ = std.c.posix_spawnp(&pid, file, null, null, argv, envp);",
+            # A named exception covers only its own function.
+            b"src/core/app/app_entry_runtime.zig:6: return std.process.replace(io, .{});",
+        ):
+            self.assertIn(line, result.stderr)
+        # A ForTest helper, a call on std.testing, a top-level test, the door,
+        # and the function the rule names are not production starts.
+        for line in (b"run.zig:12:", b"run.zig:15:", b"run.zig:18:", b"process_group.zig:", b"app_entry_runtime.zig:3:"):
+            self.assertNotIn(line, result.stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):
