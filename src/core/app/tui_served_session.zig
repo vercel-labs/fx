@@ -28,14 +28,28 @@ const Allocator = std.mem.Allocator;
 pub const ServedSession = ServedSessionOf(session_adapter.Session);
 
 /// The settings a joiner's `session/load` answer shows, as the TUI has them now. The catalog is
-/// not copied here: the answer reads it through the catalog's own lock.
+/// not copied here: the answer reads it through the catalog's own lock. `effort`, `fast` and
+/// `ultrafast` are null where the model offers no such option, as in fx acp's answer.
 pub const Settings = struct {
     provider: model_provider.ProviderId = .gateway,
     model: []const u8 = "",
     mode_id: []const u8 = "",
-    effort: ?types.ReasoningEffort = null,
+    effort: ?session_join.EffortConfigState = null,
     fast: ?bool = null,
     ultrafast: ?bool = null,
+
+    pub fn eql(a: Settings, b: Settings) bool {
+        if (!a.provider.eql(b.provider) or a.fast != b.fast or a.ultrafast != b.ultrafast) return false;
+        if (!std.mem.eql(u8, a.model, b.model) or !std.mem.eql(u8, a.mode_id, b.mode_id)) return false;
+        const a_effort = a.effort orelse return b.effort == null;
+        const b_effort = b.effort orelse return false;
+        if (!a_effort.current.eql(b_effort.current)) return false;
+        const a_options = a_effort.efforts.slice();
+        const b_options = b_effort.efforts.slice();
+        if (a_options.len != b_options.len) return false;
+        for (a_options, b_options) |left, right| if (!left.eql(right)) return false;
+        return true;
+    }
 };
 
 /// `Handle` is the session handle type: it has `close()`. Tests give a fake one.
@@ -144,8 +158,10 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             return .close_now;
         }
 
-        /// Replaces the settings an answer shows. The UI thread calls it at each settings change.
-        pub fn publishSettings(self: *Self, settings: Settings) Allocator.Error!void {
+        /// Replaces the settings an answer shows when they differ, and says whether they did. The UI
+        /// thread calls it on each tick of its loop, so every settings change is seen in one place.
+        pub fn publishSettings(self: *Self, settings: Settings) Allocator.Error!bool {
+            if (self.settingsEql(settings)) return false;
             const model = try self.alloc.dupe(u8, settings.model);
             errdefer self.alloc.free(model);
             const mode_id = try self.alloc.dupe(u8, settings.mode_id);
@@ -155,6 +171,13 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             self.settings = settings;
             self.settings.model = model;
             self.settings.mode_id = mode_id;
+            return true;
+        }
+
+        fn settingsEql(self: *Self, settings: Settings) bool {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            return self.settings.eql(settings);
         }
 
         /// Copies the current settings into `arena`, for one answer.
@@ -294,11 +317,12 @@ test "served session: a join that asks for a session being retired gets the clos
 test "served session: settings are copied whole for each answer and replaced whole at each change" {
     const served = try TestServed.create(std.testing.allocator);
     defer served.destroy();
-    try served.publishSettings(.{ .provider = .gateway, .model = "m1", .mode_id = "ask", .fast = true });
+    try std.testing.expect(try served.publishSettings(.{ .provider = .gateway, .model = "m1", .mode_id = "ask", .fast = true }));
+    try std.testing.expect(!try served.publishSettings(.{ .provider = .gateway, .model = "m1", .mode_id = "ask", .fast = true }));
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const first = try served.copySettings(arena_state.allocator());
-    try served.publishSettings(.{ .provider = .gateway, .model = "m2", .mode_id = "auto" });
+    try std.testing.expect(try served.publishSettings(.{ .provider = .gateway, .model = "m2", .mode_id = "auto" }));
     const second = try served.copySettings(arena_state.allocator());
     try std.testing.expectEqualStrings("m1", first.model);
     try std.testing.expectEqual(@as(?bool, true), first.fast);

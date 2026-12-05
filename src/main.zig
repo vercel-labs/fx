@@ -3725,6 +3725,8 @@ const App = struct {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
+        // After the catalog's refresh: what the model offers can change with it.
+        app_session_leader_runtime.SettingsSync(App).publish(self, builtin_modes.registry);
         if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
