@@ -1071,7 +1071,7 @@ fn removablePath(path: []const u8) bool {
     const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
     // A map's entries are free-form; only a tool's placement is one fx sets.
     if (key.map) return tool_placement.toolOfKey(path) != null;
-    return dot == null or key.children().len > 0;
+    return dot == null or key.childrenBytes().len > 0;
 }
 
 /// Removes `path` and reports whether it was set. A parent object left empty
