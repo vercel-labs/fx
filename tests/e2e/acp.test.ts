@@ -4297,6 +4297,7 @@ describe("acp: model-independent", () => {
           [3, "_sh.fx/session/checkpoint", { sessionId }],
           [4, "_sh.fx/session/restore", { sessionId, checkpoint: "" }],
           [5, "_sh.fx/session/new", {}],
+          [6, "_sh.fx/session/withdraw_steer", { sessionId, id: "in_1" }],
         ] as const) {
           expect(await client.request(method, params, id)).toMatchObject({
             jsonrpc: "2.0",
