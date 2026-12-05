@@ -6,6 +6,7 @@ const types = @import("shared").types;
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
+const turn_capture = @import("../workspace/turn_capture.zig");
 const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const diff = @import("shared").diff;
 const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
@@ -66,6 +67,13 @@ pub const Agent = struct {
     /// Commands this agent started as monitors; they run in `managed_executions`.
     monitors: monitor.Registry = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
+    /// The current turn's workspace captures, while
+    /// `experimental.workspace_capture` is on (D98). Freed before the
+    /// session closes: a start capture still running uses it.
+    turn_capture: turn_capture.TurnCapture = .{},
+    /// Forks' capture copies still running or not yet reaped, off the UI
+    /// thread (D98); finished at teardown, after the session closes.
+    fork_copies: std.ArrayList(*turn_capture.ForkCopy) = .empty,
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,
     diff_entries: std.ArrayList(diff.DiffEntry) = .empty,

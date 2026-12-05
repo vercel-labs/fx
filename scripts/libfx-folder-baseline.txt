@@ -222,7 +222,6 @@ src/libfx/session/session_log.zig -> src/core/config/model_provider.zig
 src/libfx/session/session_migration.zig -> src/core/config/config_runtime.zig
 src/libfx/session/session_persistence.zig -> src/core/config/model_provider.zig
 src/libfx/session/session_persistence.zig -> src/core/images/image_attachments.zig
-src/libfx/session/session_persistence.zig -> src/core/workspace/turn_capture.zig
 src/libfx/session/session_persistence.zig -> src/host/subagent/tool_host.zig
 src/libfx/session/session_store.zig -> src/core/config/config_runtime.zig
 src/libfx/session/session_store.zig -> src/core/images/image_attachments.zig

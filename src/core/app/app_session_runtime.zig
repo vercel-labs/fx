@@ -2166,7 +2166,7 @@ pub fn Runtime(comptime App: type) type {
             // retention (D98), copied off the UI thread. `copies` and the fork
             // are read here, before the install takes the fork.
             if (comptime turn_capture.supported) {
-                if (agent.session_persistence.workspace_capture) agent.session_persistence.startForkCaptureCopy(app.alloc, fork.store.home, source_id, fork, copies);
+                if (agent.session_persistence.workspace_capture) startForkCaptureCopy(app, agent, fork.store.home, source_id, fork, copies);
             }
             try installResumedV2Session(app, agent, fork, .{ .fork = source_id });
             startResumedSessionWarmup(app);
@@ -3700,7 +3700,6 @@ pub fn Runtime(comptime App: type) type {
         ) !?anyerror {
             const failure: anyerror = saved: {
                 v2.prepareTurn(prepared) catch |err| break :saved err;
-                const captures = &agent.session_persistence.turn_capture;
                 // The token the turn's finished prompt carried, never one
                 // asked of `captures`: a turn the UI commits late must not
                 // take a later turn's captures (D98). The session writes
@@ -3714,7 +3713,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     v2.commitTurn(prepared.*, agent.session.languageSnapshot());
                 committed catch |err| break :saved err;
-                captures.committed(capture_token);
+                if (agentCaptures(agent)) |captures| captures.committed(capture_token);
                 return null;
             };
             switch (mode) {
@@ -3768,13 +3767,14 @@ pub fn Runtime(comptime App: type) type {
 
         /// `AgentRuntimeDeps.reach_workspace` on v2 (D98).
         pub fn reachWorkspace(app: *App, agent: *AppAgent, dir: []const u8, tool_name: []const u8) void {
+            const captures = agentCaptures(agent) orelse return;
             const context = workspaceCaptureContext(app, agent) orelse return;
-            agent.session_persistence.turn_capture.reach(context, dir, tool_name, &agent.session_persistence.write_mutex);
+            captures.reach(context, dir, tool_name, &agent.session_persistence.write_mutex);
         }
 
         /// `AgentRuntimeDeps.start_workspace_capture` on v2 (D98).
         pub fn startWorkspaceCapture(app: *App, agent: *AppAgent, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
-            const captures = &agent.session_persistence.turn_capture;
+            const captures = agentCaptures(agent) orelse return;
             if (step == .settle) return captures.settle();
             const context = workspaceCaptureContext(app, agent) orelse return;
             switch (step) {
@@ -3792,8 +3792,50 @@ pub fn Runtime(comptime App: type) type {
         /// thread.
         pub fn endWorkspaceCapture(app: *App, agent: *AppAgent) ?session_adapter.Session.CaptureTurn {
             if (comptime !turn_capture.supported) return null;
+            const captures = agentCaptures(agent) orelse return null;
             const context = workspaceCaptureContext(app, agent) orelse return null;
-            return agent.session_persistence.turn_capture.end(context, &agent.session_persistence.write_mutex);
+            return captures.end(context, &agent.session_persistence.write_mutex);
+        }
+
+        /// The agent's workspace captures (D98); null for an agent type
+        /// that keeps none, such as a test's.
+        fn agentCaptures(agent: *AppAgent) ?*turn_capture.TurnCapture {
+            if (comptime !@hasField(AppAgent, "turn_capture")) return null;
+            return &agent.turn_capture;
+        }
+
+        /// Copies a fork's workspace captures as a `std.Io` task, so the fork
+        /// never waits on git (D98), and frees the copies already done.
+        fn startForkCaptureCopy(app: *App, agent: *AppAgent, home: []const u8, source_id: []const u8, fork: *session_adapter.Session, copies: []const session_adapter.Session.ChildCopy) void {
+            if (comptime !@hasField(AppAgent, "fork_copies")) return;
+            var kept: usize = 0;
+            for (agent.fork_copies.items) |copy| {
+                if (copy.done()) {
+                    copy.finish();
+                } else {
+                    agent.fork_copies.items[kept] = copy;
+                    kept += 1;
+                }
+            }
+            agent.fork_copies.shrinkRetainingCapacity(kept);
+            const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
+            agent.fork_copies.append(app.alloc, task) catch |err| {
+                debug_trace.logf("workspace", "event=workspace_capture_fork_refs_awaited err={s}", .{@errorName(err)});
+                task.finish();
+            };
+        }
+
+        /// Frees the agent's captures before its session closes, since a
+        /// start capture still running uses it.
+        fn deinitCaptures(agent: *AppAgent) void {
+            if (agentCaptures(agent)) |captures| captures.deinit();
+        }
+
+        /// Finishes the agent's fork copies once its session has closed.
+        fn finishForkCaptureCopies(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(AppAgent, "fork_copies")) return;
+            for (agent.fork_copies.items) |copy| copy.finish();
+            agent.fork_copies.deinit(app.alloc);
         }
 
         /// `AgentRuntimeDeps.save_prompt_images` on v2: the prompt's images
@@ -4509,7 +4551,9 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            deinitCaptures(agent);
             agent.session_persistence.deinit(app.alloc);
+            finishForkCaptureCopies(app, agent);
             finishCaptureMaintenance(app, agent);
         }
 
@@ -4523,7 +4567,9 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            deinitCaptures(agent);
             agent.session_persistence.deinitForProcessExit(app.alloc);
+            finishForkCaptureCopies(app, agent);
             finishCaptureMaintenance(app, agent);
         }
 
@@ -7673,6 +7719,8 @@ const TestApp = struct {
         total_web_search_requests: u64 = 0,
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: Persistence = .{},
+        turn_capture: turn_capture.TurnCapture = .{},
+        fork_copies: std.ArrayList(*turn_capture.ForkCopy) = .empty,
         stream: types.StreamState = .{},
         worker: FakeWorker = .{},
     } = .{},
@@ -12957,7 +13005,7 @@ test "the app commits each finished prompt with the capture token it carries, ev
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     const persistence = &app.agent().session_persistence;
     const v2 = persistence.v2.?;
-    const captures = &persistence.turn_capture;
+    const captures = &app.agent().turn_capture;
     captures.recorder = &CaptureLabelRecorder.record;
     const context: turn_capture.Context = .{ .session = v2, .home = "/nonexistent-fx-test-home", .path = paths.workspace, .alloc = std.heap.c_allocator };
 
