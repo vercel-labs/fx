@@ -2,6 +2,7 @@ const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
 const builtin = @import("builtin");
 const child_wait = @import("../shared/child_wait.zig");
+const child_env = @import("../child_env/child_env.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -278,7 +279,7 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try command_runner.applyAgentEnvironment(&environment);
+        try child_env.apply(&environment);
 
         const child = std.process.spawn(io_mod.getIo(), .{
             .argv = stage.argv,

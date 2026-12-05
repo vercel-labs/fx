@@ -162,6 +162,9 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check child environment boundary
+        run: ./scripts/check-child-env-boundary.sh
+
       - name: Check team readiness boundary
         run: ./scripts/check-team-readiness-boundary.sh
 
@@ -1736,6 +1739,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
             scripts/check-hooks-boundary.sh
