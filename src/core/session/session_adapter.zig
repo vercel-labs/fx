@@ -11143,6 +11143,35 @@ test "a close writes a cancelled turn's mark itself when the marker has not (D10
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), closing_type));
 }
 
+test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const first = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer first.close();
+    const second = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer second.close();
+    const running = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer running.close();
+    for ([_]*Session{ first, second, running }) |s| try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // Set before any marker runs, so the close's own scan writes both.
+    var cancelled = std.atomic.Value(bool).init(true);
+    first.cancel_intent.store(&cancelled, .release);
+    second.cancel_intent.store(&cancelled, .release);
+    var not_cancelled = std.atomic.Value(bool).init(false);
+    running.cancel_intent.store(&not_cancelled, .release);
+    // `tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel for each
+    // cancelled turn; the turn the person did not cancel gets its close mark.
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    for ([_]*Session{ first, second }) |s| {
+        try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+        try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), closing_type));
+    }
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, running.id(), .turn_cancelling));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, running.id(), closing_type));
+}
+
 test "a cancel after the close marked the turn closed gets no mark, so the next launch continues it (D108)" {
     var t: TestHome = undefined;
     try t.init();
