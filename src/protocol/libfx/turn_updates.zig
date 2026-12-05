@@ -470,8 +470,16 @@ pub const TurnUpdates = struct {
         title: []const u8,
         kind: acp_types.ToolCallKind,
         raw_input: ?std.json.Value,
+        /// The card's `sh.fx/toolCall`, without its presentation.
         meta: acp_types.ToolCallMeta,
+        /// What a client that lists `sh.fx/toolPresentation` takes in the card's `sh.fx/toolCall`,
+        /// or null when fx knows none, as for a card that only a tool's run announces.
+        presentation: ?acp_types.ToolPresentation = null,
     };
+
+    /// Which of a card's versions a client takes: without `_meta`, with `sh.fx/toolCall`, or
+    /// with `sh.fx/toolCall` and its presentation.
+    const CardVersion = enum { plain, meta, presented };
 
     /// The id `call_id`'s card was announced under, or null when it has no card yet. Waits while
     /// another thread announces it, and returns the error its announcement failed with.
@@ -490,21 +498,35 @@ pub const TurnUpdates = struct {
         // Without `follow_supported` no follower takes the other card, so only
         // the owner's is built. Both are built before the call is reserved, so
         // a failed build leaves no announcing entry for a lookup to wait on.
-        const owner_meta: ?bool = if (comptime connection.follow_supported) null else owner: {
+        // A card with a presentation has a third version, with it, for a member that lists
+        // `sh.fx/toolPresentation`; the other two stay as they were.
+        const presented_meta: ?acp_types.ToolCallMeta = if (card.presentation) |presentation| meta: {
+            var meta = card.meta;
+            meta.presentation = presentation;
+            break :meta meta;
+        } else null;
+        const owner_version: ?CardVersion = if (comptime connection.follow_supported) null else owner: {
             const audience = self.sink.hold();
             defer audience.release();
-            break :owner !audience.lacks(.{ .extension = .tool_call });
+            if (audience.lacks(.{ .extension = .tool_call })) break :owner .plain;
+            if (presented_meta != null and !audience.lacks(.{ .tool_card = .{ .tool_call = true, .presentation = true } })) break :owner .presented;
+            break :owner .meta;
         };
-        const with_params: ?[]u8 = if (owner_meta orelse true)
+        const with_params: ?[]u8 = if ((owner_version orelse .meta) == .meta)
             try self.pendingCardParams(arena, card.call_id, card.name, card.title, card.kind, card.raw_input, card.meta)
         else
             null;
         defer if (with_params) |params| self.alloc.free(params);
-        const without_params: ?[]u8 = if (!(owner_meta orelse false))
+        const without_params: ?[]u8 = if ((owner_version orelse .plain) == .plain)
             try self.pendingCardParams(arena, card.call_id, card.name, card.title, card.kind, card.raw_input, null)
         else
             null;
         defer if (without_params) |params| self.alloc.free(params);
+        const presented_params: ?[]u8 = if (presented_meta != null and (owner_version orelse .presented) == .presented)
+            try self.pendingCardParams(arena, card.call_id, card.name, card.title, card.kind, card.raw_input, presented_meta)
+        else
+            null;
+        defer if (presented_params) |params| self.alloc.free(params);
 
         const card_state: ToolCallCard = if (card.provider_search)
             .awaiting_provider_terminal
@@ -523,11 +545,16 @@ pub const TurnUpdates = struct {
         const sent: anyerror!void = sent: {
             const audience = self.sink.hold();
             defer audience.release();
-            const delivered = if (owner_meta != null)
-                audience.deliver(self.alloc, "session/update", .none, (with_params orelse without_params).?, null)
-            else
-                audience.deliver(self.alloc, "session/update", .{ .extension = .tool_call }, with_params.?, without_params.?);
-            delivered catch |err| break :sent err;
+            if (owner_version != null) {
+                const params = (with_params orelse without_params orelse presented_params).?;
+                audience.deliver(self.alloc, "session/update", .none, params, null) catch |err| break :sent err;
+            } else if (presented_params) |presented| {
+                audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = false, .presentation = false } }, without_params.?, null) catch |err| break :sent err;
+                audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = false } }, with_params.?, null) catch |err| break :sent err;
+                audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, presented, null) catch |err| break :sent err;
+            } else {
+                audience.deliver(self.alloc, "session/update", .{ .extension = .tool_call }, with_params.?, without_params.?) catch |err| break :sent err;
+            }
             // A closed client's writer drops the card without an error. A card that reached
             // no client was never announced, so its id is not published.
             if (audience.reachedNobody()) break :sent error.BrokenPipe;
@@ -593,6 +620,26 @@ pub const TurnUpdates = struct {
             .pending, .in_progress => unreachable,
         }
     }
+
+    /// Gives a published card how its call ended, as facts, and the path fx resolved for it,
+    /// for each member that lists `sh.fx/toolPresentation`. A call without a card sends nothing.
+    pub fn sendToolOutcome(self: *TurnUpdates, tool_call_id: []const u8, outcome: acp_types.ToolOutcome, path: ?[]const u8) !void {
+        {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            const entry = self.published_tool_calls.get(tool_call_id) orelse return;
+            if (entry.state != .published) return;
+        }
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, outcome, path);
+        const params = try self.updateParams(update.writer.buffered());
+        defer self.alloc.free(params);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, params, null);
+    }
+
     pub fn finalUpdateSent(self: *TurnUpdates, tool_call_id: []const u8) bool {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());

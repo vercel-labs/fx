@@ -5874,6 +5874,8 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5884,6 +5886,7 @@ pub fn dupeToolLifecycleEvent(
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
+                .target = target,
             } };
         },
         .progress => |progress| blk: {
@@ -5914,6 +5917,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (command_artifact_handle) |handle| alloc.free(handle);
             const resolved_path = if (terminal.resolved_path) |path| try alloc.dupe(u8, path) else null;
             errdefer if (resolved_path) |path| alloc.free(path);
+            var facts = terminal.facts;
+            facts.message = if (terminal.facts.message) |message| try alloc.dupe(u8, message) else null;
             break :blk .{ .terminal = .{
                 .id = .{ .turn_id = terminal.id.turn_id, .call_id = call_id },
                 .outcome = .{
@@ -5925,6 +5930,7 @@ pub fn dupeToolLifecycleEvent(
                 .command_artifact_handle = command_artifact_handle,
                 .check_found_command_ended = terminal.check_found_command_ended,
                 .resolved_path = resolved_path,
+                .facts = facts,
             } };
         },
         .turn_finished => |finished| .{ .turn_finished = finished },
@@ -5952,6 +5958,7 @@ pub fn freeToolLifecycleEvent(
                 alloc.free(@constCast(arguments_json));
             }
             freeMcpToolName(alloc, started.mcp_tool);
+            if (started.target) |target| alloc.free(@constCast(target));
         },
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
@@ -5964,6 +5971,7 @@ pub fn freeToolLifecycleEvent(
             freeToolResultMemory(alloc, terminal.result_memory);
             if (terminal.command_artifact_handle) |handle| alloc.free(@constCast(handle));
             if (terminal.resolved_path) |path| alloc.free(@constCast(path));
+            if (terminal.facts.message) |message| alloc.free(@constCast(message));
         },
         .turn_finished => {},
     }

@@ -35,6 +35,10 @@ pub const Need = union(enum) {
     /// fx's own text that a member shows as a notice or reads as a message: a member takes `with`
     /// when it shows notices as `notices` says and its listing of `sh.fx/fxText` is `listed`.
     fx_text_notice: struct { notices: bool, listed: bool },
+    /// A tool card: a member takes `with` when its listing of `sh.fx/toolCall` is `tool_call` and
+    /// it takes the card's presentation as `presentation` says. Only a member that lists
+    /// `sh.fx/toolCall` takes the presentation, and only when it also lists `sh.fx/toolPresentation`.
+    tool_card: struct { tool_call: bool, presentation: bool },
     /// A member takes `with` unless it is `sender`, the connection that sent the
     /// prompt, which sees its own prompt in its own client.
     except_sender: ConnectionId,

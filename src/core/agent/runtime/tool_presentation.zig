@@ -31,6 +31,7 @@ else
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const runtime_tool_admission = @import("tool_admission.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -314,6 +315,7 @@ pub const ProvisionalToolStatuses = struct {
             .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = call_id },
                 .outcome = .{ .kind = .failed, .summary = summary },
+                .facts = .{ .reason = argumentsReason(call.argument_integrity) },
             },
         } } });
     }
@@ -589,7 +591,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         recovered_calls: []const ToolCall,
     ) !void {
-        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, "Connection interrupted before {s} ran");
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, "Connection interrupted before {s} ran", .connection_interrupted);
     }
 
     /// Settles the row of each streamed start that none of `calls` finished:
@@ -602,7 +604,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         complete_calls: []const ToolCall,
     ) !void {
-        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran");
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran", .cut_off);
     }
 
     fn finishUnmatchedStarts(
@@ -613,6 +615,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         recovered_calls: []const ToolCall,
         comptime summary_format: []const u8,
+        reason: types.ToolOutcomeReason,
     ) !void {
         var index = self.tracked.items.len;
         while (index > 0) {
@@ -645,6 +648,7 @@ pub const ProvisionalToolStatuses = struct {
             try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .failed, .summary = summary },
+                .facts = .{ .reason = reason },
             } } } });
             self.forget(alloc, status.id);
         }
@@ -1235,6 +1239,12 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
+    const target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
+        .tool_registry = hooks.tool_registry,
+        .call = call,
+        .display_target = display_target,
+        .command_placement = call.command_placement,
+    }) else null;
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .presentation_group_id = presentation_group_id,
@@ -1245,6 +1255,7 @@ pub noinline fn startToolVisibleLifecycle(
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
+        .target = target,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
@@ -1347,6 +1358,7 @@ fn finishDeniedToolStatusInternal(
                     .denied,
                 .summary = denied_line,
             },
+            .facts = .{ .reason = runtime_tool_admission.deniedOutcomeReason(label) },
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1365,10 +1377,8 @@ pub fn finishCancelledToolStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const label = if (try isShellWaitCall(arena, call))
-        "Stopped waiting for"
-    else
-        "Cancelled";
+    const stopped_waiting = try isShellWaitCall(arena, call);
+    const label = if (stopped_waiting) "Stopped waiting for" else "Cancelled";
     const line = try hooks.describe_tool_action_denied(
         hooks.ctx,
         arena,
@@ -1401,6 +1411,7 @@ pub fn finishCancelledToolStatus(
             .kind = .cancelled,
             .summary = line,
         },
+        .facts = .{ .reason = if (stopped_waiting) .stopped_waiting else null },
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } } } });
@@ -1505,6 +1516,15 @@ pub fn finishExecutedToolStatus(
         result_memory.display_output orelse safe_result
     else
         safe_result;
+    var facts: types.ToolOutcomeFacts = .{
+        .web_fetch = result.web_fetch_completion,
+        .web_search = result.web_search_completion,
+    };
+    if (command_decision != null) {
+        commandFacts(&facts, result_memory.command_process_presentation);
+    } else if (terminal_action_decision != null) {
+        terminalActionFacts(&facts, result_memory.terminal_action_presentation.?);
+    }
     const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
         line
     else if (outcome_decision) |decision| blk: {
@@ -1521,16 +1541,17 @@ pub fn finishExecutedToolStatus(
         else
             base;
     } else switch (result.status) {
-        .success => if (file_mutation_contract.resultIsNoop(call.name, result.model_output))
-            result.model_output
-        else
-            try hooks.describe_tool_action_completed(
-                hooks.ctx,
-                arena,
-                call,
-                display_target,
-                advertised_dynamic_tool_names,
-            ),
+        .success => if (file_mutation_contract.resultIsNoop(call.name, result.model_output)) noop: {
+            facts.reason = .unchanged;
+            facts.message = (try text_utils.encodeTerminalSafeInline(arena, result.model_output, 256)).bytes;
+            break :noop result.model_output;
+        } else try hooks.describe_tool_action_completed(
+            hooks.ctx,
+            arena,
+            call,
+            display_target,
+            advertised_dynamic_tool_names,
+        ),
         .failure => blk: {
             const base = try hooks.describe_tool_action_denied(
                 hooks.ctx,
@@ -1542,12 +1563,14 @@ pub fn finishExecutedToolStatus(
             );
             if (std.mem.eql(u8, call.name, "shell")) {
                 if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
+                    facts.reason = .ended_with_fx;
                     break :blk try arena.print("{s} · ended when fx exited", .{base});
                 }
                 if (try tool_result_errors.inspectTerminalActionFieldCorrection(
                     arena,
                     display_result,
                 )) |correction| {
+                    facts.invalid_fields = correction.invalid_field_count;
                     break :blk try arena.print(
                         "{s} · {d} invalid field{s}",
                         .{
@@ -1566,6 +1589,11 @@ pub fn finishExecutedToolStatus(
                 advertised_dynamic_tool_names,
             )) orelse break :blk base;
             if (detail.len == 0) break :blk base;
+            if (argumentsReason(call.argument_integrity)) |reason| {
+                facts.reason = reason;
+            } else {
+                facts.message = detail;
+            }
             break :blk try arena.print("{s}: {s}", .{ base, detail });
         },
     };
@@ -1621,8 +1649,50 @@ pub fn finishExecutedToolStatus(
             .command_artifact_handle = command_artifact_handle,
             .check_found_command_ended = shell_command and try checkFoundCommandEnded(arena, call, result.model_output),
             .resolved_path = readFileResolvedPath(call, result.status == .success, safe_result),
+            .facts = facts,
         },
     } } });
+}
+
+/// Why a call's arguments failed, or null for valid arguments.
+fn argumentsReason(integrity: types.ToolArgumentIntegrity) ?types.ToolOutcomeReason {
+    return switch (integrity) {
+        .valid => null,
+        .malformed_json => .invalid_json,
+        .non_object_json => .non_object_arguments,
+    };
+}
+
+/// The facts of a command's end that `commandOutcomeDecision` and
+/// `runningCommandDecision` word: no process result means it still runs.
+fn commandFacts(facts: *types.ToolOutcomeFacts, process: ?types.CommandProcessPresentation) void {
+    const value = process orelse {
+        facts.reason = .still_running;
+        return;
+    };
+    switch (value) {
+        .exit_code => |code| facts.exit_code = code,
+        .signal => |signal| facts.signal = signal,
+        .timed_out => facts.reason = .timed_out,
+        .output_capture_failed => facts.reason = .output_capture_failed,
+    }
+}
+
+/// The facts of a `shell` action's end that `terminalActionOutcomeDecision` words.
+fn terminalActionFacts(facts: *types.ToolOutcomeFacts, action: types.TerminalActionPresentation) void {
+    switch (action) {
+        .returned => |returned| switch (returned) {
+            .started => facts.reason = .started,
+            .condition_met => facts.reason = .condition_met,
+            .safety_ceiling => facts.reason = .wait_limit_reached,
+            .cancelled => {},
+            .exited => |code| facts.exit_code = code,
+            .signal => |signal| facts.signal = signal,
+        },
+        .failed => |failed| if (failed != .cancelled) {
+            facts.terminal_failure = failed;
+        },
+    }
 }
 
 /// The file a completed read_file call read, as core resolved it with

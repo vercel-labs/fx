@@ -300,6 +300,8 @@ pub const ToolOutcomeReason = enum {
     non_object_arguments,
     /// The reply was cut off at its output limit before the call ran.
     cut_off,
+    /// The connection to the model broke before the call ran.
+    connection_interrupted,
     /// A file change that changed nothing.
     unchanged,
     /// A permission denial's reason, for each reason whose label is its own.

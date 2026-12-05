@@ -192,10 +192,10 @@ pub fn lifecycleCardCall(event: types.ToolLifecycleEvent) ?ToolCall {
 
 /// Announces a tool lifecycle event's card. A card that reached no client, because each one
 /// closed its output, is traced and dropped: the turn goes on, as for every display send.
-fn announceLifecycleCard(updates: *TurnUpdates, host: Host, call: ToolCall) !void {
+fn announceLifecycleCard(updates: *TurnUpdates, host: Host, call: ToolCall, card: CardPresentation) !void {
     var arena_state = std.heap.ArenaAllocator.init(updates.alloc);
     defer arena_state.deinit();
-    _ = announceCall(updates, host, arena_state.allocator(), call) catch |err| switch (err) {
+    _ = announcePresentedCall(updates, host, arena_state.allocator(), call, card) catch |err| switch (err) {
         error.BrokenPipe => {
             debug_trace.logf("acp", "dropped tool call card for ACP: call_id={s}: {s}", .{ call.id, @errorName(err) });
             return;
@@ -210,15 +210,27 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
             // A tool call the model announced is no reply a steer cuts short.
             host.vtable.note_steering_tools_phase(host.context);
             const call = lifecycleCardCall(event) orelse return;
-            try announceLifecycleCard(updates, host, call);
+            try announceLifecycleCard(updates, host, call, .{});
         },
         .authoritative_started => |started| {
             host.vtable.note_steering_tool(host.context, started.id.call_id, true);
-            try announceLifecycleCard(updates, host, lifecycleCardCall(event).?);
+            try announceLifecycleCard(updates, host, lifecycleCardCall(event).?, .{
+                .activity = started.activity_kind,
+                .group = started.presentation_group_id,
+                .replaces = started.reconciles_provisional_call_id,
+                .target = started.target,
+            });
         },
         .terminal => |terminal| {
             host.vtable.note_steering_tool(host.context, terminal.id.call_id, false);
             try updates.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result, host.minimal_kernel);
+            var arena_state = std.heap.ArenaAllocator.init(updates.alloc);
+            defer arena_state.deinit();
+            const outcome = try toolOutcome(arena_state.allocator(), terminal.outcome.kind, terminal.facts, terminal.check_found_command_ended);
+            updates.sendToolOutcome(terminal.id.call_id, outcome, terminal.resolved_path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => debug_trace.logf("acp", "dropped tool call outcome for ACP: call_id={s}: {s}", .{ terminal.id.call_id, @errorName(err) }),
+            };
         },
         .progress, .turn_finished => {},
     }
@@ -251,9 +263,92 @@ pub fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
+/// What a tool lifecycle event says about a card beyond its call, for a
+/// client that lists `sh.fx/toolPresentation`.
+pub const CardPresentation = struct {
+    activity: ?types.ToolActivityKind = null,
+    group: ?types.ToolPresentationGroupId = null,
+    /// The provisional call the card takes the place of, when the event
+    /// names it; otherwise the call's own `provisional_id`.
+    replaces: ?[]const u8 = null,
+    /// What the call works on, as core names it.
+    target: ?[]const u8 = null,
+};
+
+/// How a call ended, as the facts `sh.fx/toolCall`'s `outcome` carries,
+/// with each name in camelCase. Its strings live in `arena` or are `facts`'.
+fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolOutcomeFacts, command_ended: bool) Allocator.Error!acp_types.ToolOutcome {
+    const reason: ?[]const u8 = if (facts.terminal_failure) |failure|
+        try camelName(arena, @tagName(failure))
+    else if (facts.reason) |value|
+        try camelName(arena, @tagName(value))
+    else
+        null;
+    return .{
+        .kind = @tagName(kind),
+        .reason = reason,
+        .exit_code = facts.exit_code,
+        .signal = facts.signal,
+        .message = facts.message,
+        .invalid_fields = facts.invalid_fields,
+        .command_ended = command_ended,
+        .fetch = if (facts.web_fetch) |*fetch| .{
+            .url = try arena.dupe(u8, fetch.url()),
+            .bytes = fetch.bytes,
+            .http_status = fetch.status,
+            .duration_ms = fetch.duration_ms,
+            .cache_hit = fetch.cache_hit,
+            .artifact = switch (fetch.artifact_state) {
+                .none => null,
+                .stored => "stored",
+                .unavailable => "unavailable",
+            },
+        } else null,
+        .search = if (facts.web_search) |search| .{ .searches = search.searches, .duration_ms = search.duration_ms } else null,
+    };
+}
+
+/// `snake_name` in camelCase, as `sh.fx` names its values: `timed_out` is `timedOut`.
+fn camelName(arena: Allocator, snake_name: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var upper = false;
+    for (snake_name) |byte| {
+        if (byte == '_') {
+            upper = true;
+            continue;
+        }
+        try out.append(arena, if (upper) std.ascii.toUpper(byte) else byte);
+        upper = false;
+    }
+    return out.items;
+}
+
 /// Announces `call`'s card once and returns the id it goes under, or the id
 /// it went under before.
 pub fn announceCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: ToolCall) ![]const u8 {
+    return announcePresentedCall(updates, host, arena, call, .{});
+}
+
+/// The card's presentation: what `card` says, and the path and placement fx
+/// resolved for `call`, or null when fx knows none of them. Its strings live
+/// in `arena` or are `call`'s.
+fn toolPresentation(arena: Allocator, call: ToolCall, card: CardPresentation) Allocator.Error!?acp_types.ToolPresentation {
+    const presentation: acp_types.ToolPresentation = .{
+        .activity = if (card.activity) |activity| @tagName(activity) else null,
+        .group = if (card.group) |group| try arena.print("{d}-{d}", .{ group.turn_id, group.anchor_step_id }) else null,
+        .replaces = card.replaces orelse call.provisional_id,
+        .target = card.target,
+        .path = call.resolved_display_target,
+        .placement = if (call.command_placement) |placement| @tagName(placement) else null,
+    };
+    const known = presentation.activity != null or presentation.group != null or presentation.replaces != null or
+        presentation.target != null or presentation.path != null or presentation.placement != null;
+    return if (known) presentation else null;
+}
+
+/// Announces `call`'s card as `announceCall` does, with `card`'s presentation
+/// for a client that lists `sh.fx/toolPresentation`.
+fn announcePresentedCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: ToolCall, card: CardPresentation) ![]const u8 {
     if (try updates.publishedCallId(call.id)) |published| return published;
     // A toolbox run shows as the tool it runs.
     const shown = try tool_call_presentation.shownCall(arena, call);
@@ -295,6 +390,7 @@ pub fn announceCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: T
         .kind = kind,
         .raw_input = raw_input,
         .meta = presentation.meta,
+        .presentation = try toolPresentation(arena, call, card),
     });
 }
 

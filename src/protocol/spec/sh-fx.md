@@ -71,7 +71,7 @@ After `initialize`, these rules apply to the connection:
 - Each side ignores the names it doesn't know in the other side's list.
 - A request that would make fx send a client an extension's messages, such as `_sh.fx/journal/open` or a session's hook settings, fails with `-32602` when that client doesn't list the extension.
 
-Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, `sh.fx/modelResponseRecovery`, `sh.fx/contextNotice`, `sh.fx/fxText`, and `sh.fx/rawText`.
+Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, `sh.fx/modelResponseRecovery`, `sh.fx/contextNotice`, `sh.fx/fxText`, `sh.fx/rawText`, and `sh.fx/toolPresentation`.
 
 ## Extensions
 
@@ -710,13 +710,51 @@ Seven keys add fx's details to standard ACP messages. Each has a capability of t
 
 | Key | Where | What it carries |
 | --- | --- | --- |
-| `sh.fx/toolCall` | `tool_call` updates | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call |
+| `sh.fx/toolCall` | `tool_call` updates, and the `tool_call_update` that gives a card its outcome | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call. A client that also lists `sh.fx/toolPresentation` gets the card's presentation too, as below |
 | `sh.fx/permissionMode` | each value of the `mode` config option | The permission mode that the session mode applies, with fx's original names, such as `yolo` for full access |
 | `sh.fx/modelResponseRecovery` | `session_info_update` | A model request that an earlier fx process was running when it stopped. fx sends this update only to a client that lists the key |
 | `sh.fx/contextNotice` | `agent_message_chunk` | A context notice that a client without ACP notices receives as text. The key marks that text as a notice, so a client that lists it can hide the text and keep the model's own text. fx sends the key only to a client that lists it |
 | `sh.fx/commandResult` | the `tool_call_update` that ends a shell call | The command, its folder, how it ended, how long it ran, the size of its output, and where fx saved the whole output |
 | `sh.fx/fxText` | `agent_message_chunk`, `notice` | Text that fx wrote, not the model, with its `kind`: `turnFailure` (why the turn failed), `savedReply` (the reply fx saved, such as "Done."), `diffPreview` (a file change's diff preview), `httpFailure` (the HTTP failure that ended a model request), or `restart` (the reply starts again). A chunk without the key is the model's reply. On an ACP `notice`, `kind` is the notice's topic. A `restart` comes on the notice, or on the agent text that a client that shows no notices gets in its place, and its `replacesMessageId` is the `messageId` of the message whose text the restart drops, when there is one. A client treats a `kind` it doesn't know as fx's text of no special kind. fx sends the key only to a client that lists it |
 | `sh.fx/rawText` | `agent_message_chunk` of the model's reply | The chunk's `text` as the model sent it, on a chunk whose `content.text` lost escape sequences when fx took them out, each chunk on its own. The raw text can hold terminal control sequences, so a client must escape or strip them before it shows them. A client reads `content.text` when the key is absent. fx sends the key only to a client that lists it |
+
+`sh.fx/toolPresentation` has no key of its own. A client that lists it and `sh.fx/toolCall` gets, in `sh.fx/toolCall`, the facts it needs to draw a tool card as fx's terminal does, and it words the card's row itself: no field holds fx's own row text, a glyph, or a terminal escape sequence. fx lists it, and a client that lists only `sh.fx/toolCall` gets the key as before. Each field is left out when fx doesn't know it, and a client ignores the fields it doesn't know. On the `tool_call`:
+
+| Field | What it means |
+| --- | --- |
+| `activity` | What the call does, as fx's terminal names it: `read`, `list`, `write`, `edit`, `open`, `command`, `subagent`, `ask`, or `mcp`. Later activities may follow |
+| `group` | The cards that one step started after its text share a group, which fx's terminal shows under one header |
+| `replaces` | The `toolCallId` of the provisional card that this card takes the place of |
+| `target` | What the call works on, such as a file, a command, or a search, as fx names it. fx writes its control bytes as visible text |
+| `path` | The file that the call reads or changes, or its target, as fx resolved it |
+| `placement` | Where an admitted shell command runs: `local`, `remote`, or `isolated` |
+
+When the call ends, a `tool_call_update` of its own carries `outcome`, how the call ended, and the `path` that fx resolved then:
+
+| Field of `outcome` | What it means |
+| --- | --- |
+| `kind` | `completed`, `denied`, `cancelled`, `failed`, or `deferred` |
+| `reason` | A fact beyond the kind: `timedOut`, `outputCaptureFailed`, `stillRunning`, `started`, `conditionMet`, `waitLimitReached`, `stoppedWaiting`, `endedWithFx`, `invalidJson`, `nonObjectArguments`, `cutOff`, `connectionInterrupted`, `unchanged`, a denial's reason (`autoDenied`, `reviewCaution`, `reviewEvidenceIncomplete`, `reviewUnavailable`, `permissionRequired`), or why a shell action failed, such as `sessionNotFound`. Later reasons may follow |
+| `exitCode`, `signal` | How the command or shell action exited |
+| `message` | The tool's own text about the end, such as why it failed: secrets masked, control bytes written as visible text, at most 256 bytes |
+| `invalidFields` | How many fields of a shell request were invalid |
+| `commandEnded` | A shell check found its command ended |
+| `fetch` | What a web fetch got: `url`, `bytes`, `httpStatus`, `durationMs`, `cacheHit`, and `artifact` (`stored` or `unavailable`) |
+| `search` | How many searches a web search ran (`searches`) and for how long (`durationMs`) |
+
+fx sends no presentation when it replays a saved session with `session/load`.
+
+```json
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "call_2",
+  "_meta": {
+    "sh.fx/toolCall": {
+      "outcome": { "kind": "failed", "exitCode": 2, "message": "Expected 1 arguments, but got 3." }
+    }
+  }
+}
+```
 
 `sh.fx/commandResult` lets a client show a shell call's result without reading the call's text. Values fx doesn't know, such as the exit code of a command that a signal stopped, are left out, and so are `terminationIndeterminate` and `outputIncomplete` when they are false:
 
@@ -880,3 +918,4 @@ The keys and capabilities moved with the method names: fx reads and sends only t
 | `CommandResult` | The value of `sh.fx/commandResult`: how a shell call ended, the size of its output, and where fx saved it |
 | `FxText` | The value of `sh.fx/fxText`: the kind of text fx wrote, not the model, on an `agent_message_chunk` or a `notice`, and the message a restart drops |
 | `RawText` | The value of `sh.fx/rawText`: a reply chunk's raw text, on an `agent_message_chunk` whose text lost escape sequences |
+| `ToolCall` | The value of `sh.fx/toolCall`: whether a call is fx's own step, its MCP tool, and the card's presentation for a client that lists `sh.fx/toolPresentation` |

@@ -49,6 +49,7 @@
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
         "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
         "sh.fx/rawText": { "$ref": "#/$defs/Capability" },
+        "sh.fx/toolPresentation": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -86,6 +87,7 @@
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
         "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
         "sh.fx/rawText": { "$ref": "#/$defs/Capability" },
+        "sh.fx/toolPresentation": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -401,6 +403,64 @@
         "text": { "description": "The chunk's text as the model sent it. JSON escapes its control bytes, such as \\u001b.", "type": "string" }
       },
       "required": ["text"]
+    },
+    "ToolCall": {
+      "description": "The value of sh.fx/toolCall in the _meta of a tool_call update, and of the tool_call_update that gives a card its outcome. Only a client that lists both sh.fx/toolCall and sh.fx/toolPresentation gets the card's presentation: activity, group, replaces, target, path, placement and outcome. No field holds fx's row text, a glyph, or a terminal escape sequence. Each of those is left out when fx doesn't know it. Peers ignore fields they don't know.",
+      "type": "object",
+      "properties": {
+        "internal": { "description": "The call is fx's own bookkeeping step.", "type": "boolean" },
+        "mcp": {
+          "description": "The MCP server and its own tool name, for an MCP call.",
+          "type": "object",
+          "properties": {
+            "server": { "description": "The MCP server, by its configured name.", "type": "string" },
+            "tool": { "description": "The tool's own name on that server.", "type": "string" }
+          },
+          "required": ["server", "tool"]
+        },
+        "activity": { "description": "What the call does, as fx's terminal names it, such as read, edit, or command. Later activities may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "group": { "description": "The cards that one step started after its text share a group, which fx's terminal shows under one header.", "type": "string", "minLength": 1 },
+        "replaces": { "description": "The toolCallId of the provisional card that this card takes the place of.", "type": "string", "minLength": 1 },
+        "target": { "description": "What the call works on, such as a file, a command, or a search, as fx names it, with its control bytes written as visible text.", "type": "string" },
+        "path": { "description": "The file that the call reads or changes, or its target, as fx resolved it.", "type": "string", "minLength": 1 },
+        "placement": { "description": "Where an admitted shell command runs: on this machine, in the kept remote sandbox, or in a fresh isolated sandbox.", "enum": ["local", "remote", "isolated"] },
+        "outcome": {
+          "description": "How the call ended, as facts, on the tool_call_update that gives the card its outcome. The client words the row itself.",
+          "type": "object",
+          "properties": {
+            "kind": { "description": "completed, denied, cancelled, failed, or deferred. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "reason": { "description": "A fact beyond the kind, such as timedOut, stillRunning, autoDenied, or sessionNotFound. Later reasons may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "exitCode": { "description": "The exit code of the command or shell action.", "type": "integer" },
+            "signal": { "description": "The signal that stopped the command or shell action.", "type": "integer", "minimum": 0 },
+            "message": { "description": "The tool's own text about the end, such as why it failed: secrets masked, control bytes written as visible text, at most 256 bytes.", "type": "string" },
+            "invalidFields": { "description": "How many fields of a shell request were invalid.", "type": "integer", "minimum": 0 },
+            "commandEnded": { "description": "A shell check found its command ended. Always true when present.", "const": true },
+            "fetch": {
+              "description": "What a web fetch got.",
+              "type": "object",
+              "properties": {
+                "url": { "description": "The URL it fetched.", "type": "string" },
+                "bytes": { "description": "The bytes it got.", "type": "integer", "minimum": 0 },
+                "httpStatus": { "description": "The HTTP status of the answer.", "type": "integer", "minimum": 0 },
+                "durationMs": { "description": "How long the fetch took.", "type": "integer", "minimum": 0 },
+                "cacheHit": { "description": "fx answered from its cache.", "type": "boolean" },
+                "artifact": { "description": "Whether fx stored the page as an artifact.", "enum": ["stored", "unavailable"] }
+              },
+              "required": ["url", "bytes", "httpStatus", "durationMs", "cacheHit"]
+            },
+            "search": {
+              "description": "How many searches a web search ran, and for how long.",
+              "type": "object",
+              "properties": {
+                "searches": { "description": "The searches it ran.", "type": "integer", "minimum": 0 },
+                "durationMs": { "description": "How long they took.", "type": "integer", "minimum": 0 }
+              },
+              "required": ["searches", "durationMs"]
+            }
+          },
+          "required": ["kind"]
+        }
+      }
     }
   }
 }

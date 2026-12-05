@@ -287,7 +287,111 @@ pub const ToolCallMeta = struct {
     internal: bool = false,
     /// The MCP server and its own tool name, for MCP tool calls.
     mcp: ?struct { server: []const u8, tool: []const u8 } = null,
+    /// What a front end needs to draw the card as fx's terminal does, for a
+    /// client that also lists `sh.fx/toolPresentation`.
+    presentation: ?ToolPresentation = null,
 };
+
+/// A tool card's presentation in `sh.fx/toolCall`, for a client that lists
+/// `sh.fx/toolPresentation`. Each field is left out when it is null.
+pub const ToolPresentation = struct {
+    /// What the call does, as fx's terminal names it, such as `read` or `command`.
+    activity: ?[]const u8 = null,
+    /// The cards one step started after its text, under one header.
+    group: ?[]const u8 = null,
+    /// The `toolCallId` of the provisional card this card takes the place of.
+    replaces: ?[]const u8 = null,
+    /// What the call works on, such as a file, a command, or a search.
+    target: ?[]const u8 = null,
+    /// The file the call reads or changes, or its target, as fx resolved it.
+    path: ?[]const u8 = null,
+    /// Where an admitted shell command runs: `local`, `remote` or `isolated`.
+    placement: ?[]const u8 = null,
+};
+
+fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation) !void {
+    inline for (.{ "activity", "group", "replaces", "target", "path", "placement" }) |field| {
+        if (@field(presentation, field)) |value| {
+            try w.writeAll(",\"" ++ field ++ "\":");
+            try writeJsonStr(value, w);
+        }
+    }
+}
+
+/// How a tool call ended, as facts, for a client that lists
+/// `sh.fx/toolPresentation`: the client words the row itself. Each field is
+/// left out when it is null or false.
+pub const ToolOutcome = struct {
+    /// `completed`, `denied`, `cancelled`, `failed`, or `deferred`.
+    kind: []const u8,
+    /// A fact beyond the kind, such as `timedOut` or `autoDenied`.
+    reason: ?[]const u8 = null,
+    exit_code: ?i64 = null,
+    signal: ?u32 = null,
+    /// The tool's own text about the end, such as why it failed.
+    message: ?[]const u8 = null,
+    invalid_fields: ?usize = null,
+    /// A shell check found its command ended.
+    command_ended: bool = false,
+    fetch: ?ToolFetch = null,
+    search: ?ToolSearch = null,
+};
+
+/// What a web fetch got.
+pub const ToolFetch = struct {
+    url: []const u8,
+    bytes: u64,
+    http_status: u16,
+    duration_ms: u64,
+    cache_hit: bool,
+    /// `stored` or `unavailable`, or null when fx kept no artifact.
+    artifact: ?[]const u8 = null,
+};
+
+/// How many searches a web search ran, and for how long.
+pub const ToolSearch = struct {
+    searches: u32,
+    duration_ms: u64,
+};
+
+/// The update that gives a tool card its outcome, for a client that lists
+/// `sh.fx/toolPresentation`: how the call ended, as facts, and the path fx
+/// resolved for it.
+pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outcome: ToolOutcome, path: ?[]const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":");
+    try writeJsonStr(outcome.kind, w);
+    if (outcome.reason) |reason| {
+        try w.writeAll(",\"reason\":");
+        try writeJsonStr(reason, w);
+    }
+    if (outcome.exit_code) |code| try w.print(",\"exitCode\":{d}", .{code});
+    if (outcome.signal) |signal| try w.print(",\"signal\":{d}", .{signal});
+    if (outcome.message) |message| {
+        try w.writeAll(",\"message\":");
+        try writeJsonStr(message, w);
+    }
+    if (outcome.invalid_fields) |count| try w.print(",\"invalidFields\":{d}", .{count});
+    if (outcome.command_ended) try w.writeAll(",\"commandEnded\":true");
+    if (outcome.fetch) |fetch| {
+        try w.writeAll(",\"fetch\":{\"url\":");
+        try writeJsonStr(fetch.url, w);
+        try w.print(",\"bytes\":{d},\"httpStatus\":{d},\"durationMs\":{d},\"cacheHit\":{s}", .{ fetch.bytes, fetch.http_status, fetch.duration_ms, if (fetch.cache_hit) "true" else "false" });
+        if (fetch.artifact) |artifact| {
+            try w.writeAll(",\"artifact\":");
+            try writeJsonStr(artifact, w);
+        }
+        try w.writeByte('}');
+    }
+    if (outcome.search) |search| try w.print(",\"search\":{{\"searches\":{d},\"durationMs\":{d}}}", .{ search.searches, search.duration_ms });
+    try w.writeByte('}');
+    if (path) |value| {
+        try w.writeAll(",\"path\":");
+        try writeJsonStr(value, w);
+    }
+    try w.writeAll("}}}");
+}
 
 fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
     try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"internal\":");
@@ -299,6 +403,7 @@ fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
         try writeJsonStr(mcp.tool, w);
         try w.writeByte('}');
     }
+    if (meta.presentation) |presentation| try writeToolPresentation(w, presentation);
     try w.writeAll("}}");
 }
 

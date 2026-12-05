@@ -2096,6 +2096,8 @@ fn memberTakes(member: *const Member, need: Need) bool {
             member.sendsSteerInput() == chunk.steer_input,
         .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
         .fx_text_notice => |text| member.client_notices == text.notices and member.extensions.contains(.fx_text) == text.listed,
+        .tool_card => |card| member.extensions.contains(.tool_call) == card.tool_call and
+            (member.extensions.contains(.tool_call) and member.extensions.contains(.tool_presentation)) == card.presentation,
         .except_sender => |sender| !connection.sameConnection(member.connection_id, sender),
     };
 }
@@ -7600,7 +7602,7 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// model recovery, turn events, the kind of fx's own text, and a reply's raw
 /// text to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text, .tool_presentation });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {

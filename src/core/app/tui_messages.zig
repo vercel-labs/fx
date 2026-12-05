@@ -153,6 +153,7 @@ const listed_extensions = sh_fx.Set.initMany(&.{
     .context_notice,
     .fx_text,
     .raw_text,
+    .tool_presentation,
 });
 
 /// Whether the shadow's client takes the `with` params of a message that
@@ -168,6 +169,8 @@ fn takes(need: turn_sink.Need) bool {
         .steer_chunk => |chunk| chunk.listed and !chunk.steer_input,
         .context_text => false,
         .fx_text_notice => |text| text.notices and listed_extensions.contains(.fx_text) == text.listed,
+        .tool_card => |card| listed_extensions.contains(.tool_call) == card.tool_call and
+            (listed_extensions.contains(.tool_call) and listed_extensions.contains(.tool_presentation)) == card.presentation,
         .except_sender => true,
     };
 }
