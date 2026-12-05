@@ -76,6 +76,27 @@ const NO_GATEWAY_AUTH = {
   AI_GATEWAY_API_KEY: undefined,
   VERCEL_OIDC_TOKEN: undefined,
 };
+
+/** Keeps an fx login sign-out that an earlier logout or stopped login left at `issuerUrl`, as `pending_revocation.zig` writes it. Returns the record's path and text. */
+function writeKeptFxLoginSignOut(home: string, issuerUrl: string): { path: string; text: string } {
+  const fxDir = join(home, ".fx");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  chmodSync(fxDir, 0o700);
+  const path = join(fxDir, "auth-revocations.json");
+  const text = JSON.stringify({
+    version: 1,
+    entries: [{
+      saved_at_ms: Date.now() - 60_000,
+      refresh_token: "kept-refresh-token",
+      access_token: "kept-access-token",
+      issuer: issuerUrl,
+      client_id: "test-client",
+    }],
+  }) + "\n";
+  writeFileSync(path, text, { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return { path, text };
+}
 // `fx config` shows these when they're set, so its tests clear them.
 const NO_SETTING_ENV = Object.fromEntries(
   [
@@ -1525,6 +1546,62 @@ describe("cli: closed terminal", () => {
         expect(result).toEqual({ status: 129, stderr: "" });
       } finally {
         issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The hang-up check comes before the kept sign-outs go out
+  // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+  test.skipIf(!Bun.which("python3"))(
+    "fx login vercel on a hung-up terminal exits 129 before it sends the sign-outs earlier logins kept",
+    async () => {
+      const home = createIsolatedTestHome();
+      const requests: string[] = [];
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const url = new URL(request.url);
+          requests.push(url.pathname);
+          const base = `http://127.0.0.1:${issuer.port}`;
+          if (url.pathname === "/.well-known/openid-configuration") {
+            return Response.json({
+              issuer: base,
+              device_authorization_endpoint: `${base}/oauth/device`,
+              token_endpoint: `${base}/oauth/token`,
+              revocation_endpoint: `${base}/oauth/revoke`,
+            });
+          }
+          return new Response(null, { status: 200 });
+        },
+      });
+      const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+      const kept = writeKeptFxLoginSignOut(home, issuerUrl);
+      try {
+        const result = await runInPty({
+          mode: "immediate",
+          argv: ["login", "vercel"],
+          cwd: home,
+          env: {
+            HOME: home,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_OAUTH_CLIENT_ID: "test-client",
+            FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+          },
+        });
+        expect(result).toEqual({ status: 129, stderr: "" });
+        expect(requests.filter((path) => path === "/oauth/revoke")).toEqual([]);
+        expect(requests).toEqual([]);
+        // The sign-out stays kept, untouched, for the next fx login, fx logout, or start.
+        expect(readFileSync(kept.path, "utf8")).toBe(kept.text);
+      } finally {
+        issuer.stop(true);
         cleanupIsolatedTestHome(home);
       }
     },
@@ -10368,7 +10445,7 @@ describe("fx login team picker on a hung-up terminal", () => {
 });
 
 describe("fx login Token Pass status", () => {
-  function startCliLoginIssuer(team: { id: string; slug: string; name: string }, options: { teamsStatus?: number } = {}) {
+  function startCliLoginIssuer(team: { id: string; slug: string; name: string }, options: { teamsStatus?: number; revokeStatus?: number } = {}) {
     const revoked: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -10409,14 +10486,14 @@ describe("fx login Token Pass status", () => {
         }
         if (url.pathname === "/oauth/revoke") {
           revoked.push(new URLSearchParams(await request.text()).get("token") ?? "");
-          return new Response(null, { status: 200 });
+          return new Response(null, { status: options.revokeStatus ?? 200 });
         }
         return new Response("not found", { status: 404 });
       },
     });
     return {
       issuerUrl: `http://127.0.0.1:${server.port}`,
-      /** The token of each revocation, in arrival order. */
+      /** The token of each revocation, in arrival order, refused ones too. */
       revoked,
       stop() {
         server.stop(true);
@@ -10584,6 +10661,36 @@ describe("fx login Token Pass status", () => {
       expect(second.stderr).toContain("Vercel teams could not be loaded");
       // An fx login revocation sends the refresh token, then the access token.
       expect(issuer.revoked).toEqual(["cli-refresh-token", "cli-login-token"]);
+    } finally {
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("fx login traces a kept sign-out its issuer refuses before the sign-in", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-kept-trace-")));
+    const issuer = startCliLoginIssuer({ id: "team_x", slug: "x-team", name: "X Team" }, { teamsStatus: 500, revokeStatus: 503 });
+    const trace = join(home, "trace.log");
+    try {
+      writeKeptFxLoginSignOut(home, issuer.issuerUrl);
+      const r = await runFx(["login"], {
+        env: {
+          ...NO_GATEWAY_AUTH,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_TRACE_LOG: trace,
+        },
+      });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain("Vercel teams could not be loaded");
+      expect(issuer.revoked).toEqual(["kept-refresh-token", "kept-access-token"]);
+      const traced = readFileSync(trace, "utf8");
+      expect(traced).toContain("kept sign-out retry failed source=fx_login");
+      expect(traced).not.toContain("kept-refresh-token");
+      expect(traced).not.toContain("kept-access-token");
     } finally {
       issuer.stop();
       rmSync(home, { recursive: true, force: true });
