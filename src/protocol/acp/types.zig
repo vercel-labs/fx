@@ -339,6 +339,12 @@ pub const ToolPresentation = struct {
     mcp_tool_available: bool = false,
     /// The display target fx resolved for the call, with its secrets masked, whenever it has one.
     display_target: ?[]const u8 = null,
+    /// On a provisional card: the tool the model invoked, when the card shows the call as
+    /// another one, such as `toolbox` for a toolbox run shown as the tool it runs.
+    invoked_tool: ?[]const u8 = null,
+    /// On a provisional card: the label the model's provider gave the call when its arguments
+    /// ended, with its secrets masked. It can hold control bytes.
+    provider_label: ?[]const u8 = null,
 };
 
 /// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
@@ -356,10 +362,13 @@ fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, firs
             try writeJsonStr(value, w);
         }
     }
-    if (presentation.display_target) |value| {
-        try w.writeAll(if (wrote_any) ",\"displayTarget\":" else "\"displayTarget\":");
-        wrote_any = true;
-        try writeJsonStr(value, w);
+    inline for (.{ .{ "invoked_tool", "invokedTool" }, .{ "provider_label", "providerLabel" }, .{ "display_target", "displayTarget" } }) |field| {
+        if (@field(presentation, field[0])) |value| {
+            if (wrote_any) try w.writeByte(',');
+            wrote_any = true;
+            try w.writeAll("\"" ++ field[1] ++ "\":");
+            try writeJsonStr(value, w);
+        }
     }
     if (presentation.mcp_tool_available) try w.writeAll(if (wrote_any) ",\"mcpToolAvailable\":true" else "\"mcpToolAvailable\":true");
 }

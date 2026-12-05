@@ -10241,6 +10241,77 @@ test "three clients of a session get the same bytes for calls fx did not run, an
     ++ "\n", owner);
 }
 
+// Pins the facts a streamed row is worded from beyond its target: the label
+// the model's provider gave the call when its arguments ended, which can come
+// after the row already named the same target, and the tool the model invoked
+// for a toolbox run that the row shows as the tool it runs. Only a client that
+// lists `sh.fx/toolPresentation` gets streamed rows at all.
+test "a streamed row's provider label and invoked tool reach only the client that lists sh.fx/toolPresentation" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+    session.members.items[session.members.items.len - 1].extensions = sh_fx.Set.initMany(&.{.tool_call});
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // The row names the file once the arguments stream it in, then the
+    // provider's label for the same file arrives with the whole call.
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
+        .id = .{ .turn_id = 7, .call_id = "read_1" },
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .target = "notes.md",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
+        .id = .{ .turn_id = 7, .call_id = "read_1" },
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .target = "notes.md",
+        .label_value = "notes.md",
+        .local_label_value = "notes.md",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
+        .id = .{ .turn_id = 7, .call_id = "box_1" },
+        .tool_name = "glob_files",
+        .activity_kind = .list,
+        .target = "*.md",
+        .invoked_tool = "toolbox",
+    } } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings("", follower_wire.bytes.items);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"read_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"notes.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"read_1","_meta":{"sh.fx/toolCall":{"activity":"read","target":"notes.md","providerLabel":"notes.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"box_1","name":"glob_files","title":"Matching","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"list","target":"*.md","invokedTool":"toolbox"}}}}}
+    ++ "\n", owner);
+}
+
 /// What a client that joins a card's result text in order reads in `wire` for `call_id`: the
 /// parts' frames, the text they hold (owned), and whether the last part ended the text. No
 /// frame passes the 8 MiB of fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig).
@@ -11483,7 +11554,7 @@ test "three clients of a session get a card's target with its secrets masked, as
         \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
     ++ "\n", only_tool_call);
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"keys/[redacted]"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"keys/[redacted]","providerLabel":"keys/[redacted]"}}}}}
     ++ "\n" ++ card ++
         \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"curl -H 'key: [redacted]' https://example.com"}}}}}
     ++ "\n", owner);

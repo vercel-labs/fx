@@ -244,6 +244,8 @@ pub const ProvisionalToolStatuses = struct {
         // The leader TUI's own row keeps the label as the call has it, and
         // encodes it at each use; no message writes it.
         const local_target = if (observed_label) |value| text_utils.terminalSafeSourcePrefix(value, diff.max_encoded_label_bytes) else null;
+        // The provider's label is argument text, so every client gets it masked.
+        const masked_label = if (label_value) |value| try text_utils.maskSecrets(scratch.allocator(), value) else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -254,6 +256,9 @@ pub const ProvisionalToolStatuses = struct {
                 .target = target,
                 .local_target = local_target,
                 .local_arguments_json = arguments_json,
+                .invoked_tool = if (std.mem.eql(u8, shown_tool_name, tool_name)) null else tool_name,
+                .label_value = masked_label,
+                .local_label_value = label_value,
             },
         } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -2077,6 +2082,49 @@ test "a call's start and a streamed row keep their unmasked target for the leade
     const provisional = capture.events.items[streamed_at].provisional;
     try std.testing.expectEqualStrings("keys/[redacted]", provisional.target orelse "");
     try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
+}
+
+// A streamed row can name the provider's label, which is argument text, so
+// every client gets it masked and the leader gets it as the call has it. A
+// toolbox run that the row shows as the tool it runs names the tool the model
+// invoked. A client words the row from these facts as core does.
+test "a streamed row names the provider's label and the tool the model invoked" {
+    const alloc = std.testing.allocator;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const Find = struct {
+        fn provisional(events: []const types.ToolLifecycleEvent, id: []const u8) !@FieldType(types.ToolLifecycleEvent, "provisional") {
+            var index = events.len;
+            while (index > 0) {
+                index -= 1;
+                switch (events[index]) {
+                    .provisional => |value| if (std.mem.eql(u8, value.id.call_id, id)) return value,
+                    else => {},
+                }
+            }
+            return error.TestExpectedProvisional;
+        }
+    };
+
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", null);
+    const labelled = try Find.provisional(capture.events.items, "read_1");
+    try std.testing.expectEqualStrings("keys/[redacted]", labelled.label_value orelse "");
+    try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", labelled.local_label_value orelse "");
+    try std.testing.expect(labelled.invoked_tool == null);
+
+    try statuses.publish(&hooks, alloc, 5, "read_2", "read_file", .read, "Reading", null, "{\"path\":\"notes.md\"}");
+    const streamed = try Find.provisional(capture.events.items, "read_2");
+    try std.testing.expect(streamed.label_value == null);
+    try std.testing.expect(streamed.local_label_value == null);
+
+    try statuses.publish(&hooks, alloc, 5, "box_1", "toolbox", activityKind(hooks.tool_registry, "toolbox"), eligibleActionLabel("toolbox"), null, "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}");
+    const run = try Find.provisional(capture.events.items, "box_1");
+    try std.testing.expectEqualStrings("glob_files", run.tool_name orelse "");
+    try std.testing.expectEqualStrings("toolbox", run.invoked_tool orelse "");
 }
 
 // The leader TUI builds a card's row text from its facts with its own describe
