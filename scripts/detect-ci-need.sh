@@ -87,7 +87,10 @@
 # it touches src/acp/, src/protocol/, those models, their drivers in
 # tests/tla/drivers/acp/, the code they share: tests/tla/drivers/lib/ and
 # tests/tla/lib/, or the helpers the drivers load: the fake Gateway in
-# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts.
+# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts. It also runs when
+# it touches the TUI's leader socket (src/core/app/tui_leader_connection.zig,
+# tui_served_session.zig, app_session_leader_runtime.zig), which the TUI leader
+# drivers run.
 #
 # turns: the turn event driver, tests/tla/drivers/agent_runtime/turn_events.ts,
 # runs on every pull request on fx acp, fx ask, and the TUI. It also runs on
@@ -250,6 +253,8 @@ while IFS= read -r -d '' path; do
     src/acp/* | src/protocol/*)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
+    src/core/app/tui_leader_connection.zig | src/core/app/tui_served_session.zig | src/core/app/app_session_leader_runtime.zig)
+      require_acp "$path: the TUI leader socket, which the TUI leader drivers run, changed" ;;
     # Before the src/core/hosts/* arm below, which would match this file and stop there.
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"

@@ -14,7 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { binary } from "../../lib/context";
-import { heldLock, parseAll, recordOf, talk } from "./socket";
+import { heldLock, parseAll, recordOf, talk, type Message } from "./socket";
 import { outDir } from "./tlc";
 import { RULES, type Observation, validate } from "./trace";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv } from "../../../../evals/eval-helpers";
@@ -30,6 +30,7 @@ import {
 const TIMEOUT_MS = 60_000;
 const COLLECT_MS = 4_000;
 const FIRST_TURN_TEXT = "first turn";
+const FIRST_REPLY_TEXT = "TUI_JOIN_FIRST";
 const INIT_ID = 1;
 const LOAD_ID = 2;
 
@@ -45,7 +46,7 @@ async function main(): Promise<void> {
   const home = createIsolatedTestHome();
   const tmp = mkdtempSync(join(tmpdir(), "s14a3-"));
   const workspace = mkdtempSync(join(tmpdir(), "s14a3-ws-"));
-  const gateway = startFakeGateway([fakeGatewayFinalText("TUI_JOIN_FIRST")]);
+  const gateway = startFakeGateway([fakeGatewayFinalText(FIRST_REPLY_TEXT)]);
   const env = fxChildEnv({
     HOME: home,
     // A fake key for the fake Gateway on 127.0.0.1, as the other e2e tests set it. No real key is read.
@@ -69,7 +70,7 @@ async function main(): Promise<void> {
     await tui.waitForComposer(TIMEOUT_MS);
     seen.push({ op: "start", who: "p1", found: "-" });
     await tui.sendText(FIRST_TURN_TEXT);
-    await tui.waitForReplyAndTurnEnd("TUI_JOIN_FIRST", TIMEOUT_MS);
+    await tui.waitForReplyAndTurnEnd(FIRST_REPLY_TEXT, TIMEOUT_MS);
 
     const held = heldLock(home);
     const record = held ? recordOf(held.bytes) : null;
@@ -98,7 +99,12 @@ async function main(): Promise<void> {
       const loadIndex = replies.findIndex((m) => m.id === LOAD_ID);
       const loadAnswer = loadIndex >= 0 ? replies[loadIndex] : undefined;
       const updates = replies.filter((m) => m.method === "session/update");
-      const replayed = updates.some((m) => JSON.stringify(m).includes(FIRST_TURN_TEXT));
+      // The saved turn's own frames: its prompt and its reply. The session's title, which the
+      // join also sends, holds the prompt's text too, so a match on the text alone proves nothing.
+      const kindOf = (m: Message) => (m as any).params?.update?.sessionUpdate;
+      const replayedPrompt = updates.some((m) => kindOf(m) === "user_message_chunk" && JSON.stringify(m).includes(FIRST_TURN_TEXT));
+      const replayedReply = updates.some((m) => kindOf(m) === "agent_message_chunk" && JSON.stringify(m).includes(FIRST_REPLY_TEXT));
+      const replayed = replayedPrompt && replayedReply;
       check(
         "JoinSavedTurns",
         replayed && loadAnswer?.result !== undefined,

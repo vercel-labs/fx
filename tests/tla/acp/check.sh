@@ -205,7 +205,8 @@
 #   bun ../drivers/acp/shared_session/driver.ts   # the real fx acp with the clients of one session, against AcpSharedSessionTrace
 #   bun ../drivers/acp/compaction_audience/driver.ts   # the real fx acp with the clients of one compaction, against AcpCompactionAudienceTrace; --model rules (the default) fails on today's code until the fix lands, --model today is fx acp before it, --self-check plants faults
 #
-# With --ci it also runs every ../drivers/acp/*/driver.ts against
+# With --ci it also runs every ../drivers/acp/*/driver.ts, and the TUI leader's
+# join.ts and publish.ts, against
 # zig-out/bin/fx, as CI does; the planted bugs stay local, since they measure
 # the checks, not the code. Name configs to check only those.
 #
@@ -504,7 +505,7 @@ fi
 } | tlc_verdicts "$@" || status=1
 
 if [ "$ci" = true ]; then
-    for driver in ../drivers/acp/*/driver.ts; do
+    for driver in ../drivers/acp/*/driver.ts ../drivers/acp/tui_leader/join.ts ../drivers/acp/tui_leader/publish.ts; do
         echo "driver ${driver#../drivers/acp/}"
         if ! bun "$driver"; then
             echo "FAIL  ${driver#../drivers/acp/}"

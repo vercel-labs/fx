@@ -400,6 +400,13 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/acp/libfx_steering.zig",
         ), libfx=True, mcp=False, acp=True, turns=True)
 
+    def test_tui_leader_socket_code_needs_the_acp_check(self) -> None:
+        self.commit_each((
+            "src/core/app/tui_leader_connection.zig",
+            "src/core/app/tui_served_session.zig",
+            "src/core/app/app_session_leader_runtime.zig",
+        ), libfx=False, mcp=False, acp=True)
+
     def test_protocol_code_needs_the_libfx_and_acp_checks(self) -> None:
         self.commit_each((
             "src/protocol/acp/types.zig",
