@@ -2,6 +2,7 @@
 //! they change, and the one call every fx event makes.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const loader = @import("loader.zig");
@@ -109,13 +110,13 @@ pub const Runtime = struct {
     /// The workspace changed; the next refresh reloads whatever the files say.
     dirty: bool = true,
     /// Sessions that started here and have not ended. Changes only under `mutex`.
-    sessions: std.ArrayList(SessionEntry) = .empty,
+    sessions: collections.List(SessionEntry) = .empty,
     /// The held-hooks notice key last told to a turn with no session (`--no-save`). Changes only under `mutex`.
     process_held_notice_key: u64 = 0,
     /// Notes queued for a session's next turn, in the order they were queued. Changes only under `mutex`.
-    pending_notes: std.ArrayList(PendingNote) = .empty,
+    pending_notes: collections.List(PendingNote) = .empty,
     /// The answers InstructionsLoaded hooks gave, one per session and path. Changes only under `mutex`.
-    instruction_decisions: std.ArrayList(InstructionDecision) = .empty,
+    instruction_decisions: collections.List(InstructionDecision) = .empty,
     /// Background runs from `dispatchDetached` that have not finished, for the cap. Changes only under `mutex`.
     detached_running: usize = 0,
     /// Every background run from `dispatchDetached`. `waitDetached` awaits it, so `deinit` waits for the last one.
@@ -598,8 +599,8 @@ pub const Runtime = struct {
         const snapshot = &shared.snapshot;
         if (snapshot.trust_refused) return .{};
         var held: Held = .{ .waiting_hooks = snapshot.countInState(.waits_for_trust) };
-        var waiting: std.ArrayList([]const u8) = .empty;
-        var changed_files: std.ArrayList([]const u8) = .empty;
+        var waiting: collections.List([]const u8) = .empty;
+        var changed_files: collections.List([]const u8) = .empty;
         for (snapshot.hooks, 0..) |_, index| {
             if (snapshot.disabled[index]) continue;
             const list = switch (snapshot.stateOf(index)) {

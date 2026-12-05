@@ -13,6 +13,7 @@ pub fn freeStringList(alloc: std.mem.Allocator, list: *std.ArrayList([]u8)) void
 /// growing `entries` with unchecked `MultiArrayList.capacityInBytes`.
 const max_index_capacity: usize = (@as(usize, 1) << @min(32, @bitSizeOf(usize) - 4)) - 1;
 const index_entry_bytes: usize = @sizeOf([]const u8) + @sizeOf(u32);
+const max_raw_bytes: usize = std.math.maxInt(isize);
 
 fn growRawCapacity(cap: usize, new_cap: usize) usize {
     var better = cap;
@@ -35,7 +36,8 @@ noinline fn validateGrowth(
     }
     if (elem_size > 0 and new_cap > vals_cap) {
         const better = growRawCapacity(vals_cap, new_cap);
-        _ = std.math.mul(usize, better, elem_size) catch return error.OutOfMemory;
+        const new_bytes = std.math.mul(usize, better, elem_size) catch return error.OutOfMemory;
+        if (new_bytes > max_raw_bytes) return error.OutOfMemory;
     }
 }
 
@@ -56,6 +58,7 @@ noinline fn ensureRawCapacity(
     const better = growRawCapacity(cap.*, new_cap);
     const old_bytes = cap.* * elem_size;
     const new_bytes = std.math.mul(usize, better, elem_size) catch return error.OutOfMemory;
+    if (new_bytes > max_raw_bytes) return error.OutOfMemory;
     if (ptr.*) |old_ptr| {
         const old_slice = old_ptr[0..old_bytes];
         if (gpa.rawRemap(old_slice, alignment, new_bytes, @returnAddress())) |remapped| {
@@ -84,6 +87,261 @@ noinline fn freeRawBuf(ptr: *?[*]u8, cap: *usize, elem_size: usize, alignment: A
     }
     ptr.* = null;
     cap.* = 0;
+}
+
+const RawList = struct {
+    ptr: [*]u8,
+    len: usize,
+    cap: usize,
+};
+
+fn packMeta(comptime elem_size: usize, comptime alignment: Alignment) usize {
+    return (elem_size << 6) | @as(usize, @backingInt(alignment));
+}
+
+fn unpackElemSize(meta: usize) usize {
+    return meta >> 6;
+}
+
+fn unpackAlignment(meta: usize) Alignment {
+    return @fromBackingInt(@intCast(@as(u6, @truncate(meta & 0x3f))));
+}
+
+noinline fn ensureListRaw(
+    raw: *RawList,
+    meta: usize,
+    gpa: Allocator,
+    new_cap: usize,
+) Allocator.Error!void {
+    if (new_cap <= raw.cap) return;
+    var p: ?[*]u8 = if (raw.cap == 0) null else raw.ptr;
+    try ensureRawCapacity(&p, &raw.cap, raw.len, unpackElemSize(meta), unpackAlignment(meta), gpa, new_cap);
+    if (p) |q| raw.ptr = q;
+}
+
+noinline fn freeListRaw(raw: *RawList, meta: usize, gpa: Allocator) void {
+    var p: ?[*]u8 = if (raw.cap == 0) null else raw.ptr;
+    freeRawBuf(&p, &raw.cap, unpackElemSize(meta), unpackAlignment(meta), gpa);
+    raw.len = 0;
+}
+
+noinline fn appendListRaw(
+    raw: *RawList,
+    meta: usize,
+    gpa: Allocator,
+    src: *const anyopaque,
+) Allocator.Error!void {
+    const next_len = std.math.add(usize, raw.len, 1) catch return error.OutOfMemory;
+    if (next_len > raw.cap) {
+        try ensureListRaw(raw, meta, gpa, next_len);
+    }
+    const elem_size = unpackElemSize(meta);
+    if (elem_size > 0) {
+        const off = raw.len * elem_size;
+        @memcpy(raw.ptr[off .. off + elem_size], @as([*]const u8, @ptrCast(src))[0..elem_size]);
+    }
+    raw.len = next_len;
+}
+
+noinline fn appendSliceListRaw(
+    raw: *RawList,
+    meta: usize,
+    gpa: Allocator,
+    src: [*]const u8,
+    count: usize,
+) Allocator.Error!void {
+    if (count == 0) return;
+    const next_len = std.math.add(usize, raw.len, count) catch return error.OutOfMemory;
+    if (next_len > raw.cap) {
+        try ensureListRaw(raw, meta, gpa, next_len);
+    }
+    const elem_size = unpackElemSize(meta);
+    if (elem_size > 0) {
+        const off = raw.len * elem_size;
+        const nbytes = count * elem_size;
+        @memcpy(raw.ptr[off .. off + nbytes], src[0..nbytes]);
+    }
+    raw.len = next_len;
+}
+
+noinline fn toOwnedSliceListRaw(
+    raw: *RawList,
+    meta: usize,
+    gpa: Allocator,
+) Allocator.Error!?[*]u8 {
+    const elem_size = unpackElemSize(meta);
+    if (raw.len == 0 or elem_size == 0) {
+        freeListRaw(raw, meta, gpa);
+        return null;
+    }
+    const alignment = unpackAlignment(meta);
+    const old_ptr = raw.ptr;
+    const old_bytes = raw.cap * elem_size;
+    const new_bytes = raw.len * elem_size;
+    const old_slice = old_ptr[0..old_bytes];
+    if (gpa.rawResize(old_slice, alignment, new_bytes, @returnAddress())) {
+        raw.cap = 0;
+        raw.len = 0;
+        return old_ptr;
+    }
+    const fresh = gpa.rawAlloc(new_bytes, alignment, @returnAddress()) orelse return error.OutOfMemory;
+    @memcpy(fresh[0..new_bytes], old_ptr[0..new_bytes]);
+    gpa.rawFree(old_slice, alignment, @returnAddress());
+    raw.cap = 0;
+    raw.len = 0;
+    return fresh;
+}
+
+noinline fn orderedRemoveRaw(
+    ptr: [*]u8,
+    len: *usize,
+    elem_size: usize,
+    index: usize,
+    dst: *anyopaque,
+) void {
+    const old_len = len.*;
+    const off = index * elem_size;
+    if (elem_size > 0) {
+        @memcpy(@as([*]u8, @ptrCast(dst))[0..elem_size], ptr[off .. off + elem_size]);
+        const tail_bytes = (old_len - index - 1) * elem_size;
+        if (tail_bytes > 0) {
+            @memmove(ptr[off .. off + tail_bytes], ptr[off + elem_size .. off + elem_size + tail_bytes]);
+        }
+    }
+    len.* = old_len - 1;
+}
+
+/// Type-erased growable list for cold, non-`u8` element types. Shares one
+/// byte-erased growth, append, shrink-to-owned, ordered-remove, and free core
+/// across element types `T` instead of monomorphizing `std.ArrayList(T)` once
+/// per `T`. Keep `u8` builders and hot paths on `std.ArrayList` directly.
+pub fn List(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const is_zero_sized = @sizeOf(T) == 0;
+        const elem_align: Alignment = if (is_zero_sized) .@"1" else .fromByteUnits(@alignOf(T));
+        const elem_meta: usize = packMeta(@sizeOf(T), elem_align);
+
+        items: []T = &.{},
+        capacity: usize = 0,
+
+        pub const empty: Self = .{};
+
+        fn toRaw(self: Self) RawList {
+            return .{
+                .ptr = if (comptime is_zero_sized) @ptrFromInt(1) else @ptrCast(self.items.ptr),
+                .len = self.items.len,
+                .cap = self.capacity,
+            };
+        }
+
+        fn applyRaw(self: *Self, raw: RawList) void {
+            const typed: [*]T = if (comptime is_zero_sized)
+                @ptrFromInt(@alignOf(T))
+            else
+                @ptrCast(@alignCast(raw.ptr));
+            self.items = typed[0..raw.len];
+            self.capacity = raw.cap;
+        }
+
+        fn zeroValue() T {
+            const z: T = undefined;
+            return z;
+        }
+
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            if (comptime !is_zero_sized) {
+                var raw = self.toRaw();
+                freeListRaw(&raw, elem_meta, gpa);
+            }
+            self.items = &.{};
+            self.capacity = 0;
+        }
+
+        pub fn clearRetainingCapacity(self: *Self) void {
+            self.items.len = 0;
+        }
+
+        pub fn ensureTotalCapacity(self: *Self, gpa: Allocator, new_capacity: usize) Allocator.Error!void {
+            if (comptime is_zero_sized) {
+                if (new_capacity > self.capacity) self.capacity = new_capacity;
+                return;
+            }
+            var raw = self.toRaw();
+            try ensureListRaw(&raw, elem_meta, gpa, new_capacity);
+            self.applyRaw(raw);
+        }
+
+        pub fn ensureUnusedCapacity(self: *Self, gpa: Allocator, additional_count: usize) Allocator.Error!void {
+            const total = std.math.add(usize, self.items.len, additional_count) catch return error.OutOfMemory;
+            try self.ensureTotalCapacity(gpa, total);
+        }
+
+        pub fn append(self: *Self, gpa: Allocator, item: T) Allocator.Error!void {
+            if (comptime is_zero_sized) {
+                const next_len = std.math.add(usize, self.items.len, 1) catch return error.OutOfMemory;
+                self.items.len = next_len;
+                if (next_len > self.capacity) self.capacity = next_len;
+                return;
+            }
+            var raw = self.toRaw();
+            const copy = item;
+            try appendListRaw(&raw, elem_meta, gpa, @ptrCast(&copy));
+            self.applyRaw(raw);
+        }
+
+        pub fn appendSlice(self: *Self, gpa: Allocator, slice: []const T) Allocator.Error!void {
+            if (slice.len == 0) return;
+            if (comptime is_zero_sized) {
+                const next_len = std.math.add(usize, self.items.len, slice.len) catch return error.OutOfMemory;
+                self.items.len = next_len;
+                if (next_len > self.capacity) self.capacity = next_len;
+                return;
+            }
+            var raw = self.toRaw();
+            try appendSliceListRaw(&raw, elem_meta, gpa, @ptrCast(slice.ptr), slice.len);
+            self.applyRaw(raw);
+        }
+
+        /// Caller owns the returned slice and frees it with `gpa.free`.
+        pub fn toOwnedSlice(self: *Self, gpa: Allocator) Allocator.Error![]T {
+            const old_len = self.items.len;
+            if (comptime is_zero_sized) {
+                self.items = &.{};
+                self.capacity = 0;
+                return @as([*]T, @ptrFromInt(@alignOf(T)))[0..old_len];
+            }
+            var raw = self.toRaw();
+            const owned = try toOwnedSliceListRaw(&raw, elem_meta, gpa);
+            self.items = &.{};
+            self.capacity = 0;
+            const typed: [*]T = if (owned) |p| @ptrCast(@alignCast(p)) else @ptrFromInt(@alignOf(T));
+            return typed[0..old_len];
+        }
+
+        pub fn orderedRemove(self: *Self, index: usize) T {
+            _ = self.items[index];
+            if (comptime is_zero_sized) {
+                self.items.len -= 1;
+                return zeroValue();
+            }
+            var out: T = undefined;
+            var len = self.items.len;
+            orderedRemoveRaw(@ptrCast(self.items.ptr), &len, @sizeOf(T), index, @ptrCast(&out));
+            self.items.len = len;
+            return out;
+        }
+
+        pub fn swapRemove(self: *Self, index: usize) T {
+            const val = self.items[index];
+            const last = self.items.len - 1;
+            if (comptime !is_zero_sized) {
+                if (index != last) self.items[index] = self.items[last];
+            }
+            self.items.len = last;
+            return val;
+        }
+    };
 }
 
 /// Drop-in replacement for `std.array_hash_map.String(V)` and
@@ -677,4 +935,260 @@ test "StringArrayMap rejects capacities above std index limit or value-buffer ov
     // Value-buffer byte overflow for a capacity within std's index limit must fail before std allocates.
     const huge_elem_size = std.math.maxInt(usize) / 16 + 1;
     try std.testing.expectError(error.OutOfMemory, validateGrowth(0, 0, huge_elem_size, 16));
+}
+
+test "List growth, append, appendSlice, removes, clear, and toOwnedSlice" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const alloc = testing_allocator.no_resize;
+
+    var list: List(u32) = .empty;
+    defer list.deinit(alloc);
+
+    // Empty toOwnedSlice allocates nothing and returns empty slice.
+    const empty_owned = try list.toOwnedSlice(alloc);
+    defer alloc.free(empty_owned);
+    try std.testing.expectEqual(@as(usize, 0), empty_owned.len);
+
+    // Grow across several reallocations.
+    for (0..120) |i| {
+        try list.append(alloc, @intCast(i * 3));
+    }
+    try std.testing.expectEqual(@as(usize, 120), list.items.len);
+    for (0..120) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i * 3)), list.items[i]);
+    }
+
+    try list.appendSlice(alloc, &.{ 1000, 1001, 1002 });
+    try std.testing.expectEqual(@as(usize, 123), list.items.len);
+    try std.testing.expectEqual(@as(u32, 1002), list.items[122]);
+
+    // orderedRemove preserves tail order.
+    const removed_ord = list.orderedRemove(1);
+    try std.testing.expectEqual(@as(u32, 3), removed_ord);
+    try std.testing.expectEqual(@as(u32, 6), list.items[1]);
+    try std.testing.expectEqual(@as(usize, 122), list.items.len);
+
+    // swapRemove moves last element into removed slot.
+    const removed_swp = list.swapRemove(0);
+    try std.testing.expectEqual(@as(u32, 0), removed_swp);
+    try std.testing.expectEqual(@as(u32, 1002), list.items[0]);
+    try std.testing.expectEqual(@as(usize, 121), list.items.len);
+
+    // Removing the last element works cleanly in both modes.
+    try std.testing.expectEqual(@as(u32, 1001), list.orderedRemove(list.items.len - 1));
+    try std.testing.expectEqual(@as(u32, 1000), list.swapRemove(list.items.len - 1));
+
+    const cap_before = list.capacity;
+    list.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
+    try std.testing.expectEqual(cap_before, list.capacity);
+
+    try list.appendSlice(alloc, &.{ 7, 8, 9 });
+    const owned = try list.toOwnedSlice(alloc);
+    defer alloc.free(owned);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, owned);
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
+    try std.testing.expectEqual(@as(usize, 0), list.capacity);
+}
+
+test "List handles OOM at every allocation without leaks or corruption" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            var list: List(u64) = .empty;
+            defer list.deinit(alloc);
+
+            for (0..30) |i| {
+                const prev_len = list.items.len;
+                list.append(alloc, i * 11 + 3) catch |err| {
+                    try std.testing.expectEqual(prev_len, list.items.len);
+                    for (0..prev_len) |j| {
+                        try std.testing.expectEqual(@as(u64, j * 11 + 3), list.items[j]);
+                    }
+                    return err;
+                };
+            }
+
+            const batch = [_]u64{ 900, 901, 902, 903, 904, 905, 906, 907, 908, 909 };
+            list.appendSlice(alloc, &batch) catch |err| {
+                try std.testing.expectEqual(@as(usize, 30), list.items.len);
+                for (0..30) |j| {
+                    try std.testing.expectEqual(@as(u64, j * 11 + 3), list.items[j]);
+                }
+                return err;
+            };
+
+            const owned = list.toOwnedSlice(alloc) catch |err| {
+                try std.testing.expectEqual(@as(usize, 40), list.items.len);
+                try std.testing.expectEqual(@as(u64, 909), list.items[39]);
+                return err;
+            };
+            defer alloc.free(owned);
+            try std.testing.expectEqual(@as(usize, 40), owned.len);
+            try std.testing.expectEqual(@as(u64, 3), owned[0]);
+            try std.testing.expectEqual(@as(u64, 909), owned[39]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "List preserves every element alignment including odd-sized and over-aligned types" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const alloc = testing_allocator.no_resize;
+
+    const Odd3 = struct { a: u8, b: u8, c: u8 };
+    const Align2 = struct { v: u16 };
+    const Align4 = struct { v: u32 };
+    const Align8 = struct { ptr: []const u8, n: usize };
+    const Align16 = struct { ts: i96, id: u64 };
+    const Align64 = struct { v: u64 align(64) };
+
+    const checkAligned = struct {
+        fn run(comptime T: type, a: Allocator, make: fn (usize) T, read: fn (T) usize) !void {
+            var list: List(T) = .empty;
+            defer list.deinit(a);
+
+            for (0..40) |i| {
+                try list.append(a, make(i));
+                try std.testing.expectEqual(@as(usize, 0), @intFromPtr(list.items.ptr) % @alignOf(T));
+            }
+            try list.appendSlice(a, &.{ make(40), make(41), make(42) });
+            try std.testing.expectEqual(@as(usize, 0), @intFromPtr(list.items.ptr) % @alignOf(T));
+
+            const removed = list.orderedRemove(5);
+            try std.testing.expectEqual(read(make(5)), read(removed));
+            try std.testing.expectEqual(read(make(6)), read(list.items[5]));
+
+            const swapped = list.swapRemove(0);
+            try std.testing.expectEqual(read(make(0)), read(swapped));
+            try std.testing.expectEqual(read(make(42)), read(list.items[0]));
+
+            const owned = try list.toOwnedSlice(a);
+            defer a.free(owned);
+            try std.testing.expectEqual(@as(usize, 0), @intFromPtr(owned.ptr) % @alignOf(T));
+            try std.testing.expectEqual(@as(usize, 41), owned.len);
+            try std.testing.expectEqual(read(make(42)), read(owned[0]));
+        }
+    }.run;
+
+    try checkAligned(bool, alloc, struct {
+        fn f(i: usize) bool {
+            return (i & 1) == 1;
+        }
+    }.f, struct {
+        fn r(v: bool) usize {
+            return if (v) 1 else 0;
+        }
+    }.r);
+    try checkAligned(Odd3, alloc, struct {
+        fn f(i: usize) Odd3 {
+            return .{ .a = @truncate(i), .b = @truncate(i + 1), .c = @truncate(i + 2) };
+        }
+    }.f, struct {
+        fn r(v: Odd3) usize {
+            return v.a;
+        }
+    }.r);
+    try checkAligned(Align2, alloc, struct {
+        fn f(i: usize) Align2 {
+            return .{ .v = @intCast(i) };
+        }
+    }.f, struct {
+        fn r(v: Align2) usize {
+            return v.v;
+        }
+    }.r);
+    try checkAligned(Align4, alloc, struct {
+        fn f(i: usize) Align4 {
+            return .{ .v = @intCast(i) };
+        }
+    }.f, struct {
+        fn r(v: Align4) usize {
+            return v.v;
+        }
+    }.r);
+    try checkAligned(Align8, alloc, struct {
+        fn f(i: usize) Align8 {
+            return .{ .ptr = "x", .n = i };
+        }
+    }.f, struct {
+        fn r(v: Align8) usize {
+            return v.n;
+        }
+    }.r);
+    try checkAligned(Align16, alloc, struct {
+        fn f(i: usize) Align16 {
+            return .{ .ts = @intCast(i), .id = i };
+        }
+    }.f, struct {
+        fn r(v: Align16) usize {
+            return @intCast(v.id);
+        }
+    }.r);
+    try checkAligned(Align64, alloc, struct {
+        fn f(i: usize) Align64 {
+            return .{ .v = i };
+        }
+    }.f, struct {
+        fn r(v: Align64) usize {
+            return @intCast(v.v);
+        }
+    }.r);
+}
+
+test "List supports zero-sized element types without allocating" {
+    const alloc = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(alloc, .{});
+    const Empty = struct {};
+
+    var list: List(Empty) = .empty;
+    defer list.deinit(counting.allocator());
+
+    try list.ensureTotalCapacity(counting.allocator(), 10);
+    try list.append(counting.allocator(), .{});
+    try list.appendSlice(counting.allocator(), &.{ .{}, .{}, .{} });
+    try std.testing.expectEqual(@as(usize, 4), list.items.len);
+    _ = list.orderedRemove(1);
+    _ = list.swapRemove(0);
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+
+    // Overflow on ZST ensureUnusedCapacity returns OutOfMemory cleanly.
+    try std.testing.expectError(error.OutOfMemory, list.ensureUnusedCapacity(counting.allocator(), std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+
+    const owned = try list.toOwnedSlice(counting.allocator());
+    defer counting.allocator().free(owned);
+    try std.testing.expectEqual(@as(usize, 2), owned.len);
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+}
+
+test "List rejects overflowing capacity requests without allocating or corrupting state" {
+    const alloc = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(alloc, .{});
+
+    // Empty 1-byte element list: maxInt(usize) and maxInt(isize)+1 must fail with zero allocations.
+    var flags: List(bool) = .empty;
+    defer flags.deinit(alloc);
+    try std.testing.expectError(error.OutOfMemory, flags.ensureUnusedCapacity(counting.allocator(), std.math.maxInt(usize)));
+    try std.testing.expectError(error.OutOfMemory, flags.ensureTotalCapacity(counting.allocator(), @as(usize, std.math.maxInt(isize)) + 1));
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+    try flags.append(alloc, true);
+    try flags.append(alloc, false);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, flags.items);
+
+    // Non-empty u64 list: elem_size multiply overflow and add overflow leave state intact.
+    var nums: List(u64) = .empty;
+    defer nums.deinit(alloc);
+    try nums.append(alloc, 10);
+    try nums.append(alloc, 20);
+    const elem_overflow = std.math.maxInt(usize) / @sizeOf(u64) + 1;
+    try std.testing.expectError(error.OutOfMemory, nums.ensureTotalCapacity(counting.allocator(), elem_overflow));
+    try std.testing.expectError(error.OutOfMemory, nums.ensureUnusedCapacity(counting.allocator(), std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+
+    try nums.append(alloc, 30);
+    try std.testing.expectEqualSlices(u64, &.{ 10, 20, 30 }, nums.items);
+    const owned = try nums.toOwnedSlice(alloc);
+    defer alloc.free(owned);
+    try std.testing.expectEqualSlices(u64, &.{ 10, 20, 30 }, owned);
 }
