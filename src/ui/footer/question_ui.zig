@@ -747,11 +747,26 @@ pub fn resolvedAnswers(
 pub const composeResolvedQuestionAnswers = question_resolution.compose;
 
 fn writeCancelledResolution(writer: *std.Io.Writer) !void {
+    try writeCancelResolution(writer, "Cancelled");
+}
+
+fn writeCancelResolution(writer: *std.Io.Writer, label: []const u8) !void {
     try writer.writeAll(ui_render.red_style);
     try writer.writeAll("▪");
     try writer.writeAll(ui_render.reset_style);
-    try writer.writeAll(" Cancelled");
+    try writer.writeByte(' ');
+    try writer.writeAll(label);
     try writer.writeByte('\n');
+}
+
+/// A cancelled question's resolution line with `label`: "Cancelling…" while
+/// the turn's cancel mark is not synced, then "Cancelled" (D108). The caller
+/// owns the result.
+pub fn composeCancelResolution(alloc: std.mem.Allocator, label: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try writeCancelResolution(&out.writer, label);
+    return out.toOwnedSlice();
 }
 
 const unbounded_rows = std.math.maxInt(u16);

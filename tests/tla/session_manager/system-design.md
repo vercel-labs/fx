@@ -2534,11 +2534,13 @@ not drop the cached prompt):
   turn is cancelled only once that line is synced. No later start continues
   a marked turn, whatever ended fx: a close, a signal, the end of input, a
   crash, `kill -9`, or a power loss after the sync.
-  - **Hosts:** `fx acp`, `fx ask`, and libfx's in-process core write the
-    mark. The terminal app, subagent turns, and the libfx journal do not
-    write it yet.
+  - **Hosts:** `fx acp`, `fx ask`, libfx's in-process core, and the
+    terminal app write the mark, and every subagent's turn writes it in the
+    child's own log. The terminal app says "Cancelling…" until the mark is
+    synced, then "Cancelled". The libfx journal does not write it yet.
   - **Write:** the host's thread that takes the cancel (the ACP reader,
-    `fx ask`'s signal handler) only sets the turn's cancel
+    the terminal's input, `fx ask`'s signal handler, a parent's stop of a
+    child's work) only sets the turn's cancel
     flag and wakes one thread of the session adapter's own, the cancel
     marker, which appends the line and syncs it. No input or render path
     waits on the disk (`RULES.md` R2.1). A close (a signal, the end of

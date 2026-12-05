@@ -12844,6 +12844,47 @@ pub const TranscriptRuntime = struct {
         );
     }
 
+    /// Writes "Cancelling…" as the transcript's replaceable last line, for
+    /// a turn whose cancel's durable mark is not synced yet;
+    /// `finishTurnCancelling` then says "Cancelled"
+    /// (`tests/tla/recovery/Resume.tla` ShownCancelKept).
+    pub fn writeTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
+        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+        defer alloc.free(line);
+        _ = try transcript_store.appendReplaceableTranscriptLineClassified(self, alloc, metrics, line, .turn_cancellation);
+    }
+
+    /// Changes `writeTurnCancelling`'s line to "Cancelled" in place while it
+    /// is still the last line, and writes "Cancelled" below otherwise.
+    pub fn finishTurnCancelling(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics) !void {
+        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
+        defer alloc.free(line);
+        if (try transcript_store.replaceTrailingTranscriptLine(self, alloc, metrics, line)) {
+            try self.syncTranscriptWindow(alloc);
+            return;
+        }
+        try self.writeTurnCancellation(alloc, metrics, true);
+    }
+
+    /// Shows "Cancelling…" on the running tools' rows while the cancel's
+    /// mark is not synced yet. It marks nothing presented, so
+    /// `presentActiveToolCancellation` still shows "Cancelled" on them.
+    pub fn presentActiveToolCancelling(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        const focused = self.notebook.lifecycle_state.focusedRecord() orelse return false;
+        const active = try self.notebook.lifecycle_state.collectFallbackRecords(alloc, focused.id.turn_id);
+        defer alloc.free(active);
+        if (active.len == 0) return false;
+        const line = try lifecycleTerminalLine(alloc, .cancelled, cancelling_label);
+        defer alloc.free(line);
+        const updates = try alloc.alloc(transcript_store.LifecycleEntryUpdate, active.len);
+        defer alloc.free(updates);
+        for (active, updates) |entry, *update| update.* = .{ .entry_id = entry.record.entry_id, .bytes = line };
+        try transcript_store.replacePinnedToolStatusesAtomic(self, alloc, updates, 0, null);
+        return true;
+    }
+
+    pub const cancelling_label = "Cancelling\u{2026}";
+
     pub fn writeTurnCancellation(
         self: *TranscriptRuntime,
         alloc: Allocator,

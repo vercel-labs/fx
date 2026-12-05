@@ -472,6 +472,9 @@ pub fn SubmitRuntime(comptime App: type) type {
                         @hasDecl(@TypeOf(agent.worker), "requestCancel"))
                     {
                         if (agent.worker.activeTurnId() == pending.draft.turn_id) {
+                            // The person withdrew the prompt the running turn
+                            // took: its log keeps the cancel (D108).
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
                             agent.worker.requestCancel();
                             debug_trace.eventf(
                                 "input",
