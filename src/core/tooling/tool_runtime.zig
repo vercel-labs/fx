@@ -311,7 +311,7 @@ pub const Context = struct {
     /// and this fx's own path (`self_exe.programPath`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
-        identity.parent_session_id = session_layout.outerChat();
+        identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
         return identity;
     }
