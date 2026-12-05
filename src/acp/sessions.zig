@@ -209,8 +209,6 @@ pub fn handleNewLibfxSession(
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
         .client_system_prompt = client_system_prompt orelse &.{},
     });
     client_system_prompt = null;
@@ -266,8 +264,6 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     });
     durable_owned = false;
     revision_owned = false;
@@ -395,8 +391,6 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(4),
-        .cancel_flag = .init(false),
-        .pending_prompt_id = null,
     };
     active.client_writer = frame_writer.Writer.initCallback(&active, server.forwardToMain);
     defer active.session_rt.deinit(alloc);
@@ -748,8 +742,6 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     });
     loaded_owned = false;
     sid_owned = false;
@@ -1711,8 +1703,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !*
         .permission_rules = state.permission_rules,
         .session_rt = activation.session_rt,
         .mcp_host = activation.mcp_host,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, activation.workspace);
     if (activation.credential) |credential| server.adoptSessionCredential(state.alloc, session, credential);
     server.enableSubagentHost(session);
@@ -4619,8 +4609,6 @@ fn openJoinSession(owner: *server.ServerState) !*server.ActiveSessionState {
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 100 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 }
 
@@ -5841,8 +5829,6 @@ test "eb03: a failed ACP restore notice leaves the accepted input pending for th
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         reopened_session.session_rt.deinit(alloc);
@@ -5969,8 +5955,6 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         reopened_session.session_rt.deinit(alloc);
@@ -6059,8 +6043,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     var reopened_open = true;
     defer if (reopened_open) {
