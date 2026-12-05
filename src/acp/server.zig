@@ -2173,6 +2173,12 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.toolbox_behind = state.toolbox_behind;
     session.auto_compact_percent = state.auto_compact_percent;
     session.context_enabled = state.context_enabled;
+    // A session in its own folder takes that folder's settings, as the TUI and `fx ask` do.
+    if (binding) |staged| {
+        session.agent_step_limit = staged.folder.agent_step_limit;
+        session.max_tool_result_bytes = staged.folder.max_tool_result_bytes;
+        session.context_enabled = staged.folder.context_enabled;
+    }
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
