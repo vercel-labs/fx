@@ -2049,19 +2049,27 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
   }
 });
 
-// The code on each line of a TypeScript source, with its comments taken out:
-// block comments, also across lines, and line comments. A `/*` or `//` inside
-// a string or a template literal stays as code; a template literal, and the
-// code in its `${...}`, may span lines and nest. A regex literal is not
-// recognized, so one that holds a quote, or an unescaped `/*` or `//`, can
-// confuse it; no file this scan reads has one.
+// The code on each line of a TypeScript source, with its comments taken out
+// and the text inside its strings blanked: block comments, also across
+// lines, and line comments go; the text of a string, a template literal, or a
+// regex literal becomes spaces, so a word or a comment marker in one is never
+// read as code. A template literal, and the code in its `${...}`, may span
+// lines and nest, and that code stays code. A `/` starts a regex literal
+// where a value can start: at the start of the code, after an operator or an
+// opening bracket, or after a keyword such as `return`.
 function codeLines(text: string): string[] {
   let inBlock = false;
-  let quote: "'" | "\"" | null = null;
+  // The last code before here, across lines, to tell a regex from a division.
+  let last = "";
   // Open template literals, and the brace depth of the code in each `${...}`.
   const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
+  const regexMayStart = () => {
+    const before = last.trimEnd();
+    return before === "" || /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /\b(return|typeof|case|in|of|delete|void|throw|new|yield|await)$/.test(before);
+  };
   return text.split("\n").map((line) => {
     let code = "";
+    let quote: "'" | "\"" | null = null;
     for (let i = 0; i < line.length; i += 1) {
       const c = line[i]!;
       const next = line[i + 1];
@@ -2073,27 +2081,33 @@ function codeLines(text: string): string[] {
         }
         continue;
       }
-      if (quote !== null || frame?.kind === "template") {
-        code += c;
+      if (quote !== null) {
         if (c === "\\" && next !== undefined) {
-          code += next;
+          code += "  ";
           i += 1;
-        } else if (quote !== null) {
-          if (c === quote) quote = null;
-        } else if (c === "`") {
-          frames.pop();
-        } else if (c === "$" && next === "{") {
-          code += next;
-          i += 1;
-          frames.push({ kind: "expr", depth: 0 });
+        } else if (c === quote) {
+          code += c;
+          quote = null;
+        } else {
+          code += " ";
         }
         continue;
       }
-      // Outside a string, a backslash is in a regex literal, such as /^\/dev\//:
-      // it and the next character are one character, never a comment marker.
-      if (c === "\\" && next !== undefined) {
-        code += c + next;
-        i += 1;
+      if (frame?.kind === "template") {
+        if (c === "\\" && next !== undefined) {
+          code += "  ";
+          i += 1;
+        } else if (c === "`") {
+          code += c;
+          frames.pop();
+        } else if (c === "$" && next === "{") {
+          code += "${";
+          i += 1;
+          frames.push({ kind: "expr", depth: 0 });
+        } else {
+          code += " ";
+        }
+        last = code;
         continue;
       }
       if (c === "/" && next === "*") {
@@ -2102,6 +2116,22 @@ function codeLines(text: string): string[] {
         continue;
       }
       if (c === "/" && next === "/") break;
+      if (c === "/" && regexMayStart()) {
+        // A regex literal, to its closing slash outside a [...] class.
+        let inClass = false;
+        let end = i + 1;
+        for (; end < line.length; end += 1) {
+          const r = line[end]!;
+          if (r === "\\") end += 1;
+          else if (r === "[") inClass = true;
+          else if (r === "]") inClass = false;
+          else if (r === "/" && !inClass) break;
+        }
+        code += "/" + " ".repeat(Math.max(0, Math.min(end, line.length) - i - 1)) + (end < line.length ? "/" : "");
+        i = end;
+        last = code;
+        continue;
+      }
       code += c;
       if (c === "'" || c === "\"") quote = c;
       else if (c === "`") frames.push({ kind: "template" });
@@ -2110,9 +2140,9 @@ function codeLines(text: string): string[] {
         if (frame.depth === 0) frames.pop();
         else frame.depth -= 1;
       }
+      if (c.trim() !== "") last = code;
     }
-    // A quote other than a template literal's ends with its line.
-    quote = null;
+    if (code.trim() !== "") last = code;
     return code;
   });
 }
@@ -2215,6 +2245,21 @@ test("heldReplyProblems reads a comment marker inside a string or a template lit
     "a.ts:3: the server that holds replies in pending never ends them after a stop",
   ]);
   expect(heldReplyProblems("a.ts", heldSource('const url = "http://127.0.0.1"; ' + serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // The words in a string are not code: neither a stop nor an end.
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), 'log("server.stop(true); endPending(pending);");')).problems).toEqual([
+    "a.ts:1: the server that holds replies in pending never ends them after a stop",
+  ]);
+});
+
+test("heldReplyProblems reads a regex literal as one token, also with quotes, backticks, or comment markers in it", () => {
+  for (const regex of ['/"/', "/'/", "/`/", "/[/*]/", "/^\\/dev\\//"]) {
+    expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), `const r = ${regex}; // endPending(pending)`, "server.stop(true);")).problems).toEqual([
+      "a.ts:1: the server that holds replies in pending never ends them after a stop",
+    ]);
+    expect(heldReplyProblems("a.ts", heldSource(`const r = ${regex};`, serverWith("pending"), "server.stop(true);", "endPending(pending);"))).toEqual({ problems: [], servers: 1 });
+  }
+  // A slash after a value is a division, not a regex.
+  expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
 });
 
 test("heldReplyProblems fails a call whose set it cannot read and an import under another name", () => {
