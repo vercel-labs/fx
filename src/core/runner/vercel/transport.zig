@@ -102,7 +102,7 @@ pub const RequestError = std.mem.Allocator.Error || error{
 /// with `error.Timeout` after `request_deadline_ms`, and with `error.BodyTooLarge`
 /// past `call.max_bytes`. A redirect is not followed, so the token never
 /// goes to another host. The caller owns the response and frees it with `deinit`.
-pub fn request(
+fn request(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     base: BaseUrl,
