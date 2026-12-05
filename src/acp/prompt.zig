@@ -3839,24 +3839,7 @@ fn recordToolCallRejected(
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    // A card gets one final update. A call named like a provider search is
-    // finished from the terminal lifecycle event, under the id it streamed
-    // with, before this hook runs.
-    if (ctx.updates.finalUpdateSent(call.id)) return;
-    if (call.provisional_id) |provisional_id| {
-        if (ctx.updates.finalUpdateSent(provisional_id)) return;
-    }
-    const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.updates.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    try recordUnrunCall(raw_ctx, arena, .rejected, call, model_output, display_output, command_result_json);
 }
 
 fn recordToolCallFailed(
@@ -3867,17 +3850,30 @@ fn recordToolCallFailed(
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
+    try recordUnrunCall(raw_ctx, arena, .failed, call, model_output, display_output, command_result_json);
+}
+
+/// A call that never ran: its card's failed update (`turn_messages.finishUnrunCall`). A call
+/// named like a provider search is finished from the terminal lifecycle event, under the id it
+/// streamed with, before a rejection's hook runs.
+fn recordUnrunCall(
+    raw_ctx: *anyopaque,
+    arena: Allocator,
+    how: turn_messages.UnrunCall,
+    call: ToolCall,
+    model_output: []const u8,
+    display_output: ?[]const u8,
+    command_result_json: ?[]const u8,
+) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.updates.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    if (how == .rejected) {
+        if (ctx.updates.finalUpdateSent(call.id)) return;
+        if (call.provisional_id) |provisional_id| {
+            if (ctx.updates.finalUpdateSent(provisional_id)) return;
+        }
+    }
+    if (ctx.cardIsNew(call.id)) try ctx.rememberCardIdentity(arena, call);
+    try turn_messages.finishUnrunCall(&ctx.updates, ctx.messageHost(), arena, how, call, model_output, display_output, command_result_json);
 }
 
 fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
@@ -9771,7 +9767,7 @@ test "three clients of a session get the same bytes while a call streams, and on
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"progress":{"phase":"fetching","url":"https://example.com/docs"}}}}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"userDenied"}}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_3","name":"glob_files","title":"Listing","kind":"search","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"list","group":"7-2","target":"*.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_3","name":"glob_files","title":"Matching","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"list","group":"7-2","target":"*.md"}}}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"stream_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","reason":"cutOff"}}}}}}
     ++ "\n", owner);
 }

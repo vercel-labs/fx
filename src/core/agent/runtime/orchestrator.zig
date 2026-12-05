@@ -13326,7 +13326,7 @@ fn processQueuedPromptLoop(
                             reason,
                             permission_outcome,
                         );
-                        parallel_status_terminalized[group_index] = try stream_ctx.provisional_statuses.finishDeniedCall(
+                        parallel_status_terminalized[group_index] = try stream_ctx.provisional_statuses.finishPermissionDeniedCall(
                             deps,
                             stream_ctx.alloc,
                             arena,
@@ -13334,7 +13334,7 @@ fn processQueuedPromptLoop(
                             parallel_call,
                             parallel_status_started[group_index],
                             null,
-                            runtime_tool_admission.permissionDeniedStatusLabel(reason),
+                            reason,
                             advertised_dynamic_tool_names,
                         );
                         tool_dispatch.traceDeniedWebSearch(step_ctx, parallel_call, reason);
@@ -14595,7 +14595,7 @@ fn processQueuedPromptLoop(
                         advertised_dynamic_tool_names,
                     );
                 }
-                _ = try stream_ctx.provisional_statuses.finishDeniedCall(
+                _ = try stream_ctx.provisional_statuses.finishPermissionDeniedCall(
                     deps,
                     stream_ctx.alloc,
                     call_allocator,
@@ -14603,7 +14603,7 @@ fn processQueuedPromptLoop(
                     execution_call,
                     status_started,
                     tool_display_target,
-                    runtime_tool_admission.permissionDeniedStatusLabel(reason),
+                    reason,
                     advertised_dynamic_tool_names,
                 );
                 tool_dispatch.traceDeniedWebSearch(step_ctx, tool_call, reason);

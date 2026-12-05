@@ -1270,10 +1270,11 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
-            _: ?[]const u8,
-            _: ?[]const u8,
+            display_output: ?[]const u8,
+            command_result_json: ?[]const u8,
         ) !void {
-            _ = ctx;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent)) |reads| tui_messages.finishUnrunCall(reads, .rejected, call, model_output, display_output, command_result_json);
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
@@ -1289,10 +1290,11 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
-            _: ?[]const u8,
-            _: ?[]const u8,
+            display_output: ?[]const u8,
+            command_result_json: ?[]const u8,
         ) !void {
-            _ = ctx;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (messageReads(agent)) |reads| tui_messages.finishUnrunCall(reads, .failed, call, model_output, display_output, command_result_json);
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,

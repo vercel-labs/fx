@@ -381,6 +381,18 @@ pub fn failCall(tool_name: []const u8, id: ?[]const u8, failure: anyerror) void 
     updates.sendToolCallError(id orelse return, err_text) catch |err| traced("fail_call", err);
 }
 
+/// A call that never ran: the loop refused it, or the tool's own checks failed it before it
+/// ran. Its card's failed update, with the result the model got, as fx acp's
+/// `record_tool_call_rejected` and `record_tool_call_failed` hooks send it
+/// (`turn_messages.finishUnrunCall`).
+pub fn finishUnrunCall(reads: Reads, how: turn_messages.UnrunCall, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) void {
+    const self = active() orelse return;
+    const updates = turnOf(self, reads) orelse return;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    turn_messages.finishUnrunCall(updates, hostOf(self), arena_state.allocator(), how, call, model_output, display_output, command_result_json) catch |err| traced("unrun_call", err);
+}
+
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
 pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) void {
     const self = active() orelse return;

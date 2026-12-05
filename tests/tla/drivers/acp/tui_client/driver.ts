@@ -25,13 +25,19 @@
 //
 // The story covers these hook points: the loop's events (text, progress,
 // model calls, a tool's card), a call's start and completion (a shell call,
-// an MCP call, a web fetch that fails, and a file edit with its committed
-// diff and deferred completion), command output, MCP progress, web fetch
-// progress, a compaction and the turn's end. Not covered: web search
-// progress, which needs fx's own search runtime and a Gateway search; and a
-// subagent's report, which the TUI cannot show on the call that sent the
-// work, since its hand-off keeps no call id (app_agents_runtime.zig
-// `ReportPost`).
+// a shell command that exits 2, a shell request with an invalid field, a
+// call that a deny rule refuses, a read whose arguments stream in first, so
+// its provisional row shows before the call starts, an MCP call, a web fetch that fails, and a
+// file edit with its committed diff and deferred completion), command
+// output, MCP progress, web fetch progress, a compaction and the turn's end.
+// The story runs in ask mode, with rules that allow each call but the
+// refused one, so no call asks a person. Not covered: web search progress,
+// which needs fx's own search runtime and a Gateway search; a web fetch that
+// succeeds, since web_fetch refuses every address that is not public
+// (`isPublicAddress` in src/tools/web/http_fetch.zig) and the fake Gateway
+// is local; and a subagent's report, which the TUI cannot show on the call
+// that sent the work, since its hand-off keeps no call id
+// (app_agents_runtime.zig `ReportPost`).
 //
 // Messages that fx acp's session code sends around a turn (state, commands,
 // title, context use) are no turn hook point's: the driver lists them and
@@ -66,6 +72,10 @@ const EDIT_ID = "tui_client_edit_1";
 const MCP_OPEN_ID = "tui_client_mcp_open_1";
 const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
+const EXIT_ID = "tui_client_exit_1";
+const INVALID_ID = "tui_client_invalid_1";
+const DENIED_ID = "tui_client_denied_1";
+const STREAM_ID = "tui_client_stream_1";
 // The MCP fixture's echo tool, in its mode that sends one progress message before its result.
 const MCP_FIXTURE = join(import.meta.dir, "..", "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
@@ -94,6 +104,18 @@ async function replies() {
     helpers.fakeGatewayToolCall(MCP_OPEN_ID, "toolbox", { open: MCP_TOOL }),
     helpers.fakeGatewayToolCall(MCP_RUN_ID, "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
     helpers.fakeGatewayToolCall(FETCH_ID, "web_fetch", { url: FETCH_URL }),
+    helpers.fakeGatewayToolCall(EXIT_ID, "shell", { action: "run", command: "sh -c 'exit 2'", yield_time_ms: 30_000 }),
+    // A zero time limit is an invalid field, so the shell refuses the request before it runs.
+    helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
+    // The settings' deny rule refuses every glob.
+    helpers.fakeGatewayToolCall(DENIED_ID, "glob_files", { pattern: "*.md" }),
+    // A read whose arguments stream in first, so its row shows before the call starts.
+    helpers.fakeGatewaySse([
+      { type: "tool-input-start", id: STREAM_ID, toolName: "read_file" },
+      { type: "tool-input-delta", id: STREAM_ID, delta: JSON.stringify({ path: "note.txt" }) },
+      { type: "tool-call", toolCallId: STREAM_ID, toolName: "read_file", input: { path: "note.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
     helpers.fakeGatewayToolCall(EDIT_ID, "edit_file", { path: "main.ts", old_string: "41", new_string: "42" }),
     text(`Fixed the answer. ${FINAL}`, true),
   ];
@@ -110,7 +132,9 @@ class Folder {
     rmSync(this.workspace, { recursive: true, force: true });
     mkdirSync(join(this.home, ".fx"), { recursive: true });
     mkdirSync(this.workspace, { recursive: true });
-    writeFileSync(join(this.home, ".fx", "settings.json"), `${JSON.stringify({ session_titles: false, permission_mode: "full-access", sandbox: "none" })}\n`, { mode: 0o600 });
+    // Ask mode with rules: every call is allowed but a glob, which a rule denies, so no call asks a person.
+    const permission = { "*": "allow", web_fetch: { "domain:tui-client.invalid": "allow" }, glob: "deny" };
+    writeFileSync(join(this.home, ".fx", "settings.json"), `${JSON.stringify({ session_titles: false, permission_mode: "ask", permission, sandbox: "none" })}\n`, { mode: 0o600 });
     writeFileSync(join(this.home, ".fx", "mcp.json"), `${JSON.stringify({
       mcp: { fixture: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { FX_MCP_MODE: "progress" } } },
     })}\n`);

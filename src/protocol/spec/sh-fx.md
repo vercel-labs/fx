@@ -722,6 +722,7 @@ Seven keys add fx's details to standard ACP messages. Each has a capability of t
 
 | Field | What it means |
 | --- | --- |
+| `provisional` | `true` on a card for a call whose arguments still stream, before the call starts. A `tool_call_update` with new `activity` and `target` follows when its arguments name them, and the card ends with an `outcome` when the call never runs. The call's own card names it in `replaces` |
 | `activity` | What the call does, as fx's terminal names it: `read`, `list`, `write`, `edit`, `open`, `command`, `subagent`, `ask`, or `mcp`. Later activities may follow |
 | `group` | The cards that one step started after its text share a group, which fx's terminal shows under one header |
 | `replaces` | The `toolCallId` of the provisional card that this card takes the place of |
@@ -729,14 +730,16 @@ Seven keys add fx's details to standard ACP messages. Each has a capability of t
 | `path` | The file that the call reads or changes, or its target, as fx resolved it |
 | `placement` | Where an admitted shell command runs: `local`, `remote`, or `isolated` |
 
-When the call ends, a `tool_call_update` of its own carries `outcome`, how the call ended, and the `path` that fx resolved then:
+While a web fetch or a web search runs, a `tool_call_update` of its own carries `progress`: its `phase` (`fetching`, `converting`, `searching`, or `resultsReceived`), and the fetch's `url`, or the search's `query` and its `results` count.
+
+When the call ends, a `tool_call_update` of its own carries `outcome`, how the call ended, and the `path` that fx resolved then. A client that gets a `kind` or a `reason` it doesn't know shows the card without that detail, as for `sh.fx/fxText`:
 
 | Field of `outcome` | What it means |
 | --- | --- |
 | `kind` | `completed`, `denied`, `cancelled`, `failed`, or `deferred` |
-| `reason` | A fact beyond the kind: `timedOut`, `outputCaptureFailed`, `stillRunning`, `started`, `conditionMet`, `waitLimitReached`, `stoppedWaiting`, `endedWithFx`, `invalidJson`, `nonObjectArguments`, `cutOff`, `connectionInterrupted`, `unchanged`, a denial's reason (`autoDenied`, `reviewCaution`, `reviewEvidenceIncomplete`, `reviewUnavailable`, `permissionRequired`), or why a shell action failed, such as `sessionNotFound`. Later reasons may follow |
+| `reason` | A fact beyond the kind: `timedOut`, `outputCaptureFailed`, `stillRunning`, `started`, `conditionMet`, `waitLimitReached`, `stoppedWaiting`, `endedWithFx`, `invalidJson`, `nonObjectArguments`, `cutOff`, `connectionInterrupted`, `unchanged`; a permission denial's reason, `userDenied`, `policyDenied`, `autoDenied`, `reviewCaution`, `reviewEvidenceIncomplete`, `reviewUnavailable`, `permissionRequired`; or why a shell action failed, `invalidRequest`, `pathOutsideWorkspace`, `unsupportedHost`, `shellUnavailable`, `ptyUnavailable`, `startupFailed`, `processIdentityUnavailable`, `sessionLost`, `sessionNotFound`, `invalidLifecycle`, `authorityDenied`, `authorityRetired`, `leaseConflict`, `cursorGap`, `screenUnavailable`, `protocolIncompatible`, `capacityExceeded`. Later reasons may follow |
 | `exitCode`, `signal` | How the command or shell action exited |
-| `message` | The tool's own text about the end, such as why it failed: secrets masked, control bytes written as visible text, at most 256 bytes |
+| `message` | The tool's own text about the end, such as why it failed: secrets masked and control bytes written as visible text. fx can cut it at 256 bytes |
 | `invalidFields` | How many fields of a shell request were invalid |
 | `commandEnded` | A shell check found its command ended |
 | `fetch` | What a web fetch got: `url`, `bytes`, `httpStatus`, `durationMs`, `cacheHit`, and `artifact` (`stored` or `unavailable`) |

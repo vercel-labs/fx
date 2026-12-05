@@ -111,6 +111,10 @@ pub const TurnUpdates = struct {
     /// only in `deinit` at turn end (`RULES.md` R3.9).
     published_tool_calls: std.StringHashMapUnmanaged(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
+    /// Provisional cards: rows that stream before their call starts, which only members that
+    /// list `sh.fx/toolPresentation` get. Apart from `published_tool_calls`, so no other client
+    /// ever gets an update for them. Keys are owned. Under `published_tool_calls_mutex`.
+    provisional_cards: std.StringHashMapUnmanaged(ProvisionalCard) = .empty,
     /// Calls whose command output ended partway through a character. A
     /// command's worker thread sends its output, and keeps sending after
     /// `yield_time_ms` while the turn goes on, so this list has its own lock.
@@ -152,6 +156,12 @@ pub const TurnUpdates = struct {
             var keys = self.published_tool_calls.keyIterator();
             while (keys.next()) |key| self.alloc.free(key.*);
             self.published_tool_calls.deinit(self.alloc);
+            var provisional = self.provisional_cards.iterator();
+            while (provisional.next()) |entry| {
+                self.alloc.free(entry.key_ptr.*);
+                if (entry.value_ptr.target) |target| self.alloc.free(target);
+            }
+            self.provisional_cards.deinit(self.alloc);
         }
         if (self.progress.provider) |provider| self.alloc.free(provider);
         self.progress.provider = null;
@@ -181,6 +191,95 @@ pub const TurnUpdates = struct {
             }
         }
         self.command_output_tails.deinit(self.alloc);
+    }
+
+    /// Whether `tool_call_id` has a card a member that lists `sh.fx/toolPresentation` knows: a
+    /// published card or a provisional one.
+    fn hasPresentedCard(self: *TurnUpdates, tool_call_id: []const u8) bool {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        if (self.provisional_cards.contains(tool_call_id)) return true;
+        const entry = self.published_tool_calls.get(tool_call_id) orelse return false;
+        return entry.state == .published;
+    }
+
+    /// Whether some member takes a card's presentation, so a message only it reads is worth building.
+    pub fn anyTakesPresentation(self: *TurnUpdates) bool {
+        const audience = self.sink.hold();
+        defer audience.release();
+        return audience.anyLists(.tool_presentation);
+    }
+
+    /// Sends `params` to each member that lists `sh.fx/toolCall` and `sh.fx/toolPresentation`.
+    fn deliverPresented(self: *TurnUpdates, update_json: []const u8) !void {
+        const params = try self.updateParams(update_json);
+        defer self.alloc.free(params);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, params, null);
+    }
+
+    /// What a provisional card last told its members: its activity, a static name, and its
+    /// target, owned.
+    const ProvisionalCard = struct {
+        activity: ?[]const u8,
+        target: ?[]u8,
+    };
+
+    /// Whether `call_id` has a provisional card, which the call's own card replaces.
+    pub fn hasProvisionalCard(self: *TurnUpdates, call_id: []const u8) bool {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        return self.provisional_cards.contains(call_id);
+    }
+
+    /// Announces a provisional card for a row whose call's arguments still stream, to each
+    /// member that lists `sh.fx/toolPresentation`; a later announcement of the same row sends
+    /// its activity and target only when one of them changed. Other members get nothing.
+    /// `card.presentation` must be set, and its `activity` must be a static name.
+    pub fn announceProvisionalCard(self: *TurnUpdates, arena: Allocator, card: Card) !void {
+        const presentation = card.presentation.?;
+        const first = blk: {
+            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+            const target = if (presentation.target) |value| try self.alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| self.alloc.free(value);
+            if (self.provisional_cards.getPtr(card.call_id)) |known| {
+                const same_activity = std.mem.eql(u8, known.activity orelse "", presentation.activity orelse "");
+                const same_target = std.mem.eql(u8, known.target orelse "", presentation.target orelse "") and (known.target == null) == (presentation.target == null);
+                if (same_activity and same_target) {
+                    if (target) |value| self.alloc.free(value);
+                    return;
+                }
+                if (known.target) |old| self.alloc.free(old);
+                known.* = .{ .activity = presentation.activity, .target = target };
+                break :blk false;
+            }
+            try self.provisional_cards.ensureUnusedCapacity(self.alloc, 1);
+            const id = try self.alloc.dupe(u8, card.call_id);
+            self.provisional_cards.putAssumeCapacity(id, .{ .activity = presentation.activity, .target = target });
+            break :blk true;
+        };
+        var update: std.Io.Writer.Allocating = .init(arena);
+        defer update.deinit();
+        if (first) {
+            var meta = card.meta;
+            meta.presentation = presentation;
+            fx_messages.writeToolCall(&update.writer, card.call_id, card.name, card.title, card.kind, .pending, card.raw_input, meta) catch return error.OutOfMemory;
+        } else {
+            try acp_types.writeToolPresentationUpdate(&update.writer, card.call_id, .{ .activity = presentation.activity, .target = presentation.target });
+        }
+        try self.deliverPresented(update.writer.buffered());
+    }
+
+    /// Sends a running card's progress, as facts, to each member that lists
+    /// `sh.fx/toolPresentation`. A call without a card sends nothing.
+    fn sendProgressFacts(self: *TurnUpdates, tool_call_id: []const u8, progress: acp_types.ToolProgress) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolProgressUpdate(&update.writer, tool_call_id, progress);
+        try self.deliverPresented(update.writer.buffered());
     }
 
     pub fn hasPublishedToolCall(self: *TurnUpdates, tool_call_id: []const u8) bool {
@@ -624,20 +723,11 @@ pub const TurnUpdates = struct {
     /// Gives a published card how its call ended, as facts, and the path fx resolved for it,
     /// for each member that lists `sh.fx/toolPresentation`. A call without a card sends nothing.
     pub fn sendToolOutcome(self: *TurnUpdates, tool_call_id: []const u8, outcome: acp_types.ToolOutcome, path: ?[]const u8) !void {
-        {
-            self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
-            defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-            const entry = self.published_tool_calls.get(tool_call_id) orelse return;
-            if (entry.state != .published) return;
-        }
+        if (!self.hasPresentedCard(tool_call_id)) return;
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();
         try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, outcome, path);
-        const params = try self.updateParams(update.writer.buffered());
-        defer self.alloc.free(params);
-        const audience = self.sink.hold();
-        defer audience.release();
-        try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, params, null);
+        try self.deliverPresented(update.writer.buffered());
     }
 
     pub fn finalUpdateSent(self: *TurnUpdates, tool_call_id: []const u8) bool {
@@ -709,12 +799,20 @@ pub const TurnUpdates = struct {
         defer out.deinit();
         try writeWebSearchProgressUpdate(self.alloc, &out.writer, tool_call_id, progress);
         try self.sendUpdate(out.writer.buffered());
+        try self.sendProgressFacts(tool_call_id, switch (progress) {
+            .query_started => |query| .{ .phase = "searching", .query = query },
+            .results_received => |received| .{ .phase = "resultsReceived", .query = received.query, .results = received.result_count },
+        });
     }
     pub fn sendWebFetchProgress(self: *TurnUpdates, tool_call_id: []const u8, progress: types.WebFetchProgress) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try writeWebFetchProgressUpdate(self.alloc, &out.writer, tool_call_id, progress);
         try self.sendUpdate(out.writer.buffered());
+        try self.sendProgressFacts(tool_call_id, switch (progress) {
+            .fetching => |url| .{ .phase = "fetching", .url = url },
+            .converting => |url| .{ .phase = "converting", .url = url },
+        });
     }
     /// Sends one chunk of a command's output as content, holding back a
     /// character the chunk cuts off. Runs on the command's worker thread.

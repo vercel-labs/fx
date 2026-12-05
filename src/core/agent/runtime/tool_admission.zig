@@ -1097,18 +1097,13 @@ pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialRe
     };
 }
 
-/// The fact behind a denied row's `label`: the reason whose label it is,
-/// when no other reason has the same label. A user's and a policy's denial
-/// both read "Denied", so that label names no reason.
-pub fn deniedOutcomeReason(label: []const u8) ?types.ToolOutcomeReason {
-    var found: ?types.ToolPermissionDenialReason = null;
-    for (std.enums.values(types.ToolPermissionDenialReason)) |reason| {
-        if (!std.mem.eql(u8, permissionDeniedStatusLabel(reason), label)) continue;
-        if (found != null) return null;
-        found = reason;
-    }
-    return switch (found orelse return null) {
-        .user_denied, .policy_denied => null,
+/// The fact of a permission denial for `reason`, which a front end words
+/// itself: a user's and a policy's denial are different facts, though the
+/// terminal reads "Denied" for both.
+pub fn deniedOutcomeReason(reason: types.ToolPermissionDenialReason) types.ToolOutcomeReason {
+    return switch (reason) {
+        .user_denied => .user_denied,
+        .policy_denied => .policy_denied,
         .auto_denied => .auto_denied,
         .review_caution => .review_caution,
         .review_evidence_incomplete => .review_evidence_incomplete,

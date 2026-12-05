@@ -405,7 +405,7 @@
       "required": ["text"]
     },
     "ToolCall": {
-      "description": "The value of sh.fx/toolCall in the _meta of a tool_call update, and of the tool_call_update that gives a card its outcome. Only a client that lists both sh.fx/toolCall and sh.fx/toolPresentation gets the card's presentation: activity, group, replaces, target, path, placement and outcome. No field holds fx's row text, a glyph, or a terminal escape sequence. Each of those is left out when fx doesn't know it. Peers ignore fields they don't know.",
+      "description": "The value of sh.fx/toolCall in the _meta of a tool_call update, and of the tool_call_update that gives a card its outcome. Only a client that lists both sh.fx/toolCall and sh.fx/toolPresentation gets the card's presentation: provisional, activity, group, replaces, target, path, placement, progress and outcome. No field holds fx's row text, a glyph, or a terminal escape sequence. Each of those is left out when fx doesn't know it. Peers ignore fields they don't know.",
       "type": "object",
       "properties": {
         "internal": { "description": "The call is fx's own bookkeeping step.", "type": "boolean" },
@@ -418,6 +418,18 @@
           },
           "required": ["server", "tool"]
         },
+        "provisional": { "description": "A card for a call whose arguments still stream, before the call starts. Always true when present.", "const": true },
+        "progress": {
+          "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",
+          "type": "object",
+          "properties": {
+            "phase": { "description": "fetching, converting, searching, or resultsReceived. Later phases may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "url": { "description": "The URL the fetch reads.", "type": "string" },
+            "query": { "description": "The search's query.", "type": "string" },
+            "results": { "description": "How many results the search got.", "type": "integer", "minimum": 0 }
+          },
+          "required": ["phase"]
+        },
         "activity": { "description": "What the call does, as fx's terminal names it, such as read, edit, or command. Later activities may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
         "group": { "description": "The cards that one step started after its text share a group, which fx's terminal shows under one header.", "type": "string", "minLength": 1 },
         "replaces": { "description": "The toolCallId of the provisional card that this card takes the place of.", "type": "string", "minLength": 1 },
@@ -428,11 +440,11 @@
           "description": "How the call ended, as facts, on the tool_call_update that gives the card its outcome. The client words the row itself.",
           "type": "object",
           "properties": {
-            "kind": { "description": "completed, denied, cancelled, failed, or deferred. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
-            "reason": { "description": "A fact beyond the kind, such as timedOut, stillRunning, autoDenied, or sessionNotFound. Later reasons may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "kind": { "description": "completed, denied, cancelled, failed, or deferred. Later kinds may follow, so this is a string, not an enum; a client shows a card whose kind it doesn't know without that detail.", "type": "string", "minLength": 1 },
+            "reason": { "description": "A fact beyond the kind: timedOut, outputCaptureFailed, stillRunning, started, conditionMet, waitLimitReached, stoppedWaiting, endedWithFx, invalidJson, nonObjectArguments, cutOff, connectionInterrupted, unchanged, userDenied, policyDenied, autoDenied, reviewCaution, reviewEvidenceIncomplete, reviewUnavailable, permissionRequired, invalidRequest, pathOutsideWorkspace, unsupportedHost, shellUnavailable, ptyUnavailable, startupFailed, processIdentityUnavailable, sessionLost, sessionNotFound, invalidLifecycle, authorityDenied, authorityRetired, leaseConflict, cursorGap, screenUnavailable, protocolIncompatible, capacityExceeded. Later reasons may follow, so this is a string, not an enum; a client shows a card whose reason it doesn't know without that detail.", "type": "string", "minLength": 1 },
             "exitCode": { "description": "The exit code of the command or shell action.", "type": "integer" },
             "signal": { "description": "The signal that stopped the command or shell action.", "type": "integer", "minimum": 0 },
-            "message": { "description": "The tool's own text about the end, such as why it failed: secrets masked, control bytes written as visible text, at most 256 bytes.", "type": "string" },
+            "message": { "description": "The tool's own text about the end, such as why it failed: secrets masked and control bytes written as visible text. fx can cut it at 256 bytes.", "type": "string" },
             "invalidFields": { "description": "How many fields of a shell request were invalid.", "type": "integer", "minimum": 0 },
             "commandEnded": { "description": "A shell check found its command ended. Always true when present.", "const": true },
             "fetch": {

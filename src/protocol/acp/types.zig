@@ -295,6 +295,9 @@ pub const ToolCallMeta = struct {
 /// A tool card's presentation in `sh.fx/toolCall`, for a client that lists
 /// `sh.fx/toolPresentation`. Each field is left out when it is null.
 pub const ToolPresentation = struct {
+    /// A card for a call whose arguments still stream, before the call
+    /// starts; the authoritative card that `replaces` it follows.
+    provisional: bool = false,
     /// What the call does, as fx's terminal names it, such as `read` or `command`.
     activity: ?[]const u8 = null,
     /// The cards one step started after its text, under one header.
@@ -309,13 +312,59 @@ pub const ToolPresentation = struct {
     placement: ?[]const u8 = null,
 };
 
-fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation) !void {
+/// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
+fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, first: bool) !void {
+    var wrote_any = !first;
+    if (presentation.provisional) {
+        try w.writeAll(if (wrote_any) ",\"provisional\":true" else "\"provisional\":true");
+        wrote_any = true;
+    }
     inline for (.{ "activity", "group", "replaces", "target", "path", "placement" }) |field| {
         if (@field(presentation, field)) |value| {
+            if (wrote_any) try w.writeByte(',');
+            wrote_any = true;
+            try w.writeAll("\"" ++ field ++ "\":");
+            try writeJsonStr(value, w);
+        }
+    }
+}
+
+/// The update that gives a card new facts of its presentation, such as the
+/// target a provisional card's arguments name once they stream in, for a
+/// client that lists `sh.fx/toolPresentation`.
+pub fn writeToolPresentationUpdate(w: *std.Io.Writer, tool_call_id: []const u8, presentation: ToolPresentation) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{");
+    try writeToolPresentation(w, presentation, true);
+    try w.writeAll("}}}");
+}
+
+/// A running call's progress, as facts, for a client that lists
+/// `sh.fx/toolPresentation`: a web fetch's phase and URL, or a web search's
+/// query and how many results it got.
+pub const ToolProgress = struct {
+    /// `fetching`, `converting`, `searching`, or `resultsReceived`.
+    phase: []const u8,
+    url: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    results: ?usize = null,
+};
+
+/// The update that gives a running card its progress, as facts.
+pub fn writeToolProgressUpdate(w: *std.Io.Writer, tool_call_id: []const u8, progress: ToolProgress) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"progress\":{\"phase\":");
+    try writeJsonStr(progress.phase, w);
+    inline for (.{ "url", "query" }) |field| {
+        if (@field(progress, field)) |value| {
             try w.writeAll(",\"" ++ field ++ "\":");
             try writeJsonStr(value, w);
         }
     }
+    if (progress.results) |count| try w.print(",\"results\":{d}", .{count});
+    try w.writeAll("}}}}");
 }
 
 /// How a tool call ended, as facts, for a client that lists
@@ -403,7 +452,7 @@ fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
         try writeJsonStr(mcp.tool, w);
         try w.writeByte('}');
     }
-    if (meta.presentation) |presentation| try writeToolPresentation(w, presentation);
+    if (meta.presentation) |presentation| try writeToolPresentation(w, presentation, false);
     try w.writeAll("}}");
 }
 

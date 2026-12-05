@@ -239,6 +239,7 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
+        const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -246,6 +247,7 @@ pub const ProvisionalToolStatuses = struct {
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
+                .target = target,
             },
         } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -428,6 +430,50 @@ pub const ProvisionalToolStatuses = struct {
         label: []const u8,
         advertised_dynamic_tool_names: []const []const u8,
     ) !bool {
+        return self.finishDeniedCallFor(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, label, null, advertised_dynamic_tool_names);
+    }
+
+    /// Ends a call that a permission check denied for `reason`, as
+    /// `finishDeniedCall` does, with the reason's label and its fact.
+    pub fn finishPermissionDeniedCall(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+        call: ToolCall,
+        authoritative_started: bool,
+        display_target: ?[]const u8,
+        reason: types.ToolPermissionDenialReason,
+        advertised_dynamic_tool_names: []const []const u8,
+    ) !bool {
+        return self.finishDeniedCallFor(
+            hooks,
+            alloc,
+            arena,
+            turn_id,
+            call,
+            authoritative_started,
+            display_target,
+            runtime_tool_admission.permissionDeniedStatusLabel(reason),
+            runtime_tool_admission.deniedOutcomeReason(reason),
+            advertised_dynamic_tool_names,
+        );
+    }
+
+    fn finishDeniedCallFor(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        arena: Allocator,
+        turn_id: u64,
+        call: ToolCall,
+        authoritative_started: bool,
+        display_target: ?[]const u8,
+        label: []const u8,
+        reason: ?types.ToolOutcomeReason,
+        advertised_dynamic_tool_names: []const []const u8,
+    ) !bool {
         const recorded_terminal = try self.recordTerminal(alloc, call.id);
         if (!recorded_terminal) return false;
         errdefer self.forgetTerminal(alloc, call.id);
@@ -443,7 +489,7 @@ pub const ProvisionalToolStatuses = struct {
             self.forgetTerminal(alloc, call.id);
             return false;
         };
-        try finishDeniedToolStatus(
+        try finishDeniedToolStatusInternal(
             hooks,
             arena,
             turn_id,
@@ -451,7 +497,11 @@ pub const ProvisionalToolStatuses = struct {
             true,
             display_target,
             label,
+            reason,
             advertised_dynamic_tool_names,
+            null,
+            null,
+            null,
         );
         if (target.tracked_id) |tracked_id| self.forget(alloc, tracked_id);
         return true;
@@ -1278,7 +1328,20 @@ pub fn finishPermissionDeniedToolStatus(
     reason: types.ToolPermissionDenialReason,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
-    return finishDeniedToolStatus(hooks, arena, turn_id, call, status_started, display_target, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names);
+    return finishDeniedToolStatusInternal(
+        hooks,
+        arena,
+        turn_id,
+        call,
+        status_started,
+        display_target,
+        runtime_tool_admission.permissionDeniedStatusLabel(reason),
+        runtime_tool_admission.deniedOutcomeReason(reason),
+        advertised_dynamic_tool_names,
+        null,
+        null,
+        null,
+    );
 }
 
 pub fn finishDeniedToolStatus(
@@ -1299,6 +1362,7 @@ pub fn finishDeniedToolStatus(
         status_started,
         display_target,
         label,
+        null,
         advertised_dynamic_tool_names,
         null,
         null,
@@ -1338,6 +1402,7 @@ fn finishDeniedToolStatusInternal(
     status_started: bool,
     display_target: ?[]const u8,
     label: []const u8,
+    reason: ?types.ToolOutcomeReason,
     advertised_dynamic_tool_names: []const []const u8,
     safe_result: ?[]const u8,
     result_memory: ?types.ToolResultMemory,
@@ -1373,7 +1438,7 @@ fn finishDeniedToolStatusInternal(
                     .denied,
                 .summary = denied_line,
             },
-            .facts = .{ .reason = runtime_tool_admission.deniedOutcomeReason(label) },
+            .facts = .{ .reason = reason },
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1813,9 +1878,9 @@ test "a call's start carries its target and its end the facts of how it ended" {
     try finishExecutedToolStatus(&hooks, arena, 5, shell, true, null, .{ .status = .failure, .model_output = "" }, "", .{ .terminal_action_presentation = .{ .failed = .session_not_found } }, null, &.{});
     try std.testing.expectEqual(@as(?types.TerminalFailurePresentation, .session_not_found), capture.events.items[7].terminal.facts.terminal_failure);
 
-    try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied by auto agent", &.{});
+    try finishPermissionDeniedToolStatus(&hooks, arena, 5, read, true, null, .auto_denied, &.{});
     try std.testing.expectEqual(@as(?types.ToolOutcomeReason, .auto_denied), capture.events.items[8].terminal.facts.reason);
-    // A label alone cannot say whose denial "Denied" is, so it names no reason.
+    // A label alone names no reason: a caller that knows one passes it.
     try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied", &.{});
     try std.testing.expect(capture.events.items[9].terminal.facts.reason == null);
 }
