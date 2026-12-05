@@ -544,7 +544,7 @@ pub const Family = struct {
     registry: child_state.Registry,
     /// The children the root names whose folder is gone: recorded lost
     /// (D33), and their staging swept with the family's.
-    absent: collections.List([]u8) = .empty,
+    absent: std.ArrayList([]u8) = .empty,
 
     pub fn release(family: *Family) void {
         for (family.members.items) |*member| releaseLocked(family.alloc, member);
@@ -577,7 +577,7 @@ pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []cons
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var child_ids: collections.List([]const u8) = .empty;
+    var child_ids: std.ArrayList([]const u8) = .empty;
     if (try readRegistry(alloc, a, &family.members.items[0].dir, root_id, problem)) |registry| {
         family.registry.deinit(alloc);
         family.registry = registry;
@@ -608,7 +608,7 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
 /// The children schema 3's relationship index names, read only when the
 /// root has no `children.json`, with v1's own codec. That format keeps no
 /// registry beside it, so v1 itself has no child lines for them. In `a`.
-fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *collections.List([]const u8), problem: *Problem) !void {
+fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *std.ArrayList([]const u8), problem: *Problem) !void {
     var subagent = (try io_mod.openRealDirIfPresent(root, subagent_dir)) orelse return;
     defer subagent.close();
     const index_file = session_child_store.subagent_relationship_index_file;
@@ -952,13 +952,13 @@ const FrameReader = struct {
     builder: session_log.ConversationTurnBuilder,
     steps: collections.List(Step) = .empty,
     /// The seq of each written turn's last frame, for compaction coverage.
-    turn_last_seq: collections.List(u64) = .empty,
+    turn_last_seq: std.ArrayList(u64) = .empty,
     /// Where each written turn's step sits in `steps`.
-    turn_steps: collections.List(usize) = .empty,
+    turn_steps: std.ArrayList(usize) = .empty,
     /// The open turn's events and their seqs, and the compactions inside
     /// it, which go before it (`Compacted.keep_from`).
-    open: collections.List(Event) = .empty,
-    open_seqs: collections.List(u64) = .empty,
+    open: std.ArrayList(Event) = .empty,
+    open_seqs: std.ArrayList(u64) = .empty,
     open_user_seq: ?u64 = null,
     deferred: collections.List(Step) = .empty,
     compactions: usize = 0,
@@ -1306,8 +1306,7 @@ fn turnTime(turn: types.HistoryTurn) u64 {
 /// stays. One the oldest format saved as only its file's path is captured
 /// from that file, or left out (D82). In `a`.
 fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem) ![]types.ImageAttachment {
-    var kept: collections.List(types.ImageAttachment) = .empty;
-    try kept.ensureTotalCapacity(a, images.len);
+    var kept: std.ArrayList(types.ImageAttachment) = try .initCapacity(a, images.len);
     for (images) |source| {
         var image = source;
         if (image.inline_data == null and image.snapshot_path == null) {
@@ -1383,7 +1382,7 @@ const not_content = [_][]const u8{ lock_file, "owner.live", "recovery.asked", "c
 /// top-level files but `not_content`, its registry and its client files.
 pub fn fingerprintOf(a: Allocator, dir: *io_mod.VerifiedDir) ![64]u8 {
     const io = io_mod.getIo();
-    var names: collections.List([]const u8) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
     var it = dir.dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
@@ -1466,7 +1465,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
         return;
     }) orelse return;
     defer trash.close();
-    var names: collections.List([]u8) = .empty;
+    var names: std.ArrayList([]u8) = .empty;
     defer {
         for (names.items) |name| alloc.free(name);
         names.deinit(alloc);

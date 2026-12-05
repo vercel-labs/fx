@@ -101,7 +101,7 @@ pub const ModPins = struct {
             for (pinned.items) |*p| p.release(alloc, io);
             pinned.deinit(alloc);
         }
-        var problems: collections.List([]u8) = .empty;
+        var problems: std.ArrayList([]u8) = .empty;
         errdefer {
             for (problems.items) |msg| alloc.free(msg);
             problems.deinit(alloc);
@@ -221,7 +221,7 @@ pub const ModPins = struct {
     /// after its pin goes (`tests/tla/mods/ModUse.tla` Check). On error `next`
     /// still belongs to the caller; on success it belongs to this set.
     pub fn replaceWith(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, next: ModPins) !void {
-        var collect_names: collections.List([]u8) = .empty;
+        var collect_names: std.ArrayList([]u8) = .empty;
         defer freeNames(alloc, &collect_names);
         try self.appendNamesNotPinnedBy(alloc, &collect_names, &next);
 
@@ -251,7 +251,7 @@ pub const ModPins = struct {
     /// Without memory for the names it returns none, and the next change
     /// collects.
     pub fn releaseForCleanup(self: *ModPins, alloc: std.mem.Allocator, current: ?*const ModPins) [][]u8 {
-        var names: collections.List([]u8) = .empty;
+        var names: std.ArrayList([]u8) = .empty;
         // Without memory for the names, none are returned, and the next change collects.
         self.appendNamesNotPinnedBy(alloc, &names, current) catch {};
         self.deinit(alloc);
@@ -262,7 +262,7 @@ pub const ModPins = struct {
     }
 
     /// Appends a copy of each name this set pins at a version `other` does not pin.
-    fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *collections.List([]u8), other: ?*const ModPins) !void {
+    fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *std.ArrayList([]u8), other: ?*const ModPins) !void {
         for (self.pins) |p| {
             if (other) |o| if (findPinToken(o.pins, p.name, &p.token)) continue;
             const copy = try alloc.dupe(u8, p.name);
@@ -395,7 +395,7 @@ fn errorStamp(name: []const u8) u64 {
     return h.final();
 }
 
-fn freeNames(alloc: std.mem.Allocator, names: *collections.List([]u8)) void {
+fn freeNames(alloc: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
     for (names.items) |name| alloc.free(name);
     names.deinit(alloc);
 }

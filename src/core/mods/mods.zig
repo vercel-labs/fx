@@ -825,7 +825,7 @@ pub fn loadModProvidersInto(
 
     const owned = target_arena.allocator();
     var entries: collections.List(ModProviderEntry) = .empty;
-    var problems: collections.List([]u8) = .empty;
+    var problems: std.ArrayList([]u8) = .empty;
 
     for (scanned.entries) |item| {
         if (!manifest.validName(item.base)) {
@@ -1024,7 +1024,7 @@ fn gitRun(alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
 
 fn gitCommit(alloc: std.mem.Allocator, repo: []const u8, message: []const u8) !void {
     _ = try gitRun(alloc, &.{ "git", "-C", repo, "add", "-A" });
-    var argv: collections.List([]const u8) = .empty;
+    var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(alloc, &.{ "git", "-C", repo, "-c", "user.name=fx test", "-c", "user.email=test@example.com" });
     try argv.appendSlice(alloc, &.{ "-c", "commit.gpgsign=false", "commit", "-q", "-m", message });
     _ = try gitRun(alloc, argv.items);

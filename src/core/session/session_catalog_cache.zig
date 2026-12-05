@@ -561,7 +561,7 @@ pub const ActionableSessionCatalog = struct {
     skipped_invalid: usize = 0,
     /// Owned ids of the sessions counted in `skipped_invalid`, which v2's
     /// listing still shows until they are converted or refused (D59).
-    invalid_ids: collections.List([]u8) = .empty,
+    invalid_ids: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *ActionableSessionCatalog, alloc: Allocator) void {
         for (self.summaries.items) |*summary| summary.deinit(alloc);
@@ -615,7 +615,7 @@ const CatalogWorker = struct {
     alloc: Allocator,
     entries: collections.List(Entry) = .empty,
     /// Owned ids this worker counted in `skipped_invalid`.
-    invalid: collections.List([]u8) = .empty,
+    invalid: std.ArrayList([]u8) = .empty,
     failure: ?anyerror = null,
 
     fn run(self: *CatalogWorker) void {

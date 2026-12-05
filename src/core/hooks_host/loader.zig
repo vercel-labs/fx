@@ -388,15 +388,15 @@ const Builder = struct {
     paths: Paths,
     files: collections.List(hooks.config.File) = .empty,
     /// Parallel to `files`: the watched path each file came from.
-    file_paths: collections.List([]const u8) = .empty,
+    file_paths: std.ArrayList([]const u8) = .empty,
     /// Parallel to `files`: the layer each file was read as.
     file_layers: collections.List(hooks.config.Layer) = .empty,
     hook_files: collections.List(HookFile) = .empty,
     hooks: collections.List(*const hooks.config.Hook) = .empty,
-    hook_file_of: collections.List(usize) = .empty,
+    hook_file_of: std.ArrayList(usize) = .empty,
     /// Parallel to `hooks`: whether the person disabled each hook for this workspace.
     disabled: collections.List(bool) = .empty,
-    sources: collections.List([]const u8) = .empty,
+    sources: std.ArrayList([]const u8) = .empty,
     problems: collections.List(Problem) = .empty,
     watched: collections.List(Watched) = .empty,
     claude_settings: bool = false,

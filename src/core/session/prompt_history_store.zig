@@ -813,7 +813,7 @@ fn compactRecords(
     file: std.Io.File,
     length: u64,
 ) ![]u8 {
-    var retained: collections.List([]u8) = .empty;
+    var retained: std.ArrayList([]u8) = .empty;
     defer {
         for (retained.items) |line| alloc.free(line);
         retained.deinit(alloc);
