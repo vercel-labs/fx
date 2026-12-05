@@ -776,6 +776,35 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a paste whose next block's start marker is split across two reads stays one paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from({ length: 400 }, (_, index) => `split block line ${String(index).padStart(5, "0")}`);
+    const body = lines.join("\n");
+    const cut = Math.floor(body.length / 2);
+    writeRawBytes(active, `\x1b[200~${body.slice(0, cut)}\x1b[201~\x1b[2`);
+    // fx reads everything that waits, so the rest is a later read.
+    await Bun.sleep(300);
+    writeRawBytes(active, `00~${body.slice(cut)}\x1b[201~`);
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).not.toContain("paste suffix dropped");
+
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    const pane = await active.capturePane();
+    expect(pane).not.toContain(SUFFIX_IGNORED_NOTICE);
+    expect(composerContains(pane, "00~")).toBe(false);
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "direct multiline paste reaches Gateway with boundary whitespace intact",
   async () => {
     const active = await startFx(true);

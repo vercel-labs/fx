@@ -156,10 +156,11 @@ pub const State = struct {
     /// Whether the open paste ends at `now_ms` because no bytes came for too
     /// long. Each check that finds new bytes since the last one moves the
     /// paste's clock to `now_ms`, so the clock follows the bytes however the
-    /// caller reads and settles them.
+    /// caller reads and settles them. A paste that ended waits for nothing,
+    /// unless the next block's start marker has begun.
     pub fn stalled(self: *State, now_ms: i64) bool {
         if (!self.active() or !endsWhenStalled(self.owner)) return false;
-        if (self.boundary == .end_candidate) return false;
+        if (self.boundary == .end_candidate and !self.awaitsContinuation()) return false;
         if (self.seen_bytes != self.seen_bytes_at_last) {
             self.noteStarted(now_ms);
             return false;
@@ -235,8 +236,18 @@ pub const State = struct {
         if (!self.active()) return .none;
         return switch (self.boundary) {
             .capturing => .none,
-            .end_candidate => .{ .finish = .{ .dropped_suffix_bytes = self.unsafe_suffix_bytes } },
+            // A read can cut the next block's start marker, so the paste
+            // waits for the rest of it.
+            .end_candidate => if (self.awaitsContinuation())
+                .none
+            else
+                .{ .finish = .{ .dropped_suffix_bytes = self.unsafe_suffix_bytes } },
         };
+    }
+
+    /// Whether every byte after the end marker so far begins a start marker.
+    fn awaitsContinuation(self: *const State) bool {
+        return self.continuation_match_len > 0;
     }
 
     pub fn byteCount(self: *const State) usize {
@@ -831,16 +842,59 @@ test "a start marker after other suffix bytes never continues the paste" {
     );
 }
 
-test "a start marker that the delivery cuts off is counted as suffix" {
+test "a start marker that the delivery cuts off waits for the next delivery" {
     var state: State = .{};
     defer state.deinit(std.testing.allocator);
     state.begin(.composer, std.math.maxInt(usize));
-    for ("one" ++ paste_end_marker ++ paste_start_marker[0..4]) |byte| {
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..3]) |byte| {
         try state.consumeByte(std.testing.allocator, byte);
     }
+    try std.testing.expectEqual(Settlement.none, state.settleDeliveryEpoch());
 
+    for (paste_start_marker[3..] ++ "two" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expectEqualStrings("onetwo", state.buffer.items);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 0 } }, state.settleDeliveryEpoch());
+}
+
+test "a cut-off start marker that the next delivery breaks is counted as suffix" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..3]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expectEqual(Settlement.none, state.settleDeliveryEpoch());
+
+    try state.consumeByte(std.testing.allocator, 'x');
     try std.testing.expectEqualStrings("one", state.buffer.items);
     try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 4 } }, state.settleDeliveryEpoch());
+}
+
+test "a cut-off start marker with nothing after it stalls the paste" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..2]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.stalled(10));
+    try std.testing.expect(!state.stalled(10 + paste_stall_ms - 1));
+    try std.testing.expect(state.stalled(10 + paste_stall_ms));
+}
+
+test "a finished paste never stalls" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    for ("one" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.stalled(10));
+    try std.testing.expect(!state.stalled(10 + paste_stall_ms));
 }
 
 test "generated pastes split into back-to-back blocks keep every byte" {
