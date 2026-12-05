@@ -46,12 +46,34 @@ pub const Note = struct {
 pub const FileChangeView = struct {
     path: []const u8,
     display_path: ?[]const u8,
+    /// The file did not exist before the change.
+    created: bool = false,
     additions: usize,
     deletions: usize,
     truncated: bool,
     preview: []const diff.PreviewLine,
     review: []const diff.ReviewLine,
 };
+
+/// The preview of `change` that the TUI's diff block shows, as the host's own
+/// preview has it. Its strings are `change`'s or live in `arena`.
+pub fn fileChangePreview(arena: Allocator, change: FileChangeView) !diff.FileChangePreview {
+    const path = change.display_path orelse change.path;
+    // A change with no added or removed line shows one notice row, as the host's preview does.
+    const lines = if (change.additions == 0 and change.deletions == 0) blk: {
+        const notice = try arena.alloc(diff.PreviewLine, 1);
+        notice[0] = .{ .op = .notice, .text = "no content changes" };
+        break :blk notice;
+    } else change.preview;
+    return .{
+        .path = path,
+        .path_basename_start = if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0,
+        .lines = lines,
+        .additions = change.additions,
+        .deletions = change.deletions,
+        .truncated = change.truncated,
+    };
+}
 
 /// Where the reader draws, and what words its rows.
 pub const Draw = struct {
@@ -689,6 +711,7 @@ const test_tools = if (@import("builtin").is_test) [_]tool_dispatch.Tool{
 const Recorder = struct {
     arena: Allocator,
     lines: std.ArrayList([]const u8) = .empty,
+    created: ?bool = null,
 
     fn draw(self: *Recorder) Draw {
         return .{
@@ -734,6 +757,7 @@ const Recorder = struct {
 
     fn diffBlock(ctx: *anyopaque, id: types.ToolLifecycleId, change: FileChangeView) anyerror!void {
         const self = of(ctx);
+        self.created = change.created;
         try self.add("diff {s} {s} shown={?s} +{d}/-{d} preview={d} review={d}", .{ id.call_id, change.path, change.display_path, change.additions, change.deletions, change.preview.len, change.review.len });
         for (change.review) |line| try self.add("  {s} {?d} {?d} {s} {d}", .{ @tagName(line.op), line.old_line, line.new_line, line.text, line.elision_count });
     }
@@ -972,4 +996,58 @@ test "an edit's file change, in parts, draws its diff block once its last part c
     try std.testing.expectEqualStrings("  elision null null  8", recorder.lines.items[3]);
     try std.testing.expectEqualStrings("  deletion 9 null a 0", recorder.lines.items[4]);
     try std.testing.expectEqualStrings("  addition null 9 b 0", recorder.lines.items[5]);
+}
+
+// The host words a change with no added or removed line as "empty file" for a
+// new file and "no content changes" otherwise, and shows the path as
+// `encodeTerminalSafePathTail` makes it (host/tools/file_mutation.zig
+// `buildPreview`), so the reader's preview is the same (R-S14c2-draw D-a, D-b).
+test "a file change's preview words a new empty file and encodes its path as the host does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const empty = try fileChangePreview(arena, .{ .path = "/w/new.txt", .display_path = "new.txt", .created = true, .additions = 0, .deletions = 0, .truncated = false, .preview = &.{}, .review = &.{} });
+    try std.testing.expectEqual(@as(usize, 1), empty.lines.len);
+    try std.testing.expectEqualStrings("empty file", empty.lines[0].text);
+    const same = try fileChangePreview(arena, .{ .path = "/w/was.txt", .display_path = "was.txt", .additions = 0, .deletions = 0, .truncated = false, .preview = &.{}, .review = &.{} });
+    try std.testing.expectEqualStrings("no content changes", same.lines[0].text);
+
+    // A path with control bytes, one cut at its start, and one with no display path.
+    const long = try std.mem.concat(arena, u8, &.{ "/w/", text_utils.repeat("d", 3000), text_utils.repeat("/\x01", 400), "/a.txt" });
+    for ([_][]const u8{ "/w/d\x1b]2;x\x07/a.txt", long }) |shown| {
+        const preview = try fileChangePreview(arena, .{ .path = "/w/real.txt", .display_path = shown, .additions = 1, .deletions = 0, .truncated = false, .preview = &.{}, .review = &.{} });
+        var host = try text_utils.encodeTerminalSafePathTail(arena, shown, diff.max_encoded_path_bytes);
+        defer host.deinit(arena);
+        try std.testing.expectEqualStrings(host.bytes, preview.path);
+        try std.testing.expectEqual(host.basename_start, preview.path_basename_start);
+        try std.testing.expectEqual(host.source_truncated, preview.path_source_truncated);
+    }
+    try std.testing.expect((try text_utils.encodeTerminalSafePathTail(arena, long, diff.max_encoded_path_bytes)).source_truncated);
+    const unnamed = try fileChangePreview(arena, .{ .path = "/w/real.txt", .display_path = null, .additions = 1, .deletions = 0, .truncated = false, .preview = &.{}, .review = &.{} });
+    try std.testing.expectEqualStrings("/w/real.txt", unnamed.path);
+}
+
+// A path whose bytes are not UTF-8 comes as text with its bytes in base64; the
+// reader takes the bytes, so the TUI opens and groups the file as before
+// (R-S14c2-draw X180).
+test "a file change and an outcome whose paths are not UTF-8 give the TUI the path's bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "edit" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = "{\"path\":\"/o/away/x.txt\"}" }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"edit","name":"write_file","title":"Writing","kind":"edit","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write"}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .diff, .id = id }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"edit","_meta":{"sh.fx/toolCall":{"diff":{"path":"/o/d\\xffr/x.txt","pathBase64":"L28vZP9yL3gudHh0","displayPath":"/o/d\\xffr/x.txt","displayPathBase64":"L28vZP9yL3gudHh0","created":true,"additions":0,"deletions":0,"truncated":false,"preview":[],"review":[]}}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = id }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"edit","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"},"path":"/o/d\\xffr/x.txt","pathBase64":"L28vZP9yL3gudHh0"}}}
+    ));
+    try std.testing.expectEqualStrings("diff edit /o/d\xffr/x.txt shown=/o/d\xffr/x.txt +0/-0 preview=0 review=0", recorder.lines.items[2]);
+    try std.testing.expectEqual(@as(?bool, true), recorder.created);
+    try std.testing.expect(std.mem.endsWith(u8, recorder.lines.items[recorder.lines.items.len - 1], " path=/o/d\xffr/x.txt"));
 }

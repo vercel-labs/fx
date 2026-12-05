@@ -1635,18 +1635,9 @@ pub fn Bindings(comptime App: type) type {
                 .removed_marker_fg = ui_render.diff_removed_marker_style,
                 .reset = ui_render.reset_style,
             };
-            const path = change.display_path orelse change.path;
-            // A change with no added or removed line shows one notice row, as the host's preview does.
-            const notice = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "no content changes" }};
-            const lines = if (change.additions == 0 and change.deletions == 0) notice[0..] else change.preview;
-            const preview = try diff_mod.formatFileChangePreview(c_alloc, .{
-                .path = path,
-                .path_basename_start = if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0,
-                .lines = lines,
-                .additions = change.additions,
-                .deletions = change.deletions,
-                .truncated = change.truncated,
-            }, styles);
+            var arena_state = std.heap.ArenaAllocator.init(c_alloc);
+            defer arena_state.deinit();
+            const preview = try diff_mod.formatFileChangePreview(c_alloc, try @import("tui_tool_reader.zig").fileChangePreview(arena_state.allocator(), change), styles);
             errdefer c_alloc.free(preview);
             const content = try diff_mod.formatFileChangeReviewLines(c_alloc, change.review, styles);
             errdefer c_alloc.free(content);
