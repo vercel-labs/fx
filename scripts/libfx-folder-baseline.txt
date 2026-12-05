@@ -104,7 +104,6 @@ src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_capabilitie
 src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/gateway/token_pass_team.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/agent/runtime/tool_admission.zig -> src/core/workspace/pathing.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/host/tools/tool_admission.zig
@@ -250,7 +249,6 @@ src/libfx/session/web_fetch_artifacts.zig -> src/core/config/config_runtime.zig
 src/libfx/skills/skill_invocation.zig -> src/core/config/context_limits.zig
 src/libfx/skills/skill_runtime.zig -> src/core/config/context_limits.zig
 src/libfx/skills/skill_runtime.zig -> src/core/mods/mods.zig
-src/libfx/skills/skill_runtime.zig -> src/core/workspace/pathing.zig
 src/libfx/subagent/authority.zig -> src/core/config/tool_placement.zig
 src/libfx/subagent/authority.zig -> src/core/mods/mods.zig
 src/libfx/subagent/authority.zig -> src/core/profiles/profiles.zig

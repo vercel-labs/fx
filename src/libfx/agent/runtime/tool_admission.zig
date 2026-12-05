@@ -6,7 +6,7 @@ const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../../core/terminal/shell_snapshot.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
-const pathing = @import("../../../core/workspace/pathing.zig");
+const workspace_path = @import("shared").workspace_path;
 const debug_trace = @import("shared").debug_trace;
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
@@ -1057,7 +1057,7 @@ fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, ca
     };
     const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
     if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
-    return if (pathing.pathInside(workspace_root, path_part)) "false" else "true";
+    return if (workspace_path.pathInside(workspace_root, path_part)) "false" else "true";
 }
 
 fn permissionOutcomeSource(

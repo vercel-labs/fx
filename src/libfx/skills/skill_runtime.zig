@@ -7,7 +7,7 @@ const fuzzy_match = @import("shared").fuzzy_match;
 const io_mod = @import("shared").io;
 const list_window = @import("shared").list_window;
 const model_context_encoding = @import("shared").model_context_encoding;
-const pathing = @import("../../core/workspace/pathing.zig");
+const workspace_path = @import("shared").workspace_path;
 const skill_contract = @import("skill_contract.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
 const build_options = @import("build_options");
@@ -650,7 +650,7 @@ fn appendWorkspaceRoots(
     // given its own HOME, it would climb to `/` and load skills from
     // unrelated folders, so it ends at the nearest repository root instead,
     // or at the workspace itself outside a repository.
-    const home_above = if (home) |home_root| pathing.pathInside(home_root, workspace_root) else false;
+    const home_above = if (home) |home_root| workspace_path.pathInside(home_root, workspace_root) else false;
     const last_dir: ?[]const u8 = if (home_above)
         null
     else
@@ -750,9 +750,9 @@ fn pathInsideReadAuthorities(
     extra_authorities: []const []const u8,
     canonical_path: []const u8,
 ) bool {
-    if (pathing.pathInside(read_authority, canonical_path)) return true;
+    if (workspace_path.pathInside(read_authority, canonical_path)) return true;
     for (extra_authorities) |authority| {
-        if (pathing.pathInside(authority, canonical_path)) return true;
+        if (workspace_path.pathInside(authority, canonical_path)) return true;
     }
     return false;
 }
@@ -818,7 +818,7 @@ fn pathInsideConfiguredSymlinkAuthorities(canonical_path: []const u8) bool {
     configured_symlink_authorities_mutex.lockUncancelable(zio);
     defer configured_symlink_authorities_mutex.unlock(zio);
     for (configured_symlink_authorities) |authority| {
-        if (pathing.pathInside(authority, canonical_path)) return true;
+        if (workspace_path.pathInside(authority, canonical_path)) return true;
     }
     return false;
 }
@@ -3405,7 +3405,7 @@ const SkillPromptEntry = struct {
 
 /// The model-visible form of a skill path.
 fn shownPath(workspace_root: ?[]const u8, path: []const u8) []const u8 {
-    return if (workspace_root) |root| pathing.workspaceRelative(root, path) else path;
+    return if (workspace_root) |root| workspace_path.workspaceRelative(root, path) else path;
 }
 
 /// Hashes what the catalog shows, so the namespace changes with the skill set

@@ -6,6 +6,7 @@ const command_environment = @import("../../core/execution/command_environment.zi
 const io_mod = @import("shared").io;
 const hooks_host = @import("../../core/hooks_host/hooks_host.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
+const workspace_path = @import("shared").workspace_path;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const text_utils = @import("shared").text_utils;
 const wildcard = @import("shared").wildcard;
@@ -945,7 +946,7 @@ fn fileTargetRuleDecision(
     tool_name: []const u8,
     target_path: []const u8,
 ) types.RuleDecision {
-    const pattern = if (pathing.pathInside(workspace_root, target_path))
+    const pattern = if (workspace_path.pathInside(workspace_root, target_path))
         workspaceRelativePermissionPath(workspace_root, target_path)
     else
         target_path;
@@ -1313,7 +1314,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
         return grants.toOwnedSlice(alloc);
     }
 
-    if (isPathBasedTool(target_kind) and workspace_root.len > 0 and pathing.pathInside(workspace_root, target_path)) {
+    if (isPathBasedTool(target_kind) and workspace_root.len > 0 and workspace_path.pathInside(workspace_root, target_path)) {
         const workspace_pattern = try directoryTreePattern(alloc, workspace_root);
         defer alloc.free(workspace_pattern);
 
@@ -1475,7 +1476,7 @@ fn directoryTreePatternContains(
     const broader_root = directoryTreeRoot(broader_pattern) orelse return false;
     const narrower_root = directoryTreeRoot(narrower_pattern) orelse return false;
     return std.mem.eql(u8, broader_root, narrower_root) or
-        pathing.pathInside(broader_root, narrower_root);
+        workspace_path.pathInside(broader_root, narrower_root);
 }
 
 fn directoryTreeRoot(pattern: []const u8) ?[]const u8 {
@@ -1585,7 +1586,7 @@ pub fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: [
         return alloc.dupe(u8, pattern);
     }
 
-    if (std.Io.Dir.path.isAbsolute(pattern) and pathing.pathInside(workspace_root, pattern)) {
+    if (std.Io.Dir.path.isAbsolute(pattern) and workspace_path.pathInside(workspace_root, pattern)) {
         if (directoryTreePatternMatches(pattern, workspace_root)) return alloc.dupe(u8, "*");
 
         const relative = std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, pattern) catch return alloc.dupe(u8, pattern);
@@ -1636,7 +1637,7 @@ fn isPathBasedTool(target_kind: PermissionTargetKind) bool {
 
 fn externalPathGrantRoot(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ?[]u8 {
     if (!std.Io.Dir.path.isAbsolute(target_path)) return null;
-    if (workspace_root.len > 0 and pathing.pathInside(workspace_root, target_path)) return null;
+    if (workspace_root.len > 0 and workspace_path.pathInside(workspace_root, target_path)) return null;
 
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), target_path, .{}) catch null;
     if (stat) |s| {
@@ -1995,7 +1996,7 @@ fn hostFromAuthority(authority: []const u8) ?[]const u8 {
 }
 
 fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
-    if (std.Io.Dir.path.isAbsolute(target_path) and pathing.pathInside(workspace_root, target_path)) {
+    if (std.Io.Dir.path.isAbsolute(target_path) and workspace_path.pathInside(workspace_root, target_path)) {
         const relative = std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, target_path) catch return alloc.dupe(u8, target_path);
         if (relative.len == 0) {
             alloc.free(relative);
@@ -2015,7 +2016,7 @@ fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, ta
 
     const display_cwd = try (if (std.mem.eql(u8, cwd, workspace_root))
         alloc.dupe(u8, ".")
-    else if (std.Io.Dir.path.isAbsolute(cwd) and pathing.pathInside(workspace_root, cwd))
+    else if (std.Io.Dir.path.isAbsolute(cwd) and workspace_path.pathInside(workspace_root, cwd))
         (std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, cwd) catch alloc.dupe(u8, cwd))
     else
         alloc.dupe(u8, cwd));
