@@ -94,7 +94,7 @@ class RegistryTests(unittest.TestCase):
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
         fuzz_root = (src / "fuzz_targets.zig").read_text()
-        session_manager = src / "core" / "session_manager"
+        session_manager = src / "libfx" / "session_manager"
         shared = src / "core" / "shared"
         shared_root = (shared / "shared.zig").read_text()
         sources = {path: path.read_text() for path in src.rglob("*.zig")}

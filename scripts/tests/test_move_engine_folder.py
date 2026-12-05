@@ -261,6 +261,15 @@ class MoveEngineFolderTests(unittest.TestCase):
         self.assertIn("src/core/agent/walk.zig:1", out)
         self.assertEqual('const skip = "core/recovery/recovery.zig";\n', (repo / "src/core/agent/walk.zig").read_text(encoding="utf-8"))
 
+    def test_the_fuzz_root_names_the_moved_files(self) -> None:
+        # The import graph does not read src/fuzz_targets.zig (X147), but the
+        # fuzz binary builds from it, so a move still rewrites its imports.
+        files = {**RECOVERY, "src/fuzz_targets.zig": 'test {\n    _ = @import("core/recovery/recovery.zig");\n}\n'}
+        repo = make_repo(self.root, files)
+        code, _, err = run_tool(repo, *MOVE)
+        self.assertEqual(0, code, err)
+        self.assertIn('@import("libfx/recovery/recovery.zig")', (repo / "src/fuzz_targets.zig").read_text(encoding="utf-8"))
+
     def test_a_planted_wrong_rewrite_fails_the_graph_check(self) -> None:
         repo = make_repo(self.root, RECOVERY)
 

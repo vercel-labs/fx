@@ -1412,7 +1412,7 @@ function buildServeLab(
       "--dep", "build_options", "--dep", "fuzz_seed", "--dep", "fuzz_corpus", "--dep", "test_paths",
       `-Mshared=${join(stageSrc, "core", "shared", "shared.zig")}`,
       "--dep", "build_options=sm_bo",
-      `-Msession_manager=${join(stageSrc, "core", "session_manager", "api.zig")}`,
+      `-Msession_manager=${join(stageSrc, "libfx", "session_manager", "api.zig")}`,
       `-Msm_bo=${smBoPath}`,
       "--name", name,
       `-femit-bin=${bin}`,
