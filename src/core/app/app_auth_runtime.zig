@@ -2523,6 +2523,9 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team list dropped reason=picker_closed", .{});
                 var dropped = loaded;
                 if (dropped) |*selection| selection.deinit(app.alloc) else |_| {}
+                // `teamListLoading` is true for any team list, so an open `/provider`
+                // may still show its loading line; redraw it now that the list is gone.
+                if (provider_picker_runtime.Runtime(App).hasQuery(app)) app.shell.render_requests.request(.footer);
                 return;
             }
             try finishTeamPicker(app, loaded);
@@ -5256,12 +5259,11 @@ test "a resumed session whose custom connection changed or was removed names tha
         const text = try Runtime(TestApp).credentialFailureText(alloc, .{ .source = .configured, .err = err });
         defer alloc.free(text);
         const want = switch (err) {
-            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed",
-            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer",
+            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.",
             else => unreachable,
         };
-        try std.testing.expectEqualStrings(want, text[0..@min(want.len, text.len)]);
-        try std.testing.expect(std.mem.find(u8, text, "temporarily unavailable") == null);
+        try std.testing.expectEqualStrings(want, text);
     }
 }
 

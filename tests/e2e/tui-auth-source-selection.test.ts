@@ -11348,6 +11348,71 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a /provider picker opened while the setup hub's team list loads redraws its rows when that list drops, with no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-hub-team-redraw-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    let teamCalls = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      // Call 1 answers the sign-in's team list; call 2 is the hub's Change team
+      // list, which waits until the test releases it.
+      teamsFor: async () => {
+        teamCalls += 1;
+        if (teamCalls === 2) await held;
+        return [
+          { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+          { id: "team_456", slug: "other-team", name: "Other Team" },
+        ];
+      },
+    });
+
+    try {
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+      await openProviderPicker(session);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => pane.includes("Vercel team · Search:") && pane.includes("Other Team"),
+        TIMEOUT,
+      );
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => /^› Vercel team/m.test(pane) && pane.includes("Connections"), TIMEOUT);
+
+      // Enter on the hub's Vercel team starts the Change team list, which is held.
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => teamCalls === 2 && pane.includes("loading teams..."), TIMEOUT);
+
+      // Esc closes the hub. The picker is opened while its list still loads.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Connections"), TIMEOUT);
+      await session.sendLiteral("/provider ");
+      await session.waitForText("loading teams...", TIMEOUT);
+
+      // Release the list. No key is sent: the drop alone must redraw the rows.
+      release();
+      await session.waitForPane(
+        (pane) =>
+          pane.includes("vercel") &&
+          pane.includes("codex") &&
+          pane.includes("grok") &&
+          !pane.includes("loading teams..."),
+        TIMEOUT,
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      release();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
   "keys in /login while its team list loads act on no row and fx keeps running",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-keys-"));
