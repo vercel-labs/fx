@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const session = @import("session.zig");
@@ -1283,9 +1284,9 @@ pub fn encodeLegacyFixtureFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
     defer out.deinit();
     try out.writer.writeAll("{\"schema_version\":1,\"log_generation\":");
     try writeHexString(&out.writer, &envelope.log_generation);
-    try out.writer.print(",\"seq\":{d},\"event_id\":", .{envelope.seq});
+    try fmt_rt.print(&out.writer, ",\"seq\":{d},\"event_id\":", .{envelope.seq});
     try writeHexString(&out.writer, &envelope.event_id);
-    try out.writer.print(",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
+    try fmt_rt.print(&out.writer, ",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
     try writeJsonString(&out.writer, @tagName(envelope.kind()));
     try out.writer.writeAll(",\"payload\":");
     try writePayload(&out.writer, envelope.event);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -626,7 +627,7 @@ fn canonicalSnapshotLeaf(image: session.ImageAttachment, stored: []const u8) ![]
         }
     }
     var expected_buffer: [128]u8 = undefined;
-    const expected = std.mem.print(
+    const expected = fmt_rt.bufPrint(
         &expected_buffer,
         "image-{d}-{s}.bin",
         .{ image.id, digest[0..16] },
