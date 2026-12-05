@@ -26,6 +26,7 @@ FlowLedger mutant-publish-mutable ScrollbackOrdered
 FlowLedger mutant-alt-write LedgerExact
 FlowLedger mutant-drop-debt LedgerExact
 FlowLedger mutant-spin NoBusyFrames
+FlowLedger mutant-recover-holds NoBusyFrames
 FlowLedger mutant-partial-counts-plan LedgerExact
 FlowLedger mutant-partial-drops-debt LedgerExact
 FlowLedger mutant-partial-moves-view LiveShown
