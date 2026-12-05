@@ -424,30 +424,38 @@ pub const Runtime = struct {
         return self.enqueueEntry(alloc, text, null, connection.no_connection, false, input_id, null);
     }
 
+    /// Whether input `input_id` waits for a turn: queued for this one, or held for the next.
     pub fn hasInput(self: *Runtime, input_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        for (self.messages.items) |entry| {
-            const id = entry.input_id orelse continue;
-            if (std.mem.eql(u8, id, input_id)) return true;
-        }
-        return false;
+        return indexOfInput(self.messages.items, input_id) != null or indexOfInput(self.held.items, input_id) != null;
     }
 
-    /// Removes the queued input `input_id`. False when it is not queued: the
-    /// turn already took it for a model request, or it never arrived.
+    /// Removes the input `input_id` that no turn took, queued or held. False when
+    /// neither has it: a turn already took it for a model request, or it never arrived.
     pub fn withdraw(self: *Runtime, alloc: Allocator, input_id: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        for (self.messages.items, 0..) |entry, index| {
-            const id = entry.input_id orelse continue;
-            if (!std.mem.eql(u8, id, input_id)) continue;
+        if (indexOfInput(self.messages.items, input_id)) |index| {
             const removed = self.messages.orderedRemove(index);
             self.queued_bytes -= removed.text.len;
             freeEntry(alloc, removed);
             return true;
         }
+        // Held steers do not count in queued_bytes: holdHostSteersLocked took them out of it.
+        if (indexOfInput(self.held.items, input_id)) |index| {
+            freeEntry(alloc, self.held.orderedRemove(index));
+            return true;
+        }
         return false;
+    }
+
+    fn indexOfInput(entries: []const Entry, input_id: []const u8) ?usize {
+        for (entries, 0..) |entry, index| {
+            const id = entry.input_id orelse continue;
+            if (std.mem.eql(u8, id, input_id)) return index;
+        }
+        return null;
     }
 
     /// The queued ACP steer that connection `from` sent with request `request_id`,
@@ -1098,6 +1106,30 @@ test "a libfx input that comes after the turn stopped runs in the next turn" {
     try std.testing.expectEqualStrings("late", drained.texts[1]);
 }
 
+test "a late libfx input held for the next turn can be withdrawn before that turn" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+
+    try runtime.holdLateInput(alloc, "withdraw me", "in_5");
+    try runtime.holdLateInput(alloc, "keep me", "in_6");
+    // Held inputs do not count in queued_bytes until a turn joins them.
+    try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+    try std.testing.expect(runtime.hasInput("in_5"));
+    try std.testing.expect(runtime.withdraw(alloc, "in_5"));
+    try std.testing.expect(!runtime.hasInput("in_5"));
+    try std.testing.expect(!runtime.withdraw(alloc, "in_5"));
+    try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+
+    runtime.open(alloc);
+    try std.testing.expectEqual(@as(usize, "keep me".len), runtime.queued_bytes);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
+    try std.testing.expectEqualStrings("keep me", drained.texts[0]);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+}
+
 test "steering a web host keeps interrupts the reply under the same rule" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
@@ -1193,6 +1225,27 @@ test "a libfx input no turn takes runs in the next turn when no journal holds it
     defer freeDrained(alloc, drained);
     try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
     try std.testing.expectEqualStrings("keep this", drained.texts[0]);
+}
+
+test "a held libfx input that the host withdraws before the next turn does not run in it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "withdraw me", "in_2");
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+
+    // No turn took it, so withdraw_steer takes it back (sh-fx.md "Host steering").
+    try std.testing.expect(runtime.hasInput("in_2"));
+    try std.testing.expect(runtime.withdraw(alloc, "in_2"));
+    try std.testing.expect(!runtime.hasInput("in_2"));
+    try std.testing.expect(!runtime.withdraw(alloc, "in_2"));
+
+    runtime.open(alloc);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 0), drained.texts.len);
 }
 
 test "a held libfx input leaves with the session when the session closes" {

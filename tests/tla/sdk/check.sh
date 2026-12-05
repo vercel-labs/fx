@@ -332,6 +332,7 @@ VERDICTS
 # rules still hold under that bug. The witness shows an unsure state is
 # reachable, so the rule is not vacuous.
 echo "== RetryOutcome"
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 RetryOutcome RetryOutcome -
 RetryOutcome RetryOutcome-mutant-unsure-fresh UnsureRule
@@ -345,6 +346,7 @@ VERDICTS
 # the -others config checks StuckRule still holds under it. The witnesses show
 # a halted and a stuck state are reachable.
 echo "== DurableStops"
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 DurableStops DurableStops -
 DurableStops DurableStops-mutant-halt-late HaltedRule
@@ -362,6 +364,7 @@ VERDICTS
 # CloseWaitsForTurn. Each -others run holds the hand-off invariants. The witness
 # reaches a closed state.
 echo "== DurableClose"
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 DurableClose DurableClose -
 DurableClose DurableClose-early CloseWaitsForTurn
