@@ -33,6 +33,7 @@ pub fn valueAlloc(allocator: Allocator, v: anytype, options: Options) Allocator.
 /// Same contract and byte-for-byte output as `jw.write(v)`.
 pub fn write(jw: *Stringify, v: anytype) Writer.Error!void {
     const T = @TypeOf(v);
+    if (T == comptime_int or T == comptime_float) return jw.write(v);
     const local: T = v;
     try writeDesc(jw, describe(T), @ptrCast(&local));
 }
@@ -147,6 +148,10 @@ fn fitsObject(comptime T: type) bool {
     var names_len: usize = 0;
     for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
         if (attrs.@"comptime") return false;
+        if (FieldType == void) continue;
+        if (@alignOf(FieldType) > 1 and (@offsetOf(T, name) % @alignOf(FieldType) != 0 or @alignOf(T) < @alignOf(FieldType))) {
+            return false;
+        }
         if (@offsetOf(T, name) >= 1 << 20 or @sizeOf(FieldType) >= 1 << 20) return false;
         if (name.len >= 1 << 8 or names_len >= 1 << 12) return false;
         names_len += name.len;
@@ -176,8 +181,8 @@ fn build(comptime T: type) Desc {
             64 => return .{ .float_val = .f64 },
             else => return .{ .custom = Helpers(T).writeStd },
         },
-        .@"enum" => {
-            if (std.meta.hasFn(T, "jsonStringify")) return .{ .custom = Helpers(T).writeStd };
+        .@"enum" => |info| {
+            if (info.mode != .exhaustive or std.meta.hasFn(T, "jsonStringify")) return .{ .custom = Helpers(T).writeStd };
             return .{ .enum_val = .{ .tag_name = Helpers(T).enumTagName } };
         },
         .optional => |info| return .{ .optional = .{
@@ -188,10 +193,16 @@ fn build(comptime T: type) Desc {
             if (std.meta.hasFn(T, "jsonStringify")) return .{ .custom = Helpers(T).writeStd };
             if (!fitsObject(T)) return .{ .custom = Helpers(T).writeStd };
             const object = comptime object: {
-                var list: [info.field_names.len]Field = undefined;
+                var count: usize = 0;
+                for (info.field_types) |FieldType| {
+                    if (FieldType != void) count += 1;
+                }
+                var list: [count]Field = undefined;
                 var names: []const u8 = "";
-                for (info.field_names, info.field_types, 0..) |name, FieldType, i| {
-                    list[i] = .{
+                var out_i: usize = 0;
+                for (info.field_names, info.field_types) |name, FieldType| {
+                    if (FieldType == void) continue;
+                    list[out_i] = .{
                         .desc = describe(FieldType),
                         .layout = .{
                             .offset = @offsetOf(T, name),
@@ -202,6 +213,7 @@ fn build(comptime T: type) Desc {
                         },
                     };
                     names = names ++ name;
+                    out_i += 1;
                 }
                 const final_fields = list;
                 const final_names = names[0..names.len].*;
@@ -503,4 +515,16 @@ test "json_encode matches std.json.Stringify byte-for-byte across shapes and opt
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, -128), parsed.value.object.get("small").?.integer);
     try testing.expectEqualStrings("beta", parsed.value.object.get("kind").?.string);
+
+    // Void fields, non-exhaustive enums, align(1) fields, and comptime scalars.
+    const WithVoid = struct { a: u32, v: void, b: []const u8 };
+    const OnlyVoid = struct { v: void };
+    const NonEx = enum(u8) { known = 1, _ };
+    const Unaligned = struct { pad: u8, n: u64 align(1), s: []const u8 align(1), opt: ?u64 align(1) };
+    try expectSameEncode(WithVoid{ .a = 1, .v = {}, .b = "ok" }, .{});
+    try expectSameEncode(OnlyVoid{ .v = {} }, .{});
+    try expectSameEncode(@as(NonEx, @fromBackingInt(@intCast(42))), .{});
+    try expectSameEncode(Unaligned{ .pad = 1, .n = 99, .s = "hi", .opt = 7 }, .{});
+    try expectSameEncode(12345, .{});
+    try expectSameEncode(3.14159, .{});
 }
