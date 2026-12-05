@@ -4,7 +4,7 @@
 const std = @import("std");
 const debug_trace = @import("../../libfx/lib.zig").debug_trace;
 const io_mod = @import("../../libfx/lib.zig").io_mod;
-const runtime_profile = @import("../../libfx/lib.zig").runtime_profile;
+const build_options = @import("../../libfx/lib.zig").build_options;
 const jsonrpc = @import("../jsonrpc.zig");
 const connection = @import("connection.zig");
 const text_utils = @import("../../libfx/lib.zig").text_utils;
@@ -393,6 +393,27 @@ pub const Runtime = struct {
         return ids;
     }
 
+    /// Keeps a libfx input that came after no turn took input, for the next turn, as a host steer no turn took
+    /// is kept (`holdHostSteersLocked`). While a turn takes input, `enqueueInput` accepts it instead.
+    pub fn holdLateInput(self: *Runtime, alloc: Allocator, text: []const u8, input_id: []const u8) InputError!void {
+        if (!validInputId(input_id)) return error.InvalidInputId;
+        if (text.len == 0) return error.EmptySteeringMessage;
+        if (text.len > max_message_bytes) return error.SteeringMessageTooLarge;
+
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.accepting) return error.SteeringNotActive;
+        if (self.held.items.len >= max_messages) return error.SteeringQueueFull;
+        for (self.held.items) |entry| {
+            if (entry.input_id) |queued| if (std.mem.eql(u8, queued, input_id)) return error.InvalidInputId;
+        }
+        const owned = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned);
+        const owned_id = try alloc.dupe(u8, input_id);
+        errdefer alloc.free(owned_id);
+        try self.held.append(alloc, .{ .text = owned, .input_id = owned_id });
+    }
+
     pub fn enqueue(self: *Runtime, alloc: Allocator, text: []const u8) EnqueueError!void {
         return self.enqueueRequest(alloc, text, null, connection.no_connection);
     }
@@ -560,11 +581,11 @@ pub const Runtime = struct {
         errdefer result_alloc.free(input_ids);
         const senders = try result_alloc.alloc(connection.ConnectionId, count);
         errdefer result_alloc.free(senders);
-        const v2_input_ids: []?u64 = if (comptime runtime_profile.host.durable_sessions)
+        const v2_input_ids: []?u64 = if (comptime build_options.durable_sessions)
             try result_alloc.alloc(?u64, count)
         else
             &.{};
-        errdefer if (comptime runtime_profile.host.durable_sessions) result_alloc.free(v2_input_ids);
+        errdefer if (comptime build_options.durable_sessions) result_alloc.free(v2_input_ids);
         var copied: usize = 0;
         errdefer for (0..copied) |index| {
             result_alloc.free(texts[index]);
@@ -578,7 +599,7 @@ pub const Runtime = struct {
             errdefer if (input_ids[index]) |id| result_alloc.free(id);
             request_ids[index] = if (entry.request_id) |id| try dupeRequestId(result_alloc, id) else null;
             senders[index] = entry.from;
-            if (comptime runtime_profile.host.durable_sessions) {
+            if (comptime build_options.durable_sessions) {
                 v2_input_ids[index] = entry.v2_input_id;
             }
             copied += 1;
@@ -777,12 +798,10 @@ pub const Runtime = struct {
     /// Moves the queued host steers, the ones no turn took, into `held`. The caller holds the
     /// mutex, and has already taken the ACP steers out of the queue.
     fn holdHostSteersLocked(self: *Runtime, alloc: Allocator) Allocator.Error!void {
-        try self.held.ensureUnusedCapacity(alloc, self.messages.items.len);
-        while (self.messages.items.len > 0) {
-            const entry = self.messages.orderedRemove(0);
-            self.queued_bytes -= entry.text.len;
-            self.held.appendAssumeCapacity(entry);
-        }
+        // These were sent before any late input already held, so they go first.
+        try self.held.insertSlice(alloc, 0, self.messages.items);
+        for (self.messages.items) |entry| self.queued_bytes -= entry.text.len;
+        self.messages.clearRetainingCapacity();
     }
 
     fn dropHeldLocked(self: *Runtime, alloc: Allocator, reason: []const u8) void {
@@ -812,7 +831,7 @@ pub fn freeDrained(alloc: Allocator, drained: Drained) void {
     for (drained.input_ids) |maybe_id| if (maybe_id) |id| alloc.free(id);
     if (drained.input_ids.len > 0) alloc.free(drained.input_ids);
     if (drained.senders.len > 0) alloc.free(drained.senders);
-    if (comptime runtime_profile.host.durable_sessions) {
+    if (comptime build_options.durable_sessions) {
         if (drained.v2_input_ids.len > 0) alloc.free(drained.v2_input_ids);
     }
 }
@@ -1053,6 +1072,30 @@ test "a libfx steer's interrupt is spent once its steer is placed or its turn en
     }
     try std.testing.expectEqual(@as(usize, 1), unplaced.len);
     try std.testing.expectError(error.SteeringNotActive, runtime.enqueueInput(alloc, "too late", "in_3"));
+}
+
+test "a libfx input that comes after the turn stopped runs in the next turn" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    try runtime.holdLateInput(alloc, "early", "in_0");
+    runtime.open(alloc);
+    _ = runtime.notePhase(1, .reply, &cancel_flag);
+    runtime.cancelForUser(&cancel_flag);
+    try std.testing.expectError(error.SteeringNotActive, runtime.enqueueInput(alloc, "late", "in_1"));
+    try runtime.holdLateInput(alloc, "late", "in_1");
+    try std.testing.expectError(error.InvalidInputId, runtime.holdLateInput(alloc, "again", "in_1"));
+
+    const finished = try runtime.finishTurn(alloc, alloc, "turn_finished");
+    defer finished.deinit(alloc);
+    runtime.open(alloc);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 2), drained.texts.len);
+    try std.testing.expectEqualStrings("early", drained.texts[0]);
+    try std.testing.expectEqualStrings("late", drained.texts[1]);
 }
 
 test "steering a web host keeps interrupts the reply under the same rule" {

@@ -17,8 +17,8 @@
 const std = @import("std");
 const trace = @import("trace.zig");
 const records = @import("records.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
+const debug_trace = @import("shared").debug_trace;
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 

@@ -8,7 +8,7 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const config = hooks.config;
 const match = hooks.match;

@@ -4,7 +4,7 @@
 //! pass fakes. Only `disk` touches the disk.
 
 const std = @import("std");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 
 /// The largest auth.json read (R3.7). The Vercel CLI writes a few hundred bytes.
 pub const max_auth_file_bytes: usize = 64 * 1024;

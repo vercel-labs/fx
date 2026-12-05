@@ -1,4 +1,4 @@
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const terminal = @import("terminal.zig");
 
 extern "fx" fn fx_term_size(cols: *u16, rows: *u16) void;

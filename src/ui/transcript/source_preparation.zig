@@ -1,8 +1,8 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const command_output_runtime = @import("command_output_runtime.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const sort_utils = @import("shared").sort_utils;
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -10,9 +10,9 @@ const tool_group_projection = @import("tool_group_projection.zig");
 const render_engine = @import("../render_engine.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
-const types = @import("../../core/shared/types.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
+const io_mod = @import("shared").io;
 const builtin = @import("builtin");
 const frozen_prefix = @import("frozen_prefix.zig");
 

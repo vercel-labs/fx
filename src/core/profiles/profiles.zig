@@ -11,14 +11,14 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const debug_trace = @import("../shared/debug_trace.zig");
-const toolbox = @import("../tooling/tooling.zig").toolbox;
-const types = @import("../shared/types.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
+const types = @import("shared").types;
+const io_mod = @import("shared").io;
 const pathing = @import("../workspace/pathing.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
-const testing_fifo = @import("../shared/testing_fifo.zig");
+const profile_paths = @import("shared").profile_paths;
+const sort_utils = @import("shared").sort_utils;
+const testing_fifo = @import("shared").testing_fifo;
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 const Allocator = std.mem.Allocator;

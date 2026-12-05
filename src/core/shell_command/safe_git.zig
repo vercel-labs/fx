@@ -10,10 +10,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const indexer = @import("../indexer/indexer.zig");
-const repo_path = @import("../shared/repo_path.zig");
+const repo_path = @import("shared").repo_path;
 
 const Allocator = std.mem.Allocator;
 

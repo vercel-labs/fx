@@ -1,7 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
+const wait_card = @import("../../host/agent/wait_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -18,14 +18,14 @@ const core_input_runtime = @import("../input/runtime.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const model_cache_runtime = @import("model_cache_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const diff_mod = @import("../output/diff.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const diff_mod = @import("shared").diff;
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const subagent_execution = @import("../../libfx/lib.zig").subagent_execution;
 const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const file_index = @import("../workspace/file_index.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -53,7 +53,8 @@ const transcript_painter = @import("../../ui/transcript/painter.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
-const shared_theme = @import("../shared/theme.zig");
+const shared_theme = @import("shared").theme;
+const theme_loading = @import("../../host/theme/theme_loading.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
 
@@ -533,7 +534,7 @@ pub fn Runtime(comptime App: type) type {
                 resolved_target = (if (comptime @hasField(App, "theme_source"))
                     app.theme_source.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })
                 else
-                    shared_theme.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })) catch |err| blk: {
+                    theme_loading.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
@@ -4823,7 +4824,7 @@ const CoordinatorTestApp = struct {
 // A worker that takes only the request it waits on, as `WorkerRuntime` does:
 // an answer for any other id is `.stale`, and one with nothing waiting is
 // `.no_pending` (`permissionSubmissionBlockedLocked` in
-// `src/core/agent/worker_runtime.zig`).
+// `src/libfx/agent/worker_runtime.zig`).
 const approval_screen_failure_feedback_capacity_bytes: usize = 128;
 
 const ApprovalScreenFailureWorker = struct {
@@ -4974,7 +4975,7 @@ test "a failed approval screen never answers the screen's own request with the s
     defer child.approval_prompt.deinit(alloc);
     // Every worker numbers its requests from 1, so main's own request can have
     // the lent request's id (`allocatePermissionRequestIdLocked` in
-    // `src/core/agent/worker_runtime.zig`).
+    // `src/libfx/agent/worker_runtime.zig`).
     app.main_agent.worker.waiting_id = 7;
     child.worker.waiting_id = 7;
     app.lender = &child;

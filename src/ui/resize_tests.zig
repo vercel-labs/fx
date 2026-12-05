@@ -2,20 +2,21 @@
 //! `vt_emulator.Grid` without a TTY or signals.
 
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
-const question_prompt = @import("../core/agent/question_prompt.zig");
-const wait_card = @import("../core/agent/wait_card.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const display_width = @import("../core/shared/display_width.zig");
-const diff_mod = @import("../core/output/diff.zig");
-const io_mod = @import("../core/shared/io.zig");
-const shared_theme = @import("../core/shared/theme.zig");
+const question_prompt = @import("../host/agent/question_prompt.zig");
+const wait_card = @import("../host/agent/wait_card.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const diff_mod = @import("shared").diff;
+const io_mod = @import("shared").io;
+const shared_theme = @import("shared").theme;
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const usage = @import("../usage/usage.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
-const types = @import("../core/shared/types.zig");
-const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
+const assistant_presentation = @import("../host/agent/assistant_presentation.zig");
 const builtin_commands = @import("../builtins/commands.zig");
 
 const surface_frame = @import("footer/surface_frame.zig");
@@ -36,7 +37,7 @@ const transcript_runtime = @import("transcript/runtime.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
@@ -4495,8 +4496,8 @@ test "question modal replays displaced transcript rows into history" {
 }
 
 /// The wait a subagent's failed request leaves, as the view's card copies it.
-fn testWaitCardStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime text: []const u8) types.RouteRecoveryStatus {
-    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+fn testWaitCardStatus(need: @FieldType(route_recovery_status.RouteRecoveryStatus, "need"), comptime text: []const u8) route_recovery_status.RouteRecoveryStatus {
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
     @memcpy(status.text.bytes[0..text.len], text);
     status.text.len = text.len;
     return status;
@@ -11373,8 +11374,8 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
     const alloc = std.testing.allocator;
     const app_session_runtime = @import("../core/app/app_session_runtime.zig");
     const restore_test_controls = @import("../core/app/restore_test_controls.zig");
-    const session_adapter = @import("../core/session/session_adapter.zig");
-    const session_persistence = @import("../core/session/session_persistence.zig");
+    const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+    const session_persistence = @import("../libfx/session/session.zig").session_persistence;
 
     const VtRestoreApp = struct {
         alloc: Allocator,

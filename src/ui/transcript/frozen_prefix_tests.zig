@@ -8,7 +8,7 @@ const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 const TranscriptRuntime = runtime_mod.TranscriptRuntime;
 const Allocator = std.mem.Allocator;

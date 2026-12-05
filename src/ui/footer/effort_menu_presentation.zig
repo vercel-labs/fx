@@ -5,9 +5,9 @@
 //! fit, the list scrolls with the highlight.
 
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const effort_menu = @import("../../core/input/effort_menu.zig");
-const list_window = @import("../../core/shared/list_window.zig");
+const list_window = @import("shared").list_window;
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
