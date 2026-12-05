@@ -27945,6 +27945,26 @@ describe("acp: session state and status", () => {
     }
   }, TIMEOUT);
 
+  // An empty id names no session: fx's session-target rule counts it as missing
+  // (`tests/tla/acp/AcpSessionTarget.tla`, -32602 for a missing id).
+  test("session/status answers an empty sessionId as a missing one, with -32602", async () => {
+    const root = createIsolatedRoot("fx-acp-status-empty-");
+    const gateway = startFakeGateway([finalText("STATUS_EMPTY_UNUSED")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1);
+      const missing = (await client.request("session/status", {}, 2, 5_000)) as any;
+      const empty = (await client.request("session/status", { sessionId: "" }, 3, 5_000)) as any;
+      expect(missing.error).toEqual({ code: -32602, message: "Missing sessionId" });
+      expect(empty.error).toEqual(missing.error);
+      expect(empty.result).toBeUndefined();
+      expect(client.stderr).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("a client that lists sh.fx/sessionState gets idle after session/new, running before a turn's first update, and idle with its stop reason before the answer", async () => {
     const root = createIsolatedRoot("fx-acp-state-turn-");
     const gateway = startFakeGateway([finalText("STATE_TURN_DONE")]);
