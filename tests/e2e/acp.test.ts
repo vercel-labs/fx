@@ -5894,6 +5894,9 @@ describe("acp: model-independent", () => {
         crashQuestion(questions[0]);
         expect(run.gateway.requests).toHaveLength(3);
         expect(client.stderr).toBe("");
+        await client.close();
+        client = null;
+        expect(await replayInNewProcess(run)).toEqual({ prompts: ["ACP request killed twice"], replied: true });
       } finally {
         await client?.close();
         run.gateway.stop();
@@ -5922,6 +5925,21 @@ describe("acp: model-independent", () => {
 
   const continueRecovery = (client: AcpClient, run: Awaited<ReturnType<typeof stopWhileSending>>, id: number) =>
     client.send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: run.sessionId(), prompt: [], _meta: { "sh.fx/continueRecovery": true } } });
+
+  // A new process loads the session and reads it back: the prompts it replays, and whether the
+  // reply that Retry got is there. The request is one turn, so its prompt comes back once.
+  const replayInNewProcess = async (run: Awaited<ReturnType<typeof stopWhileSending>>) => {
+    const reader = await AcpClient.create({ cwd: run.root.workspace, env: fakeGatewayEnv(run.root, run.gateway) });
+    try {
+      await reader.request("initialize", { protocolVersion: 1 }, 50);
+      reader.send({ jsonrpc: "2.0", id: 51, method: "session/load", params: { sessionId: run.sessionId(), cwd: run.root.workspace, mcpServers: [] } });
+      const loaded = await untilResponse(reader, 51, []);
+      expect(loaded.response.error).toBeUndefined();
+      return { prompts: userChunkTexts(loaded.messages), replied: JSON.stringify(loaded.messages).includes("ACP_SENT_AFTER_THE_STOPS") };
+    } finally {
+      await reader.close();
+    }
+  };
 
   const failedQuestion = {
     code: -32602,
@@ -5960,6 +5978,9 @@ describe("acp: model-independent", () => {
         expect(run.gateway.requests).toHaveLength(3);
         expect(client.stderr).toBe("");
         expect(endAfterError).toBe("closed");
+        await client.close();
+        client = null;
+        expect(await replayInNewProcess(run)).toEqual({ prompts: ["ACP request killed twice"], replied: true });
       } finally {
         await client?.close();
         run.gateway.stop();
