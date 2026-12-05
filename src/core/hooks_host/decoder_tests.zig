@@ -5,7 +5,7 @@
 //! here too, since they are not part of the engine.
 
 const std = @import("std");
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("hooks");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const io_mod = @import("shared").io;

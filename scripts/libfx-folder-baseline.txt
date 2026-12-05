@@ -51,7 +51,6 @@ src/libfx/agent/runtime/telemetry.zig -> src/core/config/configured_provider.zig
 src/libfx/agent/runtime/telemetry.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/runtime/tests/assistant_tail_flow.zig -> src/host/agent/assistant_presentation.zig
 src/libfx/agent/runtime/tests/finalization_flow.zig -> src/core/hooks_host/hooks_host.zig
-src/libfx/agent/runtime/tests/finalization_flow.zig -> src/hooks/hooks.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/auth/credential_authority.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/config/context_limits.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/config/model_capabilities.zig
@@ -83,7 +82,6 @@ src/libfx/agent/runtime/tool_contracts.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/core/execution/managed_execution.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/core/hooks_host/hooks_host.zig
-src/libfx/agent/runtime/user_hooks.zig -> src/hooks/hooks.zig
 src/libfx/agent/runtime/vision_contracts.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/vision_contracts.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/vision_executor.zig -> src/core/config/context_limits.zig

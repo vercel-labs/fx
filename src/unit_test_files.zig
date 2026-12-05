@@ -414,14 +414,6 @@ test {
     _ = @import("gateway/xai_grok.zig");
     _ = @import("gateway/xai_grok_models.zig");
     _ = @import("gateway/xai_grok_permission_reviewer.zig");
-    _ = @import("hooks/answer.zig");
-    _ = @import("hooks/config.zig");
-    _ = @import("hooks/engine.zig");
-    _ = @import("hooks/event.zig");
-    _ = @import("hooks/limits.zig");
-    _ = @import("hooks/match.zig");
-    _ = @import("hooks/merge.zig");
-    _ = @import("hooks/protocol.zig");
     _ = @import("host/agent/assistant_presentation.zig");
     _ = @import("host/agent/presentation/inline_render.zig");
     _ = @import("host/permissions/auto_classifier.zig");

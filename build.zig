@@ -147,6 +147,7 @@ pub fn build(b: *std.Build) void {
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
     addShared(b, exe.root_module);
+    addHooks(b, exe.root_module);
     // The unit tests for the Linux PGSO step that relinks them from
     // transformed code. It builds them position independent: a test there
     // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
@@ -223,7 +224,21 @@ pub fn build(b: *std.Build) void {
     run_shared_tests.step.dependOn(b.getInstallStep());
     b.step("test-shared", "Run the shared module's tests").dependOn(&run_shared_tests.step);
 
-    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager, shared module and fuzz seed tests");
+    // The hooks engine's own tests, the same way: `test` runs all of them,
+    // and `test-hooks` takes the filters.
+    const hooks_test_module = b.createModule(.{
+        .root_source_file = b.path("src/hooks/hooks.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
+    });
+    const hooks_tests_all = b.addTest(.{ .root_module = hooks_test_module });
+    const run_hooks_tests_all = b.addRunArtifact(hooks_tests_all);
+    const hooks_tests = b.addTest(.{ .root_module = hooks_test_module, .filters = test_filters });
+    const run_hooks_tests = b.addRunArtifact(hooks_tests);
+    b.step("test-hooks", "Run the hooks engine's tests").dependOn(&run_hooks_tests.step);
+
+    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager, shared module, hooks engine and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
 
     const test_step = b.step("test", "Run tests");
@@ -233,6 +248,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_storage_hook_tests.step);
     test_step.dependOn(&run_shared_tests_all.step);
+    test_step.dependOn(&run_hooks_tests_all.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
 
     const fuzz_step = b.step(
@@ -257,6 +273,7 @@ pub fn build(b: *std.Build) void {
     fuzz_root.addImport("session_storage", exe.root_module.import_table.get("session_storage").?);
     fuzz_root.addImport("test_paths", test_paths_module);
     addShared(b, fuzz_root);
+    addHooks(b, fuzz_root);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
         .session_manager = session_manager_test_modules.session_manager,
@@ -279,6 +296,7 @@ pub fn build(b: *std.Build) void {
     });
     benchmark_exports_mod.addImport("build_options", build_options.createModule());
     addShared(b, benchmark_exports_mod);
+    addHooks(b, benchmark_exports_mod);
     const file_index_bench = b.addExecutable(.{
         .name = "file-index-bench",
         .root_module = b.createModule(.{
@@ -570,6 +588,7 @@ fn addWasmArtifact(
     if (surface == .core) wasm_exe.stack_size = 1024 * 1024;
     wasm_exe.root_module.addImport("build_options", wasm_options.createModule());
     addShared(b, wasm_exe.root_module);
+    addHooks(b, wasm_exe.root_module);
     _ = addSessionManager(b, wasm_exe.root_module, wasm_target, .small, true, &.{});
 
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
@@ -632,6 +651,7 @@ fn addNapiArtifact(
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
     addShared(b, lib.root_module);
+    addHooks(b, lib.root_module);
     _ = addSessionManager(b, lib.root_module, target, .safe, null, &.{});
     const node_include = b.option(
         []const u8,
@@ -721,6 +741,14 @@ fn addShared(b: *std.Build, importer: *std.Build.Module) void {
     const module = b.createModule(.{ .root_source_file = b.path("src/core/shared/shared.zig") });
     addSharedImports(module, importer);
     importer.addImport("shared", module);
+}
+
+/// Gives `importer` the hooks engine (src/hooks/hooks.zig) as the named module
+/// `hooks`, one instance per artifact, as `addShared` does. Its files import
+/// only `std` and each other (scripts/check-hooks-boundary.sh), so it needs no
+/// imports, and its code options are its importer's.
+fn addHooks(b: *std.Build, importer: *std.Build.Module) void {
+    importer.addImport("hooks", b.createModule(.{ .root_source_file = b.path("src/hooks/hooks.zig") }));
 }
 
 /// Gives the shared module the named modules its files import, from `from`

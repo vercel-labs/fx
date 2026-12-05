@@ -6062,7 +6062,6 @@ test {
     _ = @import("libfx/lib.zig").journal;
     _ = @import("protocol/libfx/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
-    _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/mcp_host/host.zig");
@@ -14121,7 +14120,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    const hook_engine = @import("hooks/hooks.zig");
+    const hook_engine = @import("hooks");
     {
         var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = home });
         defer parsed.deinit(alloc);

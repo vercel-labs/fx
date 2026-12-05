@@ -2,7 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
-const hooks_engine = @import("../../../hooks/hooks.zig");
+const hooks_engine = @import("hooks");
 const text_utils = @import("shared").text_utils;
 const json_depth = @import("shared").json_depth;
 const runtime_lifecycle = @import("lifecycle.zig");

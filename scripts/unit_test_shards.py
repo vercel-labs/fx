@@ -99,6 +99,15 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_step.dependOn(&run_shared_tests_all.step);",
         ),
     ),
+    "zig build test-hooks": (
+        "hooks/hooks.zig",
+        (
+            'root_source_file = b.path("src/hooks/hooks.zig")',
+            "const hooks_tests_all = b.addTest(.{ .root_module = hooks_test_module });",
+            "const run_hooks_tests_all = b.addRunArtifact(hooks_tests_all);",
+            "test_step.dependOn(&run_hooks_tests_all.step);",
+        ),
+    ),
     "zig build test-flight-recorder-lab": (
         "core/flight_recorder/lab.zig",
         (
@@ -134,6 +143,7 @@ OUTSIDE_FX_TESTS = {
 # to it, so a new file there needs no list entry.
 OUTSIDE_FX_TEST_FOLDERS = {
     "core/shared/": "zig build test-shared",
+    "hooks/": "zig build test-hooks",
 }
 
 

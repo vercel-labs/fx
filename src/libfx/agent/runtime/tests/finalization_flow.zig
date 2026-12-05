@@ -18,7 +18,7 @@ const runtime_lifecycle = @import("../lifecycle.zig");
 const profile_paths = @import("shared").profile_paths;
 const runtime_user_hooks = @import("../user_hooks.zig");
 const hooks_host = @import("../../../../core/hooks_host/hooks_host.zig");
-const hooks_engine = @import("../../../../hooks/hooks.zig");
+const hooks_engine = @import("hooks");
 
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
