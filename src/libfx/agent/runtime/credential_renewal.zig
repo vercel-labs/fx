@@ -4,8 +4,8 @@
 //! forced refresh rotates the sign-in for all of them.
 
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const types = @import("shared").types;
+const debug_trace = @import("shared").debug_trace;
 const secret = @import("../../../core/auth/secret.zig");
 const credentials = @import("../../../core/auth/credentials.zig");
 const runtime_deps = @import("deps.zig");

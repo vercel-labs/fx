@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const hooks = @import("../../hooks/hooks.zig");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
-const host_target = @import("../../../core/hosts/target.zig");
+const host_target = @import("shared").target;
 const hooks_host = @import("../../../core/hooks_host/hooks_host.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
 

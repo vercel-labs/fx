@@ -1,6 +1,6 @@
 const std = @import("std");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const gateway_client = @import("client.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
@@ -135,7 +135,7 @@ test "host provider selects replay without changing canonical input" {
         }
         fn close(_: ?*anyopaque, _: i32) void {}
     };
-    const types = @import("../core/shared/types.zig");
+    const types = @import("shared").types;
     const alloc = std.testing.allocator;
     var context = initContext(Unused.build, .{ .fixed = "https://example.invalid" }, .{
         .context = null,
@@ -364,9 +364,9 @@ pub fn signalConsumed(
     transport: Transport,
     handle: i32,
     request: stream_provider.ModelRequest,
-    completion: @import("../core/shared/types.zig").ModelCompletion,
+    completion: @import("shared").types.ModelCompletion,
 ) void {
-    const types = @import("../core/shared/types.zig");
+    const types = @import("shared").types;
     if (transport.consumed_fn != null and
         !request.cancel_flag.load(.seq_cst) and
         types.classifyProviderCompletion(completion) == .completed and
@@ -918,7 +918,7 @@ test "a key quoted in a gateway error never reaches the failure detail" {
     const key = "gw-key-0123456789";
     const cases = [_]struct {
         body: []const u8,
-        credential: @import("../core/shared/types.zig").CredentialLease,
+        credential: @import("shared").types.CredentialLease,
         expected: []const u8,
     }{
         .{

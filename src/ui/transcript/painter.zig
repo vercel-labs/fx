@@ -14,17 +14,17 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
+const shared_theme = @import("shared").theme;
+const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const render_engine = @import("../render_engine.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const transcript_writer = @import("writer.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;

@@ -6,10 +6,10 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const display_width = @import("../shared/display_width.zig");
-const local_time = @import("../shared/local_time.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("shared").display_width;
+const local_time = @import("shared").local_time;
+const sort_utils = @import("shared").sort_utils;
+const text_utils = @import("shared").text_utils;
 const session_catalog = @import("../../libfx/session/session.zig").session_catalog;
 const session_display_metadata = @import("../../libfx/session/session.zig").session_display_metadata;
 const session_store = @import("../../libfx/session/session.zig").session_store;
@@ -392,7 +392,7 @@ fn writeSkipped(writer: *std.Io.Writer, arena: Allocator, color: bool, skipped: 
 // Tests -----------------------------------------------------------------
 
 const testing = std.testing;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const test_now_ms: i64 = 1_800_000_000_000;
 

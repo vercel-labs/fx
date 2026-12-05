@@ -1,6 +1,6 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

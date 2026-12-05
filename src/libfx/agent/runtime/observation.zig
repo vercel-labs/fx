@@ -2,7 +2,7 @@
 //! exporter, or durable state lives here. All event payloads are borrowed for
 //! the synchronous callback; a retaining sink must copy them and be thread safe.
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const provider = @import("../stream_provider.zig");
 
 pub const ModelPurpose = enum { agent, compaction, vision, title, permission_review, auxiliary };

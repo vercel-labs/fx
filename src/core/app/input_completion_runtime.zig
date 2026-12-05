@@ -3,16 +3,16 @@ const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const edit_contract = @import("../input/editor_state.zig");
-const file_picker_path = @import("../input/file_picker_path.zig");
+const file_picker_path = @import("shared").file_picker_path;
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
 const core_input_runtime = @import("../input/runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const display_width = @import("../shared/display_width.zig");
-const list_window = @import("../shared/list_window.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const list_window = @import("shared").list_window;
 const model_capabilities = @import("../config/model_capabilities.zig");
-const token_pass = @import("../gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const session_commands = @import("session_commands.zig");
@@ -24,7 +24,7 @@ const app_commands = @import("app_commands.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const ui_input = @import("../../ui/input/runtime.zig");
 const visual_layout = @import("../../ui/input/visual_layout.zig");
 const input_presentation = @import("../../ui/footer/input_presentation.zig");
@@ -2411,7 +2411,7 @@ test "filesystem file picker pipeline drills into a directory and selects a file
         .data = "inside",
     });
 
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("shared").io;
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
 
@@ -2460,7 +2460,7 @@ test "filesystem file picker lists an opened folder first and Enter selects it" 
         .data = "inside",
     });
 
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("shared").io;
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
 
@@ -2494,7 +2494,7 @@ test "filesystem file picker releases a held folder frame only with its rows" {
     try tmp.dir.createDirPath(std.testing.io, "workspace/tree");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/tree/leaf.txt", .data = "leaf" });
 
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("shared").io;
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
 

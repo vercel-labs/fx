@@ -3,15 +3,15 @@ const build_options = @import("build_options");
 const agent_steps = @import("agent_steps.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const host_target = @import("../hosts/target.zig");
-const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const host_target = @import("shared").target;
+const net_proxy = if (build_options.libfx) struct {} else @import("shared").net_proxy;
+const profile_paths = @import("shared").profile_paths;
+const text_utils = @import("shared").text_utils;
 const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const compactor = @import("../../libfx/compactor/compactor.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
@@ -442,7 +442,7 @@ fn resolve_provider_selection(settings: *Settings) !void {
     if (providerEnvOverride()) |raw| {
         settings.provider = model_provider.parse(raw) orelse return error.InvalidProviderValue;
     }
-    if (settings.provider) |provider| settings.provider = try provider.bind(settings.providers orelse .{});
+    if (settings.provider) |provider| settings.provider = try model_provider.bind(provider, settings.providers orelse .{});
 }
 
 /// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
@@ -656,7 +656,7 @@ fn formatModClashDiagnostic(
 }
 
 /// What to do when a saved session's custom connection changed or was
-/// removed after the session was saved (`model_provider.ProviderId.bind`).
+/// removed after the session was saved (`model_provider.bind`).
 /// Its history may go only to that connection, so nothing is sent
 /// (`tests/tla/configured_provider/ConfiguredResume.tla`).
 pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {

@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const json_depth = @import("../../core/shared/json_depth.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_result_cut_marker = @import("../../core/shared/tool_result_cut_marker.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const json_depth = @import("shared").json_depth;
+const mem_utils = @import("shared").mem_utils;
+const text_utils = @import("shared").text_utils;
+const tool_result_cut_marker = @import("shared").tool_result_cut_marker;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
 const tool_mcp_runtime = @import("../tools/tools.zig").tool_mcp_runtime;
 const server_json_depth = @import("server_json_depth.zig");
@@ -11,7 +11,7 @@ const tools_feature = @import("features/tools.zig");
 
 const tool_content = @import("../tools/tools.zig").tool_content;
 const image_data = @import("../../core/images/image_data.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const Allocator = std.mem.Allocator;
 
 pub const ExtractOptions = struct {

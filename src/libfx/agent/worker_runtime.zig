@@ -1,11 +1,12 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const build_options = @import("build_options");
+const testing_allocator = @import("shared").testing_allocator;
 const credentials = @import("../../core/auth/credentials.zig");
 const secret = @import("../../core/auth/secret.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const testing_event = @import("../../core/shared/testing_event.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const io_mod = @import("shared").io;
+const testing_event = @import("shared").testing_event;
+const debug_trace = @import("shared").debug_trace;
+const diff_mod = @import("shared").diff;
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const context_contract = @import("../../core/workspace/context_contract.zig");
@@ -20,14 +21,14 @@ const skill_contract = @import("../skills/skills.zig").skill_contract;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
 const compactor = @import("../compactor/compactor.zig");
 const command_output_content = @import("../tools/tools.zig").command_output_content;
-const types = @import("../../core/shared/types.zig");
-const agent_frame = @import("../../core/shared/agent_frame.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("route_recovery_status.zig");
+const agent_frame = @import("shared").agent_frame;
 const model_provider = @import("../../core/config/model_provider.zig");
-const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
-const host_target = @import("../../core/hosts/target.zig");
+const host_target = @import("shared").target;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 pub const AgentTurnSettings = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
@@ -578,7 +579,7 @@ pub const WorkerEvent = union(enum) {
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
-    route_recovery_status: types.RouteRecoveryStatus,
+    route_recovery_status: route_recovery_status.RouteRecoveryStatus,
     clear_route_recovery_status,
     /// The gateway provider that served a request in this turn (display-only,
     /// last value wins). Owned by the event; the consumer frees it.
@@ -1532,7 +1533,7 @@ pub const WorkerRuntime = struct {
                 index += 1;
                 continue;
             }
-            if (comptime runtime_profile.host.durable_sessions) {
+            if (comptime build_options.durable_sessions) {
                 if (self.queued_prompts.items[index].input_id) |input_id| {
                     // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
                     if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
@@ -1793,12 +1794,12 @@ pub const WorkerRuntime = struct {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.RecoveryBusy;
         }
-        const accepted_hooks: ?AcceptedInputHooks = if (comptime runtime_profile.host.durable_sessions) self.accepted_input_hooks else null;
+        const accepted_hooks: ?AcceptedInputHooks = if (comptime build_options.durable_sessions) self.accepted_input_hooks else null;
         self.worker_mutex.unlock(io_mod.getIo());
 
         // Record accepted input outside worker_mutex because the host writes to
         // storage and must not stall UI snapshots (R2.1).
-        if (comptime runtime_profile.host.durable_sessions) {
+        if (comptime build_options.durable_sessions) {
             if (queued.input_id == null and
                 queued.author == .user and
                 queued.work_id == null and
@@ -1889,7 +1890,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         const input_id = maybe_id orelse return;
         const hooks = accepted_hooks orelse return;
         hooks.record_withdrawn(hooks.ctx, input_id);
@@ -2652,7 +2653,7 @@ pub const WorkerRuntime = struct {
         var removed: ?QueuedPrompt = null;
         for (self.queued_prompts.items, 0..) |queued, index| {
             if (queued.turn_id != turn_id) continue;
-            if (comptime runtime_profile.host.durable_sessions) {
+            if (comptime build_options.durable_sessions) {
                 if (queued.input_id) |input_id| {
                     // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
                     if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
@@ -2711,7 +2712,7 @@ pub const WorkerRuntime = struct {
 
         const text = try alloc.dupe(u8, self.queued_prompts.items[remove_index].prompt);
         errdefer alloc.free(text);
-        if (comptime runtime_profile.host.durable_sessions) {
+        if (comptime build_options.durable_sessions) {
             if (self.queued_prompts.items[remove_index].input_id) |input_id| {
                 // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
                 if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
@@ -3289,14 +3290,14 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn setAcceptedInputHooks(self: *WorkerRuntime, hooks: ?AcceptedInputHooks) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.accepted_input_hooks = hooks;
     }
 
     pub fn countPendingAcceptedUserPrompts(self: *WorkerRuntime) usize {
-        if (comptime !runtime_profile.host.durable_sessions) return 0;
+        if (comptime !build_options.durable_sessions) return 0;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         var count: usize = 0;
@@ -3315,7 +3316,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.queued_context_compaction != null) return false;
         for (self.queued_prompts.items) |queued| {
-            if (comptime !runtime_profile.host.durable_sessions) return false;
+            if (comptime !build_options.durable_sessions) return false;
             if (queued.author != .user or queued.input_id == null) return false;
             if (queued.images.len > 0 or queued.skill_bindings.len > 0) return false;
         }
@@ -5994,7 +5995,7 @@ test "a copied terminal event keeps the notice of its shell result, and a failed
     defer freeToolLifecycleEvent(alloc, copy);
     try std.testing.expectEqualStrings("fx: ran on local because of your rule for uname -s*", copy.terminal.result_memory.?.notice.?);
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), copy.terminal.result_memory.?.command_placement);
-    try std.testing.checkAllAllocationFailures(@import("../../core/shared/testing_allocator.zig").no_resize, struct {
+    try std.testing.checkAllAllocationFailures(@import("shared").testing_allocator.no_resize, struct {
         fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
         }
@@ -6032,7 +6033,7 @@ test "a copied start event keeps the MCP tool core named for the call" {
         try std.testing.expect(@intFromPtr(name.?.server.ptr) != @intFromPtr(&server));
     }
     // A copy that fails partway frees what it took.
-    try std.testing.checkAllAllocationFailures(@import("../../core/shared/testing_allocator.zig").no_resize, struct {
+    try std.testing.checkAllAllocationFailures(@import("shared").testing_allocator.no_resize, struct {
         fn run(a: std.mem.Allocator, event: types.ToolLifecycleEvent) !void {
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, event));
         }

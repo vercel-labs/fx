@@ -1,13 +1,13 @@
 const std = @import("std");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const fetch_args = @import("fetch_args.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 const session_json = @import("../../libfx/session/session.zig").session_json;
 const session_runtime = @import("../../libfx/session/session.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const web_fetch_runtime = @import("../../host/tools/web_fetch_runtime.zig");
 const web_search_contract = @import("../../host/tools/web_search_contract.zig");
 const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
@@ -15,7 +15,7 @@ const content = @import("content.zig");
 const html_to_markdown = @import("html_to_markdown.zig");
 const http_fetch = @import("http_fetch.zig");
 const url_policy = @import("url_policy.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 
@@ -853,7 +853,7 @@ test "web_fetch binary artifact metadata omits raw bytes from tool output and se
     defer runtime.deinit(alloc);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const session_dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const session_dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(session_dir);
     var store = try web_fetch_artifacts.Store.init(alloc, session_dir);
     defer store.deinit();
@@ -886,7 +886,7 @@ test "web_fetch artifact quota fails before cache insertion" {
     defer runtime.deinit(alloc);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const session_dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const session_dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(session_dir);
     var store = try web_fetch_artifacts.Store.initWithLimits(alloc, session_dir, .{ .max_bytes = 1, .max_files = 4 });
     defer store.deinit();
@@ -910,7 +910,7 @@ test "web_fetch binary artifact write completes before cache insertion" {
     defer runtime.deinit(alloc);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const session_dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const session_dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(session_dir);
     var store = try web_fetch_artifacts.Store.init(alloc, session_dir);
     defer store.deinit();
@@ -936,7 +936,7 @@ test "web_fetch missing cached artifact refetches only after authorization" {
     defer runtime.deinit(alloc);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const session_dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const session_dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(session_dir);
     var store = try web_fetch_artifacts.Store.init(alloc, session_dir);
     defer store.deinit();
@@ -1000,7 +1000,7 @@ test "web_fetch durable binary output never contains raw artifact bytes" {
     defer runtime.deinit(alloc);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const session_dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const session_dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(session_dir);
     var store = try web_fetch_artifacts.Store.init(alloc, session_dir);
     defer store.deinit();

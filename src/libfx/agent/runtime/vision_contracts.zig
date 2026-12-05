@@ -1,12 +1,12 @@
 const std = @import("std");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const stream_provider = @import("../stream_provider.zig");
 const model_provider = @import("../../../core/config/model_provider.zig");
 const image_attachments = @import("../../../core/images/image_attachments.zig");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
-const text_utils = @import("../../../core/shared/text_utils.zig");
-const sort_utils = @import("../../../core/shared/sort_utils.zig");
+const text_utils = @import("shared").text_utils;
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

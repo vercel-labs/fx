@@ -1,6 +1,6 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("testing_allocator.zig");
+const text_utils = @import("text_utils.zig");
 
 fn needs_quotes(path: []const u8) bool {
     if (std.mem.endsWith(u8, path, ".")) return true;

@@ -39,15 +39,16 @@ const subagent_delivery_test_controls = @import("../../libfx/lib.zig").subagent_
 const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
-const io_mod = @import("../shared/io.zig");
-const testing_event = @import("../shared/testing_event.zig");
-const testing_threads = @import("../shared/testing_threads.zig");
+const io_mod = @import("shared").io;
+const testing_event = @import("shared").testing_event;
+const testing_threads = @import("shared").testing_threads;
 const activity_status = @import("../output/activity_status.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const shared_theme = @import("../shared/theme.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
-const ascii_case = @import("../shared/ascii_case.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const shared_theme = @import("shared").theme;
+const sort_utils = @import("shared").sort_utils;
+const ascii_case = @import("shared").ascii_case;
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 
 const Allocator = std.mem.Allocator;
@@ -466,7 +467,7 @@ const WorkerRead = union(enum) {
 /// Whether a request that waits for `need` is one a subagent's parent may
 /// send again: a refused or a day-old one. A sign-in, credits, the content
 /// filter, a request too long, or one that crashed fx twice is the user's.
-fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
+fn parentMayResend(need: @FieldType(route_recovery_status.RouteRecoveryStatus, "need")) bool {
     return switch (need orelse return false) {
         .rejected, .stale => true,
         .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop => false,
@@ -506,7 +507,7 @@ test "the notice for a message dropped while fx waits to restart never says fx r
 test "a subagent's parent may send again only a refused or a day-old request" {
     try std.testing.expect(parentMayResend(.rejected));
     try std.testing.expect(parentMayResend(.stale));
-    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop }) |need| {
+    for ([_]@FieldType(route_recovery_status.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop }) |need| {
         try std.testing.expect(!parentMayResend(need));
     }
 }
@@ -1612,7 +1613,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The wait `child`'s own status row shows, while it is one the
         /// person must continue.
-        fn waitStatusOf(app: *App, child: *ChildAgent) ?types.RouteRecoveryStatus {
+        fn waitStatusOf(app: *App, child: *ChildAgent) ?route_recovery_status.RouteRecoveryStatus {
             return switch (screenOf(app, child).transcript.notebook.worker_status) {
                 .route_recovery => |status| if (status.status.kind == .need_user) status.status else null,
                 else => null,
@@ -4514,7 +4515,7 @@ pub fn Runtime(comptime App: type) type {
         /// A subagent's request that starts waiting for the user waits for
         /// its parent too: the parent hears of it, and its message sends the
         /// request again (`noteChildWaiting`).
-        pub fn noteChildWaiting(app: *App, agent: *AppAgent, status: types.RouteRecoveryStatus) void {
+        pub fn noteChildWaiting(app: *App, agent: *AppAgent, status: route_recovery_status.RouteRecoveryStatus) void {
             if (agent.role != .subagent) return;
             const child = hostedOf(app, agent) orelse return;
             // The view's copy is ordered by this stamp, so a newer wait can
@@ -4584,7 +4585,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Keeps a child's terminal provider error for the parent.
-        pub fn noteChildFailure(app: *App, agent: *AppAgent, status: types.RouteRecoveryStatus) void {
+        pub fn noteChildFailure(app: *App, agent: *AppAgent, status: route_recovery_status.RouteRecoveryStatus) void {
             if (status.kind != .terminal_provider_error) return;
             const run = runInFlight(app, agent) orelse return;
             run.failure = status.diagnostic orelse return;

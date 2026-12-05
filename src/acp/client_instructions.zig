@@ -4,7 +4,7 @@
 //! slot after fx's own instructions.
 
 const std = @import("std");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const session_child_store = @import("../libfx/session/session.zig").session_child_store;
 
 const Allocator = std.mem.Allocator;

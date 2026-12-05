@@ -9,12 +9,12 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("../images/image_attachments.zig");
 const image_commands = @import("../images/image_commands.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const paste_framing = @import("../input/paste_framing.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 
@@ -355,7 +355,7 @@ const TestQuestionPrompt = @import("../../ui/agent/question_prompt.zig");
 const TestWaitCard = @import("../../ui/agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
-const TestTypes = @import("../shared/types.zig");
+const TestTypes = @import("shared").types;
 const TestUiInput = @import("../../ui/input/runtime.zig");
 
 const ClipboardTestFakeApp = struct {
@@ -998,7 +998,7 @@ test "terminal clipboard paste-event denial disables mode 5522, shows notice, an
 
     app.clearWrittenBytes();
     try app.terminal.enableBracketedPaste(app.terminal_input_runtime.paste_events_enabled);
-    if (@import("../shared/io.zig").getenv("TMUX") == null) {
+    if (@import("shared").io.getenv("TMUX") == null) {
         try TestStd.testing.expectEqualStrings("\x1b[?2004h", app.writtenBytes());
     }
     try TestStd.testing.expect(TestStd.mem.find(u8, app.writtenBytes(), "\x1b[?5522h") == null);

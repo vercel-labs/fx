@@ -13,8 +13,8 @@ const compactor = @import("../../libfx/compactor/compactor.zig");
 const model_catalog_metrics = @import("model_catalog_metrics.zig");
 const output_limit_metrics = @import("output_limit_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const os_errors = @import("../shared/os_errors.zig");
+const io_mod = @import("shared").io;
+const os_errors = @import("shared").os_errors;
 
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;

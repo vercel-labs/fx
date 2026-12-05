@@ -7,9 +7,9 @@
 
 const std = @import("std");
 const config = @import("config.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const local_time = @import("../shared/local_time.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const local_time = @import("shared").local_time;
 const remote_slot = @import("remote_slot.zig");
 const setup = @import("setup.zig");
 

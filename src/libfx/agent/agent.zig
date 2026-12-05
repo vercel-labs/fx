@@ -3,6 +3,7 @@
 pub const agent_runtime = @import("agent_runtime.zig");
 pub const execution_memory = @import("execution_memory.zig");
 pub const question_answer = @import("question_answer.zig");
+pub const route_recovery_status = @import("route_recovery_status.zig");
 pub const runtime_agent = @import("runtime/agent.zig");
 pub const runtime_assistant_stream = @import("runtime/assistant_stream.zig");
 pub const runtime_cache_warmer = @import("runtime/cache_warmer.zig");

@@ -3,7 +3,7 @@
 //! through a buffer of generated size.
 const std = @import("std");
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const Allocator = std.mem.Allocator;
 
 /// Whole characters of generated text: JSON escapes and UTF-8 of every

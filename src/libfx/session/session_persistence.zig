@@ -4,14 +4,14 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const builtin = @import("builtin");
 const model_provider = @import("../../core/config/model_provider.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const host_target = @import("../../core/hosts/target.zig");
-const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
+const debug_trace = @import("shared").debug_trace;
+const host_target = @import("shared").target;
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const list_window = @import("../../core/shared/list_window.zig");
+const io_mod = @import("shared").io;
+const list_window = @import("shared").list_window;
 const session_catalog = @import("session_catalog.zig");
 const session_codec = @import("session_codec.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
@@ -25,8 +25,8 @@ const session_catalog_cache = @import("session_catalog_cache.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
 const subagent_tool_host = @import("../../host/subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/subagent.zig").child_state;
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 
@@ -1593,7 +1593,7 @@ pub const PendingInputRestore = struct {
         unreadable_ids: []const u64,
         frames_at_restore: u64,
     ) !void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         self.dropAwaitingFrame("replaced");
         const id_copy = try alloc.dupe(u8, session_id);
         errdefer alloc.free(id_copy);
@@ -1611,7 +1611,7 @@ pub const PendingInputRestore = struct {
     /// The prompts to withdraw once a frame drew the composer after their
     /// restore. The caller owns the result and must call `deinit`.
     pub fn takeAfterFrame(self: *PendingInputRestore, committed_frames: u64) ?AwaitingFrame {
-        if (comptime !runtime_profile.host.durable_sessions) return null;
+        if (comptime !build_options.durable_sessions) return null;
         const waiting = self.awaiting_frame orelse return null;
         if (committed_frames == waiting.frames_at_restore) return null;
         self.awaiting_frame = null;
@@ -1632,12 +1632,12 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn isActive(self: *const PendingInputRestore) bool {
-        if (comptime !runtime_profile.host.durable_sessions) return false;
+        if (comptime !build_options.durable_sessions) return false;
         return self.state != .idle;
     }
 
     pub fn needsFastPoll(self: *const PendingInputRestore) bool {
-        if (comptime !runtime_profile.host.durable_sessions) return false;
+        if (comptime !build_options.durable_sessions) return false;
         return switch (self.state) {
             .idle => false,
             .queued => true,
@@ -1646,7 +1646,7 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn readySessionId(self: *const PendingInputRestore) ?[]const u8 {
-        if (comptime !runtime_profile.host.durable_sessions) return null;
+        if (comptime !build_options.durable_sessions) return null;
         const task = switch (self.state) {
             .running => |t| t,
             .idle, .queued => return null,
@@ -1661,7 +1661,7 @@ pub const PendingInputRestore = struct {
         session_id: []const u8,
         reader: session_adapter.PendingInputsReader,
     ) !void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         var owned_reader = reader;
         self.abandonActive("session_changed");
         const id_copy = alloc.dupe(u8, session_id) catch |err| {
@@ -1672,7 +1672,7 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn startQueued(self: *PendingInputRestore) !void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         var queued = switch (self.state) {
             .queued => |q| q,
             .idle, .running => return,
@@ -1695,7 +1695,7 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn onSessionClosed(self: *PendingInputRestore) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         switch (self.state) {
             .idle => {},
             .queued => self.abandonActive("session_changed"),
@@ -1704,7 +1704,7 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         switch (self.state) {
             .idle => return,
             .queued => |*queued| {
@@ -1723,7 +1723,7 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn reapRetired(self: *PendingInputRestore) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         var prev: ?*Task = null;
         var curr = self.retired_head;
         while (curr) |task| {
@@ -1741,7 +1741,7 @@ pub const PendingInputRestore = struct {
 
     /// Caller owns the returned `Task` and must call `task.deinit()`.
     pub fn takeCompleted(self: *PendingInputRestore) ?*Task {
-        if (comptime !runtime_profile.host.durable_sessions) return null;
+        if (comptime !build_options.durable_sessions) return null;
         self.reapRetired();
         const task = switch (self.state) {
             .running => |t| t,
@@ -1755,7 +1755,7 @@ pub const PendingInputRestore = struct {
     }
 
     pub fn deinit(self: *PendingInputRestore) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         self.dropAwaitingFrame("deinit");
         switch (self.state) {
             .idle => {},

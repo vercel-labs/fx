@@ -14,10 +14,10 @@
 //   pruneOrphanedCommandStateAndReport
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");

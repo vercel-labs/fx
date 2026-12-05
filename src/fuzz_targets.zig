@@ -2,7 +2,10 @@
 //! file that holds an fx fuzz target listed in `tests/fuzz/targets.json`.
 //! The build filters this binary to the registered fuzz tests, so ordinary
 //! unit tests in these files never run here. A new fx fuzz target needs its
-//! file imported here and an entry in the registry.
+//! file imported here and an entry in the registry. A target in a file of
+//! `src/core/shared/` is a `shared` module target instead: it runs in that
+//! module's own fuzz binary, whose root `src/core/shared/shared.zig` names
+//! every file there.
 
 test {
     _ = @import("acp/command_output_text_fuzz.zig");
@@ -21,12 +24,12 @@ test {
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/mods/manifest.zig");
     _ = @import("core/mods/source.zig");
-    _ = @import("libfx/agent/agent.zig").runtime_execution_memory;
-    _ = @import("libfx/agent/agent.zig").runtime_orchestrator;
-    _ = @import("libfx/agent/agent.zig").runtime_parallel_execution;
-    _ = @import("libfx/agent/agent.zig").runtime_response_language;
-    _ = @import("libfx/agent/agent.zig").runtime_vision_contracts;
-    _ = @import("libfx/agent/agent.zig").worker_runtime;
+    _ = @import("libfx/agent/runtime/execution_memory.zig");
+    _ = @import("libfx/agent/runtime/orchestrator.zig");
+    _ = @import("libfx/agent/runtime/parallel_execution.zig");
+    _ = @import("libfx/agent/runtime/response_language.zig");
+    _ = @import("libfx/agent/runtime/vision_contracts.zig");
+    _ = @import("libfx/agent/worker_runtime.zig");
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/slash_commands/cli_flags.zig");
@@ -51,14 +54,13 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_data.zig");
     _ = @import("core/images/image_route.zig");
-    _ = @import("libfx/mcp/mcp.zig").elicitation;
-    _ = @import("libfx/mcp/mcp.zig").features_tools;
-    _ = @import("libfx/tools/tools.zig").toolbox;
-    _ = @import("libfx/tools/tools.zig").tool_mcp_registry;
-    _ = @import("libfx/mcp/mcp.zig").tool_result;
-    _ = @import("libfx/mcp/mcp.zig").tool_search;
+    _ = @import("libfx/mcp/elicitation.zig");
+    _ = @import("libfx/mcp/features/tools.zig");
+    _ = @import("libfx/tools/toolbox.zig");
+    _ = @import("libfx/tools/tool_mcp_registry.zig");
+    _ = @import("libfx/mcp/tool_result.zig");
+    _ = @import("libfx/mcp/tool_search.zig");
     _ = @import("core/monitor/saved.zig");
-    _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
@@ -67,33 +69,26 @@ test {
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("host/permissions/auto_classifier.zig");
-    _ = @import("libfx/session/session.zig").session_adapter;
+    _ = @import("libfx/session/session_adapter.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
-    _ = @import("libfx/session/session.zig").session_codec;
-    _ = @import("libfx/session/session.zig").session_event;
+    _ = @import("libfx/session/session_codec.zig");
+    _ = @import("libfx/session/session_event.zig");
     _ = @import("core/shell_command/safe_git.zig");
-    _ = @import("core/shared/cert_der_check.zig");
-    _ = @import("core/shared/display_width.zig");
-    _ = @import("core/shared/fuzzy_match.zig");
-    _ = @import("core/shared/gateway_error_format.zig");
-    _ = @import("core/shared/net_proxy.zig");
-    _ = @import("core/shared/text_utils.zig");
-    _ = @import("core/shared/types.zig");
     _ = @import("core/workspace/network_metrics.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
-    _ = @import("libfx/skills/skills.zig").skill_contract;
-    _ = @import("libfx/skills/skills.zig").skill_invocation;
-    _ = @import("libfx/subagent/subagent.zig").child_state;
-    _ = @import("libfx/subagent/subagent.zig").live_metrics;
-    _ = @import("libfx/subagent/subagent.zig").reports;
+    _ = @import("libfx/skills/skill_contract.zig");
+    _ = @import("libfx/skills/skill_invocation.zig");
+    _ = @import("libfx/subagent/child_state.zig");
+    _ = @import("libfx/subagent/live_metrics.zig");
+    _ = @import("libfx/subagent/reports.zig");
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
-    _ = @import("libfx/tools/tools.zig").command_output_content;
+    _ = @import("libfx/tools/command_output_content.zig");
     _ = @import("host/tools/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");

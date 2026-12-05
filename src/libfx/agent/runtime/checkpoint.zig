@@ -1,6 +1,6 @@
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
-const text_utils = @import("../../../core/shared/text_utils.zig");
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 const session_codec = @import("../../session/session.zig").session_codec;
 
 const Allocator = std.mem.Allocator;

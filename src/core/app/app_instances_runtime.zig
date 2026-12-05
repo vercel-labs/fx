@@ -12,13 +12,13 @@ const app_process_runtime = @import("app_process_runtime.zig");
 const app_profile_runtime = @import("app_profile_runtime.zig");
 const host_record = @import("host_record.zig");
 const profiles = @import("../profiles/profiles.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

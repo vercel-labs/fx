@@ -10,12 +10,12 @@
 //! this file never sees the session manager.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
+const profile_paths = @import("shared").profile_paths;
+const text_utils = @import("shared").text_utils;
 const session_event = @import("session_event.zig");
 const session_codec = @import("session_codec.zig");
 const session_log = @import("session_log.zig");
@@ -27,9 +27,9 @@ const relationship_index_codec = @import("session_relationship_index_codec.zig")
 const result_store = @import("result_store.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const child_state = @import("../subagent/subagent.zig").child_state;
-const json_decode = @import("../../core/shared/json_decode.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const json_decode = @import("shared").json_decode;
+const sort_utils = @import("shared").sort_utils;
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;

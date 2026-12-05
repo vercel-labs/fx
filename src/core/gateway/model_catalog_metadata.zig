@@ -1,7 +1,7 @@
 const std = @import("std");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_catalog = @import("model_catalog.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 fn optionalPositiveU32(value: u32) ?u32 {
     return if (value == 0) null else value;

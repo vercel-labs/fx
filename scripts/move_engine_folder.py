@@ -6,7 +6,12 @@ a rerun after a merge repairs what the merge brought back.
 
 A move of OLD to NEW, both folders under src/:
 
-0. refuses, and changes nothing, when it would split a named module: a
+0. refuses, and changes nothing, when a Zig string literal outside an
+   import names a moved folder or file by its path relative to src/, such as
+   "core/x/y.zig" in a test that walks src/: the tool cannot know what the
+   string means, so it lists each one, and --allow-src-relative-strings goes
+   on and lists them for a fix by hand. It also refuses, and changes
+   nothing, when it would split a named module: a
    module that build.zig roots at a file imports only files under that
    file's folder, so a move takes all of the folder or none of it. It also
    refuses when a file would change the module that owns it: the import
@@ -97,6 +102,7 @@ IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 # an import names one. It can name any file, not only Zig.
 EMBED = re.compile(r'@embedFile\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
 MODULE_ROOT = re.compile(r'"(src/[^"\s]+\.zig)"')
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
 @dataclass(frozen=True)
@@ -329,6 +335,13 @@ def zig_sources(files: Iterable[str]) -> list[str]:
     return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path not in NOT_READ)
 
 
+def rewritten_sources(files: Iterable[str]) -> list[str]:
+    """The Zig files whose imports a move rewrites: every one under src/, the
+    fuzz root too, which the import graph does not read, but not the unit test
+    list, which `moved_unit_test_list` renames."""
+    return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path != UNIT_TEST_FILES)
+
+
 def graph_of(repo: pathlib.Path, files: Iterable[str], mapping: Mapping | None = None) -> tuple[set[str], set[Edge]]:
     """The Zig files of src/ and their import edges. With `mapping`, an import
     of an old path under a moved folder counts as an import of that file, so
@@ -484,8 +497,40 @@ def module_splits(moves: list[Move], roots: list[str], kept: tuple[str, ...]) ->
     return found
 
 
-def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
+def src_relative_strings(repo: pathlib.Path, files: Iterable[str], moves: list[Move]) -> list[str]:
+    """Each Zig string literal, outside an @import or an @embedFile, that names
+    a moved folder or file by its path relative to src/, as `path:line: "text"`."""
+    names = [item.old.removeprefix("src/") for item in moves]
+    hits = []
+    for path in zig_sources(files):
+        text = read_text(repo, path)
+        if text is None:
+            continue
+        code = "\n".join(code_of(line) for line in text.splitlines())
+        calls = [match.span() for match in IMPORT.finditer(code)] + [match.span() for match in EMBED.finditer(code)]
+        for match in STRING.finditer(code):
+            if any(start <= match.start() < end for start, end in calls):
+                continue
+            value = string_value(match.group(1))
+            if any(value == name or value.startswith(name + "/") for name in names):
+                line = code.count("\n", 0, match.start()) + 1
+                hits.append(f'{path}:{line}: "{value}"')
+    return hits
+
+
+def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True, allow_src_relative_strings: bool = False) -> int:
     repo = repo.resolve()
+    strings = src_relative_strings(repo, listed_files(repo), moves)
+    if strings and not allow_src_relative_strings:
+        print(
+            "These Zig strings name a moved folder by its path relative to src/; the tool cannot tell what "
+            "they mean. Fix them with the move, or run again with --allow-src-relative-strings to go on and "
+            "fix them by hand. Nothing changed:",
+            file=sys.stderr,
+        )
+        for line in strings:
+            print(f"  {line}", file=sys.stderr)
+        return 1
     pending = read_pending(repo)
     mapping = Mapping(moves, kept_prefixes(pending))
     splits = module_splits(moves, module_roots(repo), mapping.kept)
@@ -518,7 +563,7 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     kept = [path for path in before_files if any(path.startswith(m.old + "/") for m in moves) and mapping.is_kept(path)]
 
     import_texts = {}
-    for source in zig_sources(before_files):
+    for source in rewritten_sources(before_files):
         text = read_text(repo, source)
         if text is None:
             continue
@@ -591,6 +636,10 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     if text_changed:
         print(f"rewrote path text in {len(text_changed)} files")
     print(f"graph check: the same graph under the move ({len(after_graph[1])} import edges)")
+    if strings:
+        print("Zig strings that name a moved folder by its path relative to src/; fix them by hand:")
+        for line in strings:
+            print(f"  {line}")
     hits = other_hits(repo, listed_files(repo), moves, mapping)
     if hits:
         print("Other lines that name a moved folder; fix them by hand:")
@@ -653,6 +702,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=pathlib.Path, default=pathlib.Path("."), help="repository root (default: .)")
     parser.add_argument("--no-fmt", action="store_true", help="do not run zig fmt on the changed files")
     parser.add_argument("--verify-graph", metavar="BASE", help="check the working tree against commit BASE, moved")
+    parser.add_argument(
+        "--allow-src-relative-strings",
+        action="store_true",
+        help="go on when a Zig string names a moved folder by its path relative to src/, and list it",
+    )
     parser.add_argument("moves", nargs="*", metavar="OLD=NEW")
     try:
         args = parser.parse_args(argv)
@@ -663,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
         return usage(moves)
     if args.verify_graph:
         return verify_graph(args.repo, args.verify_graph, moves)
-    return move(args.repo, moves, fmt=not args.no_fmt)
+    return move(args.repo, moves, fmt=not args.no_fmt, allow_src_relative_strings=args.allow_src_relative_strings)
 
 
 if __name__ == "__main__":

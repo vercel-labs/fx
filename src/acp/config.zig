@@ -8,14 +8,14 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const process_provider = @import("../core/execution/process_provider.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const host = @import("../core/hosts/host.zig");
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const host = @import("../libfx/lib.zig").host;
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const prompt_policy = @import("../core/config/prompt_policy.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 
 pub const Config = struct {
     auth_mode: credentials.AuthMode = .local,

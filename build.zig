@@ -65,6 +65,10 @@ pub fn build(b: *std.Build) void {
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
+    // Whether sessions are saved and resumed. The engine reads it, and
+    // src/core/hosts/runtime_profile.zig checks it against the artifact's
+    // profile, so the two cannot disagree.
+    build_options.addOption(bool, "durable_sessions", true);
     build_options.addOption(bool, "trace_log", true);
     build_options.addOption(bool, "builtin_tools", true);
     // Whether this build runs libfx's ACP kernel (fx-core.wasm and the
@@ -142,6 +146,7 @@ pub fn build(b: *std.Build) void {
     test_paths.addOptionPathUntracked("source_root", b.path("src"));
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
+    addShared(b, exe.root_module);
     // The unit tests for the Linux PGSO step that relinks them from
     // transformed code. It builds them position independent: a test there
     // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
@@ -173,7 +178,10 @@ pub fn build(b: *std.Build) void {
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
     {
         // Lets ThreadSanitizer see pages that `mremap` releases (see the
-        // file). fx and its tests reach it through the session manager.
+        // file). fx and its tests reach it through the session manager. Only
+        // the session manager modules carry it: each storage module imports
+        // its session manager, and each session manager test module imports
+        // its storage module, so a second copy would link `mremap` twice.
         const tsan_mremap = b.addObject(.{
             .name = "tsan_mremap",
             .root_module = b.createModule(.{
@@ -186,9 +194,7 @@ pub fn build(b: *std.Build) void {
         });
         session_manager.addObject(tsan_mremap);
         session_manager_tests.root_module.addObject(tsan_mremap);
-        session_storage_tests.root_module.addObject(tsan_mremap);
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
-        session_storage_hook_tests.root_module.addObject(tsan_mremap);
     }
     const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
     const run_session_storage_hook_tests = b.addRunArtifact(session_storage_hook_tests);
@@ -198,7 +204,26 @@ pub fn build(b: *std.Build) void {
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
     session_manager_test_step.dependOn(&run_session_storage_hook_tests.step);
 
-    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
+    // The shared module's own tests, with the modules they import. CI's shard
+    // 0 passes its fx filters to `zig build test`, so `test` runs every
+    // shared test whatever the filters say; `test-shared` takes them.
+    const shared_test_module = b.createModule(.{
+        .root_source_file = b.path("src/core/shared/shared.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .sanitize_thread = sanitize_thread,
+    });
+    addSharedImports(shared_test_module, exe.root_module);
+    const shared_tests_all = b.addTest(.{ .root_module = shared_test_module });
+    const run_shared_tests_all = b.addRunArtifact(shared_tests_all);
+    run_shared_tests_all.step.dependOn(b.getInstallStep());
+    const shared_tests = b.addTest(.{ .root_module = shared_test_module, .filters = test_filters });
+    const run_shared_tests = b.addRunArtifact(shared_tests);
+    run_shared_tests.step.dependOn(b.getInstallStep());
+    b.step("test-shared", "Run the shared module's tests").dependOn(&run_shared_tests.step);
+
+    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager, shared module and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
 
     const test_step = b.step("test", "Run tests");
@@ -207,6 +232,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_storage_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_storage_hook_tests.step);
+    test_step.dependOn(&run_shared_tests_all.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
 
     const fuzz_step = b.step(
@@ -230,9 +256,11 @@ pub fn build(b: *std.Build) void {
     fuzz_root.addImport("session_manager", session_manager);
     fuzz_root.addImport("session_storage", exe.root_module.import_table.get("session_storage").?);
     fuzz_root.addImport("test_paths", test_paths_module);
+    addShared(b, fuzz_root);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
         .session_manager = session_manager_test_modules.session_manager,
+        .shared = shared_test_module,
     });
 
     if (wasm_surface != .none) {
@@ -250,6 +278,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     benchmark_exports_mod.addImport("build_options", build_options.createModule());
+    addShared(b, benchmark_exports_mod);
     const file_index_bench = b.addExecutable(.{
         .name = "file-index-bench",
         .root_module = b.createModule(.{
@@ -507,6 +536,7 @@ fn addWasmArtifact(
     wasm_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     wasm_options.addOption(WasmSurface, "wasm_surface", surface);
     wasm_options.addOption(bool, "libfx", true);
+    wasm_options.addOption(bool, "durable_sessions", false);
     // The core surface starts with `minimal_kernel`, which never reads
     // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
     // turn tracing on there through `env:`.
@@ -539,6 +569,7 @@ fn addWasmArtifact(
     });
     if (surface == .core) wasm_exe.stack_size = 1024 * 1024;
     wasm_exe.root_module.addImport("build_options", wasm_options.createModule());
+    addShared(b, wasm_exe.root_module);
     _ = addSessionManager(b, wasm_exe.root_module, wasm_target, .small, true, &.{});
 
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
@@ -562,6 +593,7 @@ fn addNapiArtifact(
     napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     napi_options.addOption(NapiSurface, "napi_surface", surface);
     napi_options.addOption(bool, "libfx", true);
+    napi_options.addOption(bool, "durable_sessions", true);
     // The addon starts with `minimal_kernel`, so startup never calls
     // `configureFromEnv` and nothing sets a log file
     // (`sdk/tests/test-native-core-misuse.mjs` holds that). The trace log
@@ -599,6 +631,7 @@ fn addNapiArtifact(
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
+    addShared(b, lib.root_module);
     _ = addSessionManager(b, lib.root_module, target, .safe, null, &.{});
     const node_include = b.option(
         []const u8,
@@ -676,6 +709,29 @@ fn readBuildNumber(b: *std.Build) u32 {
 /// saved inputs travel in those options as `fuzz_corpus_<target>`. The
 /// importer also gets `session_storage`, the file system that fills the
 /// session manager's storage socket.
+/// Gives `importer` the `shared` module (src/core/shared/shared.zig), the
+/// helpers that the engine, the host and the screen all use. `importer` is
+/// an artifact's root module, or the one module its src/ files live in, so
+/// each artifact gets one instance, and state such as the theme's
+/// `current()` exists once in it. Zig refuses an artifact whose files sit in
+/// two instances ("file exists in modules"). The module's code options are
+/// left unset, so it takes its importer's: target, optimize mode, strip,
+/// single-threaded, frame pointers and the rest.
+fn addShared(b: *std.Build, importer: *std.Build.Module) void {
+    const module = b.createModule(.{ .root_source_file = b.path("src/core/shared/shared.zig") });
+    addSharedImports(module, importer);
+    importer.addImport("shared", module);
+}
+
+/// Gives the shared module the named modules its files import, from `from`
+/// where it has them. Only their tests import fuzz_corpus, fuzz_seed and
+/// test_paths, so the WebAssembly and addon roots need only build_options.
+fn addSharedImports(module: *std.Build.Module, from: *std.Build.Module) void {
+    for ([_][]const u8{ "build_options", "fuzz_corpus", "fuzz_seed", "test_paths" }) |name| {
+        if (from.import_table.get(name)) |dependency| module.addImport(name, dependency);
+    }
+}
+
 fn addSessionManager(
     b: *std.Build,
     importer: *std.Build.Module,
@@ -812,7 +868,7 @@ const fuzz_corpus_dir = "tests/fuzz/corpus";
 /// artifact copied into a corpus folder.
 const max_fuzz_input_bytes = 1024 * 1024;
 
-const FuzzModule = enum { fx, session_manager };
+const FuzzModule = enum { fx, session_manager, shared };
 
 /// One entry in `tests/fuzz/targets.json`.
 const FuzzTarget = struct {
@@ -839,6 +895,7 @@ const FuzzCorpus = struct {
 const FuzzRoots = struct {
     fx: *std.Build.Module,
     session_manager: *std.Build.Module,
+    shared: *std.Build.Module,
 };
 
 /// Reads the fuzz registry and each target's saved inputs. Configuration
@@ -951,11 +1008,11 @@ fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
 }
 
 /// The `fuzz_corpus` module: one `[]const []const u8` of saved inputs per fx
-/// fuzz target, named after the target.
+/// and shared module fuzz target, named after the target.
 fn addFuzzCorpusModule(b: *std.Build, corpora: []const FuzzCorpus) *std.Build.Module {
     const options = b.addOptions();
     for (corpora) |corpus| {
-        if (corpus.target.module != .fx) continue;
+        if (corpus.target.module == .session_manager) continue;
         options.addOption([]const []const u8, corpus.target.name, corpus.inputs);
     }
     return options.createModule();
@@ -973,6 +1030,7 @@ fn addFuzzStep(
 ) void {
     var fx_filters: std.ArrayList([]const u8) = .empty;
     var session_manager_filters: std.ArrayList([]const u8) = .empty;
+    var shared_filters: std.ArrayList([]const u8) = .empty;
     for (corpora) |corpus| {
         if (selected) |name| {
             if (!std.mem.eql(u8, name, corpus.target.name)) continue;
@@ -980,11 +1038,12 @@ fn addFuzzStep(
         const filters = switch (corpus.target.module) {
             .fx => &fx_filters,
             .session_manager => &session_manager_filters,
+            .shared => &shared_filters,
         };
         filters.append(b.allocator, corpus.target.@"test") catch |err|
             std.process.fatal("could not select the fuzz tests: {t}", .{err});
     }
-    if (fx_filters.items.len == 0 and session_manager_filters.items.len == 0) {
+    if (fx_filters.items.len == 0 and session_manager_filters.items.len == 0 and shared_filters.items.len == 0) {
         const message = if (selected) |name|
             b.fmt("unknown fuzz target '{s}'; the targets are listed in {s}", .{ name, fuzz_registry_path })
         else
@@ -1000,6 +1059,7 @@ fn addFuzzStep(
     }{
         .{ .name = "fuzz", .root = roots.fx, .filters = fx_filters.items },
         .{ .name = "fuzz-session-manager", .root = roots.session_manager, .filters = session_manager_filters.items },
+        .{ .name = "fuzz-shared", .root = roots.shared, .filters = shared_filters.items },
     };
     for (binaries) |binary| {
         if (binary.filters.len == 0) continue;

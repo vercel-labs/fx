@@ -1,13 +1,13 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin_skills = @import("../../builtins/skills.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
-const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
+const lexical_relevance = @import("shared").lexical_relevance;
 const capability_retrieval = @import("../../libfx/tools/tools.zig").capability_retrieval;
 const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

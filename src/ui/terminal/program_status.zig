@@ -6,12 +6,12 @@
 //! https://www.superlogical.com/rex/docs/build/program-status
 
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const question_prompt = @import("../agent/question_prompt.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 /// Removes every record on the terminal, not only fx's. fx reports on the
 /// root record and on one record for each subagent while it owns the

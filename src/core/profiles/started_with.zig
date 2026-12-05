@@ -20,7 +20,7 @@
 
 const std = @import("std");
 const profiles = @import("profiles.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 
@@ -234,8 +234,8 @@ fn namesEql(a: ?[]const []const u8, b: ?[]const []const u8) bool {
 }
 
 const testing = std.testing;
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
 
 test "a block holds only what the profile set, and nothing for what it left unset" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

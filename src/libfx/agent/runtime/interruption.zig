@@ -1,7 +1,7 @@
 const std = @import("std");
 const lifecycle_hooks = @import("../../hooks/hooks.zig");
-const types = @import("../../../core/shared/types.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const types = @import("shared").types;
+const debug_trace = @import("shared").debug_trace;
 const execution_memory_helpers = @import("../execution_memory.zig");
 
 const runtime_execution_memory = @import("execution_memory.zig");

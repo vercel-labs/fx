@@ -7,9 +7,9 @@ const runtime_mod = @import("runtime.zig");
 const transcript_store = @import("store.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const render_engine = @import("../render_engine.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
@@ -926,7 +926,7 @@ test "transcript window: Ctrl+O pages leave out entries still held only for the 
     try std.testing.expectEqual(runtime.notebook.entries.items[1].id(), source.entries.items[0].id());
 }
 
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 

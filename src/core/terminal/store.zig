@@ -1,20 +1,20 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
 const recovery = @import("recovery.zig");
 const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 const session_layout = @import("../../libfx/session/session.zig").session_layout;
 const process_identity = @import("../execution/process_identity.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const text_utils = @import("shared").text_utils;
+const json_decode = @import("shared").json_decode;
 const process_provider_mod = @import(
     "../execution/process_provider.zig",
 );
-const profile_paths = @import("../shared/profile_paths.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const profile_paths = @import("shared").profile_paths;
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

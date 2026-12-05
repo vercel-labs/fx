@@ -3,9 +3,9 @@
 
 const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const debug_trace = @import("shared").debug_trace;
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;

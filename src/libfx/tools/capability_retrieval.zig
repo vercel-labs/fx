@@ -1,7 +1,7 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const lexical_relevance = @import("shared").lexical_relevance;
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

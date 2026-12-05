@@ -1,4 +1,4 @@
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 pub const ToolPolicy = enum {
     full,

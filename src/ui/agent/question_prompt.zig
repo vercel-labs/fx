@@ -1,12 +1,12 @@
 //! The question prompt's screen state. The app holds one for each agent in
 //! `AgentPrompts` (`src/core/app/agent_prompts.zig`).
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
 const edit_contract = @import("../../core/input/editor_state.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const text_boundaries = @import("../../core/input/text_boundaries.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const question_answer = @import("../../libfx/lib.zig").question_answer;
 
 const Allocator = std.mem.Allocator;

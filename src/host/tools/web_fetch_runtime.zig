@@ -1,5 +1,5 @@
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const content_contract = @import("web_fetch_content_contract.zig");
 const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
 

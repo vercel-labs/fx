@@ -50,7 +50,9 @@ from pathlib import Path
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/", "src/core/cli/")
 LIB = "src/libfx/lib.zig"
-DIRECT_FILES = (LIB, "src/napi_fetch_state.zig")
+# The WebAssembly roots install the host's panic handler themselves; it
+# moves to src/bindings/wasm/ with them in L23.
+DIRECT_FILES = (LIB, "src/napi_fetch_state.zig", "src/core/hosts/wasm_panic.zig")
 DIRECT_PREFIXES = (
     "src/acp/",
     "src/protocol/libfx/",

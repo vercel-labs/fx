@@ -1,11 +1,11 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const image_attachments = @import("../core/images/image_attachments.zig");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const tool_call_ids = @import("tool_call_ids.zig");
 
 pub const ChatRole = types.ChatRole;

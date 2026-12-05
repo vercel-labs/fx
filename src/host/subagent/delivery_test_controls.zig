@@ -19,9 +19,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const end_test_controls = @import("../../libfx/subagent/subagent.zig").end_test_controls;
-const hold_marker = @import("../../core/shared/hold_marker.zig");
+const hold_marker = @import("shared").hold_marker;
 
 /// The hold that now defers the delivery. Only the main loop calls
 /// `deferred`, so neither it nor `holds` needs a lock.

@@ -1,12 +1,12 @@
 const std = @import("std");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const file_picker_path = @import("../../core/input/file_picker_path.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const fuzzy_match = @import("../../core/shared/fuzzy_match.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const list_window = @import("../../core/shared/list_window.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const profile_paths = @import("shared").profile_paths;
+const testing_allocator = @import("shared").testing_allocator;
+const file_picker_path = @import("shared").file_picker_path;
+const debug_trace = @import("shared").debug_trace;
+const fuzzy_match = @import("shared").fuzzy_match;
+const io_mod = @import("shared").io;
+const list_window = @import("shared").list_window;
+const model_context_encoding = @import("shared").model_context_encoding;
 const pathing = @import("../../core/workspace/pathing.zig");
 const skill_contract = @import("skill_contract.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
@@ -26,10 +26,10 @@ pub const ModSkillRoots = if (build_options.libfx) struct {
         self.* = .{};
     }
 } else mods.ModRoots;
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
-const text_utils = @import("../../core/shared/text_utils.zig");
-const testing_fifo = @import("../../core/shared/testing_fifo.zig");
+const text_utils = @import("shared").text_utils;
+const testing_fifo = @import("shared").testing_fifo;
 
 const Allocator = std.mem.Allocator;
 const catalog_notice_name_count: usize = 8;

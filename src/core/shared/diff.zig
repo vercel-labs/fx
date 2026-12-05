@@ -1,7 +1,7 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("debug_trace.zig");
+const text_utils = @import("text_utils.zig");
+const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -3,7 +3,7 @@
 //! request started and when it settled.
 
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const agent_stream_provider = @import("../stream_provider.zig");
 const served_model = @import("../../../core/config/served_model.zig");
 

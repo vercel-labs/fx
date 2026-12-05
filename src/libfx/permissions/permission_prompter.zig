@@ -1,8 +1,8 @@
 const std = @import("std");
 const observation = @import("../agent/agent.zig").runtime_observation;
-const diff_mod = @import("../../core/output/diff.zig");
+const diff_mod = @import("shared").diff;
 const permission_request = @import("permission_request.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

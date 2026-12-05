@@ -10,8 +10,8 @@
 //!   must over-approximate, such as finding filter drivers to disable.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const bounded_read = @import("bounded_read.zig");
 const layout_mod = @import("layout.zig");
 const wildmatch = @import("wildmatch.zig");

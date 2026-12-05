@@ -7,8 +7,8 @@ const subagent_domain = @import("../../libfx/subagent/subagent.zig").domain;
 const subagent_authority = @import("../../libfx/subagent/subagent.zig").authority;
 const credentials = @import("../auth/credentials.zig");
 const subagent_execution = @import("../../libfx/subagent/subagent.zig").execution;
-const io_mod = @import("../shared/io.zig");
-const types = @import("../shared/types.zig");
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

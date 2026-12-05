@@ -1,5 +1,5 @@
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const unicode_letter = @import("json_schema_unicode_letter.zig");
 
 const Allocator = std.mem.Allocator;

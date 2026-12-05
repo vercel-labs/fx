@@ -1,6 +1,6 @@
 const std = @import("std");
 const observation = @import("../libfx/agent/agent.zig").runtime_observation;
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const skill_contract = @import("../libfx/skills/skills.zig").skill_contract;
@@ -11,10 +11,10 @@ const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const host_module = @import("../core/hosts/host.zig");
-const host_target = @import("../core/hosts/target.zig");
+const host_module = @import("../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
-const token_pass = @import("../core/gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -32,9 +32,9 @@ const js_host_steering = if (host_target.is_wasm)
     @import("../core/hosts/js_host_steering.zig")
 else
     struct {};
-const io_mod = @import("../core/shared/io.zig");
-const select_watch = @import("../core/shared/select_watch.zig");
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const io_mod = @import("shared").io;
+const select_watch = @import("shared").select_watch;
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const image_data = @import("../core/images/image_data.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
@@ -56,7 +56,7 @@ const agent_runtime = @import("../libfx/agent/agent.zig").agent_runtime;
 const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
 const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
-const diff_mod = @import("../core/output/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
 const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
@@ -92,9 +92,9 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const display_width = @import("../core/shared/display_width.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const text_utils = @import("shared").text_utils;
 const tool_projection_mod = @import("../libfx/tools/tools.zig").tool_projection;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
@@ -114,8 +114,9 @@ const test_builtin_gateway = if (std_builtin.is_test)
     @import("../builtins/gateway.zig")
 else
     struct {};
-const types = @import("../core/shared/types.zig");
-const history_range = @import("../core/shared/history_range.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
+const history_range = @import("shared").history_range;
 const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
@@ -487,6 +488,13 @@ const AcpContext = struct {
         return self.captured_mcp_host != null;
     }
 
+    /// The permission mode the turn captured at its start, or else the session's
+    /// mode now, read under the lock `session/set_mode` writes it under. It takes
+    /// `subagent_authority_mutex`, so the caller holds no lock from it on.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.liveSessionPermissionMode(self.host, self.session);
+    }
+
     /// The MCP host this turn's tools and approvals use.
     fn mcpHost(self: *const AcpContext) ?*mcp_host.Host {
         if (comptime host_target.is_wasm) return null;
@@ -605,7 +613,7 @@ const AcpContext = struct {
         // afterwards (`src/host/tools/web_search_runtime.zig` "web search
         // keeps its own copy of what it is configured with").
         if (provider_capabilities.fx_search and !self.isSubagentTurn()) {
-            session.web_search_runtime.configure(.{
+            session.turn.web_search_runtime.configure(.{
                 .api_key = self.turn.api_key,
                 .credential_source = self.turn.credential_source,
                 .gateway_team = self.turn.gateway_team,
@@ -700,7 +708,7 @@ const AcpContext = struct {
             .web_fetch_artifact_store = session.session_rt.webFetchArtifactStore(),
             .web_fetch_artifact_error = session.session_rt.webFetchArtifactError(),
             .web_search_runtime_ready = false,
-            .web_search_backend = if (provider_capabilities.fx_search) session.web_search_runtime.dispatchBackend() else null,
+            .web_search_backend = if (provider_capabilities.fx_search) session.turn.web_search_runtime.dispatchBackend() else null,
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
@@ -880,7 +888,7 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     const result = try callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "todo", "call_1", "{}", 1024, null);
     // A broken pipe says the client is gone (`host_tool_gone_text`).
     try std.testing.expectEqualStrings(host_tool_gone_text, result.failure);
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.turn.outbound.pending.count());
 }
 
 /// Stands in for a client that answers a host tool request and sends
@@ -911,7 +919,7 @@ const AnswerAndCancel = struct {
 
     /// The reader thread stores the answer only for a request nobody answered or cancelled.
     fn answer(self: *AnswerAndCancel, request: server.OutboundRequest) void {
-        const outbound = &self.session.outbound;
+        const outbound = &self.session.turn.outbound;
         outbound.mutex.lockUncancelable(io_mod.getIo());
         defer outbound.mutex.unlock(io_mod.getIo());
         const pending = outbound.pending.getPtr(request) orelse return;
@@ -926,7 +934,7 @@ const AnswerAndCancel = struct {
         const session = self.session;
         session.turn.turn_cancel.store(true, .seq_cst);
         session.turn.cancel_flag.store(true, .seq_cst);
-        const outbound = &session.outbound;
+        const outbound = &session.turn.outbound;
         outbound.mutex.lockUncancelable(io_mod.getIo());
         defer outbound.mutex.unlock(io_mod.getIo());
         const pending = outbound.pending.getPtr(request) orelse return;
@@ -962,7 +970,7 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     var cancelled_first = AnswerAndCancel{ .session = session, .connection = connection, .alloc = alloc, .answers_first = false };
     state.writer = frame_writer.Writer.initCallback(&cancelled_first, AnswerAndCancel.onFrame);
     try std.testing.expectError(error.Cancelled, callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "lookup", "call_2", "{}", 1024, flag));
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.turn.outbound.pending.count());
 }
 
 test "a permission request whose write fails leaves nothing in the outbound registry" {
@@ -986,7 +994,7 @@ test "a permission request whose write fails leaves nothing in the outbound regi
     var response = try requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null);
     defer response.deinit();
     try std.testing.expect(response.decision == .deny);
-    try std.testing.expectEqual(@as(usize, 0), session.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), session.turn.outbound.pending.count());
 }
 
 test "a journal flush whose write fails leaves nothing in the outbound registry" {
@@ -1001,7 +1009,7 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
     state.writer = frame_writer.Writer.initCallback(null, failEveryFrame);
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(server.firstSession(&state).?, alloc));
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.turn.outbound.pending.count());
 }
 
 test "host tool arguments are sent unchanged when the tool's schema nests 257 levels deep" {
@@ -1468,7 +1476,7 @@ pub fn handlePromptWithInputId(
     // A load of this session can set its hooks while a turn runs.
     const observer_hooks = hooks: {
         server.lockLine(session);
-        defer session.waiting_prompts.unlock();
+        defer session.turn.waiting_prompts.unlock();
         break :hooks session.observer_hooks;
     };
     if (observer_hooks) |hook_config| {
@@ -1963,7 +1971,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.permissionMode()),
         .provider_set = turn_settings.providerSet(state.host),
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -2031,7 +2039,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.host.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.session.context_limits,
         .unrestricted,
         &session.turn.cancel_flag,
@@ -2955,7 +2963,10 @@ fn takeSteeringBoundary(
             ctx.closed_host_steering = true;
             js_host_steering.close();
         }
-        return if (kind == .cancelled) .interrupt else .none;
+        // A libfx steer the session's journal holds, which no host queue carries, is in the core's queue.
+        const drained = try server.takeSteering(ctx.session, arena, false);
+        return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+            if (kind == .cancelled) .interrupt else .none;
     }
     const kernel = ctx.host.cfg.minimalKernel();
     if (kind == .cancelled) {
@@ -2971,9 +2982,21 @@ fn takeSteeringBoundary(
     // a pending subagent can continue a turn past its final boundary. A steer
     // the turn never takes runs as the next turn.
     const drained = try server.takeSteering(ctx.session, arena, close_if_empty and kernel);
-    // A steer's interrupt continues the turn even when the steer was
-    // withdrawn meanwhile: the cut-off request goes out again.
-    if (drained.texts.len == 0) return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+    return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+        if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+}
+
+/// The turn's next messages from the steering the core's boundary took, or null when it took none. A
+/// steer's interrupt continues the turn even when the steer was withdrawn meanwhile: the cut-off request
+/// goes out again. Both the native and the WebAssembly boundary call it, so a libfx steer in the core's
+/// queue joins the turn on either.
+fn continueWithCoreSteering(
+    ctx: *AcpContext,
+    arena: Allocator,
+    kind: worker_runtime.SteeringBoundaryKind,
+    drained: anytype,
+) !?worker_runtime.SteeringBoundaryResult {
+    if (drained.texts.len == 0) return null;
     try noteJournalPlacement(ctx, drained.input_ids);
     // A steer's interrupt that a later boundary beat is spent with its steer.
     if (kind != .cancelled) server.releaseSteeringInterrupt(ctx.session);
@@ -3976,7 +3999,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
 /// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -4133,7 +4156,10 @@ fn flushJournal(session: *server.ActiveSessionState, alloc: Allocator) !void {
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
 fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState, journal: *libfx_journal.Journal) !void {
-    const ids = try session.steering.takeUnplacedInputs(backing, alloc);
+    // Only a host that runs withdrawn inputs takes them out here. Otherwise they stay queued, and the
+    // turn's end holds them for its next turn, as a plain session does.
+    if (!journal.host_runs_withdrawn) return;
+    const ids = try session.turn.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| alloc.free(id);
         if (ids.len > 0) alloc.free(ids);
@@ -4776,7 +4802,7 @@ fn compactionSettle(raw_ctx: *anyopaque, operation: compaction_activity.Operatio
 
 fn pushRouteRecoveryStatus(
     raw_ctx: *anyopaque,
-    status: types.RouteRecoveryStatus,
+    status: route_recovery_status.RouteRecoveryStatus,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (status.kind == .content_filter) ctx.content_filter_blocked = true;
@@ -7172,7 +7198,7 @@ const ProviderProfileFixture = struct {
 
     /// Opens a session of `state` on its custom provider `local`.
     fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
-        const provider = try model_provider.parse("local").?.bind(state.configuredProviders());
+        const provider = try model_provider.bind(model_provider.parse("local").?, state.configuredProviders());
         const session_id = try alloc.dupe(u8, "session_local");
         errdefer alloc.free(session_id);
         const model = try alloc.dupe(u8, "test-model");
@@ -8750,14 +8776,14 @@ test "ACP prompt projection configures web search then blocks native execution" 
     defer turn_settings.deinit(arena);
     var ctx = AcpContext{ .alloc = arena, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(arena, server.firstSession(&state).?, "session_1") };
     var provider_state = ProviderState{};
-    var provider = server.firstSession(&state).?.web_search_runtime.provider orelse return error.TestExpectedEqual;
+    var provider = server.firstSession(&state).?.turn.web_search_runtime.provider orelse return error.TestExpectedEqual;
     provider.context = @ptrCast(&provider_state);
     provider.execute_fn = FailingWebSearchProvider.execute;
-    server.firstSession(&state).?.web_search_runtime = web_search_runtime.Runtime.init(.{
+    server.firstSession(&state).?.turn.web_search_runtime = web_search_runtime.Runtime.init(.{
         .provider = provider,
     });
 
-    server.firstSession(&state).?.web_search_runtime.configure(.{
+    server.firstSession(&state).?.turn.web_search_runtime.configure(.{
         .api_key = "stale-key",
         .worker_model = "stale-model",
         .gateway_retry_count = 99,
@@ -8772,7 +8798,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
     try deps.append_runtime_context(deps.ctx, arena, server.firstSession(&state).?.model, &messages);
 
     {
-        var live = try server.firstSession(&state).?.web_search_runtime.inputsSnapshot(alloc);
+        var live = try server.firstSession(&state).?.turn.web_search_runtime.inputsSnapshot(alloc);
         defer live.deinit(alloc);
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
@@ -8785,7 +8811,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
     });
     const session = server.firstSession(&state) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
-    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.web_search_runtime, .{
+    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.turn.web_search_runtime, .{
         .api_key = session.api_key,
         .worker_model = session.model,
         .gateway_retry_count = state.host.cfg.gateway_retry_count,
@@ -8806,7 +8832,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .advertised_dynamic_tool_names = &.{},
         .max_tool_result_bytes = session.max_tool_result_bytes,
     });
-    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.web_search_runtime, .{
+    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.turn.web_search_runtime, .{
         .api_key = session.api_key,
         .worker_model = session.model,
         .gateway_retry_count = state.host.cfg.gateway_retry_count,
@@ -9393,12 +9419,12 @@ test "ACP prompt agent config carries request options from active session" {
     const tool_ctx = try ctx.toolContext(arena);
     try std.testing.expect(!tool_ctx.web_search_runtime_ready);
     try std.testing.expect(tool_ctx.web_search_backend != null);
-    try std.testing.expect(server.firstSession(&state).?.web_search_runtime.provider.?.execute_fn == state.host.cfg.provider_set.gateway.fx_search.?.execute_fn);
-    try std.testing.expect(server.firstSession(&state).?.web_search_runtime.provider.?.preferred_backends_fn == state.host.cfg.provider_set.gateway.fx_search.?.preferred_backends_fn);
+    try std.testing.expect(server.firstSession(&state).?.turn.web_search_runtime.provider.?.execute_fn == state.host.cfg.provider_set.gateway.fx_search.?.execute_fn);
+    try std.testing.expect(server.firstSession(&state).?.turn.web_search_runtime.provider.?.preferred_backends_fn == state.host.cfg.provider_set.gateway.fx_search.?.preferred_backends_fn);
     try std.testing.expect(tool_ctx.web_fetch_runtime.? == &state.host.web_fetch_runtime);
     try std.testing.expectEqualStrings("team_123", tool_ctx.gateway_team.?);
     {
-        var live = try server.firstSession(&state).?.web_search_runtime.inputsSnapshot(alloc);
+        var live = try server.firstSession(&state).?.turn.web_search_runtime.inputsSnapshot(alloc);
         defer live.deinit(alloc);
         try std.testing.expectEqualStrings("team_123", live.gateway_team.?);
         try std.testing.expectEqualStrings(session.model, live.worker_model);
@@ -9717,7 +9743,7 @@ test "two clients of a session get the same bytes for progress, a compaction and
     compactionRunning(raw, failed, .summary);
     compactionSettle(raw, failed, .{ .outcome = .failed, .stage = .summary });
 
-    var status: types.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
     const status_text = "Retrying the request.";
     @memcpy(status.text.bytes[0..status_text.len], status_text);
     status.text.len = status_text.len;
@@ -9838,7 +9864,7 @@ test "a running turn's copy keeps each update in order, with the params each kin
     _ = try ctx.sendToolCallPending(arena_state.allocator(), .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" });
     try ctx.updates.sendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "test-model" });
 
-    const entries = session.running_copy.entries.items;
+    const entries = session.turn.running_copy.entries.items;
     try std.testing.expectEqual(@as(usize, 3), entries.len);
 
     // A thought goes to every member, with the same params.
@@ -9887,11 +9913,11 @@ test "a running turn's copy keeps only its latest turn progress" {
     ctx.updates.progress.provider = try alloc.dupe(u8, "second");
     try ctx.updates.sendTurnProgress();
 
-    const progress = session.running_copy.progress orelse return error.TestExpectedEqual;
+    const progress = session.turn.running_copy.progress orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.find(u8, progress, "second") != null);
     try std.testing.expect(std.mem.find(u8, progress, "first") == null);
     // Progress is not an entry: the copy holds no update for it.
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
 test "releasing a running turn's copy frees its entries and its progress" {
@@ -9913,18 +9939,18 @@ test "releasing a running turn's copy frees its entries and its progress" {
 
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"one\"}}");
     try ctx.updates.sendTurnProgress();
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
-    try std.testing.expect(session.running_copy.progress != null);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(session.turn.running_copy.progress != null);
 
     // The turn ends: nothing of it is left. The allocator checks that each allocation is freed.
     server.releaseRunningCopy(session, .turn_ended);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
-    try std.testing.expect(session.running_copy.progress == null);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(session.turn.running_copy.progress == null);
 
     // The next turn starts from an empty copy, and its end frees it too.
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"two\"}}");
     server.releaseRunningCopy(session, .turn_ended);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
 test "a running turn's copy stops at its limit, and later updates are counted as dropped" {
@@ -9950,7 +9976,7 @@ test "a running turn's copy stops at its limit, and later updates are counted as
     const message_id = ctx.updates.assistantMessageId();
     for (0..18) |_| try ctx.updates.sendAgentText(message_id, chunk);
 
-    const copy = &session.running_copy;
+    const copy = &session.turn.running_copy;
     try std.testing.expect(copy.entries.items.len < 18);
     try std.testing.expectEqual(@as(usize, 18), copy.entries.items.len + copy.dropped);
     try std.testing.expect(copy.bytes <= server.RunningCopy.limit_bytes);
@@ -9977,7 +10003,7 @@ test "a turn's save empties its running copy, a later update waits for the turn'
     defer ctx.deinitPublishedToolCalls();
 
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"before the save\"}}");
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
 
     // The save commits the turn to the session, so the log holds the update and the copy goes.
     const saved: HistoryTurn = .{ .assistant = .{
@@ -9985,12 +10011,12 @@ test "a turn's save empties its running copy, a later update waits for the turn'
         .assistant = @constCast("answer"),
     } };
     try propagateHistoryTurn(@ptrCast(&ctx), saved);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 
     // An update sent after the save goes into the empty copy, and waits there until the turn ends.
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"after the save\"}}");
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
-    try std.testing.expect(std.mem.find(u8, session.running_copy.entries.items[0].with, "after the save") != null);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(std.mem.find(u8, session.turn.running_copy.entries.items[0].with, "after the save") != null);
 
     // A compaction summary is not the turn's save, so the copy stays as it was.
     const compacted: HistoryTurn = .{ .compacted_summary = .{
@@ -9999,10 +10025,10 @@ test "a turn's save empties its running copy, a later update waits for the turn'
         .compaction_count = 1,
     } };
     try propagateHistoryTurn(@ptrCast(&ctx), compacted);
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
 
     server.releaseRunningCopy(session, .turn_ended);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
 test "a report turn that yields stops as yielded and leaves its journal turn open" {

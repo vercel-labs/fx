@@ -1,12 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const tls_roots = @import("../shared/tls_roots.zig");
-const net_proxy = @import("../shared/net_proxy.zig");
-const testing_listener = @import("../shared/testing_listener.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const io_mod = @import("shared").io;
+const tls_roots = @import("shared").tls_roots;
+const net_proxy = @import("shared").net_proxy;
+const testing_listener = @import("shared").testing_listener;
+const testing_allocator = @import("shared").testing_allocator;
 const update_target = @import("update_target.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

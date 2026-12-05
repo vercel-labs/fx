@@ -3,17 +3,17 @@ const jwt_claims = @import("jwt_claims.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const io_mod = @import("shared").io;
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
-const types = @import("../shared/types.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const types = @import("shared").types;
+const terminal_hangup = @import("shared").terminal_hangup;
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -796,7 +796,7 @@ test "ChatGPT account id is extracted from the namespaced JWT claim" {
 }
 
 test "reading the claims of a Codex access token gives back no block that still holds them" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     const accessToken = struct {
         fn make(claims: []const u8) ![]u8 {
             const a = std.testing.allocator;
@@ -1113,7 +1113,7 @@ test "ChatGPT browser callback requires the exact path and state" {
 }
 
 test "a Codex refresh reply or code exchange gives back no block that still holds a secret" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     const Issuer = struct {
         reply: []const u8,
 

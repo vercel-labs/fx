@@ -1,17 +1,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const skill_contract = @import("../../skills/skills.zig").skill_contract;
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_projection = @import("../../tools/tools.zig").tool_projection;
-const io_mod = @import("../../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
-const json_decode = @import("../../../core/shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
 else

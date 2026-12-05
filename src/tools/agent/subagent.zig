@@ -3,8 +3,8 @@ const model_contract = @import("../../libfx/subagent/subagent.zig").model_contra
 const refusal = @import("../../libfx/subagent/subagent.zig").refusal;
 const tool_provider = @import("../../libfx/subagent/subagent.zig").tool_provider;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const debug_trace = @import("shared").debug_trace;
+const testing_allocator = @import("shared").testing_allocator;
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 
 const Allocator = std.mem.Allocator;
@@ -492,7 +492,7 @@ test "a message that made its subagent marks the call's row, not what the model 
         };
         defer input.deinit(alloc);
         var fixture = Fixture{ .started = started };
-        var memory: ?@import("../../core/shared/types.zig").ToolResultMemory = null;
+        var memory: ?@import("shared").types.ToolResultMemory = null;
         const result = try call(.{
             .allocator = alloc,
             .tool_call_id = "call-1",

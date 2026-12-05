@@ -10,7 +10,8 @@ const permission_auto_classifier = @import("../../../host/permissions/auto_class
 const model_capabilities = @import("../../../core/config/model_capabilities.zig");
 const model_provider = @import("../../../core/config/model_provider.zig");
 const model_catalog = @import("../../../core/gateway/model_catalog.zig");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../route_recovery_status.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
 const tool_admission = @import("../../../host/tools/tool_admission.zig");
@@ -19,7 +20,7 @@ const tool_contracts = @import("tool_contracts.zig");
 const context_contract = @import("../../../core/workspace/context_contract.zig");
 const compaction_activity = @import("../../../core/output/compaction_activity.zig");
 const turn_event = @import("turn_event.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -401,7 +402,7 @@ pub const AgentRuntimeDeps = struct {
     /// `model_recovery` item. `RequestRecovery` calls it when the status's
     /// kind or attempt changes, and for the request's outcome. Null: the host
     /// keeps no session log.
-    save_route_recovery_status: ?*const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = null,
+    save_route_recovery_status: ?*const fn (ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) anyerror!void = null,
     /// A new model request starts. A host that reports the last request's
     /// recovery, as `fx ask --json` does, forgets the previous request's
     /// here. Null: the host keeps no per-request report.

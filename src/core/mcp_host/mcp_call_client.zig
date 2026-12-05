@@ -15,10 +15,10 @@
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const terminal_hangup = @import("shared").terminal_hangup;
+const testing_allocator = @import("shared").testing_allocator;
 const capability_mod = @import("../../libfx/tools/tools.zig").mcp_call_capability;
 const mcp_call = @import("mcp_call.zig");
 const wire = @import("mcp_call_wire.zig");
@@ -173,7 +173,7 @@ test "fx mcp call reads stdin from a pipe as the arguments, and an empty pipe as
 }
 
 test "fx mcp call stdin on a revoked terminal is a hang-up, not a read error" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();

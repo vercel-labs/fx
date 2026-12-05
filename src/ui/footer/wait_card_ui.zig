@@ -6,8 +6,8 @@
 
 const std = @import("std");
 const wait_card = @import("../agent/wait_card.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const display_width = @import("shared").display_width;
+const text_utils = @import("shared").text_utils;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const row_text = @import("row_text.zig");

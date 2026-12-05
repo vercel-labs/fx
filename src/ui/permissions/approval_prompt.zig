@@ -1,8 +1,8 @@
 //! The approval prompt's screen state. The app holds one for each agent in
 //! `AgentPrompts` (`src/core/app/agent_prompts.zig`).
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const diff_mod = @import("../../core/output/diff.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const diff_mod = @import("shared").diff;
 const approval_decision = @import("approval_decision.zig");
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
