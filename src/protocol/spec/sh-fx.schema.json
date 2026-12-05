@@ -259,10 +259,12 @@
         "truncated": { "description": "fx cut the preview to its limits.", "type": "boolean" },
         "preview": { "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
         "review": {
-          "description": "With `full` in the request: the changed lines with 5 lines of context, as fx's full transcript shows.",
+          "description": "With `full` in the request, and on a tool card's diff: the changed lines with 5 lines of context, as fx's full transcript shows. Up to 4 MiB of rows per file, each row counted as its text and one byte more, and no more than a 6 MiB message holds.",
           "type": "array",
           "items": { "$ref": "#/$defs/DiffLine" }
-        }
+        },
+        "reviewTruncated": { "description": "fx left out review rows at its limits. Always true when present.", "const": true },
+        "reviewOmittedRows": { "description": "How many review rows fx left out.", "type": "integer", "minimum": 1 }
       },
       "required": ["path", "additions", "deletions", "truncated", "preview"]
     },
@@ -270,7 +272,8 @@
       "description": "One line of a file change's preview or review.",
       "type": "object",
       "properties": {
-        "op": { "type": "string", "enum": ["context", "add", "remove"] },
+        "op": { "description": "context, add, remove, or elision. Later ops may follow, so this is a string, not an enum; a client skips a row whose op it doesn't know.", "type": "string", "minLength": 1 },
+        "count": { "description": "For an elision: how many lines it leaves out, when fx knows.", "type": "integer", "minimum": 1 },
         "oldLine": { "type": "integer", "minimum": 1 },
         "newLine": { "type": "integer", "minimum": 1 },
         "text": { "type": "string" }
@@ -420,6 +423,7 @@
           "required": ["server", "tool"]
         },
         "provisional": { "description": "A card for a call whose arguments still stream, before the call starts. Always true when present.", "const": true },
+        "diff": { "description": "An edit's file change, on a tool_call_update of its own after the completed update.", "$ref": "#/$defs/FileChange" },
         "progress": {
           "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",
           "type": "object",

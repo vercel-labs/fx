@@ -25,6 +25,8 @@ const connection = @import("connection.zig");
 const fx_messages = @import("fx_messages.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const CommandOutputText = @import("command_output_text.zig").CommandOutputText;
+const diff_mod = @import("../../libfx/lib.zig").diff;
+const writeJsonStr = @import("../jsonrpc.zig").writeJsonStr;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -84,6 +86,9 @@ pub const CommittedDiff = struct {
     path: []u8,
     old_text: ?[]u8,
     new_text: []u8,
+    /// Whether ACP's own `diff` content can carry the texts (`acp_types.toolDiffFits`). Texts that
+    /// cannot are kept only for the file change a member that lists `sh.fx/toolPresentation` gets.
+    content_fits: bool = true,
 
     pub fn view(self: CommittedDiff) acp_types.ToolDiff {
         return .{ .path = self.path, .old_text = self.old_text, .new_text = self.new_text };
@@ -272,6 +277,67 @@ pub const TurnUpdates = struct {
         try self.deliverPresented(update.writer.buffered());
     }
 
+    /// Sends an edit's file change, as facts, to each member that lists `sh.fx/toolPresentation`:
+    /// its counts, its preview as fx's terminal shows it, and its review rows as Ctrl+O shows
+    /// them, within `diff.max_review_bytes` of rows. Rows that would make the update pass
+    /// `diff.max_review_wire_bytes` are left out at a row boundary, so no frame passes the limit;
+    /// `reviewTruncated` and `reviewOmittedRows` say when rows were left out. A call without a card
+    /// sends nothing. Display only: a change fx cannot read is traced and dropped.
+    pub fn sendFileChange(self: *TurnUpdates, tool_call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const preview = diff_mod.buildBoundedPreview(arena, old_text orelse "", new_text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ tool_call_id, @errorName(err) }),
+        };
+        const review = diff_mod.captureReviewFacts(arena, old_text, new_text, diff_mod.max_review_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ tool_call_id, @errorName(err) }),
+        };
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+        try writeJsonStr(tool_call_id, w);
+        try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"diff\":{\"path\":");
+        try writeJsonStr(path, w);
+        try w.print(",\"additions\":{d},\"deletions\":{d},\"truncated\":{s},\"preview\":[", .{ preview.additions, preview.deletions, if (preview.truncated) "true" else "false" });
+        var wrote = false;
+        for (preview.lines) |line| {
+            const op = diffRowOp(line.op) orelse continue;
+            if (wrote) try w.writeByte(',');
+            wrote = true;
+            try acp_types.writeDiffRow(w, op, line.old_line, line.new_line, line.text, null);
+        }
+        try w.writeAll("],\"review\":[");
+        // Room for the update's end, its session envelope and the JSON-RPC frame around it.
+        const reserve: usize = 4096 + tool_call_id.len + self.session_id.len;
+        var row: std.Io.Writer.Allocating = .init(arena);
+        var kept: usize = 0;
+        wrote = false;
+        for (review.rows) |fact| {
+            const op = diffRowOp(fact.op) orelse {
+                kept += 1;
+                continue;
+            };
+            row.clearRetainingCapacity();
+            try acp_types.writeDiffRow(&row.writer, op, fact.old_line, fact.new_line, fact.text, if (fact.op == .elision) fact.elision_count else null);
+            const separator: usize = @intFromBool(wrote);
+            if (out.written().len + separator + row.written().len + reserve > diff_mod.max_review_wire_bytes) break;
+            if (wrote) try w.writeByte(',');
+            wrote = true;
+            try w.writeAll(row.written());
+            kept += 1;
+        }
+        try w.writeByte(']');
+        const omitted = review.omitted_rows + (review.rows.len - kept);
+        if (omitted > 0) try w.print(",\"reviewTruncated\":true,\"reviewOmittedRows\":{d}", .{omitted});
+        try w.writeAll("}}}}");
+        try self.deliverPresented(out.written());
+    }
+
     /// Sends a running card's progress, as facts, to each member that lists
     /// `sh.fx/toolPresentation`. A call without a card sends nothing.
     fn sendProgressFacts(self: *TurnUpdates, tool_call_id: []const u8, progress: acp_types.ToolProgress) !void {
@@ -304,12 +370,13 @@ pub const TurnUpdates = struct {
         return null;
     }
     /// Keeps a committed edit's diff until the call's completed update.
-    pub fn keepCommittedDiff(self: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) !void {
+    pub fn keepCommittedDiff(self: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff, content_fits: bool) !void {
         const owned: CommittedDiff = .{
             .call_id = try self.alloc.dupe(u8, call_id),
             .path = try self.alloc.dupe(u8, diff.path),
             .old_text = if (diff.old_text) |text| try self.alloc.dupe(u8, text) else null,
             .new_text = try self.alloc.dupe(u8, diff.new_text),
+            .content_fits = content_fits,
         };
         errdefer owned.deinit(self.alloc);
         try self.committed_diffs.append(self.alloc, owned);
@@ -1003,6 +1070,18 @@ pub const TurnUpdates = struct {
         return result;
     }
 };
+
+/// A diff row's `op` in `sh.fx/toolCall`'s `diff`, or null for a notice row, which no file change
+/// sends: `additions` and `deletions` of 0 say what it says.
+fn diffRowOp(op: diff_mod.PreviewOp) ?[]const u8 {
+    return switch (op) {
+        .context => "context",
+        .addition => "add",
+        .deletion => "remove",
+        .elision => "elision",
+        .notice => null,
+    };
+}
 
 fn providerTerminalStatus(outcome: types.ToolOutcomeKind) ?acp_types.ToolCallStatus {
     return switch (outcome) {

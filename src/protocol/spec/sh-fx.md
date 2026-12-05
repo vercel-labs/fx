@@ -511,10 +511,10 @@ A client that lists `sh.fx/turnDiff` asks for the combined file changes of one t
 The answer carries what fx's terminal shows, so a client shows a turn's changes the same way:
 
 - For each file, `path`, `additions` and `deletions` count the added and removed lines, and `preview` holds up to 6 changed lines, as the terminal's inline diff does. A preview line holds up to 4 KiB and a preview up to 24 KiB in all, and `truncated` says when fx cut some.
-- With `full` set in the request, each file also gets `review`: its changed lines with 5 lines of context around them, as fx's full transcript shows.
+- With `full` set in the request, each file also gets `review`: its changed lines with 5 lines of context around them, as fx's full transcript shows. fx keeps up to 4 MiB of review rows per file, counting each row's text and one byte more, as its full transcript does. It also leaves out rows at a row boundary when the message would pass 6 MiB, so no frame passes the 8 MiB that fx's own reader takes. When rows are left out, `reviewTruncated` is `true` and `reviewOmittedRows` says how many.
 - `untracked` is set when the turn ran a shell command, because fx doesn't track the changes a command makes to files.
 
-Each line of `preview` and `review` gives its `op`, which is `context`, `add`, or `remove`, the `oldLine` and `newLine` numbers that apply to it, and its `text`.
+Each line of `preview` and `review` gives its `op`, which is `context`, `add`, `remove`, or `elision` (lines left out, with their `count` when fx knows it), the `oldLine` and `newLine` numbers that apply to it, and its `text`. A client skips a row whose `op` it doesn't know. A file whose content did not change has no rows, and `additions` and `deletions` are both 0.
 
 ```json
 {
@@ -729,6 +729,8 @@ Seven keys add fx's details to standard ACP messages. Each has a capability of t
 | `target` | What the call works on, such as a file, a command, or a search, as fx names it. fx writes its control bytes as visible text |
 | `path` | The file that the call reads or changes, or its target, as fx resolved it |
 | `placement` | Where an admitted shell command runs: `local`, `remote`, or `isolated` |
+
+When an edit's completed `tool_call_update` has gone to every client, a `tool_call_update` of its own carries `diff`, the file change as a `FileChange`: its `path`, `additions`, `deletions`, `preview` and `review` rows, as the turn diff section describes them.
 
 While a web fetch or a web search runs, a `tool_call_update` of its own carries `progress`: its `phase` (`fetching`, `converting`, `searching`, or `resultsReceived`), and the fetch's `url`, or the search's `query` and its `results` count.
 

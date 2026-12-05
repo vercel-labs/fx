@@ -1208,6 +1208,118 @@ fn formatFileChangeReviewLines(
 }
 
 /// Holds the longest elision text, a 20-digit count and its label.
+/// The most bytes of review rows fx keeps for one file change, for resume
+/// and for a front end that lists `sh.fx/toolPresentation`. The rows grow with
+/// the change, not the file: 4 MiB keeps every row of any write the former
+/// 4 MiB file limit allowed.
+pub const max_review_bytes: usize = 4 * 1024 * 1024;
+
+/// The most bytes a file change's update may take on the wire. JSON escaping
+/// can make a row of control bytes six times longer than `max_review_bytes`
+/// counts it, and fx's own reader drops a frame over 8 MiB, so rows past this
+/// budget are left out at a row boundary.
+pub const max_review_wire_bytes: usize = 6 * 1024 * 1024;
+
+/// One row of a file change's review as facts: an elision keeps how many
+/// lines it leaves out, and its text is empty.
+pub const ReviewFact = struct {
+    op: PreviewOp,
+    old_line: ?u32 = null,
+    new_line: ?u32 = null,
+    text: []const u8,
+    elision_count: usize = 0,
+};
+
+/// The review rows `captureReviewLines` keeps, as facts. Owned by the caller.
+pub const ReviewFacts = struct {
+    /// No notice rows: a change with no changed lines has no rows, and a cut
+    /// review says how many rows it left out in `omitted_rows`.
+    rows: []ReviewFact,
+    omitted_rows: usize,
+
+    pub fn deinit(self: ReviewFacts, alloc: Allocator) void {
+        for (self.rows) |row| alloc.free(@constCast(row.text));
+        alloc.free(self.rows);
+    }
+};
+
+/// Keeps the same rows as `ReviewCapture` under the same budget, which counts
+/// an elision by the text the terminal shows for it.
+const FactCapture = struct {
+    alloc: Allocator,
+    max_text_bytes: usize,
+    rows: std.ArrayList(ReviewFact) = .empty,
+    text_bytes: usize = 0,
+    budget_reached: bool = false,
+    failed: bool = false,
+
+    fn deinit(self: *FactCapture) void {
+        for (self.rows.items) |row| self.alloc.free(@constCast(row.text));
+        self.rows.deinit(self.alloc);
+    }
+
+    fn append(self: *FactCapture, line: ReviewLine) void {
+        if (self.isFull()) return;
+        var elision_text: ElisionText = undefined;
+        const owned_text = text_utils.dupeValidUtf8(self.alloc, if (line.op == .elision) "" else line.text) catch {
+            self.failed = true;
+            return;
+        };
+        const charged = if (line.op == .elision) reviewElisionText(&elision_text, line.elision_count).len else owned_text.len;
+        const charge = charged +| 1;
+        if (self.text_bytes +| charge > self.max_text_bytes) {
+            self.alloc.free(owned_text);
+            self.budget_reached = true;
+            return;
+        }
+        self.rows.append(self.alloc, .{
+            .op = line.op,
+            .old_line = line.old_line,
+            .new_line = line.new_line,
+            .text = owned_text,
+            .elision_count = if (line.op == .elision) line.elision_count else 0,
+        }) catch {
+            self.alloc.free(owned_text);
+            self.failed = true;
+            return;
+        };
+        self.text_bytes += charge;
+    }
+
+    fn isFull(self: FactCapture) bool {
+        return self.budget_reached or self.failed;
+    }
+};
+
+/// The review rows of a file change as facts, within `max_text_bytes`: the
+/// same rows `captureReviewLines` keeps, with each elision's count in place
+/// of its text and no notice rows.
+pub fn captureReviewFacts(
+    alloc: Allocator,
+    previous_content: ?[]const u8,
+    after_content: []const u8,
+    max_text_bytes: usize,
+) FileReviewError!ReviewFacts {
+    var review = try FileReview.init(alloc, previous_content orelse "", after_content);
+    defer review.deinit(alloc);
+    var capture = FactCapture{ .alloc = alloc, .max_text_bytes = max_text_bytes };
+    errdefer capture.deinit();
+    if (review.additions == 0 and review.deletions == 0) return .{ .rows = &.{}, .omitted_rows = 0 };
+    switch (review.mode) {
+        .computed => |source| visitComputedReviewRows(source, &capture),
+        .fallback => |fallback| {
+            const row_count = review.rowCount();
+            var ordinal: usize = 0;
+            while (ordinal < row_count and !capture.isFull()) : (ordinal += 1) {
+                capture.append(fallbackReviewLineAt(fallback, ordinal));
+            }
+        },
+    }
+    if (capture.failed) return error.OutOfMemory;
+    const omitted_rows = review.rowCount() - capture.rows.items.len;
+    return .{ .rows = try capture.rows.toOwnedSlice(alloc), .omitted_rows = omitted_rows };
+}
+
 const ElisionText = [64]u8;
 
 fn reviewElisionText(buffer: *ElisionText, count: usize) []const u8 {

@@ -365,6 +365,20 @@ pub fn writeToolPresentationUpdate(w: *std.Io.Writer, tool_call_id: []const u8, 
     try w.writeAll("}}}");
 }
 
+/// One row of a file change's `preview` or `review` in `sh.fx/toolCall`'s `diff`: `op` is
+/// `context`, `add`, `remove`, or `elision`, and an elision's `count` says how many lines it
+/// leaves out, when fx knows.
+pub fn writeDiffRow(w: *std.Io.Writer, op: []const u8, old_line: ?u32, new_line: ?u32, text: []const u8, count: ?usize) !void {
+    try w.writeAll("{\"op\":");
+    try writeJsonStr(op, w);
+    if (old_line) |line| try w.print(",\"oldLine\":{d}", .{line});
+    if (new_line) |line| try w.print(",\"newLine\":{d}", .{line});
+    if (count) |lines| try w.print(",\"count\":{d}", .{lines});
+    try w.writeAll(",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeByte('}');
+}
+
 /// A running call's progress, as facts, for a client that lists
 /// `sh.fx/toolPresentation`: a web fetch's phase and URL, or a web search's
 /// query and how many results it got.

@@ -570,12 +570,15 @@ pub fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.Too
 /// Keeps a committed file's diff for its call's completed update, which the
 /// turn sends right after (`publishDeferredCompletion`). Whether it kept one.
 pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) bool {
-    const fitting = fittingDiff(call_id, diff) orelse return false;
-    updates.keepCommittedDiff(call_id, fitting) catch |err| {
+    const fits = fittingDiff(call_id, diff) != null;
+    // A member that lists `sh.fx/toolPresentation` gets the file change even when ACP's own
+    // `diff` content cannot carry its texts.
+    if (!fits and !updates.anyTakesPresentation()) return false;
+    updates.keepCommittedDiff(call_id, diff, fits) catch |err| {
         debug_trace.logf("acp", "tool call diff left out call_id={s} err={s}", .{ call_id, @errorName(err) });
         return false;
     };
-    return true;
+    return fits;
 }
 
 /// A file edit's completed update, with the diff `keepCommittedDiff` kept.
@@ -584,7 +587,7 @@ pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtim
     defer if (diff) |value| value.deinit(updates.alloc);
     updates.sendToolCallCompletedWithDiff(
         completion.transport_id,
-        if (diff) |value| value.view() else null,
+        if (diff) |value| if (value.content_fits) value.view() else null else null,
         completion.content_text,
         completion.command_result_json,
     ) catch |err| {
@@ -594,6 +597,9 @@ pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtim
             .{ completion.transport_id, @errorName(err) },
         );
         return .failed;
+    };
+    if (diff) |value| updates.sendFileChange(completion.transport_id, value.path, value.old_text, value.new_text) catch |err| {
+        debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ completion.transport_id, @errorName(err) });
     };
     return .published;
 }
