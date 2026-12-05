@@ -14,7 +14,7 @@ const types = @import("shared").types;
 const io_mod = @import("shared").io;
 const builtin_context = @import("../../builtins/context.zig");
 const permission_targets = @import("permission_targets.zig");
-const file_mutation_contract = @import("../tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
 
 const tool_preparation = lib.tool_preparation;
 const tool_dispatch = lib.tool_dispatch;

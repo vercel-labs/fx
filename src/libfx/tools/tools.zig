@@ -13,6 +13,7 @@ pub const read_tool_result_presentation = @import("read_tool_result_presentation
 pub const result_commit = @import("result_commit.zig");
 pub const shell_result_notice = @import("shell_result_notice.zig");
 pub const tool_args = @import("tool_args.zig");
+pub const file_mutation_contract = @import("file_mutation_contract.zig");
 pub const tool_content = @import("tool_content.zig");
 pub const tool_dispatch = @import("tool_dispatch.zig");
 pub const tool_mcp_registry = @import("tool_mcp_registry.zig");

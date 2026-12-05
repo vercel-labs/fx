@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const diff_mod = @import("shared").diff;
-const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contract;
 const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;

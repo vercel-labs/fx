@@ -11,7 +11,7 @@ const testing_allocator = @import("shared").testing_allocator;
 const wildcard = @import("shared").wildcard;
 const pathing = @import("../../core/workspace/pathing.zig");
 const hooks_host = @import("../../core/hooks_host/hooks_host.zig");
-const file_mutation_contract = @import("../tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
 
 const permissions = lib.permissions;
 const tool_preparation = lib.tool_preparation;

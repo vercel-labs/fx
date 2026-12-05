@@ -438,7 +438,6 @@ test {
     _ = @import("host/subagent/tool_host.zig");
     _ = @import("host/theme/theme_loading.zig");
     _ = @import("host/tools/file_mutation.zig");
-    _ = @import("host/tools/file_mutation_contract.zig");
     _ = @import("host/tools/file_mutation_execution.zig");
     _ = @import("host/tools/host_tool_runtime.zig");
     _ = @import("host/tools/tool_admission.zig");
@@ -620,6 +619,7 @@ test {
     _ = @import("libfx/tools/command_output_content.zig");
     _ = @import("libfx/tools/command_policy.zig");
     _ = @import("libfx/tools/command_result_mapping.zig");
+    _ = @import("libfx/tools/file_mutation_contract.zig");
     _ = @import("libfx/tools/model_request_budget.zig");
     _ = @import("libfx/tools/model_tool_schema.zig");
     _ = @import("libfx/tools/read_tool_result_presentation.zig");

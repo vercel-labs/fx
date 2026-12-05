@@ -2,7 +2,7 @@ const std = @import("std");
 const review_verdict = @import("review_verdict.zig");
 const command_effect = @import("../../core/shell_command/command_effect.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
-const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contract;
 const launch = @import("../../core/runner/runner.zig");
 const types = @import("shared").types;
 
