@@ -126,6 +126,10 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) Stor
 
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
+    // A test's fake Keychain stands in for the login item alone. The other
+    // fx login items, such as the kept sign-outs, stay in the profile file,
+    // so no test reaches the host account's Keychain through them.
+    if (comptime builtin.is_test) return false;
     return storageBackend() == .macos_keychain;
 }
 

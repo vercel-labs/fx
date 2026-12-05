@@ -183,15 +183,19 @@ pub const StartupState = struct {
         return credential.gatewayTeam();
     }
 
+    /// Moves the credential out. Startup's read no longer holds it, so
+    /// `takeCredentialRead` gives nothing after this.
     pub fn takeCredential(self: *StartupState) ?credentials.Credential {
         const value = self.credential;
         self.credential = null;
+        self.credential_read = null;
         return value;
     }
 
     /// Moves out what startup's credential read found when that read is the
     /// one the caller would make: `provider`'s credential with `preferred`,
-    /// in `mode`. Each Keychain read starts a helper process, so the caller
+    /// in `mode`, compared as `credentials.resolveForProvider` reads
+    /// `preferred` (`credentials.effectivePreferred`). Each Keychain read starts a helper process, so the caller
     /// takes this result instead of reading the store again. Null when startup
     /// made another read or none, or when its credential has since reached
     /// its refresh deadline, so the caller's own read refreshes it.
@@ -202,7 +206,8 @@ pub const StartupState = struct {
         mode: CredentialLoadMode,
     ) ?credentials.Resolution {
         const read = self.credential_read orelse return null;
-        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, preferred) or read.mode != mode) return null;
+        const effective = credentials.effectivePreferred(provider, preferred);
+        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, effective) or read.mode != mode) return null;
         if (self.credential) |credential| {
             if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
         }
@@ -601,7 +606,8 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
-/// The inputs of one `credentials.resolveForProvider` call.
+/// The inputs of one `credentials.resolveForProvider` call, with `preferred`
+/// as that call acts on it (`credentials.effectivePreferred`).
 const CredentialRead = struct {
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
@@ -767,7 +773,7 @@ fn loadStartupStateWithKeychainRead(
             state.fx_login_status = resolution.fx_login_status;
             state.credential_read = .{
                 .provider = state.provider,
-                .preferred = settings.credential_source,
+                .preferred = credentials.effectivePreferred(state.provider, settings.credential_source),
                 .mode = mode,
             };
         }
@@ -1547,4 +1553,78 @@ fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !vo
     var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), text);
+}
+
+/// A startup state that read an fx login for the Gateway with `.fx_login`
+/// preferred. The caller frees it with `deinit`.
+fn testStartupWithRead(alloc: Allocator, refresh_after_ms: ?i64) Allocator.Error!StartupState {
+    return .{
+        .agent_step_limit = 1,
+        .credential = .{
+            .token = try alloc.dupe(u8, "startup-token"),
+            .source = .fx_login,
+            .refresh_after_ms = refresh_after_ms,
+        },
+        .credential_read = .{ .provider = .gateway, .preferred = .fx_login, .mode = .refresh_if_needed },
+    };
+}
+
+test "startup's credential read is taken once, by the read the caller would make" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+
+    const taken = state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed).?;
+    var credential = taken.credential.?;
+    defer credential.deinit(alloc);
+    try std.testing.expectEqualStrings("startup-token", credential.token);
+    try std.testing.expect(state.credential == null);
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+}
+
+test "a startup credential past its refresh deadline is left for a fresh read" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, 1);
+    defer state.deinit(alloc);
+
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+    try std.testing.expect(state.credential != null);
+}
+
+test "another provider, preference, or mode does not take startup's credential read" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { provider: model_provider.ProviderId, preferred: ?credentials.Source, mode: CredentialLoadMode }{
+        .{ .provider = .codex, .preferred = .fx_login, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = .stored_key, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = null, .mode = .refresh_if_needed },
+        .{ .provider = .gateway, .preferred = .fx_login, .mode = .stored },
+    };
+    for (cases) |case| {
+        var state = try testStartupWithRead(alloc, null);
+        defer state.deinit(alloc);
+        try std.testing.expect(state.takeCredentialRead(case.provider, case.preferred, case.mode) == null);
+        try std.testing.expect(state.credential != null);
+    }
+}
+
+test "a startup read is taken by a preference that the provider reads the same way" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+    // Settings preferred a Codex login while the Gateway was selected, which
+    // the Gateway's read treats as no preference.
+    state.credential_read.?.preferred = credentials.effectivePreferred(.gateway, .chatgpt_subscription);
+
+    var taken = state.takeCredentialRead(.gateway, null, .refresh_if_needed).?;
+    if (taken.credential) |*credential| credential.deinit(alloc);
+}
+
+test "takeCredential leaves no startup read to take" {
+    const alloc = std.testing.allocator;
+    var state = try testStartupWithRead(alloc, null);
+    defer state.deinit(alloc);
+
+    var credential = state.takeCredential().?;
+    defer credential.deinit(alloc);
+    try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
 }
