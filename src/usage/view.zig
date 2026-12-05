@@ -3,6 +3,7 @@
 //! when they belong to the current UTC day (`TodayIsToday`).
 
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const cache = @import("cache.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
@@ -98,7 +99,7 @@ pub fn buildParts(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i
     const show_today = period == .today or (period_available and finished_today);
     const today_rows: []const report.ModelRow = if (show_today and today != null) today.?.models else &.{};
 
-    var merged: std.ArrayList(report.ModelRow) = .empty;
+    var merged: collections.List(report.ModelRow) = .empty;
     var totals: report.Totals = .{};
     for ([_][]const report.ModelRow{ finished, today_rows }) |part| {
         for (part) |row| {

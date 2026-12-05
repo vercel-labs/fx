@@ -31,6 +31,14 @@ function evalHomes(): Set<string> {
 }
 
 describe("eval helpers", () => {
+  test("fxChildEnv mutes sound unless the caller sets FX_SOUND", () => {
+    const loud = { FX_SOUND: "max", PATH: "/bin" };
+    expect(fxChildEnv({}, { inherited: loud }).FX_SOUND).toBe("0");
+    expect(fxChildEnv({ FX_SOUND: "1" }, { inherited: loud }).FX_SOUND).toBe("1");
+    expect(fxChildEnv({ FX_SOUND: undefined }, { inherited: loud }).FX_SOUND).toBeUndefined();
+    expect(fxChildEnv({}, { inherited: {} }).FX_SOUND).toBe("0");
+  });
+
   test("passes the selected eval model to fx through FX_MODEL", () => {
     const previous = process.env.FX_MODEL;
     process.env.FX_MODEL = "ambient/model";

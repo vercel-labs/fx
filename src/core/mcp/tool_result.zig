@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -85,9 +86,9 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
 /// The caller owns `model_output`.
 fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_tool_result_bytes: usize) !tool_mcp_runtime.CallResult {
     const raw = if (err == error.NestingTooDeep)
-        try alloc.print("MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
+        try fmt_rt.allocPrint(alloc, "MCP protocol failure: the server's reply is nested deeper than fx accepts ({d} levels)", .{server_json_depth.max_server_json_depth})
     else
-        try alloc.print("MCP protocol failure: {s}", .{@errorName(err)});
+        try fmt_rt.allocPrint(alloc, "MCP protocol failure: {s}", .{@errorName(err)});
     defer alloc.free(raw);
     return .{
         .model_output = try tool_result_limits.prepareModelOutput(alloc, tool_name, raw, max_tool_result_bytes),

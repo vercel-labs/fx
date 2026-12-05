@@ -601,7 +601,7 @@ fn loadFromKeychain(alloc: Allocator, keychain: KeychainBackend) !?Record {
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "Google session load failed step=open_file err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Google session load failed step=open_file err={t}", .{err});
         return session_presence.storageError(auth_file_name, err);
     }) orelse return null;
     defer current.file.close(io_mod.getIo());
@@ -624,7 +624,7 @@ fn parseLoaded(alloc: Allocator, source: []const u8, bytes: []const u8) !Record 
     return parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("auth", "Google session load failed source={s} step=parse err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "Google session load failed source={s} step=parse err={t}", .{ source, err });
             return err;
         },
     };

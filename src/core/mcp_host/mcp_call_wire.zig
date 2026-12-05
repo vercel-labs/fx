@@ -17,6 +17,7 @@
 //! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
 //! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
 const mcp_call = @import("mcp_call.zig");
 const json_depth = @import("../shared/json_depth.zig");
@@ -39,7 +40,7 @@ pub const live_file = "live";
 pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
     const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
     var writer: std.Io.Writer = .fixed(buffer);
-    writer.print("{s}/{s}", .{ dir, live_file }) catch return null;
+    fmt_rt.print(&writer, "{s}/{s}", .{ dir, live_file }) catch return null;
     return writer.buffered();
 }
 
@@ -148,7 +149,7 @@ fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]co
 /// Writes one request line. A call's `arguments_json` must be a JSON object.
 pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Operation) std.Io.Writer.Error!void {
     const hex = tokenHex(token);
-    try writer.print("{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
+    try fmt_rt.print(writer, "{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
     switch (operation) {
         .call => |value| {
             try writer.writeAll(",\"tool\":");
@@ -171,9 +172,9 @@ fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8
 pub const Status = enum { ok, tool_error, failed, denied, refused };
 
 /// Why the bridge refused a request: the core's refusals, and the two the
-/// shell decides before the core sees a request. The core's `not_followed`
-/// goes out as `unauthorized` with its own words, because fx v0.0.18's client
-/// knows only these reasons and reads any other as a lost connection.
+/// shell decides before the core sees a request. fx v0.0.18's client knows
+/// only these reasons and reads any other as a lost connection, so a request
+/// whose wait for a turn ran out goes out as `unauthorized` with its own words.
 pub const Reason = enum {
     closed,
     unauthorized,
@@ -189,7 +190,6 @@ pub const Reason = enum {
             .closed => .closed,
             .unauthorized => .unauthorized,
             .unsupported_version => .unsupported_version,
-            .not_followed => .unauthorized,
             .busy => .busy,
         };
     }
@@ -202,9 +202,9 @@ pub const Header = struct {
 };
 
 pub fn writeHeader(writer: *std.Io.Writer, header: Header) std.Io.Writer.Error!void {
-    try writer.print("{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
-    if (header.reason) |reason| try writer.print(",\"reason\":\"{s}\"", .{@tagName(reason)});
-    try writer.print(",\"bytes\":{d}}}\n", .{header.bytes});
+    try fmt_rt.print(writer, "{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
+    if (header.reason) |reason| try fmt_rt.print(writer, ",\"reason\":\"{s}\"", .{@tagName(reason)});
+    try fmt_rt.print(writer, ",\"bytes\":{d}}}\n", .{header.bytes});
 }
 
 pub const HeaderError = error{ MalformedReply, UnsupportedReply, OutOfMemory };
@@ -306,7 +306,6 @@ test "a reply header round-trips and rejects another version" {
     try std.testing.expectEqual(Status.refused, header.status);
     try std.testing.expectEqual(Reason.busy, header.reason.?);
     try std.testing.expectEqual(@as(u64, 12), header.bytes);
-    try std.testing.expectEqual(Reason.unauthorized, Reason.fromRefusal(.not_followed));
     try std.testing.expectError(error.UnsupportedReply, parseHeader(arena, "{\"v\":2,\"status\":\"ok\",\"bytes\":0}"));
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"maybe\",\"bytes\":0}"));
 }

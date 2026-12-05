@@ -4,6 +4,7 @@
 //! streamed reply. The wire format is `responses_protocol.zig`'s, which the
 //! ChatGPT and Grok adapters share; `configured_transport.zig` sends it.
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -140,7 +141,7 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
         try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll(",\"strict\":true}}");
     }
-    if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
+    if (request.max_output_tokens) |limit| try fmt_rt.print(writer, ",\"max_output_tokens\":{d}", .{limit});
     const effort_fields = if (provider_options.reasoning != null) options.effort_fields orelse request_fragment.Fragment{} else request_fragment.Fragment{};
     try request_fragment.write(writer, options.request_fields, effort_fields);
     try writer.writeByte('}');

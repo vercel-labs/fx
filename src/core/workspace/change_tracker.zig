@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -28,7 +29,7 @@ pub const UndoResult = union(enum) {
 };
 
 pub const ChangeTracker = struct {
-    stack: std.ArrayList(FileOperation) = .empty,
+    stack: collections.List(FileOperation) = .empty,
 
     const max_stack_size: usize = 100;
 
@@ -53,7 +54,7 @@ pub const ChangeTracker = struct {
     pub fn undoLast(self: *ChangeTracker, alloc: Allocator) UndoResult {
         if (self.stack.items.len == 0) return .empty;
 
-        const op = self.stack.pop().?;
+        const op = self.stack.swapRemove(self.stack.items.len - 1);
 
         switch (op.kind) {
             .write, .edit => {

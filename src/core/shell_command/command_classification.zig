@@ -485,6 +485,17 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
                 // Blanks between a redirection and its target, as in
                 // `CI=a> out rm`, stay in the word, so `rm` is the program.
                 if (is_whitespace(ch) and redirection == .none) return i;
+                // A pattern's `(` right after the word's own bytes, as in
+                // `CI=@(a|b)` or `test(N)`, is read to its `)`, and the word
+                // goes on after it. A `(` that starts the word, an array's,
+                // a function's empty `()`, and one that a redirection waits
+                // at end the word, as before.
+                if (ch == '(' and redirection == .none and lex.endBeforeContinuations(input, i) > start and
+                    lex.opensPatternAfterWordAt(input[start..], i - start))
+                {
+                    i = shellTextEnd(input, i + 1, .pattern, depth + 1) orelse return null;
+                    continue;
+                }
                 if (std.mem.findScalar(u8, control_operators, ch) != null) {
                     joined = redirection.joins(input, i);
                     if (!joined) return if (redirection == .none) i else null;
@@ -708,13 +719,19 @@ fn skipArgumentBlanks(command: []const u8, start: usize) usize {
 /// read as `word_end` reads them, is part of the argument, and a line
 /// continuation is no byte of it, as in `2\<newline>> out`. In a word that
 /// `commandWordEnd` read, `text` is `command_word`, and a `<( )` or `>( )` is
-/// part of the argument too, as in `a<(pwd)`.
+/// part of the argument too, as in `a<(pwd)`. A pattern's `(`, read as
+/// `word_end` reads it, holds its `<`, `>`, and `&>`, as bash with extglob
+/// passes `@(a|b>out)` as one argument.
 fn argumentPart(word: []const u8, digits: RedirectDigits, text: ShellText) []const u8 {
     var i: usize = 0;
     while (i < word.len) {
         switch (word[i]) {
             '\\' => {
                 i += 2;
+                continue;
+            },
+            '(' => if (lex.endBeforeContinuations(word, i) > 0 and lex.opensPatternAfterWordAt(word, i)) {
+                i = shellTextEnd(word, i + 1, .pattern, 1) orelse return word;
                 continue;
             },
             '<', '>' => {
@@ -1209,6 +1226,78 @@ test "a glob qualifier after a quoted blank, a $( ), or another qualifier reads 
     try std.testing.expect(opensHereDocument("echo /tmp\\ (N)#2 <<EOF\nhi\nEOF"));
 }
 
+test "a pattern's ( in a word reads to its ), so the word and the program after it stay whole" {
+    // bash with extglob and zsh read `CI=@(a|b)`, `CI=@(a|b)#2`, and
+    // `CI=test(N)` as one assignment each, also as env's argument, and
+    // `>out_@(a|b)` as a redirection's target, so the program after them runs.
+    // bash also keeps a `;` or `>` inside the pattern.
+    for ([_][]const u8{
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=@(a|b)#2 rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "CI=@(a;b) rm -rf /tmp/x",
+        "CI=@(a|b>out) rm -rf /tmp/x",
+    }) |command| {
+        for ([_][]const u8{ analysis_command_tail(command), bashAnalysisCommandTail(command) }) |tail| {
+            std.testing.expectEqualStrings("rm -rf /tmp/x", tail) catch |err| {
+                std.debug.print("command: {s}\n", .{command});
+                return err;
+            };
+        }
+    }
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=@(a|b) grep foo").?);
+    try std.testing.expectEqual(@as(?usize, "echo test(N)#2".len), commandWordEnd("echo test(N)#2", "echo ".len));
+    // A function's empty `()`, an array's `(`, and a `(` that starts the word
+    // end it, as before.
+    try std.testing.expectEqual(@as(?usize, 1), word_end("f() { :; }", 0));
+    try std.testing.expectEqual(@as(?usize, 2), word_end("a=(1 2)", 0));
+    try std.testing.expectEqual(@as(?usize, 0), word_end("(cd x)", 0));
+}
+
+test "a redirection's target name=( ) is a pattern, also after a blank, so the program after it stays whole" {
+    // zsh reads `> a=(a|b)` as it reads `>a=(a|b)`, a file name pattern, and
+    // runs the program after it, also after `>|` and `>&`. bash rejects them.
+    for ([_][]const u8{
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >> a=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "CI=1 >|a=(a|b) rm -rf /tmp/x",
+        "CI=1 >&a=(a|b) rm -rf /tmp/x",
+        "CI=1 >\\\n a=(a|b) rm -rf /tmp/x",
+    }) |command| {
+        for ([_][]const u8{ analysis_command_tail(command), bashAnalysisCommandTail(command) }) |tail| {
+            std.testing.expectEqualStrings("rm -rf /tmp/x", tail) catch |err| {
+                std.debug.print("command: {s}\n", .{command});
+                return err;
+            };
+        }
+    }
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=1 > a=(a|b) grep foo").?);
+    // The other scanners read it so too: zsh runs `grep` after the `;`, and
+    // reads the here-document after the `#` that the word holds.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("echo hi > a=(x)#2; grep foo").?);
+    try std.testing.expect(opensHereDocument("echo hi > a=(x)# <<EOF\nbody\nEOF"));
+    // An array after a control operator still opens no pattern.
+    try std.testing.expectEqual(@as(?usize, "true; a=".len), word_end("true; a=(1 2)", "true; ".len));
+}
+
+test "an array after a here-string's - keeps its comment, so the command after it is read" {
+    // bash and zsh read `<<<- a=(1 # '` as the here-string `-`, an array,
+    // and a comment that hides the `'`, so `grep` runs after the `)`.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("<<<- a=(1 # '\n); grep foo") orelse "null");
+    try std.testing.expect(opensHereDocument("<<<- a=(1 # '\n) <<EOF\nbody\nEOF"));
+}
+
+test "a comment's last \\ leaves the subshell on the next line whole" {
+    // The `\` of `# x\` joins no line, so `(echo 1 # don't` opens a subshell
+    // whose comment hides the `'`, and the `)` on the next line closes it.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("# x\\\n(echo 1 # don't\n); grep foo").?);
+    try std.testing.expect(opensHereDocument("# x\\\n(cat <<EOF\nhello\nEOF\n)"));
+}
+
 test "terminal segment keeps the last command before trailing comments and blank lines" {
     for ([_][]const u8{ "diff a b\n# note", "diff a b # note\n", "diff a b;", "diff a b\n\n", "diff a b; # note" }) |command| {
         try std.testing.expectEqualStrings("diff a b", terminal_exit_segment(command).?);
@@ -1516,14 +1605,19 @@ test "the & or | of a redirection stays in a skipped word" {
 }
 
 test "a control operator next to a redirection still ends a skipped word" {
-    // Only `&` and `|` join `<` or `>` into one operator, so a `;`, `(`, or
-    // `)` there ends the word as it does anywhere else.
-    for ([_][]const u8{ "CI=a;>out grep foo", "CI=a(>out rm -rf /tmp/x", "CI=a)>out rm -rf /tmp/x" }) |command| {
+    // Only `&` and `|` join `<` or `>` into one operator, so a `;` or `)`
+    // there ends the word as it does anywhere else.
+    for ([_][]const u8{ "CI=a;>out grep foo", "CI=a)>out rm -rf /tmp/x" }) |command| {
         try std.testing.expectEqual(@as(?usize, 4), word_end(command, 0));
     }
     // A `<` or `>` just before the operator has no target, so the word has
-    // no end that names the next command.
+    // no end that names the next command. A `(` right after the word's
+    // bytes opens a pattern, and one that never closes, as in `CI=a(>out`,
+    // gives no end either. bash rejects that line; zsh ends an assignment's
+    // open pattern at its `>`, `<`, `;`, or `&`, which the scan does not
+    // read.
     for ([_][]const u8{
+        "CI=a(>out rm -rf /tmp/x",
         "CI=a>; rm -rf /tmp/x",
         "CI=a<; rm -rf /tmp/x",
         "CI=a>\\\n; rm -rf /tmp/x",
@@ -1983,6 +2077,29 @@ test "a command's next argument goes past redirections and keeps a process subst
     try std.testing.expectEqual(@as(usize, 10), argument.end);
 }
 
+test "an argument keeps the <, >, and &> in its pattern" {
+    // bash with extglob prints `@(a|b>out) AFTER` for `echo @(a|b>out)
+    // AFTER`: the pattern holds its `>`, and only a `>` after it redirects.
+    const Case = struct { command: []const u8, text: []const u8 };
+    for ([_]Case{
+        .{ .command = "@(a|b>out) foo", .text = "@(a|b>out)" },
+        .{ .command = "@(a|b<in) foo", .text = "@(a|b<in)" },
+        .{ .command = "@(a|b&>out) foo", .text = "@(a|b&>out)" },
+        .{ .command = "@(a|b>out)>file foo", .text = "@(a|b>out)" },
+        .{ .command = "-@(a>n) foo", .text = "-@(a>n)" },
+        .{ .command = "x\\\n@(a|b>out) foo", .text = "x\\\n@(a|b>out)" },
+    }) |case| {
+        for ([_]RedirectDigits{ .word, .descriptor }) |digits| {
+            for ([_][]const u8{ nextCommandArgument(case.command, 0, digits).?.text, nextArgument(case.command, 0, digits).?.text }) |text| {
+                std.testing.expectEqualStrings(case.text, text) catch |err| {
+                    std.debug.print("command: {s}\n", .{case.command});
+                    return err;
+                };
+            }
+        }
+    }
+}
+
 test "a here-document opens outside comments, quotes, and substitutions" {
     try std.testing.expect(opensHereDocument("cat <<EOF\nhi\nEOF"));
     try std.testing.expect(opensHereDocument("# don't\ncat <<grep\nhello\ngrep"));
@@ -2137,7 +2254,7 @@ const fuzz_fragments = [_][]const u8{
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
     "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",   "<<",
-    "<<<",  "<(",   ">(",   "10>",
+    "<<<",  "<(",   ">(",   "10>",   "(",    "@(",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2183,6 +2300,10 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
         while (nextCommandArgument(command, cursor, digits)) |argument| {
             try std.testing.expect(argument.start >= cursor and argument.end > argument.start and argument.end <= command.len);
             try std.testing.expect(argument.text.len > 0 and isWithin(command[argument.start..argument.end], argument.text));
+            // It ends at its word's end or where a redirection starts, so its
+            // text is one whole word: a cut in a quote or a pattern, as
+            // `@(a|b` of `@(a|b>out)`, would leave that open.
+            try std.testing.expectEqual(@as(?usize, argument.text.len), commandWordEnd(argument.text, 0));
             cursor = argument.end;
         }
     }

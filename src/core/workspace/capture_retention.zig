@@ -98,6 +98,7 @@
 //! `Admission.refusal` says why a capture was refused; nothing is deleted
 //! beyond whole inactive sessions.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -392,7 +393,7 @@ fn maintain(arena: Allocator, io: std.Io, config: Config, captures: []const u8, 
         }
     }
 
-    var evicted: std.ArrayList(Eviction) = .empty;
+    var evicted: collections.List(Eviction) = .empty;
     if (stopped == null) stopped = halted(io, config);
     if (stopped == null and usage.total > config.target) {
         const candidates = try inventory(arena, ready, pass.stores, config.current_key, .{ .deadline = config.deadline });
@@ -623,7 +624,7 @@ const Candidate = struct {
     /// The newest capture's time across the session's refs.
     last: i64,
     orphan: bool = false,
-    refs: std.ArrayList(Ref) = .empty,
+    refs: collections.List(Ref) = .empty,
 
     fn before(_: void, a: Candidate, b: Candidate) bool {
         if (a.orphan != b.orphan) return a.orphan;
@@ -674,7 +675,7 @@ fn isLowerHex(text: []const u8, len: usize) bool {
 /// indexes deleted first, and removes its `prune_marker`. False when a lock
 /// stayed held or git failed; the store is then left unpruned.
 fn collect(arena: Allocator, io: std.Io, ready: safe_git.StoreReady, store_dir: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) Allocator.Error!bool {
-    var locks: std.ArrayList(std.Io.File) = .empty;
+    var locks: collections.List(std.Io.File) = .empty;
     defer for (locks.items) |file| file.close(io);
     const names = try lockStore(arena, io, &locks, store_dir, deadline, cancel) orelse return false;
     // No capture writes an object from here until the locks go, so the
@@ -717,7 +718,7 @@ fn gcCommand(locked_unix_seconds: i64) safe_git.StoreCommand {
 /// object a pack does not hold and prunes nothing. False when a lock stayed
 /// held or git failed.
 fn pack(arena: Allocator, io: std.Io, ready: safe_git.StoreReady, store_dir: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) Allocator.Error!bool {
-    var locks: std.ArrayList(std.Io.File) = .empty;
+    var locks: collections.List(std.Io.File) = .empty;
     defer for (locks.items) |file| file.close(io);
     _ = try lockStore(arena, io, &locks, store_dir, deadline, cancel) orelse return false;
     switch (try capture_store.storeOutput(arena, ready, try capture_store.refStore(arena, store_dir), .repack, .{ .deadline = deadline, .cancel = cancel })) {
@@ -733,7 +734,7 @@ fn pack(arena: Allocator, io: std.Io, ready: safe_git.StoreReady, store_dir: []c
 /// `init.lock`, then each worktree's lock in name order. The files join
 /// `locks`, which the caller closes. The worktree names, or null when a lock
 /// stayed held or the worktrees folder could not be listed in full.
-fn lockStore(arena: Allocator, io: std.Io, locks: *std.ArrayList(std.Io.File), store_dir: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) Allocator.Error!?[]const []const u8 {
+fn lockStore(arena: Allocator, io: std.Io, locks: *collections.List(std.Io.File), store_dir: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) Allocator.Error!?[]const []const u8 {
     // `init.lock` first: a capture that has not passed it has written
     // nothing, and the worktrees listed after it are all there are.
     if (!try lockFile(arena, io, locks, try capture_store.initLockPath(arena, store_dir), store_dir, deadline, cancel)) return null;
@@ -803,7 +804,7 @@ fn countLoose(arena: Allocator, io: std.Io, store_dir: []const u8, limit: usize)
 
 /// Takes an exclusive lock on `path`, waiting until `deadline`; the file
 /// joins `locks`, which the caller closes.
-fn lockFile(arena: Allocator, io: std.Io, locks: *std.ArrayList(std.Io.File), path: []const u8, store_dir: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) Allocator.Error!bool {
+fn lockFile(arena: Allocator, io: std.Io, locks: *collections.List(std.Io.File), path: []const u8, store_dir: []const u8, deadline: std.Io.Clock.Timestamp, cancel: ?*const std.atomic.Value(bool)) Allocator.Error!bool {
     const lock = capture_store.acquireLock(io, path, deadline, cancel) catch |err| {
         capture_store.keepCancel(io, err);
         if (err == error.Busy) debug_trace.logf("workspace", "event=workspace_capture_store_busy store={s}", .{store_dir});
@@ -858,7 +859,7 @@ fn refresh(arena: Allocator, io: std.Io, captures: []const u8, cached: ?Usage, n
         return null;
     };
     defer dir.close(io);
-    var stores: std.ArrayList(StoreUsage) = .empty;
+    var stores: collections.List(StoreUsage) = .empty;
     var beside: u64 = 0;
     var walked = false;
     var walked_paths: std.ArrayList([]const u8) = .empty;
@@ -1022,7 +1023,7 @@ fn parseUsage(arena: Allocator, text: []const u8, now_ms: i64) Allocator.Error!?
     const total = std.fmt.parseInt(u64, header.next() orelse return null, 10) catch return null;
     const maintained_ms = parseTime(header.next() orelse return null, latest) orelse return null;
     if (header.next() != null) return null;
-    var stores: std.ArrayList(StoreUsage) = .empty;
+    var stores: collections.List(StoreUsage) = .empty;
     var sum: u64 = 0;
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, ' ');
@@ -1128,10 +1129,10 @@ const JournalLine = struct {
 /// never followed. A journal over `max_journal_bytes` is rotated first, so
 /// it never grows without a bound.
 fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalLine) !void {
-    const head = try arena.print("{{\"v\":1,\"phase\":\"{s}\",\"at_ms\":{d},\"session_key\":\"{s}\",\"reason\":\"{s}\",\"refs\":{d}", .{ @tagName(entry.phase), entry.at_ms, entry.key, @tagName(entry.reason), entry.refs });
+    const head = try fmt_rt.allocPrint(arena, "{{\"v\":1,\"phase\":\"{s}\",\"at_ms\":{d},\"session_key\":\"{s}\",\"reason\":\"{s}\",\"refs\":{d}", .{ @tagName(entry.phase), entry.at_ms, entry.key, @tagName(entry.reason), entry.refs });
     const line = switch (entry.phase) {
-        .intent => try arena.print("{s}}}\n", .{head}),
-        .done => try arena.print("{s},\"kept\":{d},\"failed\":{d}}}\n", .{ head, entry.kept, entry.failed }),
+        .intent => try fmt_rt.allocPrint(arena, "{s}}}\n", .{head}),
+        .done => try fmt_rt.allocPrint(arena, "{s},\"kept\":{d},\"failed\":{d}}}\n", .{ head, entry.kept, entry.failed }),
     };
     // An exclusive create never follows a symlink, so only a regular file
     // with one link is opened for the append.
@@ -1142,7 +1143,7 @@ fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalL
     defer file.close(io);
     var end = (try file.stat(io)).size;
     if (end > max_journal_bytes) {
-        const rotated = try arena.print("{s}.1", .{path});
+        const rotated = try fmt_rt.allocPrint(arena, "{s}.1", .{path});
         // A failed rename only means the journal keeps growing a while longer.
         const renamed: bool = blk: {
             std.Io.Dir.renameAbsolute(path, rotated, io) catch |err| {
@@ -1546,7 +1547,7 @@ test "capture retention: a store whose worktrees folder cannot be listed is not 
     const store_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
     try tmp.dir.writeFile(io, .{ .sub_path = "init.lock", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "worktrees", .data = "" });
-    var locks: std.ArrayList(std.Io.File) = .empty;
+    var locks: collections.List(std.Io.File) = .empty;
     defer for (locks.items) |file| file.close(io);
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
     const names = try lockStore(arena, io, &locks, store_dir, deadline, null);

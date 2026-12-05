@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -7,6 +8,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const json_number = @import("json_number.zig");
 const json_schema_pattern = @import("json_schema_pattern.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
@@ -397,7 +399,7 @@ fn projectToAcpCreateParamsFallible(
         .request => |request_id| {
             try out.writer.writeAll("\"requestId\":");
             switch (request_id) {
-                .integer => |value| try out.writer.print("{d}", .{value}),
+                .integer => |value| try fmt_rt.print(&out.writer, "{d}", .{value}),
                 .string => |value| {
                     if (value.len == 0 or value.len > limits.max_name_bytes) {
                         return error.InvalidRequest;
@@ -1224,60 +1226,55 @@ fn isSecretField(name: []const u8, title: ?[]const u8) bool {
     return false;
 }
 
-fn containsSecretTerm(value: []const u8) bool {
-    const single_terms = [_][]const u8{
-        "token",          "secret",            "credential",
-        "credentials",    "password",          "passcode",
-        "passphrase",     "otp",               "pin",
-        "apikey",         "apitoken",          "accesstoken",
-        "refreshtoken",   "authtoken",         "bearertoken",
-        "privatekey",     "secretkey",         "signingkey",
-        "sshkey",         "clientsecret",      "authorizationcode",
-        "recoverycode",   "backupcode",        "seedphrase",
-        "recoveryphrase", "creditcard",        "cardnumber",
-        "securitycode",   "paymentcredential", "paymentcredentials",
-        "bankaccount",    "socialsecurity",    "cvv",
-        "cvc",            "paymentcard",       "paymenttoken",
-    };
-    const two_word_terms = [_][2][]const u8{
-        .{ "api", "key" },
-        .{ "api", "token" },
-        .{ "access", "token" },
-        .{ "refresh", "token" },
-        .{ "auth", "token" },
-        .{ "bearer", "token" },
-        .{ "private", "key" },
-        .{ "secret", "key" },
-        .{ "signing", "key" },
-        .{ "ssh", "key" },
-        .{ "client", "secret" },
-        .{ "authorization", "code" },
-        .{ "recovery", "code" },
-        .{ "backup", "code" },
-        .{ "seed", "phrase" },
-        .{ "recovery", "phrase" },
-        .{ "credit", "card" },
-        .{ "card", "number" },
-        .{ "security", "code" },
-        .{ "payment", "credential" },
-        .{ "payment", "credentials" },
-        .{ "payment", "card" },
-        .{ "payment", "token" },
-        .{ "bank", "account" },
-        .{ "social", "security" },
-    };
+const secret_single_terms = packed_words.pack(.{
+    "token",          "secret",            "credential",
+    "credentials",    "password",          "passcode",
+    "passphrase",     "otp",               "pin",
+    "apikey",         "apitoken",          "accesstoken",
+    "refreshtoken",   "authtoken",         "bearertoken",
+    "privatekey",     "secretkey",         "signingkey",
+    "sshkey",         "clientsecret",      "authorizationcode",
+    "recoverycode",   "backupcode",        "seedphrase",
+    "recoveryphrase", "creditcard",        "cardnumber",
+    "securitycode",   "paymentcredential", "paymentcredentials",
+    "bankaccount",    "socialsecurity",    "cvv",
+    "cvc",            "paymentcard",       "paymenttoken",
+});
+const secret_two_word_terms = packed_words.packPairs(.{
+    .{ "api", "key" },
+    .{ "api", "token" },
+    .{ "access", "token" },
+    .{ "refresh", "token" },
+    .{ "auth", "token" },
+    .{ "bearer", "token" },
+    .{ "private", "key" },
+    .{ "secret", "key" },
+    .{ "signing", "key" },
+    .{ "ssh", "key" },
+    .{ "client", "secret" },
+    .{ "authorization", "code" },
+    .{ "recovery", "code" },
+    .{ "backup", "code" },
+    .{ "seed", "phrase" },
+    .{ "recovery", "phrase" },
+    .{ "credit", "card" },
+    .{ "card", "number" },
+    .{ "security", "code" },
+    .{ "payment", "credential" },
+    .{ "payment", "credentials" },
+    .{ "payment", "card" },
+    .{ "payment", "token" },
+    .{ "bank", "account" },
+    .{ "social", "security" },
+});
 
+fn containsSecretTerm(value: []const u8) bool {
     var cursor: usize = 0;
     var previous: ?[]const u8 = null;
     while (nextNormalizedWord(value, &cursor)) |word| {
-        for (single_terms) |term| {
-            if (std.ascii.eqlIgnoreCase(word, term)) return true;
-        }
+        if (packed_words.containsIgnoreCase(&secret_single_terms, word)) return true;
         if (previous) |prior| {
-            for (two_word_terms) |term| {
-                if (std.ascii.eqlIgnoreCase(prior, term[0]) and
-                    std.ascii.eqlIgnoreCase(word, term[1])) return true;
-            }
+            if (packed_words.hasPairIgnoreCase(&secret_two_word_terms, prior, word)) return true;
         }
         previous = word;
     }

@@ -85,6 +85,74 @@ attributes #4 = { cold minsize nounwind }
             speed_shaped_functions(ir, ("core.output.diff.",)),
         )
 
+    def test_includes_hot_inlined_benchmark_functions_and_still_rejects_hash_mismatch(
+        self,
+    ) -> None:
+        ir = """
+define internal void @ui.render_engine.surviving_speed() #3 {
+  ret void
+}
+define internal void @ui.render_engine.surviving_cold() #4 {
+  ret void
+}
+attributes #3 = { nounwind }
+attributes #4 = { cold minsize nounwind }
+"""
+        benchmark = profile_text(
+            ("ui-activity-progress-bench;ui.render_engine.surviving_speed", 11, (100_000,)),
+            ("ui-activity-progress-bench;ui.render_engine.surviving_cold", 12, (10_000,)),
+            ("ui-activity-progress-bench;ui.render_engine.inlined_hot", 101, (10_000,)),
+            ("ui-activity-progress-bench;ui.render_engine.inlined_hot_hash_mismatch", 202, (10_000,)),
+            ("ui-activity-progress-bench;ui.render_engine.inlined_cold_below_cutoff", 302, (500,)),
+            ("ui-activity-progress-bench;ui.render_engine.dead_cold", 303, (1,)),
+            ("ui-activity-progress-bench;other.family.inlined_hot", 404, (10_000,)),
+        )
+        production = profile_text(
+            ("fx;ui.render_engine.surviving_speed", 11, (1,)),
+            ("fx;ui.render_engine.surviving_cold", 12, (1,)),
+            ("fx;ui.render_engine.inlined_hot", 101, (1,)),
+            ("fx;ui.render_engine.inlined_hot_hash_mismatch", 999, (1,)),
+            ("fx;ui.render_engine.inlined_cold_below_cutoff", 302, (1,)),
+            ("fx;ui.render_engine.dead_cold", 303, (1,)),
+            ("fx;other.family.inlined_hot", 404, (1,)),
+        )
+
+        selected = speed_shaped_functions(
+            ir,
+            ("ui.render_engine.",),
+            benchmark_text=benchmark,
+            source_module="ui-activity-progress-bench",
+        )
+        self.assertEqual(
+            (
+                "ui.render_engine.surviving_speed",
+                "ui.render_engine.inlined_hot",
+                "ui.render_engine.inlined_hot_hash_mismatch",
+            ),
+            selected,
+        )
+
+        supplement = extract_compatible_profile(
+            production,
+            benchmark,
+            source_module="ui-activity-progress-bench",
+            destination_module="fx",
+            allowed_prefixes=("ui.render_engine.",),
+            speed_functions=selected,
+        )
+        self.assertEqual(
+            (
+                "fx;ui.render_engine.surviving_speed",
+                "fx;ui.render_engine.inlined_hot",
+            ),
+            supplement.function_names,
+        )
+        self.assertNotIn("inlined_hot_hash_mismatch", supplement.text)
+        self.assertNotIn("inlined_cold_below_cutoff", supplement.text)
+        self.assertNotIn("dead_cold", supplement.text)
+        self.assertNotIn("surviving_cold", supplement.text)
+        self.assertNotIn("other.family.inlined_hot", supplement.text)
+
     def test_verifies_production_functions_are_speed_shaped_or_optimized_away(self) -> None:
         ir = """
 define internal void @core.output.diff.hot() #3 {
