@@ -277,7 +277,11 @@ fn wrapAssistantTextWithBaseGutter(
             var moved_for_orphan = false;
             if (word_breaks.last) |word_break| {
                 const next_word_start = i + unit.byte_len;
-                if (remainingWordWidth(text, next_word_start) > 0 and
+                // Only a word after the break can move down. Spaces in a run
+                // that reaches the row end leave none, and moving them would
+                // start the next row with a space.
+                if (firstVisibleWidth(out.items[word_break.end..]) != null and
+                    remainingWordWidth(text, next_word_start) > 0 and
                     !in_open_line and
                     isFinalWordOnLine(text, next_word_start) and
                     wordBreakFits(out.items[word_break.end..], text, next_word_start, continuation, cols, base_gutter))
@@ -914,7 +918,9 @@ fn isContinuationMarkerSeparator(
     base_gutter: u16,
 ) bool {
     const prefix = continuation orelse return false;
-    return col_before_space == base_gutter + continuationWidth(prefix);
+    // Every space up to the end of the marker is part of it, such as the ones
+    // in `│ │ ` or `1. ☐ `, so the marker never splits at a word break.
+    return col_before_space <= base_gutter + continuationWidth(prefix);
 }
 
 fn wordBreakFits(
@@ -1363,10 +1369,35 @@ test "an open last line closes the styles of the words it holds" {
     try expectOpenWrap(link ++ "alpha beta" ++ "\x1b]8;;\x1b\\", 20, "  " ++ link ++ "alpha\x1b]8;;\x1b\\");
 }
 
+/// `row` without its escape sequences: the cells a person sees.
+fn visibleRowForTest(alloc: Allocator, row: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(row, i);
+            if (end <= i) break;
+            i = end;
+            continue;
+        }
+        try out.append(alloc, row[i]);
+        i += 1;
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') out.items.len -= 1;
+    return out.toOwnedSlice(alloc);
+}
+
 test "the held words of an open line are the ones the closed line moves" {
     const alloc = std.testing.allocator;
-    const line = "aa bbb c dddd ee f gggg hhh i jjjjj kk l mmm nnnnnn o pp";
-    for (8..40) |cols_usize| {
+    const lines = [_][]const u8{
+        "aa bbb c dddd ee f gggg hhh i jjjjj kk l mmm nnnnnn o pp",
+        // Spaces in a run can straddle the row end.
+        "Hello.  world  and   more    words  x yy",
+        // A style escape between two spaces keeps them two word breaks.
+        "x alpha \x1b[1m b\x1b[22m c  dd \x1b[1m e\x1b[22m ff",
+    };
+    for (lines) |line| for (8..40) |cols_usize| {
         const cols: u16 = @intCast(cols_usize);
         var end: usize = 1;
         while (end <= line.len) : (end += 1) {
@@ -1378,13 +1409,16 @@ test "the held words of an open line are the ones the closed line moves" {
                 defer alloc.free(final.bytes);
                 var shown_rows = std.mem.splitScalar(u8, open.bytes, '\n');
                 var final_rows = std.mem.splitScalar(u8, final.bytes, '\n');
-                while (shown_rows.next()) |shown| {
-                    const final_row = final_rows.next() orelse "";
-                    try std.testing.expect(std.mem.startsWith(u8, final_row, std.mem.trimEnd(u8, shown, " ")));
+                while (shown_rows.next()) |shown_bytes| {
+                    const shown = try visibleRowForTest(alloc, shown_bytes);
+                    defer alloc.free(shown);
+                    const final_row = try visibleRowForTest(alloc, final_rows.next() orelse "");
+                    defer alloc.free(final_row);
+                    try std.testing.expect(std.mem.startsWith(u8, final_row, shown));
                 }
             }
         }
-    }
+    };
 }
 
 test "wrapAssistantText wraps plain ascii at cols" {
@@ -1794,10 +1828,12 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         completed,
     );
 
+    // The marker is no word, so as for a one-part marker, `beta` stays with
+    // `alpha`: moving it would leave one word on the row.
     const ordered = try wrapAssistantText(alloc, "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", 20);
     defer alloc.free(ordered);
     try std.testing.expectEqualStrings(
-        "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha\n      beta gamma",
+        "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta\n      gamma",
         ordered,
     );
 
