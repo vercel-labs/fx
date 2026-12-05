@@ -6256,12 +6256,25 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
         return at >= 0 && JSON.parse(text.slice(at + header.length).trim().split("\n")[0]!).work_id === "";
       });
       expect(frames).toHaveLength(0);
+      // An ACP client hears it as agent text when it loads the session, and
+      // the load asks no model.
+      const requests = gateway.requests.length;
+      const client = await AcpRpc.start(fixture, gateway);
+      try {
+        await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+        const told = client.texts("agent_message_chunk").filter((text) => text.includes("can't read what this session's log saved"));
+        expect(told).toEqual(kept ? [] : [notice.slice("fx ask: ".length, -1)]);
+        expect(gateway.requests.length).toBe(requests);
+        expect(await client.close()).toBe(0);
+      } finally {
+        await client.kill();
+      }
     } finally {
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-}, TIMEOUT * 15);
+}, TIMEOUT * 20);
 
 test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its workspace, title and model each as
