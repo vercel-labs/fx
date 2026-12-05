@@ -22440,7 +22440,9 @@ describe("acp: model-independent", () => {
         const record = JSON.parse(sessionLock(root.home, sessionId));
 
         // The client sends many requests and stops reading. Their answers fill the socket, so
-        // one answer's write runs past the leader's one-second limit and that line is cut.
+        // one answer's write runs past the leader's one-second limit and that line is cut. Bun
+        // keeps reading a paused socket while its own writes are still pending, so after the
+        // initialize the flood is made of the shortest requests that get an answer.
         const requests = 6000;
         let received = "";
         stalled = createConnection({ path: record.socket });
@@ -22450,8 +22452,9 @@ describe("acp: model-independent", () => {
           received += chunk;
         });
         stalled.on("connect", () => {
-          for (let id = 1; id <= requests; id++) {
-            stalled!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+          stalled!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+          for (let id = 2; id <= requests; id++) {
+            stalled!.write(`{"jsonrpc":"2.0","id":${id},"method":"x"}\n`);
           }
           stalled!.pause();
         });
