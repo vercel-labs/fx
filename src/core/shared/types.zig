@@ -445,6 +445,20 @@ pub const ToolLifecycleEvent = union(enum) {
         /// describe hooks, as core does. Every message's `rawInput` masks them.
         /// Borrowed for this push only.
         local_arguments_json: ?[]const u8 = null,
+        /// The tool the model invoked, when the row shows the call as another
+        /// one: `toolbox` for a toolbox run that the row shows as the tool it
+        /// runs. Null when `tool_name` is the invoked tool. Borrowed for this
+        /// push only.
+        invoked_tool: ?[]const u8 = null,
+        /// The label the model's provider gave the call when its arguments
+        /// ended (for fx's Gateway, the first string in them, so argument
+        /// text): its secrets masked, its control bytes as they are. Null
+        /// when the provider gave none. Borrowed for this push only.
+        label_value: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen: the provider's label with its
+        /// secrets, as the TUI's own row shows it. No message writes it.
+        /// Borrowed for this push only.
+        local_label_value: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,

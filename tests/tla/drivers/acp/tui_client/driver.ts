@@ -24,7 +24,8 @@
 // Gateway.
 //
 // The story covers these hook points: the loop's events (text, progress,
-// model calls, a tool's card), a call's start and completion (a shell call,
+// model calls, a tool's card, a streamed row with the label the provider gave
+// it), a call's start and completion (a shell call,
 // a shell command whose output holds an escape sequence and a byte that is
 // not UTF-8 and that exits 2, a shell request with an invalid field, a
 // call that a deny rule refuses, a read whose arguments stream in first, so
@@ -431,6 +432,12 @@ try {
       failed = true;
       console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}, not denied, notExecuted, scopedInstructionsPending`);
     } else console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}`);
+    // The streamed read's row names the label the provider gave it when its arguments ended.
+    const labels = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.providerLabel).filter((value) => value !== undefined);
+    if (!labels.includes("note.txt")) {
+      failed = true;
+      console.log(`${side}: the streamed rows name the provider labels ${JSON.stringify(labels)}, not "note.txt"`);
+    } else console.log(`${side}: the streamed rows name the provider labels ${JSON.stringify(labels)}`);
   }
   // The shadow changes nothing the TUI shows: no warning for an edit it could not report.
   if (built.screen.includes(UNREPORTED_EDIT)) {

@@ -6192,6 +6192,32 @@ test "a copied start event keeps the leader's unmasked arguments, and a failed c
     }
 }
 
+test "a copied streamed row keeps the tool the model invoked and the provider's label, masked and the leader's own" {
+    const alloc = std.testing.allocator;
+    const event: types.ToolLifecycleEvent = .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "a" },
+        .tool_name = "glob_files",
+        .activity_kind = .list,
+        .invoked_tool = "toolbox",
+        .label_value = "keys/[redacted]",
+        .local_label_value = "keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt",
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const copied = copy.provisional;
+    inline for (.{ "invoked_tool", "label_value", "local_label_value" }) |field| {
+        const value = @field(copied, field) orelse return error.TestExpectedCopy;
+        try std.testing.expectEqualStrings(@field(event.provisional, field).?, value);
+        // A copy, so the push may free the event's own bytes.
+        try std.testing.expect(value.ptr != @field(event.provisional, field).?.ptr);
+    }
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
 fn dupeToolResultMemory(
     alloc: std.mem.Allocator,
     source: ?types.ToolResultMemory,
