@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -85,7 +86,7 @@ pub fn reportUserSettingsCommit(
     try appendShadowedUserSources(&out.writer, patch, detailed.sources);
     try appendCommitCleanup(&out.writer, outcome);
     if (session_error) |err| {
-        try out.writer.print("; current-session recovery degraded ({s})", .{@errorName(err)});
+        try fmt_rt.print(&out.writer, "; current-session recovery degraded ({s})", .{@errorName(err)});
     }
     const text = try out.toOwnedSlice();
     defer app.alloc.free(text);
@@ -106,13 +107,14 @@ fn writeUserSettingsCommitUnknownSource(
     var out: std.Io.Writer.Allocating = .init(app.alloc);
     defer out.deinit();
 
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         "saved to global settings (scope=global); next-startup source unknown ({s})",
         .{@errorName(resolution_error)},
     );
     try appendCommitCleanup(&out.writer, outcome);
     if (session_error) |err| {
-        try out.writer.print("; current-session recovery degraded ({s})", .{@errorName(err)});
+        try fmt_rt.print(&out.writer, "; current-session recovery degraded ({s})", .{@errorName(err)});
     }
     const text = try out.toOwnedSlice();
     defer app.alloc.free(text);
@@ -130,12 +132,14 @@ pub fn reportUserSettingsFailure(
     defer out.deinit();
 
     if (err == error.SettingsCommitIndeterminate) {
-        try out.writer.print(
+        try fmt_rt.print(
+            &out.writer,
             "global settings persistence uncertain (scope=global, error={s})",
             .{@errorName(err)},
         );
     } else {
-        try out.writer.print(
+        try fmt_rt.print(
+            &out.writer,
             "{s}not saved to global settings ({s})",
             .{ if (runtime_changed) "active for this process but " else "", @errorName(err) },
         );
@@ -254,7 +258,7 @@ fn appendShadowedUserSource(
     } else {
         try writer.writeAll(", ");
     }
-    try writer.print("{s}={s}", .{ field, @tagName(source) });
+    try fmt_rt.print(writer, "{s}={s}", .{ field, @tagName(source) });
 }
 
 fn appendCommitCleanup(writer: *std.Io.Writer, outcome: config_runtime.CommitOutcome) !void {
@@ -266,7 +270,8 @@ fn appendCommitCleanup(writer: *std.Io.Writer, outcome: config_runtime.CommitOut
 
 fn appendLegacyCleanup(writer: *std.Io.Writer, cleanup: config_runtime.LegacyCleanup) !void {
     if (cleanup.fields_removed > 0) {
-        try writer.print(
+        try fmt_rt.print(
+            writer,
             "; normalized {d} legacy value{s} across {d} workspace{s}",
             .{
                 cleanup.fields_removed,
@@ -277,7 +282,7 @@ fn appendLegacyCleanup(writer: *std.Io.Writer, cleanup: config_runtime.LegacyCle
         );
     }
     for (cleanup.recovery_paths) |path| {
-        try writer.print("; recovery={s}", .{path});
+        try fmt_rt.print(writer, "; recovery={s}", .{path});
     }
 }
 
@@ -659,7 +664,8 @@ pub fn Commands(comptime App: type) type {
                 target.pattern,
                 .allow,
             ) catch |err| {
-                const notice_rule_write_fail = try app.alloc.print(
+                const notice_rule_write_fail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "failed to add rule to settings (scope={s}, error={s})",
                     .{ allowlistScopeWord(permission_scope), @errorName(err) },
                 );
@@ -700,7 +706,8 @@ pub fn Commands(comptime App: type) type {
                 target.category,
                 target.pattern,
             ) catch |err| {
-                const notice = try app.alloc.print(
+                const notice = try fmt_rt.allocPrint(
+                    app.alloc,
                     "failed to remove rule from settings (scope={s}, error={s})",
                     .{ allowlistScopeWord(permission_scope), @errorName(err) },
                 );
@@ -744,7 +751,8 @@ pub fn Commands(comptime App: type) type {
                 permissionWorkspaceRoot(app, permission_scope),
                 reset_scope,
             ) catch |err| {
-                const notice_reset_fail = try app.alloc.print(
+                const notice_reset_fail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "failed to reset rules in settings (scope={s}, error={s})",
                     .{ allowlistScopeWord(permission_scope), @errorName(err) },
                 );
@@ -764,7 +772,8 @@ pub fn Commands(comptime App: type) type {
             };
 
             var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                const msg = try app.alloc.print(
+                const msg = try fmt_rt.allocPrint(
+                    app.alloc,
                     "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
                     .{
                         allowlistResetScopeLabel(reset_scope),
@@ -780,7 +789,8 @@ pub fn Commands(comptime App: type) type {
             };
             defer detailed.deinit(app.alloc);
             if (postCommitResolutionError(detailed)) |err| {
-                const msg = try app.alloc.print(
+                const msg = try fmt_rt.allocPrint(
+                    app.alloc,
                     "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
                     .{
                         allowlistResetScopeLabel(reset_scope),
@@ -797,7 +807,8 @@ pub fn Commands(comptime App: type) type {
             replaceEffectivePermissionRules(app, &detailed);
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
-            const msg = try app.alloc.print(
+            const msg = try fmt_rt.allocPrint(
+                app.alloc,
                 "reset {s}: removed {d} rule{s} (scope={s}){s}{s}",
                 .{
                     allowlistResetScopeLabel(reset_scope),
@@ -1414,7 +1425,8 @@ pub fn Commands(comptime App: type) type {
             target: AllowlistTarget,
         ) !void {
             var detailed = loadDetailedSettingsForNotice(app) catch |err| {
-                const detail = try app.alloc.print(
+                const detail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "saved but effective source unknown and runtime reload failed ({s})",
                     .{@errorName(err)},
                 );
@@ -1426,7 +1438,8 @@ pub fn Commands(comptime App: type) type {
             };
             defer detailed.deinit(app.alloc);
             if (postCommitResolutionError(detailed)) |err| {
-                const detail = try app.alloc.print(
+                const detail = try fmt_rt.allocPrint(
+                    app.alloc,
                     "saved but effective source unknown and runtime reload failed ({s})",
                     .{@errorName(err)},
                 );
@@ -1440,7 +1453,7 @@ pub fn Commands(comptime App: type) type {
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
             const detail = if (shadow.len > 0)
-                try app.alloc.print("global rules shadowed by {s}", .{shadow})
+                try fmt_rt.allocPrint(app.alloc, "global rules shadowed by {s}", .{shadow})
             else
                 try app.alloc.dupe(u8, "");
             defer app.alloc.free(detail);
@@ -1480,21 +1493,21 @@ pub fn Commands(comptime App: type) type {
             defer out.deinit();
 
             if (hasAllowlistRules(rules)) {
-                try out.writer.print("{s} persistent allow rules:\n", .{allowlistViewWord(view)});
+                try fmt_rt.print(&out.writer, "{s} persistent allow rules:\n", .{allowlistViewWord(view)});
                 try writeAllowlistRuleGroups(&out.writer, rules);
             } else {
-                try out.writer.print("{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
+                try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
             }
             const shadow = permissionShadowLabel(detailed.permission_sources, .user);
             if ((view == .effective or view == .user) and
                 detailed.permission_sources.user.rules.len > 0 and
                 shadow.len > 0)
             {
-                try out.writer.print("global rules are shadowed by {s}\n", .{shadow});
+                try fmt_rt.print(&out.writer, "global rules are shadowed by {s}\n", .{shadow});
             }
             const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
             if (web_fetch_warning_count > 0) {
-                try out.writer.print("ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
+                try fmt_rt.print(&out.writer, "ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
                     web_fetch_warning_count,
                     if (web_fetch_warning_count == 1) "" else "s",
                 });
@@ -1535,7 +1548,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn writeSettingsLoadError(app: *App, err: anyerror) !void {
-            const msg = try app.alloc.print("Failed to load settings: {s}", .{@errorName(err)});
+            const msg = try fmt_rt.allocPrint(app.alloc, "Failed to load settings: {s}", .{@errorName(err)});
             defer app.alloc.free(msg);
             try app.writeDomainNotice(.{ .topic = "settings", .tone = .@"error", .body = msg }, true);
         }
@@ -2283,7 +2296,7 @@ fn formatAllowlistChange(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("{s} ", .{verb});
+    try fmt_rt.print(&out.writer, "{s} ", .{verb});
     const pattern = text_utils.terminalSafe(target.pattern);
     switch (target.kind) {
         .command => try out.writer.print("command: \"{f}\"", .{pattern}),
@@ -2291,8 +2304,8 @@ fn formatAllowlistChange(
         .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
         .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
     }
-    try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
-    if (detail.len > 0) try out.writer.print("; {s}", .{detail});
+    try fmt_rt.print(&out.writer, " (scope={s})", .{allowlistScopeWord(permission_scope)});
+    if (detail.len > 0) try fmt_rt.print(&out.writer, "; {s}", .{detail});
     return out.toOwnedSlice();
 }
 
