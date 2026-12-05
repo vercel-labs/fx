@@ -1911,6 +1911,44 @@ test "a call's start and a streamed row keep their unmasked arguments for the le
     try std.testing.expectEqualStrings(streamed, provisional.local_arguments_json orelse "");
 }
 
+// The leader TUI encodes a streamed row's label itself, at each use: the
+// 240-byte cut of the row, and the 4 KiB cut of a row a cancel or a cut ends.
+// Core hands it the label as the call has it, cut only where neither use can
+// tell, so a label far past 4 KiB costs the push no more than its first bytes.
+test "a streamed row's unmasked target keeps the label raw, cut where no use can tell" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    // A C1 control first, so the encoded label is longer than the raw one,
+    // and a euro sign across the last byte core keeps.
+    const middle: [4093]u8 = @splat('a');
+    const tail: [1000]u8 = @splat('b');
+    const label = "\xc2\x9b" ++ middle ++ "\xe2\x82\xac" ++ tail;
+    const keep = diff.max_encoded_label_bytes + 1;
+    const arguments = "{\"path\":\"" ++ label ++ "\",\"start_li";
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", null, arguments);
+    const provisional = capture.events.items[0].provisional;
+    const local_target = provisional.local_target orelse "";
+    try std.testing.expectEqualStrings(label[0..keep], local_target);
+
+    const row = (try text_utils.encodeTerminalSafe(arena, local_target, 240)).bytes;
+    try std.testing.expectEqualStrings((try text_utils.encodeTerminalSafe(arena, label, 240)).bytes, row);
+    try std.testing.expectEqualStrings(row, provisional.target orelse "");
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&buf, "Reading", row), capture.events.items[1].progress.text);
+
+    try statuses.finishTrackedCancelled(&hooks, alloc, arena, 5);
+    const cut_row = (try text_utils.encodeTerminalSafe(arena, local_target, diff.max_encoded_label_bytes)).bytes;
+    try std.testing.expectEqualStrings((try text_utils.encodeTerminalSafe(arena, label, diff.max_encoded_label_bytes)).bytes, cut_row);
+    try std.testing.expectEqualStrings(try arena.print("Cancelled {s}", .{cut_row}), capture.events.items[2].terminal.outcome.summary);
+}
+
 // A front end words a card's row itself, from facts: what the call works on
 // at its start, and how it ended at its end. Both hosts send the same facts,
 // since core makes them, while each host words the summary its own way.

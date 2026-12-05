@@ -382,6 +382,41 @@ pub fn encodeTerminalSafe(
     };
 }
 
+/// The first bytes of `raw` that `encodeTerminalSafe` reads at any limit up
+/// to `max_encoded_bytes`: it encodes this prefix exactly as it encodes all of
+/// `raw`. Every byte encodes to at least one byte, so no such limit holds more
+/// than `max_encoded_bytes` source bytes, and the byte after them only decides
+/// that the text is cut; a UTF-8 sequence the prefix cuts in two encodes as a
+/// `\xNN` escape at least as long as the whole sequence, which fits no better.
+pub fn terminalSafeSourcePrefix(raw: []const u8, max_encoded_bytes: usize) []const u8 {
+    _ = max_encoded_bytes;
+    return raw;
+}
+
+test "a label's first bytes past the encoding limit encode as the whole label does" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{ "a", " ", "\x1b", "\x7f", "\xff", "\xe2\x82\xac", "\xc2\x9b", "\xf0\x9f\x98\x80", "\xe2\x82", "\xc3\xa9" };
+    var prng = std.Random.DefaultPrng.init(0x5141c2);
+    const random = prng.random();
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (0..400) |_| {
+        raw.clearRetainingCapacity();
+        for (0..random.uintAtMost(usize, 80)) |_| try raw.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        const max = random.uintAtMost(usize, 64);
+        const prefix = terminalSafeSourcePrefix(raw.items, max);
+        try std.testing.expectEqual(@min(raw.items.len, max + 1), prefix.len);
+        for (0..max + 1) |limit| {
+            const whole = try encodeTerminalSafe(alloc, raw.items, limit);
+            defer alloc.free(whole.bytes);
+            const cut = try encodeTerminalSafe(alloc, prefix, limit);
+            defer alloc.free(cut.bytes);
+            try std.testing.expectEqualStrings(whole.bytes, cut.bytes);
+            try std.testing.expectEqual(whole.truncated, cut.truncated);
+        }
+    }
+}
+
 /// Like `encodeTerminalSafe`, but first flattens every run of ASCII
 /// whitespace (including line breaks and tabs) into a single space and trims
 /// the ends, so multi-line human-readable text stays readable inside a

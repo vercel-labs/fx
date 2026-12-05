@@ -378,11 +378,15 @@ pub const ToolLifecycleEvent = union(enum) {
         /// file a read opens, with control bytes written as visible text;
         /// null until its arguments name it. Borrowed for this push only.
         target: ?[]const u8 = null,
-        /// Local to the leader TUI's own screen, never encoded: `target` with
-        /// its secrets as the call has them, which the TUI's own row and
-        /// Ctrl+O show, as they did before `target` was masked. No message
-        /// writes it, as no message writes the reply's staged source.
-        /// Borrowed for this push only.
+        /// Local to the leader TUI's own screen, never encoded: the label
+        /// `target` names, with its secrets and control bytes as the call has
+        /// them, which the TUI's own row and Ctrl+O show, as they did before
+        /// `target` was masked. Each use encodes it as core does: the row at
+        /// 240 bytes, a row a cancel or a cut ends at `max_encoded_label_bytes`.
+        /// Core keeps only its first `max_encoded_label_bytes + 1` bytes
+        /// (`text_utils.terminalSafeSourcePrefix`), which every such use encodes
+        /// as it encodes the whole label. No message writes it, as no message
+        /// writes the reply's staged source. Borrowed for this push only.
         local_target: ?[]const u8 = null,
         /// Local to the leader TUI's own screen, never encoded: the call's
         /// arguments as streamed so far, whole or not, with their secrets, for
