@@ -28,6 +28,7 @@ const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
 const idle_control = @import("idle_control.zig");
 const dropped_tools = @import("dropped_tools.zig");
+const process_door = @import("process_door.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -968,7 +969,7 @@ fn ownerLoop(owner: *Owner) void {
     const gpa = owner.gpa;
     var engine_value: engine.Engine = undefined;
     const proxies = net_proxy.proxies();
-    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
+    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
         .client = .{ .info = .{ .name = "fx", .version = owner.client_version }, .capabilities = "{\"elicitation\":{\"form\":{},\"url\":{}}}" },
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),

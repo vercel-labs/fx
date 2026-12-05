@@ -1806,6 +1806,20 @@ test "a # in a pattern or right after its ) starts no comment, and a newline in 
     );
 }
 
+test "a redirection's target name=( ) is a pattern, also after a blank, so a # after its ) starts no comment" {
+    // zsh reads `> a=(x)#'q<newline>r'` as it reads `>a=(x)#'q<newline>r'`:
+    // the `#` is part of the target, and its `'` opens a quote that the next
+    // line closes.
+    try expectPromptedCommands(
+        "$ echo hi > a=(x)#'q\nr'\nout\n" ++
+            "$ echo hi >| a=(x)#'q\nr'\nout\n" ++
+            "$ echo next\nnext\n",
+        "echo hi > a=(x)#'q\nr'\n" ++
+            "echo hi >| a=(x)#'q\nr'\n" ++
+            "echo next\n",
+    );
+}
+
 test "a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment" {
     // bash reads `f\@()`, `f\@( )`, and `f\*()` as a function's empty `()`,
     // also past a line continuation, so the `#` after the `)` starts a

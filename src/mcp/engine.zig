@@ -649,6 +649,7 @@ pub const Engine = struct {
                     .trace = tracer,
                     .bell = &e.bell,
                     .stderr = .{ .context = slot, .line = logLine },
+                    .spawner = e.host.spawner,
                 } },
             },
             .client = e.options.client,
