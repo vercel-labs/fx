@@ -4,6 +4,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
+const command_stop = @import("command_stop.zig");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -1260,7 +1261,11 @@ fn foreground_supervisor_fallback_deadline_ms(deadline_ms: ?i64) ?i64 {
     return deadline +| foreground_supervisor_handoff_ms;
 }
 
+/// Reads a command's cancel or force flag. Once a close stopped the commands,
+/// both read set, so every command stops as a forced cancel stops it
+/// (`command_stop`).
 fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
+    if (command_stop.requested()) return true;
     return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
 }
 
@@ -1637,6 +1642,9 @@ fn executeProcessWithInput(
     var environment = try io_mod.cloneEnvironMap(scratch);
     defer environment.deinit();
     try applyCommandEnvironment(&environment, cfg);
+    // Released after the cleanup below, once the process is gone.
+    try command_stop.enter();
+    defer command_stop.leave();
     var child = try std.process.spawn(io_mod.getIo(), .{
         .argv = argv,
         .stdin = if (closed_input) .pipe else .ignore,
@@ -1761,6 +1769,10 @@ fn executeProcessWithDetachedSession(
     try helper_argv.append(scratch, control_text);
     try helper_argv.appendSlice(scratch, argv);
 
+    // Released after the cleanup below, once the supervisor is gone, and
+    // with it the command's tree.
+    try command_stop.enter();
+    defer command_stop.leave();
     const started_ms = io_mod.milliTimestamp();
     // The supervisor passes its environment through to the target shell.
     var child = try std.process.spawn(io_mod.getIo(), .{
@@ -2033,6 +2045,9 @@ fn executeProcessWithScriptUnisolated(
     script: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !CollectedProcess {
+    // Released after the cleanup below, once the process is gone.
+    try command_stop.enter();
+    defer command_stop.leave();
     const started_ms = io_mod.milliTimestamp();
     var child = try std.process.spawn(io_mod.getIo(), .{
         .argv = argv,

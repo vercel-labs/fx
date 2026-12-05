@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const owner_client = @import("owner_client.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -70,6 +71,23 @@ const refresh_retry_ms: u32 = 20;
 pub fn signalServersForExit() void {
     if (comptime host_target.is_wasm) return;
     mcp.stdio.signalAllForExit(io_mod.getIo());
+}
+
+/// For a close, after its save: every stdio server this process runs gets
+/// SIGTERM, as for an exit, and every connection to the shared MCP owner
+/// ends, so the owner drops this process's calls and stops each server only
+/// this process held. Nothing waits.
+pub fn stopServersForClose() void {
+    if (comptime host_target.is_wasm) return;
+    signalServersForExit();
+    owner_client.endEveryConnection(io_mod.getIo());
+}
+
+/// Test-only: after a test that signalled the servers for exit and went on.
+pub fn resetServersExitForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetServersExitForTest is test-only");
+    if (comptime host_target.is_wasm) return;
+    mcp.stdio.resetExitForTest();
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until

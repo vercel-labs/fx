@@ -28,13 +28,15 @@
 (*   outside and is a close, as in the interactive app.                    *)
 (* - Close: SIGTERM or SIGHUP, and in `fx acp` the end of its input while  *)
 (*   a turn runs. The closer, which the interactive app shares, takes      *)
-(*   three steps: its handler takes the signal and wakes the closer        *)
+(*   four steps: its handler takes the signal and wakes the closer        *)
 (*   thread; that thread saves every request in flight marked clean        *)
-(*   (RequestRecovery.closeActive); then, after it stops fx's process      *)
-(*   groups, it ends fx by the signal. Between the steps the turn's thread *)
-(*   still runs: a request can start, a reply can arrive, and a running    *)
-(*   tool can end. Once the save is done, the turn holds at its next send, *)
-(*   hook, or tool start, so the saved records stay the last true state.   *)
+(*   (RequestRecovery.closeActive); it stops every process fx started,     *)
+(*   the running tools' commands included, and waits for them; then it     *)
+(*   ends fx by the signal. Between the steps the turn's thread still      *)
+(*   runs: a request can start, a reply can arrive, and a running tool can *)
+(*   end. Once the save is done, the turn holds at its next send, hook, or *)
+(*   tool start, so the saved records stay the last true state. A tool     *)
+(*   whose command the close stopped holds too and saves no end.           *)
 (* - Kill: SIGKILL or a crash. The log stays as it was.                    *)
 (* - Exit: the turn ended, or no turn ran. The host first claims the end   *)
 (*   of fx (`closer.claimExit`), then fx ends normally. The claim waits    *)
@@ -70,7 +72,8 @@ CONSTANTS
 Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "no_latch", "latch_skips_record_only", "replay_skips_hold",
          "exit_checks_latch_only", "eof_skips_claim", "review_skips_hold",
-         "hook_skips_hold", "tool_send_skips_hold", "late_end_skips_hold"}
+         "hook_skips_hold", "tool_send_skips_hold", "late_end_skips_hold",
+         "close_skips_stop", "stopped_tool_saves"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -96,13 +99,19 @@ VARIABLES
     hooked,   \* the hooks of the turn's coming step ran
     reviewed, \* the safety review of the reply's tools answered
     ended,    \* "no", or how the process ended
-    endedIn   \* the phase the process was in when it ended
+    endedIn,  \* the phase the process was in when it ended
+    procs,    \* the running tools' processes, such as a shell command:
+              \* "none", "running", or "stopped" by the close
+    stopRan   \* the close stopped every process fx started
 
 \* The steps beside the turn's sends and tools.
 beside == <<hooked, reviewed>>
 
+\* The processes fx started, and the close's stop of them.
+processes == <<procs, stopRan>>
+
 vars == <<phase, sent, turn, rec, closed, replayed, taken, claimed, closing,
-          stepped, ended, endedIn, beside>>
+          stepped, ended, endedIn, beside, processes>>
 
 Phases == {"idle", "send", "refused", "reply", "tool", "tooldone", "done"}
 Ends == {"no", "int", "term", "hup", "eof", "kill", "exit"}
@@ -141,6 +150,8 @@ TypeOK ==
     /\ endedIn \in Phases
     /\ hooked \in BOOLEAN
     /\ reviewed \in BOOLEAN
+    /\ procs \in {"none", "running", "stopped"}
+    /\ stopRan \in BOOLEAN
 
 Init ==
     /\ phase = "idle"
@@ -157,6 +168,8 @@ Init ==
     /\ endedIn = "idle"
     /\ hooked = FALSE
     /\ reviewed = FALSE
+    /\ procs = "none"
+    /\ stopRan = FALSE
 
 \* What a send of `kind` needs: "next" is the turn's next request, and
 \* "replay" the same request sent again after the gateway refused its
@@ -199,7 +212,7 @@ SendModel(kind) ==
     /\ stepped' = (stepped \/ Closing)
     /\ hooked' = FALSE
     /\ reviewed' = FALSE
-    /\ UNCHANGED <<taken, claimed, closing, ended, endedIn>>
+    /\ UNCHANGED <<taken, claimed, closing, ended, endedIn, processes>>
 
 \* The hooks of the turn's coming step run: PreModelRequest before a send,
 \* and PostModelRequest and PreToolUse before the reply's tools.
@@ -212,7 +225,7 @@ Hook ==
     /\ hooked' = TRUE
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, ended, endedIn, reviewed>>
+                   closing, ended, endedIn, reviewed, processes>>
 
 \* auto mode sends the reply's tools to the safety review, a model request
 \* of its own that keeps no record, after their hooks ran.
@@ -226,7 +239,7 @@ Review ==
     /\ reviewed' = TRUE
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, ended, endedIn, hooked>>
+                   closing, ended, endedIn, hooked, processes>>
 
 \* The gateway refuses the request's sign-in, once for each request: a
 \* refresh gets a new one, and the turn sends the same request again. The
@@ -237,7 +250,7 @@ Refuse ==
     /\ ~replayed
     /\ phase' = "refused"
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside>>
+                   stepped, ended, endedIn, beside, processes>>
 
 \* The reply arrives, and the write that saves it clears the record, unless
 \* the request was closed: then the clean record stays.
@@ -247,8 +260,10 @@ Respond ==
     /\ phase' = "reply"
     /\ rec' = IF closed THEN rec ELSE "none"
     /\ UNCHANGED <<sent, turn, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside>>
+                   stepped, ended, endedIn, beside, processes>>
 
+\* The reply's tools start. Some run a process of their own, as a shell
+\* command does; others run in fx, as web_fetch does.
 StartTools ==
     /\ ended = "no"
     /\ ~Held
@@ -258,8 +273,9 @@ StartTools ==
     /\ stepped' = (stepped \/ Closing)
     /\ hooked' = FALSE
     /\ reviewed' = FALSE
+    /\ procs' \in {"none", "running"}
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   ended, endedIn>>
+                   ended, endedIn, stopRan>>
 
 \* A running tool sends a request of its own: web_fetch resolves and
 \* connects past `net_proxy.open`, and each lookup and connect holds.
@@ -270,7 +286,7 @@ ToolSend ==
     /\ ~(Held /\ Bug # "tool_send_skips_hold")
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, ended, endedIn, beside>>
+                   closing, ended, endedIn, beside, processes>>
 
 \* After the close's save, a cancel can still reach the turn, a client's
 \* `session/cancel` or Esc, or the turn can fail, as an open that walked
@@ -286,18 +302,23 @@ LateEnd ==
     /\ rec' = "none"
     /\ stepped' = TRUE
     /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing,
-                   ended, endedIn, beside>>
+                   ended, endedIn, beside, processes>>
 
-\* The tools end, and their results are saved. A tool that started before
-\* the close's save runs to its end: the closer's `stopAll` stops only the
-\* process groups fx lists, such as a sign-in helper or git, not a running
-\* shell command.
+\* The tools end, and their results are saved. A tool can end on its own
+\* after the close's save, until the close stops its process. One whose
+\* process the close stopped, a command or the server an MCP call waits
+\* on, saves no end: its thread holds (`close_latch.holdToolEnd`,
+\* `command_stop.leave`), so the log keeps the call running, and the next
+\* launch tells the model it may have partly run. stopped_tool_saves plants
+\* a stopped command whose cancelled result is saved.
 ToolsEnd ==
     /\ ended = "no"
     /\ phase = "tool"
+    /\ (procs # "stopped" \/ Bug = "stopped_tool_saves")
     /\ phase' = "tooldone"
+    /\ procs' = IF procs = "running" THEN "none" ELSE procs
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside>>
+                   stepped, ended, endedIn, beside, stopRan>>
 
 \* The turn ends and is committed.
 Finish ==
@@ -307,13 +328,13 @@ Finish ==
     /\ turn' = "done"
     /\ rec' = "none"
     /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing, stepped,
-                   ended, endedIn, beside>>
+                   ended, endedIn, beside, processes>>
 
 End(how) ==
     /\ ended' = how
     /\ endedIn' = phase
     /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing, stepped,
-                   beside>>
+                   beside, processes>>
 
 \* The running turn is cancelled, as Esc does: it is committed `cancel`
 \* and its record is cleared.
@@ -350,7 +371,7 @@ Closes(how) ==
 Take(how) ==
     /\ taken' = how
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, claimed, closing,
-                   stepped, ended, endedIn, beside>>
+                   stepped, ended, endedIn, beside, processes>>
 
 \* The closer thread's first step: `closeActive` saves the request in
 \* flight marked clean and closes it, and sets the latch. The turn stays
@@ -364,16 +385,31 @@ CloseSave ==
     /\ closed' = (closed \/ InFlight)
     /\ closing' = taken
     /\ UNCHANGED <<phase, sent, turn, replayed, taken, claimed, stepped, ended,
-                   endedIn, beside>>
+                   endedIn, beside, processes>>
 
-\* The closer's last step, after `stopAll`: fx ends by the signal.
+\* The closer's step after the save: it stops every process fx started,
+\* the running tools' commands, terminals, hooks, servers, and helper
+\* groups, and waits for the commands to be gone (`closer.stopEveryProcess`).
+\* close_skips_stop plants fx before this change, where the stop reached
+\* only the helper groups fx lists, and a running shell command ran on.
+CloseStop ==
+    /\ ended = "no"
+    /\ Closing
+    /\ ~stopRan
+    /\ stopRan' = TRUE
+    /\ procs' = IF procs = "running" /\ Bug # "close_skips_stop" THEN "stopped" ELSE procs
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, ended, endedIn, beside>>
+
+\* The closer's last step, after the stop: fx ends by the signal.
 CloseExit ==
     /\ ended = "no"
     /\ Closing
+    /\ stopRan
     /\ ended' = closing
     /\ endedIn' = phase
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, stepped, beside>>
+                   closing, stepped, beside, processes>>
 
 \* eof_skips_claim plants `fx acp` before this change: its end of input
 \* closes on the reader's own thread without the closer's claim, so after
@@ -421,7 +457,7 @@ ClaimExit ==
     /\ IF Bug = "exit_checks_latch_only" THEN ~Closing ELSE taken = "no"
     /\ claimed' = TRUE
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, closing,
-                   stepped, ended, endedIn, beside>>
+                   stepped, ended, endedIn, beside, processes>>
 
 \* The claim is the host's, and fx ends normally.
 Exit ==
@@ -446,6 +482,7 @@ Next ==
     \/ Finish
     \/ \E how \in HostSignals : Signal(how)
     \/ CloseSave
+    \/ CloseStop
     \/ CloseExit
     \/ ClaimExit
     \/ Exit
@@ -486,6 +523,16 @@ KillCounts ==
 \* A turn that ended stays ended.
 DoneStays ==
     endedIn = "done" => turn = "done"
+
+\* A close leaves no process of a running tool behind: what a command
+\* would do after the save never happens.
+ToolsStopped ==
+    ended \in CloseEnds => procs # "running"
+
+\* A tool whose process the close stopped saves no end, so the log still
+\* shows it running.
+StoppedToolUnsaved ==
+    procs = "stopped" => phase = "tool"
 
 \* One decision ends fx: once the closer's handler took a close signal, fx
 \* ends by that signal or by a kill, never by the host's own exit, even

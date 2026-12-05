@@ -48,6 +48,13 @@ pub fn signalAllForExit(io: std.Io) void {
     }
 }
 
+/// Test-only: servers start unsignalled again, after a test whose program
+/// ended them for exit and went on.
+pub fn resetExitForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetExitForTest is test-only");
+    everyone.exiting.store(false, .seq_cst);
+}
+
 /// The helper that stops what is left of the servers once the program is
 /// gone, by exit or by crash. It hears
 /// each group that starts ("+") and each one that is reaped ("-"). When its
