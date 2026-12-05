@@ -5459,9 +5459,11 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     }
 }
 
-/// ACP sends a notice as plain text, so the topic is not shown.
+/// ACP sends a notice as plain text, so the topic is not shown. A session
+/// notice, such as the served-model notice, reaches libfx too
+/// (`tests/tla/acp/AcpNotices.tla` LibfxOtherwisePlain).
 fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
-    return pushContextNotice(raw_ctx, text);
+    return pushInfoNotice(raw_ctx, text);
 }
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
@@ -5474,6 +5476,12 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         debug_trace.logf("acp", "kept context notice off libfx: bytes={d}", .{text.len});
         return;
     }
+    return pushInfoNotice(raw_ctx, text);
+}
+
+/// A context or session notice, once each per live session.
+fn pushInfoNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = if (ctx.state.active_session) |*active| active else return;
     if (!try session.session_rt.claimContextNotice(ctx.alloc, text)) return;
     // ACP v1 Session Notices where the client shows them;
@@ -7301,7 +7309,7 @@ test "a text part that fails to send leaves how the text ends as it was" {
     try std.testing.expectEqualStrings("a line\n\na notice\n\nthe reply", capture.text.items);
 }
 
-test "libfx gets no context notice, and its text has no line break for one" {
+test "libfx gets no context notice, and its text has no line break for one, but it gets a session notice" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
@@ -7321,6 +7329,16 @@ test "libfx gets no context notice, and its text has no line break for one" {
         try std.testing.expectEqualStrings(if (libfx) "a line goes on" else "a line\n\n" ++ notice ++ "\n\n goes on", capture.text.items);
     }
     try std.testing.expectEqual(@as(usize, 0), capture.notices);
+
+    // A session notice is no context notice: libfx shows it as text, as
+    // before (`noteServedModel` in the agent loop).
+    state.cfg.minimal_kernel = true;
+    capture.text.clearRetainingCapacity();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const served = "requested model \"local-model\", but the server answered with \"llama3\"";
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "hello there" });
+    try pushSessionNotice(@ptrCast(&ctx), "model", served);
+    try std.testing.expectEqualStrings("hello there\n\n" ++ served, capture.text.items);
 }
 
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {

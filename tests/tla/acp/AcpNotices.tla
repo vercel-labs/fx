@@ -4,11 +4,12 @@
 (* client that advertises ACP v1 Session Notices                           *)
 (* (clientCapabilities.session.notices = {}) and to one that does not      *)
 (* (src/acp/prompt.zig pushText, pushSystemNotice, pushTurnFailureNotice,  *)
-(* pushHttpError, pushDiffBlock, and pushContextNotice).                   *)
+(* pushHttpError, pushDiffBlock, pushContextNotice and pushSessionNotice). *)
 (*                                                                         *)
 (* The runtime tags each text with its kind: the TextEmission variants in  *)
 (* src/core/agent/runtime/deps.zig, plus the system-notice, turn-failure-  *)
-(* notice, HTTP-failure, diff, and context-notice callbacks. A text is     *)
+(* notice, HTTP-failure, diff, context-notice, and session-notice          *)
+(* callbacks, such as the served-model notice. A text is                   *)
 (* blank when it holds only whitespace, such as the "\n" the runtime sends *)
 (* after a line.                                                           *)
 (*                                                                         *)
@@ -34,10 +35,10 @@
 (* message, so the reply that follows starts a new one (AssistantSplit).   *)
 (*                                                                         *)
 (* libfx's kernel (fx-core.wasm and the Node addon, cfg.minimalKernel) is  *)
-(* a client without notices that never shows what fx put in the model's   *)
+(* a client without notices that never shows what fx put in the model's    *)
 (* context, so it gets no context notice at all, and its message goes on   *)
-(* (LibfxShowsNoContext); everything else reaches it as it reaches a      *)
-(* plain client (LibfxOtherwisePlain).                                     *)
+(* (LibfxShowsNoContext); everything else, a session notice included,      *)
+(* reaches it as it reaches a plain client (LibfxOtherwisePlain).          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -47,11 +48,11 @@ CONSTANTS
 
 Modes == {"fixed", "before", "head_provider_error", "head_language",
           "failure_notice", "saved_reply_notice", "fragment_notice",
-          "plain_notice", "no_rotate", "libfx_context_text"}
+          "plain_notice", "no_rotate", "libfx_context_text", "libfx_hides_session"}
 
 Kinds == {"assistant", "operational", "restarted", "turn_failure",
           "turn_failure_notice", "saved_reply", "system", "http_failure",
-          "diff", "context"}
+          "diff", "context", "session"}
 
 \* Why a turn ends, and the marker of a text that is no turn's ending.
 Causes == {"http", "provider_error", "language", "step_limit", "second_empty"}
@@ -78,7 +79,7 @@ MessageKinds == {"assistant", "turn_failure", "turn_failure_notice", "saved_repl
 FailureKinds == {"turn_failure", "turn_failure_notice", "http_failure"}
 
 \* Kinds a notices client gets as notices.
-NoticeKinds == {"operational", "restarted", "system", "context"}
+NoticeKinds == {"operational", "restarted", "system", "context", "session"}
 
 \* The severity a kind's notice has. Failures appear here only so a
 \* planted bug that turns them into notices has a well-formed severity.
@@ -133,8 +134,12 @@ VARIABLES
 vars == <<notices, libfx, sent, group, msgId, lastMsg>>
 
 \* libfx's kernel sends no context notice. Planted: it sends one as text,
-\* as fx did when libfx's engine hid it by its "[context]" prefix.
-LibfxHidesContext(k) == libfx /\ k = "context" /\ Mode # "libfx_context_text"
+\* as fx did when libfx's engine hid it by its "[context]" prefix; or it
+\* hides a session notice too, which shares the context notice's path.
+LibfxHidesContext(k) ==
+    /\ libfx
+    /\ \/ k = "context" /\ Mode # "libfx_context_text"
+       \/ k = "session" /\ Mode = "libfx_hides_session"
 
 \* What the client gets for one emission.
 Out(k, blank) == IF LibfxHidesContext(k) THEN Nothing ELSE Send(notices, k, blank)
@@ -144,7 +149,7 @@ Out(k, blank) == IF LibfxHidesContext(k) THEN Nothing ELSE Send(notices, k, blan
 \* context notice to a notices client leaves it, as it always has.
 GroupAfter(k) ==
     CASE k = "assistant" -> "assistant"
-      [] k = "context" /\ notices -> group
+      [] k \in {"context", "session"} /\ notices -> group
       [] LibfxHidesContext(k) -> group
       \* Planted: a notice leaves the group, so the reply after it joins
       \* the message before it.
@@ -245,7 +250,7 @@ AssistantSplit ==
     \A i, j \in Idx :
         (/\ i < j
          /\ sent[i].kind = "assistant" /\ sent[j].kind = "assistant"
-         /\ \E m \in (i + 1)..(j - 1) : sent[m].kind \notin {"assistant", "context"})
+         /\ \E m \in (i + 1)..(j - 1) : sent[m].kind \notin {"assistant", "context", "session"})
         => sent[i].msg # sent[j].msg
 
 ASSUME Mode \in Modes /\ MaxSteps \in Nat
