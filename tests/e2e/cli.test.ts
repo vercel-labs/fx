@@ -1530,7 +1530,8 @@ describe("cli: closed terminal", () => {
       const home = createIsolatedTestHome();
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
-      let userinfoAsked = false;
+      let userinfoAsked!: () => void;
+      const asked = new Promise<void>((resolve) => { userinfoAsked = resolve; });
       const grok = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -1549,7 +1550,7 @@ describe("cli: closed terminal", () => {
           }
           if (url.pathname === "/userinfo") {
             // xAI granted the tokens; fx asks for the account while its terminal closes.
-            userinfoAsked = true;
+            userinfoAsked();
             await held;
             return Response.json({ sub: "acct_grok_cli" });
           }
@@ -1586,12 +1587,13 @@ describe("cli: closed terminal", () => {
             FX_TEST_GROK_USERINFO_URL: `http://127.0.0.1:${grok.port}/userinfo`,
           },
         });
-        const deadline = Date.now() + 6000;
-        while (!existsSync(opened) && Date.now() < deadline) await Bun.sleep(20);
+        const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
+        await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
         // The browser follows the page to fx's callback; its answer can wait.
-        fetch(readFileSync(opened, "utf8").trim().split("\n")[0]!, { redirect: "follow" }).catch(() => {});
-        while (!userinfoAsked && Date.now() < deadline) await Bun.sleep(20);
-        expect(userinfoAsked).toBe(true);
+        fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
+        // fx must ask for the account before its terminal closes.
+        const first = await Promise.race([asked.then(() => "userinfo"), run.then(() => "exit")]);
+        expect(first).toBe("userinfo");
         const result = await run;
         expect(result).toEqual({ status: 129, stderr: "" });
         expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(false);
