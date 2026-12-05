@@ -72,7 +72,6 @@ CLOSED_STILL_ALLOWED: dict[str, str] = {
     "src/libfx/mcp/core/request.zig -> src/mcp/io/trace.zig": "L18f",
     "src/libfx/mcp/core/stdio_conn.zig -> src/mcp/io/trace.zig": "L18f",
     "src/libfx/mcp/core/subscription.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/elicitation.zig -> src/mcp/mcp.zig": "L18f",
 }
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"

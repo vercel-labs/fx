@@ -143,7 +143,6 @@ src/libfx/mcp/core/mrtr.zig -> src/mcp/io/trace.zig
 src/libfx/mcp/core/request.zig -> src/mcp/io/trace.zig
 src/libfx/mcp/core/stdio_conn.zig -> src/mcp/io/trace.zig
 src/libfx/mcp/core/subscription.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/elicitation.zig -> src/mcp/mcp.zig
 src/libfx/mcp/features/tools.zig -> src/core/images/image_data.zig
 src/libfx/mcp/selected_schema.zig -> src/core/config/context_limits.zig
 src/libfx/mcp/tool_result.zig -> src/core/images/image_data.zig
