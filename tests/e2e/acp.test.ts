@@ -5903,6 +5903,220 @@ describe("acp: model-independent", () => {
     TIMEOUT * 4,
   );
 
+  // The newest recovery record in the session's log (`src/core/recovery/recovery.zig`, "The
+  // record"): byte 1 is its phase (3 asks the person), byte 3 its need (6 is the crash question),
+  // byte 7 the abrupt deaths it has counted.
+  const newestRecord = (run: Awaited<ReturnType<typeof stopWhileSending>>) => {
+    const records = logLinesWithCopies(run.root.home, run.sessionId()).filter((line) => line.type === "recovery");
+    const bytes = Buffer.from((records.at(-1) as any).data.record, "hex");
+    return { phase: bytes[1], need: bytes[3], deaths: bytes[7] };
+  };
+
+  // How the newest turn in the session's log ended, or "open".
+  const newestTurnEnd = (run: Awaited<ReturnType<typeof stopWhileSending>>) => {
+    const ends = logLinesWithCopies(run.root.home, run.sessionId())
+      .filter((line) => line.kind === "turn_started" || line.kind === "turn_committed" || line.kind === "turn_interrupted");
+    const last = ends.at(-1)!;
+    return last.kind === "turn_started" ? "open" : last.kind === "turn_committed" ? "committed" : last.reason;
+  };
+
+  const continueRecovery = (client: AcpClient, run: Awaited<ReturnType<typeof stopWhileSending>>, id: number) =>
+    client.send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: run.sessionId(), prompt: [], _meta: { "sh.fx/continueRecovery": true } } });
+
+  const failedQuestion = {
+    code: -32602,
+    message: "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.",
+  };
+
+  // An editor keeps fx acp running, so the next continueRecovery comes to the same process. After
+  // an error reply, the process sees the request as a fresh process sees it: the turn the question
+  // left ends as closed, as when the client leaves while asked, and the question comes back.
+  test(
+    "ACP: after two kills, an error reply to the crash question keeps the request in the same process, and continueRecovery on the same connection asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let erring = true;
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          if (!erring) return { action: "accept", content: { choice: "Retry" } };
+          client!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        const first = await untilResponse(client, 12, asked);
+        expect(first.response.error).toEqual(failedQuestion);
+        const endAfterError = newestTurnEnd(run);
+
+        erring = false;
+        continueRecovery(client, run, 13);
+        const second = await untilResponse(client, 13, asked);
+        expect(second.response.error).toBeUndefined();
+        expect(second.response.result.stopReason).toBe("end_turn");
+        expect(asked).toHaveLength(2);
+        crashQuestion(asked[1]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+        expect(endAfterError).toBe("closed");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP: after two kills and an error reply to the crash question, a new session/load in the same process, then continueRecovery, asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let erring = true;
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          if (!erring) return { action: "accept", content: { choice: "Retry" } };
+          client!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        expect((await untilResponse(client, 12, asked)).response.error).toEqual(failedQuestion);
+
+        erring = false;
+        const loaded = await client.request("session/load", { sessionId: run.sessionId(), cwd: run.root.workspace, mcpServers: [] }, 14) as any;
+        expect(loaded.error).toBeUndefined();
+        continueRecovery(client, run, 15);
+        const later = await untilResponse(client, 15, asked);
+        expect(later.response.error).toBeUndefined();
+        expect(later.response.result.stopReason).toBe("end_turn");
+        expect(asked).toHaveLength(2);
+        crashQuestion(asked[1]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // A failed question is no crash: the request keeps the two deaths it had, so the same question
+  // comes back each time, with the same choices (`tests/tla/recovery/Recovery.tla` CrashLoopAsks).
+  test(
+    "ACP: after two kills, two error replies in a row to the crash question in the same process keep its count and choices, and then Retry sends it",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let errors = 2;
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          if (errors === 0) return { action: "accept", content: { choice: "Retry" } };
+          errors -= 1;
+          client!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        expect((await untilResponse(client, 12, asked)).response.error).toEqual(failedQuestion);
+        expect(newestRecord(run)).toEqual({ phase: 3, need: 6, deaths: 2 });
+        continueRecovery(client, run, 13);
+        expect((await untilResponse(client, 13, asked)).response.error).toEqual(failedQuestion);
+        expect(newestRecord(run)).toEqual({ phase: 3, need: 6, deaths: 2 });
+
+        continueRecovery(client, run, 14);
+        const last = await untilResponse(client, 14, asked);
+        expect(last.response.error).toBeUndefined();
+        expect(last.response.result.stopReason).toBe("end_turn");
+        expect(asked).toHaveLength(3);
+        for (const question of asked) crashQuestion(question);
+        expect(asked[1]).toEqual(asked[0]);
+        expect(asked[2]).toEqual(asked[0]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // An answer stays final in the same process too: an answer outside the form and a cancel while
+  // asked end the request for good (`tests/tla/recovery/Resume.tla` CancelNeverResumes).
+  test(
+    "ACP: after two kills, an answer outside Retry and Cancel or session/cancel while asked ends the request for good in the same process too",
+    async () => {
+      for (const ending of ["Banana", "session/cancel"] as const) {
+        const run = await stopWhileSending("SIGKILL", 2);
+        let client: AcpClient | null = null;
+        try {
+          await killedTwice(run);
+          const asked: any[] = [];
+          client = await run.resume(12, { form: true, answer: (params) => {
+            asked.push(params);
+            return ending === "Banana" ? { action: "accept", content: { choice: "Banana" } } : undefined;
+          } });
+          const messages: any[] = [];
+          if (ending === "session/cancel") {
+            await untilAsked(client, asked, messages);
+            client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: run.sessionId() } });
+          }
+          const first = await untilResponse(client, 12, asked, messages);
+          expect(first.response.result.stopReason).toBe("cancelled");
+          expect(newestTurnEnd(run)).toBe("cancel");
+
+          continueRecovery(client, run, 13);
+          const later = await untilResponse(client, 13, asked);
+          expect(later.response.error).toEqual({ code: -32602, message: "No interrupted turn to resume" });
+          expect(asked).toHaveLength(1);
+          expect(run.gateway.requests).toHaveLength(2);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          run.gateway.stop();
+          rmSync(run.root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 8,
+  );
+
+  // A client that takes no questions is refused before the agent loop runs, so no turn opens and
+  // nothing is left to end: the same connection is refused the same way again.
+  test(
+    "ACP: after two kills, a client that takes no questions is refused again on the same connection, and no turn opens",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const turnsStarted = () => logLinesWithCopies(run.root.home, run.sessionId()).filter((line) => line.kind === "turn_started").length;
+        const started = turnsStarted();
+        client = await run.resume(12);
+        const refused = "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.";
+        expect((await untilResponse(client, 12, [])).response.error).toEqual({ code: -32602, message: refused });
+        continueRecovery(client, run, 13);
+        expect((await untilResponse(client, 13, [])).response.error).toEqual({ code: -32602, message: refused });
+        expect(turnsStarted()).toBe(started);
+        expect(run.gateway.requests).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
   test(
     "ACP: after two kills, a client that takes no questions gets -32602 at once, and a later client that does is asked and can Retry",
     async () => {
