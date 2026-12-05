@@ -19,7 +19,9 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 JAR = os.environ.get("TLA2TOOLS_JAR", os.path.expanduser("~/.local/share/tla/tla2tools.jar"))
 
-# (spec, bug description, text to replace, replacement, invariant that must fail)
+# (spec, bug description, text to replace, replacement, invariant that must fail,
+#  and optionally a config of every other check, which the mutant must pass, so
+#  the bug breaks the one rule it plants and no other)
 MUTANTS = [
     ("Wiring", "a fork reuses a session that exists",
      "    /\\ f \\notin {cur, next}\n    /\\ ~made[f]\n",
@@ -75,6 +77,14 @@ MUTANTS = [
     ("TurnLifecycle", "manager accepts an item outside a turn",
      '[] k = "item"      -> IsOpen(l)', '[] k = "item"      -> TRUE',
      "ItemsInsideTurns"),
+    ("TurnLifecycle", "ending the open turn writes nothing",
+     "    /\\ log' = Append(log, \"interrupt\")\n    /\\ gaveUp' = TRUE\n",
+     "    /\\ log' = log\n    /\\ gaveUp' = TRUE\n",
+     "GivenUpTurnEnded", "TurnLifecycle-end_open_turn_writes_nothing-others.cfg"),
+    ("TurnLifecycle", "ending the open turn closes the session",
+     "    /\\ gaveUp' = TRUE\n    /\\ UNCHANGED <<status, fresh>>\n",
+     "    /\\ gaveUp' = TRUE\n    /\\ status' = \"closed\"\n    /\\ UNCHANGED fresh\n",
+     "GivenUpSessionStaysOpen"),
     ("WriterLock", "open ignores the flock",
      "    /\\ holder = None\n    /\\ holder' = p", "    /\\ holder' = p",
      "OneWriter"),
@@ -235,6 +245,23 @@ def find_java():
     return None
 
 
+def tlc(java, work, config, spec):
+    return subprocess.run(
+        [java, "-XX:+UseParallelGC", "-cp", JAR, "tlc2.TLC", "-deadlock",
+         "-workers", "auto", "-cleanup", "-metadir", str(work / f"states-{config}"),
+         "-config", config, f"{spec}.tla"],
+        cwd=work, capture_output=True, text=True, timeout=900,
+    )
+
+
+def passes_others(java, work, config, spec):
+    """Whether the mutated spec passes `config`, which leaves out the
+    invariant the mutant must break."""
+    shutil.copy(HERE / config, work / config)
+    run = tlc(java, work, config, spec)
+    return run.returncode == 0 and "No error has been found" in run.stdout
+
+
 def main():
     java = find_java()
     if java is None or not os.path.isfile(JAR):
@@ -244,7 +271,7 @@ def main():
     # Spec names on the command line run only their mutants.
     wanted = set(sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="session-manager-mutants-") as tmp:
-        for index, (spec, desc, old, new, expected) in enumerate(MUTANTS):
+        for index, (spec, desc, old, new, expected, *rest) in enumerate(MUTANTS):
             if wanted and spec not in wanted:
                 continue
             work = pathlib.Path(tmp) / f"{index:02d}-{spec}"
@@ -258,18 +285,17 @@ def main():
             # A smaller model, when the full one is too large to search per mutant.
             small = HERE / f"{spec}.mutants.cfg"
             shutil.copy(small if small.exists() else HERE / f"{spec}.cfg", work / f"{spec}.cfg")
-            run = subprocess.run(
-                [java, "-XX:+UseParallelGC", "-cp", JAR, "tlc2.TLC", "-deadlock",
-                 "-workers", "auto", "-cleanup", "-metadir", str(work / "states"),
-                 "-config", f"{spec}.cfg", f"{spec}.tla"],
-                cwd=work, capture_output=True, text=True, timeout=900,
-            )
+            run = tlc(java, work, f"{spec}.cfg", spec)
             output = run.stdout + run.stderr
             # "temporal": a liveness property must fail; TLC names none.
             if (f"Invariant {expected} is violated" in output
                     or f"Action property {expected} is violated" in output
                     or (expected == "temporal" and "Temporal properties were violated" in output)):
-                print(f"{spec:15s} {desc:42s} caught by {expected}")
+                if rest and not passes_others(java, work, rest[0], spec):
+                    print(f"{spec:15s} {desc:42s} BREAKS MORE than {expected} ({rest[0]} fails)")
+                    survivors += 1
+                else:
+                    print(f"{spec:15s} {desc:42s} caught by {expected}" + (", and no other" if rest else ""))
             else:
                 print(f"{spec:15s} {desc:42s} SURVIVED (expected {expected} to fail)")
                 survivors += 1
