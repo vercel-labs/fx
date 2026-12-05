@@ -95,7 +95,7 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
 /// (`user:pw@host?next=https://x`) cannot move the cut past a secret.
 fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
     const scheme_end = if (std.mem.find(u8, value, "://")) |at|
-        (if (isScheme(value[0..at])) at + "://".len else 0)
+        (if (text_utils.isUriScheme(value[0..at])) at + "://".len else 0)
     else
         0;
     try out.appendSlice(alloc, value[0..scheme_end]);
@@ -105,15 +105,6 @@ fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) 
         rest_start = scheme_end + at + 1;
     }
     try appendQueryRedacted(alloc, out, value[rest_start..]);
-}
-
-/// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
-fn isScheme(text: []const u8) bool {
-    if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
-    for (text[1..]) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
-    }
-    return true;
 }
 
 /// `rest` with its query, from the first `?` or `#`, redacted: `?[redacted]`, then `#[redacted]` when a fragment follows.
@@ -340,16 +331,20 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
 }
 
 test "decide and warningText keep their rules on fuzzed bytes" {
+    // Each value with the secret put at its start, after `http://`, and after `http://user:pw@`, between
+    // a value's first `@` and its last.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 15 }} };
     try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
             "",
             "http://127.0.0.1:8080",
             "http://user:pw@127.0.0.1",
+            "http://user:pw@127.0.0.1:8080",
             "user:pw@host?next=https://x",
             "https:/example.com/v1?token=abc&next=https://other.com",
             "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
             "Svn+SSH.v-2://u@h/x?k#f",
-        }) ++ @import("fuzz_corpus").gateway_base_url.*),
+        }, tails) ++ @import("fuzz_corpus").gateway_base_url.*),
     });
 }
 
@@ -371,6 +366,13 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expectEqualStrings(raw, value);
             try std.testing.expect(!url_authority.hasSpaceOrControl(value));
             try std.testing.expect(std.ascii.startsWithIgnoreCase(value, "http://"));
+            const uri = try std.Uri.parse(value);
+            try std.testing.expect(uri.user == null);
+            try std.testing.expect(uri.password == null);
+            try std.testing.expect(uri.port != null);
+            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const host = try (uri.host orelse return error.TestUnexpectedResult).toRaw(&host_buf);
+            try std.testing.expect(isLoopbackHost(host));
         },
         .refused => |refusal| {
             const text = try warningText(alloc, raw, refusal);

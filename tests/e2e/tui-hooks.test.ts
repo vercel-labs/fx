@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   type FakeGatewayResponse,
@@ -26,7 +26,7 @@ import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compact
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
 const MODEL = "acme/thinker";
-const WAITING_NOTICE = "1 hook waits for trust and does not run. Run /hook list to review it.";
+const WAITING_NOTICE = "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder. Run /trust.";
 // The hook's own reason, which the model is sent as the call's result.
 const DENY_REASON = "no rm";
 
@@ -54,28 +54,47 @@ let shell: Shell | null = null;
 const fixtures: Fixture[] = [];
 
 afterEach(async () => {
+  const steps: Array<readonly [string, () => void | Promise<void>]> = [];
   if (shell) {
-    await shell.session.kill();
-    shell.gateway.stop();
+    const active = shell;
     shell = null;
+    steps.push(
+      ["session.kill", () => active.session.kill()],
+      ["gateway.stop", () => active.gateway.stop()],
+    );
   }
   for (const fixture of fixtures.splice(0)) {
-    cleanupIsolatedTestHome(fixture.home);
-    rmSync(fixture.root, { recursive: true, force: true });
+    steps.push(
+      ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(fixture.home)],
+      ["rmSync(root)", () => rmSync(fixture.root, { recursive: true, force: true })],
+    );
   }
+  await runTeardown(steps);
 });
 
 // An isolated profile with hooks on, and an empty workspace. The test writes its hook files.
 function makeFixture(): Fixture {
   const home = createIsolatedTestHome();
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-  const root = mkdtempSync(join(tmpdir(), "fx-tui-hooks-"));
-  const workspace = join(root, "workspace");
-  mkdirSync(workspace, { recursive: true });
-  const fixture = { home, workspace: realpathSync(workspace), root };
-  fixtures.push(fixture);
-  return fixture;
+  let root: string | undefined;
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    root = mkdtempSync(join(tmpdir(), "fx-tui-hooks-"));
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const fixture = { home, workspace: realpathSync(workspace), root };
+    fixtures.push(fixture);
+    return fixture;
+  } catch (err) {
+    runTeardownSync(
+      [
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ["rmSync(root)", () => { if (root) rmSync(root, { recursive: true, force: true }); }],
+      ],
+      true,
+    );
+    throw err;
+  }
 }
 
 function writeProjectHooks(fixture: Fixture, hooks: object): void {
@@ -107,8 +126,10 @@ function failingConfigChangeHooks() {
   };
 }
 
-async function trust(fixture: Fixture, id: string): Promise<void> {
-  const result = await runFx(["hook", "trust", id], {
+// Trusts the folder, as `fx hook trust` does. One step turns on every hook in it; `_hookId` names the hook the test
+// expects to run.
+async function trust(fixture: Fixture, _hookId: string): Promise<void> {
+  const result = await runFx(["hook", "trust"], {
     cwd: fixture.workspace,
     env: { HOME: fixture.home, AI_AGENT: undefined },
     timeoutMs: TIMEOUT,
@@ -176,11 +197,28 @@ test.skipIf(!tmuxAvailable())(
     const current = await launch(fixture, []);
 
     await current.session.sendText("/hook list");
-    await current.session.waitForText(/guard.*waiting/, TIMEOUT);
+    await current.session.waitForText(/guard.*waits for trust/, TIMEOUT);
     await current.session.waitForComposer(TIMEOUT);
 
     // Listing a hook never runs it.
     expect(existsSync(join(fixture.workspace, "hook-ran"))).toBe(false);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/hook reads a blank after a backslash as part of the last word, the way the shell does",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const current = await launch(fixture, []);
+
+    // `guard\ ` is the word `guard `, so /hook looks for that id and finds none.
+    await current.session.pasteText("/hook show guard\\ ");
+    await current.session.sendKeys("Enter");
+    await current.session.waitForText('No hook with id "guard " for this workspace.', TIMEOUT);
+    await current.session.waitForComposer(TIMEOUT);
+    expect(await current.session.captureFullScrollback()).not.toContain("unmatched quote");
   },
   TEST_TIMEOUT,
 );
@@ -215,6 +253,115 @@ test.skipIf(!tmuxAvailable())(
     // The notice is shown once per session, not once per turn.
     const scrollback = await session.captureFullScrollback();
     expect(count(scrollback, WAITING_NOTICE)).toBe(1);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust lists the folder's hooks, and /trust yes turns them on",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const marker = join(fixture.workspace, "ran-marker");
+    const current = await launch(fixture, [
+      fakeShellRun("shell_trusted_1", `touch '${marker}'`),
+      fakeGatewayFinalText("DENIED_ANSWER"),
+    ]);
+    const { session } = current;
+
+    await session.sendText("/trust");
+    await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
+    const listing = await session.captureFullScrollback();
+    expect(listing).toContain(".fx/hooks.json");
+    expect(listing).toContain("guard  PreToolUse shell: touch");
+    expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
+
+    await session.sendText("/trust yes");
+    await session.waitForText("Trusted this folder. Its hooks run from now on.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("Create the marker.");
+    await session.waitForText("Hook guard blocked shell: no rm", TIMEOUT);
+    await session.waitForText("DENIED_ANSWER", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(join(fixture.workspace, "hook-ran"))).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust inside fx's own agent is refused, and trusts no .mcp.json server, with hooks off",
+  async () => {
+    const fixture = makeFixture();
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
+    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const gateway = startFakeGateway([], { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
+
+    await session.sendText("/trust");
+    await session.waitForText("/trust needs a person, so it does not run inside fx's own agent.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // No folder entry, so no server of .mcp.json is trusted.
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/mcp approve and the /mcp menu's Approve inside fx's own agent are refused, and approve no server",
+  async () => {
+    const fixture = makeFixture();
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
+    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const gateway = startFakeGateway([], { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
+    const refusal = "/mcp approve needs a person, so it does not run inside fx's own agent.";
+    const noApproval = () => expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+
+    await session.sendText("/mcp approve docs");
+    await session.waitForText(refusal, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    noApproval();
+
+    // The menu's Approve runs the same verb, after its own question.
+    await session.sendText("/mcp");
+    await session.waitForText("MCP servers", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("enter confirm     esc cancel", TIMEOUT);
+    await session.sendKeys("Enter");
+    const deadline = Date.now() + TIMEOUT;
+    while ((await session.captureFullScrollback()).split(refusal).length - 1 < 2) {
+      if (Date.now() > deadline) throw new Error("the /mcp menu's Approve showed no refusal");
+      await Bun.sleep(100);
+    }
+    await session.sendKeys("Escape");
+    await session.sendKeys("Escape");
+    await session.waitForComposer(TIMEOUT);
+    noApproval();
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust yes refuses hooks that changed after /trust listed them",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const current = await launch(fixture, []);
+    const { session } = current;
+
+    await session.sendText("/trust");
+    await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
+    writeProjectHooks(fixture, { hooks: { Stop: [{ hooks: [{ type: "command", id: "other", command: "true" }] }] } });
+    await session.sendText("/trust yes");
+    await session.waitForText("The hooks changed since /trust listed them. Run /trust to review them again.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
   },
   TEST_TIMEOUT,
 );
@@ -1256,25 +1403,22 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-const COMPACT_STOPPED = "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.";
+const COMPACT_STOPPED = "Compaction stopped: hook pre-f changed since you trusted this folder. Run /trust or fx hook trust to review it.";
 
 test.skipIf(!tmuxAvailable())(
-  "/compact with a PreCompact hook that changed since trust says fx stopped the compaction",
+  "/compact with a PreCompact hook whose file changed since trust says fx stopped the compaction",
   async () => {
     const fixture = makeFixture();
     const sessionId = await seedCompactSession(fixture);
 
-    // The hook is trusted, then its script changes. The changed hook does not run, so the marker never appears.
-    const script = join(fixture.workspace, "pre-f.sh");
+    // The folder is trusted, then the hook file changes. The changed hook does not run, so neither marker appears.
     const marker = join(fixture.workspace, "pre-f-ran.log");
-    writeFileSync(script, `echo ran >> '${marker}'\n`);
-    writeProjectHooks(fixture, {
-      hooks: {
-        PreCompact: [{ hooks: [{ type: "command", id: "pre-f", command: "sh ./pre-f.sh" }] }],
-      },
+    const preCompact = (command: string) => ({
+      hooks: { PreCompact: [{ hooks: [{ type: "command", id: "pre-f", command }] }] },
     });
+    writeProjectHooks(fixture, preCompact(`echo ran >> '${marker}'`));
     await trust(fixture, "pre-f");
-    writeFileSync(script, `echo ran >> '${marker}'\n# changed after trust\n`);
+    writeProjectHooks(fixture, preCompact(`echo changed >> '${marker}'`));
 
     let summaryRequests = 0;
     const gateway = startDynamicFakeGateway((raw) => {

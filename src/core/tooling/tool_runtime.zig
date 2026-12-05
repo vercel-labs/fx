@@ -11,6 +11,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
+const child_env = @import("../child_env/child_env.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -290,6 +291,20 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    /// What the programs that the tools start get (`child_env`), set for a
+    /// subagent: the chat at the top of its tree and its names below it.
+    /// Null for an agent whose own session is the chat (`programIdentity`).
+    /// Borrowed for the turn.
+    program_identity: ?child_env.Identity = null,
+    /// The agent whose turn runs the tools, for the trace headers of the
+    /// model requests a tool sends, such as Vision's. Borrowed for the turn.
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
+
+    /// The identity of the programs the tools start: `program_identity`, or
+    /// else the agent's own session, which is then the chat.
+    pub fn programIdentity(self: Context) child_env.Identity {
+        return self.program_identity orelse .{ .session_id = self.lifecycle_scope.session_id };
+    }
 
     /// Projects only the borrowed capabilities consumed by admission.
     pub fn admissionInput(self: Context) tool_admission.Input {
@@ -372,7 +387,13 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const provider = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        // The reviewer is the one of `self.provider`, so it gets only a
+        // sign-in that provider takes (R4.8).
+        const reviewer = if (model_provider.authorizesCredential(self.provider, self.credential_source))
+            provider
+        else
+            sign_in_not_for_provider_reviewer;
+        return permission_auto_classifier.Classifier.withProvider(reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -383,6 +404,20 @@ pub const Context = struct {
         });
     }
 };
+
+/// Stands in for a reviewer whose provider does not take the sign-in at hand.
+/// The review is unavailable, which never approves (R4.2).
+const sign_in_not_for_provider_reviewer: permission_auto_classifier.Provider = .{ .review_fn = refuseSignInNotForProvider };
+
+fn refuseSignInNotForProvider(
+    _: ?*anyopaque,
+    _: Allocator,
+    input: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    debug_trace.logf("permission", "event=auto_review_refused reason=sign_in_not_for_provider source={?t}", .{input.credential_source});
+    return .{ .invalid = .provider_context_missing };
+}
 
 fn snapshotSessionPermissionState(
     raw_session: *anyopaque,
@@ -1246,7 +1281,7 @@ const ToolboxRunState = struct {
 /// schema and its server's instructions.
 fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) return null;
+    if (toolbox.isCall(tool)) return null;
     const spec = state.runtime.tool_registry.lookup(tool) orelse return switch (try lookupToolboxMcpTool(state.runtime, arena, tool)) {
         .found => |found| .{ .definition = .{ .json = found.tool.schema_json, .notice = found.notice } },
         .rejected => |why| .{ .unavailable = .{ .model = why } },
@@ -1296,7 +1331,7 @@ fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexica
 fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
+    if (toolbox.isCall(tool)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
     if (ctx.tool_registry.lookup(tool)) |spec| {
         if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
         return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
@@ -1351,6 +1386,8 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
+    // A call cancelled before it starts shows no row.
+    if (cancel.load(.acquire)) return bridge_call_cancelled;
     const row = BridgeCallRow.start(state.runtime, arena, request_id, tool, arguments_json);
     const outcome = callBridgeTool(state.runtime, arena, request_id, tool, arguments_json, allowed, cancel) catch |err| {
         if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else .failed);
@@ -1428,6 +1465,8 @@ const BridgeCallRow = struct {
     }
 };
 
+const bridge_call_cancelled: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "The call was cancelled before it was sent. Nothing ran." };
+
 /// The first pause before a call whose MCP server had no room goes again.
 /// Each pause doubles, up to `max_server_room_pause_ms`.
 const server_room_pause_ms: u32 = 250;
@@ -1465,6 +1504,8 @@ fn callBridgeToolWithin(
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = server_room_pause_ms;
     const answer = while (true) {
+        // A cancelled call is never sent: the runtime posts a call before it reads the cancel.
+        if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,
             .call_id = request_id,
@@ -1625,10 +1666,46 @@ test "a bridge call its MCP server has no room for goes again once there is room
     try std.testing.expect(std.mem.find(u8, busy.bytes, "waited 600 ms for room. Nothing ran") != null);
     try std.testing.expect(always.sends >= 2 and always.sends <= 4);
 
-    // A cancel ends the wait at once.
+    // A cancel ends the wait at once, and sends nothing more.
+    const sends_before_cancel = always.sends;
     cancel.store(true, .release);
     const cancelled = try callBridgeToolWithin(full_runtime.context(), arena, "fx-mcp-call-3", "mcp_fs_read", "{}", .{}, &cancel, 60_000);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, cancelled.status);
+    try std.testing.expectEqual(sends_before_cancel, always.sends);
+}
+
+test "a bridge call cancelled before it starts sends nothing and shows no row" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        events: usize = 0,
+
+        fn push(raw: *anyopaque, _: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+        }
+
+        fn save(raw: *anyopaque, _: types.BridgeCallRecord) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+        }
+    };
+    var rows: Rows = .{};
+    var room: McpFixture.FullContext = .{ .full_sends = 0 };
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&room), .mcp_call_tool = McpFixture.callWhenRoom };
+    defer runtime.deinit(std.testing.allocator);
+    var ctx = runtime.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-1" };
+    var state = McpCallBridgeState{ .runtime = ctx };
+    var cancel: std.atomic.Value(bool) = .init(true);
+
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-1", "mcp_fs_read", "{}", .{}, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "Nothing ran.") != null);
+    try std.testing.expectEqual(@as(usize, 0), room.sends);
+    try std.testing.expectEqual(@as(usize, 0), rows.events);
 }
 
 test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
@@ -2252,6 +2329,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
+        .program_identity = ctx.programIdentity(),
         .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
             .interactive, .subagent => .interactive,
             .ask => .headless,
@@ -2389,6 +2467,7 @@ fn executeVisionProvider(
     const execution = executeVisionRequest(
         state,
         dispatch_ctx.allocator,
+        dispatch_ctx.scratch_allocator,
         request.*,
         dispatch_ctx.execution_authority orelse {
             state.execution_error = error.InvalidVisionExecutionAuthority;
@@ -2408,10 +2487,12 @@ fn executeVisionProvider(
 fn executeVisionRequest(
     state: *VisionProviderState,
     alloc: Allocator,
+    scratch: Allocator,
     request: tool_contracts.vision.VisionRequest,
     authority: command_admission.ToolExecutionAuthority,
 ) !ToolExecutionResult {
     const config: vision_executor.Config = .{
+        .scratch_allocator = scratch,
         .observer = state.runtime.observer,
         .parent_call_id = if (state.runtime.output_chunk_lifecycle_id) |id| id.call_id else null,
         .stream_provider = state.runtime.agent_stream_provider,
@@ -2419,6 +2500,7 @@ fn executeVisionRequest(
         .credential_source = state.runtime.credential_source,
         .gateway_team = state.runtime.gateway_team,
         .session_id = state.runtime.lifecycle_scope.session_id,
+        .agent_trace = state.runtime.agent_trace,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
@@ -2808,6 +2890,7 @@ fn toolRunCommand(
         .timeout_started_ms = timeout.started_ms,
         .command_artifact_capability = ctx.session_child_capability,
         .command_artifact_dir = ctx.command_artifact_dir,
+        .identity = ctx.programIdentity(),
     }, arena, route) catch |err| {
         if (err == error.TimeoutExpired) {
             return finishCommandToolResult(
@@ -4062,6 +4145,34 @@ test "admission input represents prompt capability directly" {
     ctx.permission_prompter = .{ .context = &rt, .request_fn = unexpectedTestPrompt };
     const admission = ctx.admissionInput();
     try std.testing.expect(admission.permission_prompter != null);
+}
+
+fn unexpectedTestReview(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    return error.TestUnexpectedReview;
+}
+
+test "a safety review never gets a sign-in its provider does not take" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.permission_reviewer_provider = .{ .review_fn = unexpectedTestReview };
+    ctx.credential_source = .chatgpt_subscription;
+
+    // A ChatGPT token never goes to AI Gateway's reviewer.
+    ctx.provider = .gateway;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
+    // That review is unavailable, so it never approves (R4.2).
+    const refused = try sign_in_not_for_provider_reviewer.review_fn(null, std.testing.allocator, .{ .credential_source = .chatgpt_subscription }, undefined);
+    try std.testing.expect(refused == .invalid);
+
+    // Codex's reviewer takes it.
+    ctx.provider = .codex;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -9023,8 +9134,10 @@ fn visionProviderParseAllocationCount(provider_json: []const u8) !usize {
         .{ .resize_fail_index = 0 },
     );
     const alloc = probe.allocator();
-    const parsed = try tool_contracts.vision.parse_vision_provider_result(
+    // Production parses provider JSON in the scratch allocator, so only the result counts here.
+    const parsed = try tool_contracts.vision.parse_vision_provider_result_with_scratch(
         alloc,
+        std.testing.allocator,
         provider_json,
         provider_json.len,
     );

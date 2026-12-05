@@ -54,7 +54,7 @@ type Helpers = {
 
 // A model with both speed lanes, so session/new lists fast and ultrafast.
 const LANES_MODEL = "openai/gpt-6-astra";
-const PLAIN_MODEL = "anthropic/claude-plain";
+const PLAIN_MODEL = "anthropic/test-plain-model";
 const CATALOG = [
   {
     id: LANES_MODEL, name: "GPT-6 Astra", type: "language", owned_by: "openai", tags: ["tool-use", "reasoning"],

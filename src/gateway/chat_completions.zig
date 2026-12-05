@@ -30,11 +30,11 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     return .{
         // The image fallback asks the connection's own vision model, so it
         // is on only when the settings name one.
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
         .title_model = definition.title_model,
         // Each protocol sends signed or encrypted reasoning back, so a model
         // that binds it does here too.
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm },
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
@@ -168,6 +168,10 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
     defer changed_registry.deinit(alloc);
     const definition = registry.get("local").?;
     const adapter = bundle(definition).agent_stream.?;
+    // A custom connection names models its own way; the model, not the protocol, says who made it.
+    try std.testing.expect(adapter.fromOpenAIOrAnthropic("claude-opus-4-6"));
+    try std.testing.expect(adapter.fromOpenAIOrAnthropic("openai/gpt-6.1-sol"));
+    try std.testing.expect(!adapter.fromOpenAIOrAnthropic("local-model"));
     const replay: types.ProviderReplay = .{
         .source = .{ .provider = bundle(definition).model_catalog.?.provider_id, .model = "model" },
         .parts_json = "{\"reasoning_details\":[{\"signature\":\"signed\"}],\"_tool_call_ids\":[]}",

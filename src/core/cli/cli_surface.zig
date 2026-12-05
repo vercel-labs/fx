@@ -14,6 +14,7 @@ const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const cli_flags = @import("cli_flags.zig");
 const completion = @import("completion.zig");
+const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const cli_config = @import("cli_config.zig");
@@ -27,6 +28,8 @@ const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -36,6 +39,7 @@ const mcp_runtime = @import("../mcp_host/runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
@@ -1305,7 +1309,29 @@ const ProviderActivationCaller = enum {
 const CliTeamValidationContext = struct {
     alloc: Allocator,
     cfg: *const Config,
+    /// AI Gateway is the provider and has a model, so a team it does not
+    /// answer for can still be chosen: nothing needs its model list now.
+    gateway_ready: bool = false,
+    /// What AI Gateway answered when it did not serve the pick: the HTTP
+    /// status, or 0 for no connection, and the team's slug. Owns `slug`.
+    unanswered: ?struct { status: u16, slug: []u8 } = null,
+
+    fn deinit(self: *CliTeamValidationContext) void {
+        if (self.unanswered) |value| self.alloc.free(value.slug);
+        self.unanswered = null;
+    }
 };
+
+/// Whether AI Gateway is the saved provider with a model for it.
+fn gatewayReadyForTeams(alloc: Allocator, cfg: Config) bool {
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return false;
+    defer alloc.free(workspace_root);
+    var settings = config_runtime.loadMergedSettings(alloc, workspace_root) catch return false;
+    defer settings.deinit(alloc);
+    const provider: model_provider.ProviderId = settings.provider orelse .gateway;
+    if (!provider.eql(.gateway)) return false;
+    return if (config_runtime.selectProviderModel(cfg.default_model, &settings, .gateway, null)) |_| true else |_| false;
+}
 
 fn validateCliTeamCredential(
     raw: ?*anyopaque,
@@ -1321,7 +1347,26 @@ fn validateCliTeamCredential(
         .view = .picker,
     });
     return switch (fetched) {
-        .failure => .rejected,
+        .failure => |failure| failed: {
+            // The same line as the TUI team pick's check
+            // (`app_auth_runtime.zig` `validateTeamCatalog`), so a trace shows
+            // why `fx teams` kept or refused the picked team.
+            debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+            // The pick's request is the team's last try: only a lasting answer
+            // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
+            break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
+                .settled => |state| switch (state) {
+                    .busy => |busy| result: {
+                        const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
+                        if (context.unanswered) |old| context.alloc.free(old.slug);
+                        context.unanswered = .{ .status = busy.http_status, .slug = slug };
+                        break :result if (context.gateway_ready) .accepted else .unanswered;
+                    },
+                    .usable, .unchecked, .refused, .needs_team_sign_in => .rejected,
+                },
+                .retry_after_ms => .rejected,
+            };
+        },
         .catalog => |catalog_value| result: {
             var catalog = catalog_value;
             defer model_catalog.freeModelCatalog(context.alloc, &catalog);
@@ -1387,9 +1432,10 @@ fn formatLoginProviderSwitchNotice(
         .gateway, .codex, .grok, .google => provider_catalog.find(target).name,
         .configured => target.label(),
     };
+    // The model comes from a catalog, and a configured name from the profile.
     return try alloc.print(
-        "New chats now use {s} with {s}. To go back, run fx provider {s}.",
-        .{ display_name, selected_model, previous_provider.label() },
+        "New chats now use {f} with {f}. To go back, run fx provider {f}.",
+        .{ text_utils.terminalSafe(display_name), text_utils.terminalSafe(selected_model), text_utils.terminalSafe(previous_provider.label()) },
     );
 }
 
@@ -1469,8 +1515,9 @@ fn activateProviderSelection(
 }
 
 /// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands, such as
-/// why a sign-in starts on the first team, and for `fx acp`, such as the frames
-/// it refuses. Without a working directory the command goes on without one.
+/// why a sign-in starts on the first team, for `fx provider`, such as why the
+/// target's model list did not load, and for `fx acp`, such as the frames it
+/// refuses. Without a working directory the command goes on without one.
 fn configureCommandTrace(alloc: Allocator) void {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
     defer alloc.free(workspace_root);
@@ -1539,7 +1586,10 @@ fn activateProviderSelectionFallible(
             },
             error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved => return err,
         };
-        const selected_model = settings.models.get(bound) orelse return error.ConfiguredModelNotSelected;
+        const definition = if (settings.providers) |*registry| registry.get(bound.label()) else null;
+        const selected_model = settings.models.get(bound) orelse
+            (if (definition) |found| configured_provider.firstDeclaredModel(found) else null) orelse
+            return error.ConfiguredModelNotSelected;
         var attempt = config_runtime.attemptUserPreferences(alloc, .{
             .provider = bound,
             .model_preference = .{ .provider = bound, .model = selected_model },
@@ -1685,17 +1735,19 @@ fn activateProviderSelectionFallible(
             break :blk loaded;
         },
         .failed => |failure| {
-            debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s}", .{ @tagName(target), @tagName(failure.failure.category) });
+            const http_status: u16 = if (failure.failure.http_status) |code| @backingInt(code) else 0;
+            debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s} http_status={d}", .{ @tagName(target), @tagName(failure.failure.category), http_status });
+            // A lost connection keeps its own words, which scripts may match.
             const detail = if (failure.failure.category == .transport)
                 try alloc.print(
                     "couldn't connect to {s} to load the target model catalog; check your network connection or firewall",
                     .{model_catalog.serviceName(target)},
                 )
             else
-                try alloc.print(
-                    "could not load the target model catalog ({s})",
-                    .{@tagName(failure.failure.category)},
-                );
+                try catalog_failure_text.reason(alloc, target, failure.failure, .{
+                    .surface = .cli,
+                    .source = if (cfg.auth_mode == .host_managed) .host_managed else credential.?.source,
+                });
             defer alloc.free(detail);
             try writeProviderActivationError(alloc, deps, caller, detail);
             return false;
@@ -2172,7 +2224,12 @@ fn runNonInteractiveWithDeps(
                 return .handled_success;
             }
             configureCommandTrace(alloc);
-            var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg };
+            var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg, .gateway_ready = gatewayReadyForTeams(alloc, cfg) };
+            defer validation_context.deinit();
+            const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
+                .{ .catalog_provider = provider, .models_path = cfg.models_path }
+            else
+                null;
             login_flow.runTeams(
                 alloc,
                 cfg.gateway_provider.oauth_transport,
@@ -2180,20 +2237,52 @@ fn runNonInteractiveWithDeps(
                     .context = &validation_context,
                     .validate_fn = validateCliTeamCredential,
                 },
+                if (team_check) |*check| check.checker() else null,
             ) catch |err| {
                 if (isTerminalOrOutputGone(err)) return err;
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
+                    error.TeamNeedsSignIn => "fx teams: the selected team needs its own sign-in, such as SAML single sign-on; choose it with /login in fx\n",
                     error.SessionChanged => "fx teams: authentication changed; try again\n",
                     error.TeamRequestFailed => "fx teams: failed to list Vercel teams\n",
                     error.InvalidTeamSelection => "fx teams: no team selected\n",
                     error.AccessDenied => "fx teams: authorization denied\n",
                     error.TeamValidationFailed => "fx teams: selected team could not access AI Gateway\n",
+                    error.TeamUnanswered => {
+                        const unanswered = validation_context.unanswered.?;
+                        const reason = try login_flow.teamUnansweredSwitchText(alloc, unanswered.slug, unanswered.status);
+                        defer alloc.free(reason);
+                        const text = try alloc.print("fx teams: {s}\n", .{reason});
+                        defer alloc.free(text);
+                        try writeStderr(deps, text);
+                        return .handled_failure;
+                    },
                     else => "fx teams: failed to switch team\n",
                 };
                 try writeStderr(deps, message);
                 return .handled_failure;
             };
+            // AI Gateway did not answer for the team, but it is already the
+            // provider with a model: keep both, use the login, and warn. Its
+            // model list is not needed until the next prompt.
+            if (validation_context.unanswered) |unanswered| {
+                var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
+                defer attempt.deinit(alloc);
+                switch (attempt) {
+                    .failure => |failure| {
+                        debug_trace.logf("config", "teams credential source save failed err={s}", .{@errorName(failure.err)});
+                        try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
+                        return .handled_failure;
+                    },
+                    .outcome => {},
+                }
+                const reason = try login_flow.teamUnansweredText(alloc, unanswered.slug, unanswered.status);
+                defer alloc.free(reason);
+                const warning = try alloc.print("{s}\n", .{reason});
+                defer alloc.free(warning);
+                try writeStderr(deps, warning);
+                return .handled_success;
+            }
             var token_pass_notice: TokenPassLoginNotice = .{};
             defer token_pass_notice.deinit(alloc);
             var switch_notice: ProviderSwitchLoginNotice = .{};
@@ -2224,6 +2313,7 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, "fx provider: expected " ++ provider_catalog.provider_name_list ++ ", or a configured name\n");
                 return usage_failure;
             };
+            configureCommandTrace(alloc);
             const activated = activateProviderSelection(alloc, cfg, deps, target, .provider_command, null, null, null) catch |err| switch (err) {
                 error.UnknownConfiguredProvider => return usage_failure,
                 else => return err,
@@ -2423,12 +2513,26 @@ fn runNonInteractiveWithDeps(
             );
             defer alloc.free(details);
 
+            var connections: std.ArrayList(output_contracts.ConnectionModels) = .empty;
+            defer {
+                for (connections.items) |connection| alloc.free(connection.ids);
+                connections.deinit(alloc);
+            }
+            for (startup.configured_providers.definitions) |definition| {
+                if (startup.provider == .configured and std.mem.eql(u8, startup.provider.label(), definition.id)) continue;
+                const declared = try alloc.alloc([]const u8, definition.model_metadata.len);
+                errdefer alloc.free(declared);
+                for (definition.model_metadata, declared) |metadata, *id| id.* = metadata.id;
+                try connections.append(alloc, .{ .name = definition.id, .mod_name = definition.mod_name, .ids = declared });
+            }
+
             const text = try (output_contracts.ModelListSnapshot{
                 .ids = ids.items,
                 .details = details,
                 .provider = startup.provider,
                 .private_models_hidden = loaded.provenance.access.private_models_may_be_hidden,
                 .public_only_reason = loaded.provenance.access.public_only_reason,
+                .connections = connections.items,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -3161,6 +3265,9 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
             }
             return .handled_success;
         }
+        // No saved session to revoke, but an earlier disconnect or a stopped
+        // sign-in may have kept one.
+        retryKeptSignOuts(alloc, cfg, deps, .google);
         if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
         return .handled_success;
     }
@@ -3173,6 +3280,9 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
         try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
         return .handled_failure;
     };
+    // Sign-outs that an earlier disconnect or a stopped sign-in kept are
+    // sent now, as `fx logout codex` and `fx logout grok` do.
+    retryKeptSignOuts(alloc, cfg, deps, .google);
     if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
     if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
     if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
@@ -3692,6 +3802,7 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .home = home,
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
+        .agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
         .kept_sign_outs = .{ .transport = cfg.gateway_provider.oauth_transport, .notice = wait_line.notice() },
     }, args);
     // A stream that hung up ends the command as a hang-up, whatever the verb reported.
@@ -3743,9 +3854,13 @@ const DepsWriter = struct {
         return failure == error.TerminalHungUp;
     }
 
-    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream.
+    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream. A stream that
+    /// went quiet because its partner hung up counts too: the terminal is gone, so the verb writes and
+    /// installs nothing more (`tests/e2e/mods.test.ts` "fx mod on a terminal that hung up before the
+    /// command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
+        if (self.quiet_after) |other| if (other.hungUp()) return true;
         return self.hungUp();
     }
 
@@ -3771,8 +3886,10 @@ const DepsWriter = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *DepsWriter = @alignCast(@fieldParentPtr("interface", w));
-        try self.emit(w.buffered());
+        // A stream that failed drops what it could not write, so the next write starts from an empty buffer.
+        const buffered = w.buffered();
         w.end = 0;
+        try self.emit(buffered);
         var n: usize = 0;
         for (data[0 .. data.len - 1]) |d| {
             try self.emit(d);
@@ -3847,6 +3964,33 @@ test "a deps writer whose pipe broke is not a hang-up" {
     try std.testing.expect(!writer.hungUp());
 }
 
+/// Counts the bytes it is given, then fails every write as a broken pipe.
+const BytesSeenBrokenPipe = struct {
+    bytes: usize = 0,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *BytesSeenBrokenPipe = @ptrCast(@alignCast(ctx.?));
+        self.bytes += bytes.len;
+        return error.BrokenPipe;
+    }
+};
+
+test "a stdout deps writer whose flush failed keeps no bytes, so its next flush writes only new bytes" {
+    var seen: BytesSeenBrokenPipe = .{};
+    var out_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .stdout_ctx = &seen, .write_stdout = BytesSeenBrokenPipe.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+
+    try out.interface.writeAll("hello");
+    try std.testing.expectError(error.WriteFailed, out.interface.flush());
+    try std.testing.expectEqual(@as(usize, 5), seen.bytes);
+    try std.testing.expectEqual(@as(usize, 0), out.interface.buffered().len);
+
+    try out.interface.writeAll("again");
+    try std.testing.expectError(error.WriteFailed, out.interface.flush());
+    try std.testing.expectEqual(@as(usize, 10), seen.bytes);
+}
+
 var deps_writer_calls: usize = 0;
 
 fn writeStdoutHangUpThenBrokenPipe(_: ?*anyopaque, _: []const u8) anyerror!void {
@@ -3863,6 +4007,36 @@ test "a deps writer keeps a hang-up when a later write breaks" {
     try std.testing.expectError(error.WriteFailed, writer.emit("again"));
     try std.testing.expectEqual(@as(usize, 2), deps_writer_calls);
     try std.testing.expect(writer.hungUp());
+}
+
+test "a stderr deps writer whose quiet_after partner hung up reports the hang-up to its caller" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutHungUp, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try std.testing.expect(!err.hungUp());
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+    try err.emit("fx mod: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+}
+
+test "a stderr deps writer whose partner broke with a broken pipe does not report a hang-up" {
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    const deps: RunDeps = .{ .write_stdout = writeStdoutBrokenPipe, .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    var out: DepsWriter = .init(deps, .stdout, &out_buffer);
+    var err: DepsWriter = .init(deps, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    try std.testing.expectError(error.WriteFailed, out.emit("listing"));
+    try std.testing.expect(!DepsWriter.hungUpProbe(&err));
 }
 
 const McpCliAuthorization = struct {
@@ -5373,6 +5547,15 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
         }
         return usage_failure;
     };
+    if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
+        defer alloc.free(message);
+        if (opts.format == .json) {
+            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+        } else {
+            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+        }
+        return usage_failure;
+    }
 
     var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
@@ -8484,6 +8667,44 @@ test "runIfRequested explains a first argument that is neither a command nor a p
     }
 }
 
+test "with experimental.mods off, mod and mods are unknown words to parsing, help, and completion" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(Command.mod, std.meta.activeTag(parse(builtin_commands.topLevelRegistry(), &.{ @constCast("mod"), @constCast("list") })));
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    const dark = builtin_commands.topLevelRegistry();
+    for ([_][:0]const u8{ "mod", "mods" }) |word| {
+        try std.testing.expect(std.meta.activeTag(parse(dark, &.{ word, @constCast("list") })) != .mod);
+    }
+
+    var cfg = testConfig();
+    cfg.command_catalog = dark;
+    for ([_]struct { args: []const [:0]const u8, stderr: []const u8 }{
+        .{ .args = &.{ @constCast("mod"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"mod list\"\n" },
+        .{ .args = &.{ @constCast("zzz"), @constCast("list") }, .stderr = "fx: put the prompt in quotes: fx \"zzz list\"\n" },
+        .{ .args = &.{ @constCast("mods"), @constCast("add"), @constCast("./x") }, .stderr = "fx: put the prompt in quotes: fx \"mods add ./x\"\n" },
+    }) |case| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        try std.testing.expectEqual(usage_failure, try runIfRequestedWithDeps(alloc, case.args, cfg, capture.deps()));
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+
+    const help = try command_specs.renderTopLevelHelp(alloc, dark, 100, "0.0.0");
+    defer alloc.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "mcp <command>") != null);
+    try std.testing.expect(std.mem.find(u8, help, "mod|mods") == null);
+
+    for ([_]completion.Shell{ .bash, .zsh, .fish }) |shell| {
+        var script: std.Io.Writer.Allocating = .init(alloc);
+        defer script.deinit();
+        try completion.writeScript(alloc, &script.writer, shell, dark, &builtin_commands.launch_options);
+        try std.testing.expect(std.mem.find(u8, script.written(), "mcp") != null);
+        try std.testing.expect(std.mem.find(u8, script.written(), "mods") == null);
+    }
+}
+
 test "runIfRequested suggests the nearest flag for an unknown one, before or after a prompt" {
     const cases = [_]struct {
         args: []const [:0]const u8,
@@ -9376,6 +9597,29 @@ test "formatLoginProviderSwitchNotice formats cross-provider switches and return
 
     try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .google, .google, "gemini-4-hydrogen"));
     try std.testing.expectEqual(@as(?[]u8, null), try formatLoginProviderSwitchNotice(alloc, .gateway, .gateway, "spacexai/grok-4.7"));
+}
+
+test "formatLoginProviderSwitchNotice draws escapes in the model and provider names as text" {
+    const alloc = std.testing.allocator;
+    var named: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    const name = "lab\x1b]0;t\x07";
+    @memcpy(named.configured.bytes[0..name.len], name);
+    named.configured.len = name.len;
+
+    // To a configured provider: its name and the catalog's model.
+    const to_named = (try formatLoginProviderSwitchNotice(alloc, .gateway, named, "acme/\x1b[31mred")).?;
+    defer alloc.free(to_named);
+    try std.testing.expectEqualStrings(
+        "New chats now use lab\\x1b]0;t\\x07 with acme/\\x1b[31mred. To go back, run fx provider gateway.",
+        to_named,
+    );
+    // Back from it: the name it leaves.
+    const from_named = (try formatLoginProviderSwitchNotice(alloc, named, .gateway, "acme/plain")).?;
+    defer alloc.free(from_named);
+    try std.testing.expectEqualStrings(
+        "New chats now use Vercel AI Gateway with acme/plain. To go back, run fx provider lab\\x1b]0;t\\x07.",
+        from_named,
+    );
 }
 
 test "activateProviderSelection reports switch notice when switching back to gateway from google and omits when unchanged" {

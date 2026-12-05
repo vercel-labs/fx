@@ -11,9 +11,12 @@
 //! provider switching, OAuth, API key entry, and team selection.
 
 const std = @import("std");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
 const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const credentials = @import("../auth/credentials.zig");
+const mod_manifest = @import("../mods/manifest.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -26,6 +29,15 @@ const provider_runtime = @import("provider_runtime.zig");
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
+const max_configured_annotation_bytes = "mod ".len + mod_manifest.max_name_bytes + " · current".len;
+
+/// What a provider-stage row is. A connection named like a built-in (`vercel`,
+/// `ai-gateway`) is still a connection, so the row kind decides what Enter does.
+const ProviderRow = union(enum) {
+    builtin: model_provider.ProviderId,
+    /// Index into `provider_selection.definitions.definitions`.
+    configured: usize,
+};
 
 /// Scratch for one column: stack-local in key handlers, container-retained in
 /// the render path. Team labels borrow from the auth runtime's team list, so
@@ -33,10 +45,15 @@ const max_options = provider_picker_catalog.max_column_options;
 pub const ColumnBuffer = struct {
     labels: [max_options][]const u8 = undefined,
     annotations: [max_options][]const u8 = undefined,
+    /// Parallel to `labels` in the provider stage only, and empty while the
+    /// column shows a `ColumnStatus` line instead of options.
+    provider_rows: [max_options]ProviderRow = undefined,
     count: usize = 0,
     /// Backing bytes for the API key column, whose single row is composed per
     /// frame rather than picked from a list.
     field: [provider_picker_catalog.max_key_field_bytes]u8 = undefined,
+    /// Backing bytes for configured connection annotations (`mod <name>`).
+    configured_annotations: [configured_provider.max_providers][max_configured_annotation_bytes]u8 = undefined,
 };
 
 /// Hosts without a composer, an auth runtime, a provider selection, or native
@@ -51,9 +68,35 @@ pub fn supported(comptime App: type) bool {
         provider_runtime.supported(App);
 }
 
+/// The line a column shows in place of its options while the credentials are
+/// checked or the team list loads. It is not a row: no key acts on it, and
+/// `ColumnBuffer.provider_rows` holds nothing for it.
+const ColumnStatus = enum {
+    checking_credentials,
+    loading_teams,
+
+    fn label(self: ColumnStatus) []const u8 {
+        return switch (self) {
+            .checking_credentials => "checking credentials...",
+            .loading_teams => auth_runtime.team_list_loading_label,
+        };
+    }
+};
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        /// What the column shows in place of its options, or null when it
+        /// lists options. `columnOptions` and every key handler read this one
+        /// rule, so a key never acts on a status line.
+        fn columnStatus(app: *App) ?ColumnStatus {
+            if (app.auth.sourceInventoryRefreshActive()) return .checking_credentials;
+            if (comptime @hasDecl(@TypeOf(app.auth), "teamListLoading")) {
+                if (app.auth.teamListLoading()) return .loading_teams;
+            }
+            return null;
+        }
         /// Fills one column with its options and their `current` annotations,
         /// then narrows both to what the typed query matches.
         pub fn columnOptions(
@@ -65,19 +108,11 @@ pub fn Runtime(comptime App: type) type {
             // a caller-retained buffer.
             column.count = 0;
             if (comptime !supported(App)) return 0;
-            if (app.auth.sourceInventoryRefreshActive()) {
-                column.labels[0] = "checking credentials...";
+            if (columnStatus(app)) |status| {
+                column.labels[0] = status.label();
                 column.annotations[0] = "";
                 column.count = 1;
                 return column.count;
-            }
-            if (comptime @hasDecl(@TypeOf(app.auth), "teamListLoading")) {
-                if (app.auth.teamListLoading()) {
-                    column.labels[0] = auth_runtime.team_list_loading_label;
-                    column.annotations[0] = "";
-                    column.count = 1;
-                    return column.count;
-                }
             }
             const active_provider = provider_runtime.provider(app);
             var count: usize = 0;
@@ -88,9 +123,25 @@ pub fn Runtime(comptime App: type) type {
                     for (slugs[0..count], 0..) |slug, i| {
                         column.labels[i] = slug;
                         const id = provider_catalog.parse(slug) orelse .gateway;
+                        column.provider_rows[i] = .{ .builtin = id };
                         const is_current = id.eql(active_provider) and
                             model_provider.authorizesCredential(id, app.auth.credentialSource());
                         column.annotations[i] = providerAnnotation(id, is_current, app.auth.credentialSource());
+                    }
+                    if (comptime @hasField(App, "provider_selection")) {
+                        for (app.provider_selection.definitions.definitions, 0..) |definition, def_index| {
+                            if (count >= max_options or def_index >= column.configured_annotations.len) break;
+                            column.labels[count] = definition.id;
+                            column.provider_rows[count] = .{ .configured = def_index };
+                            const is_current = active_provider == .configured and
+                                std.mem.eql(u8, active_provider.label(), definition.id);
+                            column.annotations[count] = configuredProviderAnnotation(
+                                &column.configured_annotations[def_index],
+                                definition.mod_name,
+                                is_current,
+                            );
+                            count += 1;
+                        }
                     }
                 },
                 .method => {
@@ -154,17 +205,30 @@ pub fn Runtime(comptime App: type) type {
                             std.mem.eql(u8, slug, team.slug) or std.mem.eql(u8, slug, team.id)
                         else
                             false;
-                        column.annotations[count] = if (is_current) "current" else "";
+                        // A team fx cannot use as it is shows why; that
+                        // mark wins over `current`.
+                        const mark = team_readiness.rowMark(team.state);
+                        column.annotations[count] = if (mark.len > 0) mark else if (is_current) "current" else "";
                         count += 1;
                     }
                 },
             }
-            column.count = picker_state.filterAnnotatedLabels(
-                query.query,
-                &column.labels,
-                &column.annotations,
-                count,
-            );
+            column.count = if (query.stage == .provider)
+                picker_state.filterAnnotatedLabelRows(
+                    ProviderRow,
+                    query.query,
+                    &column.labels,
+                    &column.annotations,
+                    &column.provider_rows,
+                    count,
+                )
+            else
+                picker_state.filterAnnotatedLabels(
+                    query.query,
+                    &column.labels,
+                    &column.annotations,
+                    count,
+                );
             return column.count;
         }
 
@@ -187,19 +251,23 @@ pub fn Runtime(comptime App: type) type {
             return app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null;
         }
 
-        pub fn navigate(app: *App, delta: i32) void {
+        /// Moves the selection in the active column, a list `rows` rows tall.
+        pub fn navigate(app: *App, delta: i32, rows: u16) void {
             if (comptime !supported(App)) return;
-            if (app.auth.sourceInventoryRefreshActive()) return;
             if (!hasQuery(app)) return;
+            if (columnStatus(app)) |status| {
+                debug_trace.logf("provider", "provider picker ignored navigate reason={t}", .{status});
+                return;
+            }
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
             var column: ColumnBuffer = .{};
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
             switch (query.stage) {
-                .provider => list_window.advanceSelection(&picker.provider_column_index, &picker.provider_column_window_start, count, delta),
-                .method => list_window.advanceSelection(&picker.method_column_index, &picker.method_column_window_start, count, delta),
-                .team => list_window.advanceSelection(&picker.team_column_index, &picker.team_column_window_start, count, delta),
-                .key_source => list_window.advanceSelection(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta),
+                .provider => list_window.advanceSelectionWithin(&picker.provider_column_index, &picker.provider_column_window_start, count, delta, rows),
+                .method => list_window.advanceSelectionWithin(&picker.method_column_index, &picker.method_column_window_start, count, delta, rows),
+                .team => list_window.advanceSelectionWithin(&picker.team_column_index, &picker.team_column_window_start, count, delta, rows),
+                .key_source => list_window.advanceSelectionWithin(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta, rows),
                 .api_key => {},
             }
         }
@@ -209,14 +277,18 @@ pub fn Runtime(comptime App: type) type {
         /// composer replacement does), so the stage is re-established after.
         pub fn autocomplete(app: *App) !void {
             if (comptime !supported(App)) return;
-            if (app.auth.sourceInventoryRefreshActive()) return;
             if (!hasQuery(app)) return;
+            if (columnStatus(app)) |status| {
+                debug_trace.logf("provider", "provider picker ignored tab reason={t}", .{status});
+                return;
+            }
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
             const stage = query.stage;
             if (stage == .api_key) return;
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
-            const selected = selectedLabel(app, query, &column) orelse return;
+            const picked = selectedIndex(app, query, &column) orelse return;
+            const selected = column.labels[picked];
 
             const picker = &app.input_runtime.picker;
             const prefix = try app.alloc.dupe(u8, query.prefix);
@@ -227,7 +299,17 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(method_slug);
 
             switch (stage) {
-                .provider => try setComposerText(app, "{s}{s}", .{ prefix, selected }),
+                .provider => {
+                    try setComposerText(app, "{s}{s}", .{ prefix, selected });
+                    // The rewrite clears the highlight, and the built-in row
+                    // now comes first for the same text. Keep a connection
+                    // highlighted, so Enter still switches to it.
+                    const row = column.provider_rows[picked];
+                    switch (row) {
+                        .builtin => {},
+                        .configured => highlightProviderRow(app, row),
+                    }
+                },
                 .method => {
                     try setComposerText(app, "{s}{s} {s}", .{ prefix, provider_slug, selected });
                     try picker.beginProviderPickerFlow(app.alloc, provider_slug, "", .method);
@@ -241,33 +323,48 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// What Space does in the picker: type a space, consume it, or submit the row.
+        const SpaceAction = enum { types, consumed, submits };
+
         /// Space advances only when the exact typed token opens another column
         /// with no side effects: a provider that has a method column, or the
-        /// `api-key` method (its next column is local). Everything that acts
-        /// (switching, OAuth, saving) stays on Enter, so a reflexive space
-        /// never commits and never touches the network.
-        pub fn advanceOnSpace(app: *App) !bool {
-            if (comptime !supported(App)) return false;
-            if (app.auth.sourceInventoryRefreshActive()) return false;
-            if (!hasQuery(app)) return false;
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
-            if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return false;
-            if (std.mem.trim(u8, query.query, " \t").len == 0) return false;
+        /// `api-key` method (its next column is local). A highlighted connection
+        /// takes the space and changes nothing, so the text keeps its name.
+        /// Everything that acts (switching, OAuth, saving) stays on Enter, so a
+        /// reflexive space never commits and never touches the network.
+        fn spaceAction(app: *App) SpaceAction {
+            if (comptime !supported(App)) return .types;
+            if (columnStatus(app) != null) return .types;
+            if (!hasQuery(app)) return .types;
+            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return .types;
+            if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return .types;
+            if (std.mem.trim(u8, query.query, " \t").len == 0) return .types;
 
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
-            const selected = exactLabel(query.query, &column) orelse return false;
+            const index = typedIndex(app, query, &column) orelse return .types;
             switch (query.stage) {
-                .provider => {
-                    const provider = provider_catalog.parse(selected) orelse return false;
-                    if (provider_picker_catalog.providerMethods(provider).len == 0) return false;
+                .provider => switch (column.provider_rows[index]) {
+                    .configured => {
+                        debug_trace.logf("provider", "provider picker ignored space reason=connection_row", .{});
+                        return .consumed;
+                    },
+                    .builtin => if (!providerRowOpensMethods(column.provider_rows[index])) return .types,
                 },
                 .method => {
-                    if (provider_picker_catalog.parseMethod(selected) != .api_key) return false;
+                    if (provider_picker_catalog.parseMethod(column.labels[index]) != .api_key) return .types;
                 },
-                .team, .key_source, .api_key => return false,
+                .team, .key_source, .api_key => return .types,
             }
-            return try submit(app);
+            return .submits;
+        }
+
+        pub fn advanceOnSpace(app: *App) !bool {
+            return switch (spaceAction(app)) {
+                .types => false,
+                .consumed => true,
+                .submits => try submit(app),
+            };
         }
 
         /// Enter: open the next column, or hand the completed choice to the
@@ -275,34 +372,34 @@ pub fn Runtime(comptime App: type) type {
         pub fn submit(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
-            if (app.auth.sourceInventoryRefreshActive()) return true;
-            if (comptime @hasDecl(@TypeOf(app.auth), "teamListLoading")) {
-                if (app.auth.teamListLoading()) {
-                    debug_trace.logf("provider", "provider picker ignored enter reason=team_list_loading", .{});
-                    return true;
-                }
+            if (columnStatus(app)) |status| {
+                debug_trace.logf("provider", "provider picker ignored enter reason={t}", .{status});
+                return true;
             }
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
             // No matching option: let Enter fall through so the router reports
             // the unknown text instead of silently eating the key.
-            const selected = selectedLabel(app, query, &column) orelse return false;
+            const picked = selectedIndex(app, query, &column) orelse return false;
+            const selected = column.labels[picked];
 
             switch (query.stage) {
-                .provider => {
-                    const provider = provider_catalog.parse(selected) orelse return false;
-                    if (provider_picker_catalog.providerMethods(provider).len == 0) {
-                        try commit(app, .{ .provider = provider });
+                .provider => switch (column.provider_rows[picked]) {
+                    .builtin => |provider| {
+                        if (provider_picker_catalog.providerMethods(provider).len == 0) {
+                            try commit(app, .{ .provider = provider });
+                            return true;
+                        }
+                        // Nothing is applied yet: the provider is only a heading
+                        // until the method, and then the team, are chosen too.
+                        const slug = provider_catalog.find(provider).slug;
+                        try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
+                        try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
+                        app.shell.render_requests.request(.footer);
                         return true;
-                    }
-                    // Nothing is applied yet: the provider is only a heading
-                    // until the method, and then the team, are chosen too.
-                    const slug = provider_catalog.find(provider).slug;
-                    try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
-                    try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
-                    app.shell.render_requests.request(.footer);
-                    return true;
+                    },
+                    .configured => |definition_index| return try submitConfiguredProvider(app, definition_index),
                 },
                 .method => {
                     const method = provider_picker_catalog.parseMethod(selected) orelse return false;
@@ -481,6 +578,21 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// A configured connection commits like a built-in provider. The auth
+        /// runtime owns the settings load, the credential, the model, and the
+        /// persistence, so a configured switch refuses busy work and resumes a
+        /// held prompt exactly as a built-in one does.
+        fn submitConfiguredProvider(app: *App, definition_index: usize) !bool {
+            if (comptime !@hasField(App, "provider_selection")) return false;
+            const definitions = app.provider_selection.definitions;
+            if (definition_index >= definitions.definitions.len) return false;
+            const definition = definitions.definitions[definition_index];
+            const raw_id = model_provider.parse(definition.id) orelse return false;
+            const bound = raw_id.bind(definitions) catch return false;
+            try commit(app, .{ .provider = bound });
+            return true;
+        }
+
         fn commit(app: *App, choice: auth_runtime.Choice) !void {
             // Clear first: the choice may open the device-code or API key
             // screen, and a leftover `/provider ...` line under it reads as if the
@@ -507,6 +619,9 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("provider", "team list dropped reason=picker_moved", .{});
                 var dropped = loaded;
                 if (dropped) |*selection| selection.deinit(app.alloc) else |_| {}
+                // An open picker still shows the loading line until a redraw;
+                // the list is gone now, so draw its rows without another key.
+                if (active != null) app.shell.render_requests.request(.footer);
                 return;
             }
             const provider = provider_catalog.parse(
@@ -604,10 +719,14 @@ pub fn Runtime(comptime App: type) type {
         /// The team is the last column, so this is where the whole path
         /// (provider, method, team) finally takes effect.
         fn commitTeam(app: *App, agent: *AppAgent, index: usize, provider: model_provider.ProviderId) !void {
-            app.input_runtime.picker.clearProviderPickerFlow();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
             const auth_rt = app_auth_runtime.Runtime(App);
-            if (try auth_rt.applyTeamChoice(app, agent, index)) {
+            // A refusal keeps the list open, so the person can pick another
+            // team; every other pick leaves the list.
+            if (auth_rt.teamPickPlan(app, index) != .show_refusal) {
+                app.input_runtime.picker.clearProviderPickerFlow();
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            }
+            if (try auth_rt.chooseTeam(app, agent, index) == .switched) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try auth_rt.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
@@ -615,15 +734,55 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn selectedLabel(
+        /// Puts the provider highlight on `row` in the column that the
+        /// composer's new text lists. A row the new text no longer lists keeps
+        /// the reset highlight.
+        fn highlightProviderRow(app: *App, row: ProviderRow) void {
+            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
+            if (query.stage != .provider) return;
+            var column: ColumnBuffer = .{};
+            const count = columnOptions(app, query, &column);
+            for (column.provider_rows[0..count], 0..) |candidate, index| {
+                if (!std.meta.eql(candidate, row)) continue;
+                pinProviderHighlight(app, index, count);
+                return;
+            }
+        }
+
+        fn pinProviderHighlight(app: *App, index: usize, count: usize) void {
+            const picker = &app.input_runtime.picker;
+            picker.provider_column_index = index;
+            picker.provider_column_window_start = list_window.updateEdgeStart(
+                0,
+                count,
+                index,
+                list_window.default_max_picker_rows,
+            );
+        }
+
+        /// The row Enter acts on: the row the typed text names, else the
+        /// highlighted row.
+        fn selectedIndex(
             app: *App,
             query: picker_state.ProviderPickerQuery,
             column: *const ColumnBuffer,
-        ) ?[]const u8 {
+        ) ?usize {
             if (column.count == 0) return null;
-            if (exactLabel(query.query, column)) |label| return label;
-            const index = currentIndex(app, query.stage) % column.count;
-            return column.labels[index];
+            return typedIndex(app, query, column) orelse currentIndex(app, query.stage) % column.count;
+        }
+
+        /// The row the typed text names, which Space and Enter both act on: the
+        /// highlighted row when its label is the typed text, else the first
+        /// exact match.
+        fn typedIndex(
+            app: *App,
+            query: picker_state.ProviderPickerQuery,
+            column: *const ColumnBuffer,
+        ) ?usize {
+            if (column.count == 0) return null;
+            const highlighted = currentIndex(app, query.stage) % column.count;
+            if (typedLabelMatches(query.query, column.labels[highlighted])) return highlighted;
+            return exactIndex(query.query, column);
         }
 
         fn currentIndex(app: *App, stage: ProviderPickerStage) usize {
@@ -651,18 +810,29 @@ pub fn Runtime(comptime App: type) type {
             picker.team_column_window_start = 0;
 
             const selection = app.auth.loadedTeamSelection() orelse return;
-            const current = selection.currentTeam() orelse return;
+            // Only the rows the column shows can be the default, so the
+            // cursor never wraps past the column (`columnOptions`).
+            const shown = selection.teams.items[0..@min(selection.teams.items.len, provider_picker_catalog.max_team_options)];
+            const saved = if (savedTeamIndex(selection)) |found| (if (found < shown.len) found else null) else null;
+            // The saved team when fx can use it, else the first team it can
+            // use (`tests/tla/team_readiness/TeamPick.tla` NeverDefaultKnownRefused).
+            const index = team_readiness.defaultIndex(shown, saved);
+            if (index >= shown.len) return;
+            picker.team_column_index = index;
+            picker.team_column_window_start = list_window.updateEdgeStart(
+                0,
+                shown.len,
+                index,
+                list_window.default_max_picker_rows,
+            );
+        }
+
+        fn savedTeamIndex(selection: anytype) ?usize {
+            const current = selection.currentTeam() orelse return null;
             for (selection.teams.items, 0..) |team, index| {
-                if (!std.mem.eql(u8, current, team.slug) and !std.mem.eql(u8, current, team.id)) continue;
-                picker.team_column_index = index;
-                picker.team_column_window_start = list_window.updateEdgeStart(
-                    0,
-                    selection.teams.items.len,
-                    index,
-                    list_window.default_max_picker_rows,
-                );
-                return;
+                if (std.mem.eql(u8, current, team.slug) or std.mem.eql(u8, current, team.id)) return index;
             }
+            return null;
         }
 
         fn syncMethodSelection(app: *App, provider_slug: []const u8, method_slug: []const u8) void {
@@ -679,13 +849,7 @@ pub fn Runtime(comptime App: type) type {
             const count = provider_picker_catalog.providerOptions(&slugs);
             for (slugs[0..count], 0..) |candidate, index| {
                 if (!std.mem.eql(u8, candidate, slug)) continue;
-                app.input_runtime.picker.provider_column_index = index;
-                app.input_runtime.picker.provider_column_window_start = list_window.updateEdgeStart(
-                    0,
-                    count,
-                    index,
-                    list_window.default_max_picker_rows,
-                );
+                pinProviderHighlight(app, index, count);
                 return;
             }
         }
@@ -713,6 +877,23 @@ fn providerAnnotation(
     return "current";
 }
 
+fn configuredProviderAnnotation(
+    buf: *[max_configured_annotation_bytes]u8,
+    mod_name: ?[]const u8,
+    is_current: bool,
+) []const u8 {
+    if (mod_name) |name| {
+        var writer = std.Io.Writer.fixed(buf);
+        const printed = if (is_current)
+            writer.print("mod {s} · current", .{name})
+        else
+            writer.print("mod {s}", .{name});
+        printed catch return if (is_current) "mod · current" else "mod";
+        return writer.buffered();
+    }
+    return if (is_current) "settings · current" else "settings";
+}
+
 fn methodAnnotation(
     provider: model_provider.ProviderId,
     method: provider_picker_catalog.Method,
@@ -729,13 +910,29 @@ fn methodAnnotation(
     return if (in_use) "current" else "";
 }
 
-fn exactLabel(raw_query: []const u8, column: *const ColumnBuffer) ?[]const u8 {
+/// Whether a label is the typed text, ignoring case and the surrounding spaces.
+fn typedLabelMatches(raw_query: []const u8, label: []const u8) bool {
     const query = std.mem.trim(u8, raw_query, " \t");
-    if (query.len == 0) return null;
-    for (column.labels[0..column.count]) |candidate| {
-        if (std.ascii.eqlIgnoreCase(candidate, query)) return candidate;
+    return query.len > 0 and std.ascii.eqlIgnoreCase(label, query);
+}
+
+/// The first row whose label is the typed text. A built-in row comes first, so
+/// typed `vercel` picks it, and a Down onto a connection of that name picks the
+/// connection (see `typedIndex`).
+fn exactIndex(raw_query: []const u8, column: *const ColumnBuffer) ?usize {
+    for (column.labels[0..column.count], 0..) |candidate, index| {
+        if (typedLabelMatches(raw_query, candidate)) return index;
     }
     return null;
+}
+
+/// Whether Space may open the row's method column: only a built-in provider
+/// with methods has one. A connection never does.
+fn providerRowOpensMethods(row: ProviderRow) bool {
+    return switch (row) {
+        .builtin => |id| provider_picker_catalog.providerMethods(id).len > 0,
+        .configured => false,
+    };
 }
 
 test "exact label matching ignores case and surrounding spaces" {
@@ -744,9 +941,9 @@ test "exact label matching ignores case and surrounding spaces" {
     column.labels[1] = "codex";
     column.count = 2;
 
-    try std.testing.expectEqualStrings("codex", exactLabel(" CODEX ", &column).?);
-    try std.testing.expect(exactLabel("cod", &column) == null);
-    try std.testing.expect(exactLabel("", &column) == null);
+    try std.testing.expectEqual(@as(?usize, 1), exactIndex(" CODEX ", &column));
+    try std.testing.expect(exactIndex("cod", &column) == null);
+    try std.testing.expect(exactIndex("", &column) == null);
 }
 
 test "model provider identity stays aligned with the catalog slugs" {
@@ -775,12 +972,17 @@ const ColumnTestApp = struct {
         mask_count: usize = 0,
         save_in_flight: bool = false,
         inventory_refresh_active: bool = false,
+        team_list_loading: bool = false,
         available: auth_runtime.SourceSet = .empty,
         google_plan_label: []const u8 = "",
         google_plan_current_label: []const u8 = "",
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
+        }
+
+        pub fn teamListLoading(self: *const TestAuth) bool {
+            return self.team_list_loading;
         }
 
         fn credentialSource(self: *const TestAuth) ?credentials.Source {
@@ -836,10 +1038,10 @@ fn fillColumn(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8
     }, column);
 }
 
-/// Returns a copy of the column, so it serves only stages whose labels do not
-/// point into the buffer's own `field`. The key stage writes its row there, and
-/// a copy's label would still point at this function's dead stack frame; use
-/// `fillColumn` with a caller-owned buffer for it.
+/// Returns a copy of the column, so it serves only stages whose labels and
+/// annotations do not point into the buffer's own `field` or
+/// `configured_annotations`. Use `fillColumn` with a caller-owned buffer for
+/// `.api_key` and for `.provider` when configured connections are loaded.
 fn columnFor(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8) ColumnBuffer {
     std.debug.assert(stage != .api_key);
     var column: ColumnBuffer = .{};
@@ -950,7 +1152,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     try std.testing.expectEqual(@as(usize, 1), pending.count);
     try std.testing.expectEqualStrings("checking credentials...", pending.labels[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
-    Runtime(ColumnTestApp).navigate(&app, 1);
+    Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.provider_column_index);
 
@@ -1031,4 +1233,303 @@ test "key source column offers only detected keys plus new" {
     try std.testing.expect(std.mem.find(u8, full.annotations[0], "current") != null);
     try std.testing.expectEqualStrings("saved", full.labels[1]);
     try std.testing.expect(std.mem.find(u8, full.annotations[1], "current") == null);
+}
+
+test "provider column lists configured connections after built-ins with source and current state" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 2);
+    defs[0] = .{
+        .id = "local",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    defs[1] = .{
+        .id = "gw-demo",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11435/v1",
+        .auth = .none,
+        .mod_name = "demo-kit",
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqual(@as(usize, 6), column.count);
+    try std.testing.expectEqualStrings("vercel", column.labels[0]);
+    try std.testing.expectEqualStrings("local", column.labels[4]);
+    try std.testing.expectEqualStrings("settings", column.annotations[4]);
+    try std.testing.expectEqualStrings("gw-demo", column.labels[5]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+
+    const demo_id = try model_provider.parse("gw-demo").?.bind(app.provider_selection.definitions);
+    try app.provider_selection.replaceSelection(demo_id, "openai/gpt-4.1-mini");
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqualStrings("settings", column.annotations[4]);
+    try std.testing.expectEqualStrings("mod demo-kit \u{00b7} current", column.annotations[5]);
+
+    const local_id = try model_provider.parse("local").?.bind(app.provider_selection.definitions);
+    try app.provider_selection.replaceSelection(local_id, "local-model");
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[4]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+
+    fillColumn(&app, .provider, "gw-", &column);
+    try std.testing.expectEqual(@as(usize, 1), column.count);
+    try std.testing.expectEqualStrings("gw-demo", column.labels[0]);
+    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[0]);
+}
+
+test "provider column fits all built-ins plus max configured connections" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, configured_provider.max_providers);
+    for (defs, 0..) |*def, i| {
+        def.* = .{
+            .id = try owned.print("conn-{d}", .{i}),
+            .protocol = .@"openai-chat-completions",
+            .base_url = "http://127.0.0.1:11434/v1",
+            .auth = .none,
+            .mod_name = "pack",
+        };
+    }
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqual(@as(usize, 4 + configured_provider.max_providers), column.count);
+    try std.testing.expectEqualStrings("conn-31", column.labels[column.count - 1]);
+    try std.testing.expectEqualStrings("mod pack", column.annotations[column.count - 1]);
+}
+
+test "configured rows keep their kind when a connection shares a built-in's name" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 2);
+    defs[0] = .{
+        .id = "ai-gateway",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    defs[1] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11435/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "", &column);
+    try std.testing.expectEqual(@as(usize, 6), column.count);
+    try std.testing.expectEqual(ProviderRow{ .builtin = .gateway }, column.provider_rows[0]);
+    try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[4]);
+    try std.testing.expectEqualStrings("ai-gateway", column.labels[4]);
+    try std.testing.expectEqual(ProviderRow{ .configured = 1 }, column.provider_rows[5]);
+    try std.testing.expectEqualStrings("vercel", column.labels[5]);
+
+    // A filter keeps each connection's row with its own label and annotation.
+    fillColumn(&app, .provider, "ai-gate", &column);
+    try std.testing.expectEqual(@as(usize, 1), column.count);
+    try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[0]);
+    try std.testing.expectEqualStrings("ai-gateway", column.labels[0]);
+    try std.testing.expectEqualStrings("settings", column.annotations[0]);
+
+    // Typed text that matches a built-in row and a connection picks the built-in
+    // row, because it comes first; the arrow keys reach the connection's row.
+    fillColumn(&app, .provider, "vercel", &column);
+    try std.testing.expectEqual(@as(usize, 2), column.count);
+    try std.testing.expectEqual(@as(?usize, 0), exactIndex("vercel", &column));
+    try std.testing.expectEqual(ProviderRow{ .builtin = .gateway }, column.provider_rows[0]);
+    try std.testing.expectEqual(ProviderRow{ .configured = 1 }, column.provider_rows[1]);
+}
+
+test "only a built-in provider with methods opens a method column on Space" {
+    try std.testing.expect(providerRowOpensMethods(.{ .builtin = .gateway }));
+    try std.testing.expect(providerRowOpensMethods(.{ .builtin = .google }));
+    try std.testing.expect(!providerRowOpensMethods(.{ .builtin = .codex }));
+    try std.testing.expect(!providerRowOpensMethods(.{ .configured = 0 }));
+}
+
+test "the highlighted row wins when it has the typed label, else the first exact match does" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 2);
+    defs[0] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    defs[1] = .{
+        .id = "my-vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11435/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "vercel", &column);
+    try std.testing.expectEqual(@as(usize, 3), column.count);
+    const query = picker_state.ProviderPickerQuery{
+        .stage = .provider,
+        .prefix = "/provider ",
+        .query = "vercel",
+        .token_start = 0,
+    };
+
+    // The built-in and the connection both read `vercel`: the highlight decides,
+    // for Enter and for Space alike, so Space on the connection opens nothing.
+    const rt = Runtime(ColumnTestApp);
+    app.input_runtime.picker.provider_column_index = 0;
+    try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
+    try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
+    try std.testing.expect(providerRowOpensMethods(column.provider_rows[0]));
+    app.input_runtime.picker.provider_column_index = 1;
+    try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, query, &column));
+    try std.testing.expectEqual(@as(?usize, 1), rt.typedIndex(&app, query, &column));
+    try std.testing.expect(!providerRowOpensMethods(column.provider_rows[1]));
+
+    // The highlight rests on a row that does not read `vercel`, so the first exact match wins.
+    app.input_runtime.picker.provider_column_index = 2;
+    try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
+    try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
+
+    // With no exact match, Space names no row and Enter takes the highlighted one.
+    const partial = picker_state.ProviderPickerQuery{
+        .stage = .provider,
+        .prefix = "/provider ",
+        .query = "verc",
+        .token_start = 0,
+    };
+    fillColumn(&app, .provider, "verc", &column);
+    app.input_runtime.picker.provider_column_index = 1;
+    try std.testing.expectEqual(@as(?usize, null), rt.typedIndex(&app, partial, &column));
+    try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, partial, &column));
+}
+
+test "Tab and the arrows act on no row while the column shows a loading status" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    // The team list loads, then the credentials are checked: both show one
+    // status line in place of the options. With both flags set, the credential
+    // check owns the line.
+    const Case = struct { teams_loading: bool, inventory_refresh: bool, label: []const u8 };
+    const cases = [_]Case{
+        .{ .teams_loading = true, .inventory_refresh = false, .label = auth_runtime.team_list_loading_label },
+        .{ .teams_loading = false, .inventory_refresh = true, .label = "checking credentials..." },
+        .{ .teams_loading = true, .inventory_refresh = true, .label = "checking credentials..." },
+    };
+    for (cases) |case| {
+        app.auth.team_list_loading = case.teams_loading;
+        app.auth.inventory_refresh_active = case.inventory_refresh;
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider ");
+        app.input_runtime.picker.provider_column_index = 0;
+
+        var column: ColumnBuffer = .{};
+        fillColumn(&app, .provider, "", &column);
+        try std.testing.expectEqual(@as(usize, 1), column.count);
+        try std.testing.expectEqualStrings(case.label, column.labels[0]);
+
+        try rt.autocomplete(&app);
+        try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
+        rt.navigate(&app, 1, list_window.default_max_picker_rows);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+    }
+}
+
+test "Space on a highlighted connection named vercel is consumed and keeps the text and the highlight" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 1);
+    defs[0] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel");
+    const picker = &app.input_runtime.picker;
+    picker.provider_column_index = 1;
+
+    try std.testing.expectEqual(rt.SpaceAction.consumed, rt.spaceAction(&app));
+    try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
+}
+
+test "Tab on a highlighted connection named vercel keeps that connection highlighted" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 1);
+    defs[0] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    // `verc` matches the built-in Vercel row (0) and the connection (1). The
+    // highlight rests on the connection.
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider verc");
+    const picker = &app.input_runtime.picker;
+    picker.provider_column_index = 1;
+
+    try rt.autocomplete(&app);
+    try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+
+    // The composer now reads `vercel`. The highlight must stay on the
+    // connection, so Enter switches to it and does not open Vercel methods.
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "vercel", &column);
+    try std.testing.expectEqual(@as(usize, 2), column.count);
+    try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[1]);
+    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
 }

@@ -11,9 +11,9 @@ import { judgeListings, type Observation } from "./tlc-cases.ts";
 
 export const MODEL_IDS = [
   "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5",
-  "openai/gpt-5.4", "openai/gpt-5.4-mini", "openai/gpt-4o", "google/gemini-3-pro",
-  "google/gemini-2.5-flash", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1",
-  "mistral/codestral-2", "acme/gpt5-lite", "meta/llama-4-scout",
+  "openai/gpt-5.4", "openai/gpt-5.4-mini", "openai/gpt-4o", "google/gemini-3.1-pro-preview",
+  "google/gemini-2.5-flash", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1-flash",
+  "mistral/codestral", "acme/gpt5-lite", "meta/llama-4-scout",
 ];
 export const MODEL_QUERIES = [
   "claude", "anthropic opus", "sonnet45", "cs45", "gpt5", "gpt-5.4", "openai/gpt-5.4", "GEMINI",

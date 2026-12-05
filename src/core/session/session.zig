@@ -1887,7 +1887,7 @@ pub const SessionRuntime = struct {
             self.disarmCacheWarming("history_compacted");
             // This compaction did what a pending `/compact` asked for, as in
             // `commitCompactedHistory`, so the next turn does not compact again.
-            self.agent.compaction_requested = false;
+            self.agent.requested_compaction = null;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1906,7 +1906,7 @@ pub const SessionRuntime = struct {
         self.disarmCacheWarming("history_compacted");
         // This compaction did what a pending `/compact` asked for, so the
         // next turn does not compact again.
-        self.agent.compaction_requested = false;
+        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -4391,12 +4391,12 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
     defer runtime.deinit(alloc);
 
     try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
-    runtime.agent.compaction_requested = true;
+    runtime.agent.requestCompaction("fixture/model");
     try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
         .user = .{ .text = @constCast("second exact prompt") },
         .assistant = @constCast("second exact reply"),
     } });
-    try std.testing.expect(runtime.agent.compaction_requested);
+    try std.testing.expect(runtime.agent.requested_compaction != null);
 
     // The checkpoint does what the pending `/compact` asked for, as
     // `commitCompactedHistory` does, so the next turn does not compact again.
@@ -4406,7 +4406,7 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
         .compaction_count = 1,
     } });
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expect(!runtime.agent.compaction_requested);
+    try std.testing.expect(runtime.agent.requested_compaction == null);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {

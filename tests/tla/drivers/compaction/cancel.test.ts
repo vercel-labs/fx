@@ -260,7 +260,7 @@ async function drive(file: string, out: string): Promise<{ status: "pass" | "fai
     const tla = (value: boolean) => (value ? "TRUE" : "FALSE");
     const recoveries = observed.recovery === "shown" ? `{"shown", "cancelled"}` : `{"${observed.recovery}"}`;
     writeFileSync(join(dir, "CompactionCancelObserved.tla"), `---- MODULE CompactionCancelObserved ----\nEXTENDS CompactionCancel\nUnseen == ~(phase \\in {"ended", "crashed"} /\\ logPrompt = ${tla(observed.logPrompt)} /\\ logSummary = ${tla(observed.logSummary)} /\\ ending = "${observed.ending}" /\\ provider = "${steps.provider}" /\\ recovery \\in ${recoveries})\n====\n`);
-    writeFileSync(join(dir, "observed.cfg"), "SPECIFICATION Spec\nCONSTANTS\n  SavesAtStart = TRUE\n  KeepsFinished = TRUE\n  ChecksEachAttempt = TRUE\nINVARIANTS\n  Unseen\n");
+    writeFileSync(join(dir, "observed.cfg"), "SPECIFICATION Spec\nCONSTANTS\n  SavesAtStart = TRUE\n  KeepsFinished = TRUE\n  ChecksEachAttempt = TRUE\n  SaveFaults = FALSE\n  FaultHandling = \"uncertain\"\nINVARIANTS\n  Unseen\n");
     const run = await runTlc(dir, "CompactionCancelObserved", "observed.cfg", ["CompactionCancel.tla"], SPECS, ["-deadlock"]);
     if (run.violated !== "Unseen") reasons.push(`TLC: the model never ends as fx did (see ${join(dir, "tlc.log")})`);
   } finally {

@@ -1097,14 +1097,23 @@ fn expectRepairLaws(arena: Allocator, schema_json: []const u8, arguments_json: [
 }
 
 test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
+    // Each field's choice (0 none, 1 the bytes, 2 a piece as a string, 3 a piece as JSON) and piece, in the
+    // order of `fuzz_repair_fields`: s n i b a o l u x. First values of the wrong type for every field
+    // ("40" as JSON for s, "4.5", "4.0", "true", "[1,\"a\"]" and "{}" as strings, "40" and null as JSON,
+    // the bytes), then strings that are not quite numbers, booleans or arrays ("0x10", "01", "True", "[").
+    const tails: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{ .{ .int = 3 }, .{ .int = 0 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 9 }, .{ .int = 2 }, .{ .int = 13 }, .{ .int = 2 }, .{ .int = 14 }, .{ .int = 3 }, .{ .int = 0 }, .{ .int = 3 }, .{ .int = 18 }, .{ .int = 1 }, .{ .int = 0 } },
+        &.{ .{ .int = 0 }, .{ .int = 2 }, .{ .int = 8 }, .{ .int = 2 }, .{ .int = 6 }, .{ .int = 2 }, .{ .int = 11 }, .{ .int = 2 }, .{ .int = 16 } },
+    };
     try std.testing.fuzz({}, fuzzArgumentRepair, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
             "",
             "40",
             "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
             "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
             "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
-        }) ++ @import("fuzz_corpus").mcp_argument_repair.*),
+        }, tails) ++ @import("fuzz_corpus").mcp_argument_repair.*),
     });
 }
 

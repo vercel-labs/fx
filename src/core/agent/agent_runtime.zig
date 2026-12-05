@@ -43,6 +43,8 @@ pub const TurnFinalizationGuard = runtime_finalization.TurnFinalizationGuard;
 pub const Config = runtime_config.Config;
 pub const processAgentPrompt = runtime_orchestrator.processAgentPrompt;
 pub const compactContext = runtime_orchestrator.compactContext;
+pub const manualCompactionNote = @import("runtime/compaction_note.zig").manualCompactionNote;
+pub const CompactionNoteCancel = @import("runtime/compaction_note.zig").CancelHint;
 pub const compactionSize = runtime_orchestrator.compactionSize;
 pub const keptReasoningToRefold = runtime_orchestrator.keptReasoningToRefold;
 pub const sessionWriteFailure = runtime_orchestrator.sessionWriteFailure;
@@ -65,6 +67,7 @@ test {
     _ = @import("runtime/agent.zig");
     _ = @import("runtime/cache_warming.zig");
     _ = @import("runtime/cache_warmer.zig");
+    _ = @import("runtime/config.zig");
     _ = @import("runtime/finalization.zig");
     _ = @import("runtime/model_call_record.zig");
     _ = @import("runtime/orchestrator.zig");

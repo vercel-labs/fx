@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -22,7 +22,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { logLines, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -409,7 +409,7 @@ function lastRecoveryRecords(home: string) {
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = parseEndedJsonlLines<any>(readFileSync(log, "utf8"));
+    const lines = endedLogLines(home, id) as any[];
     const saved = lines.filter((line) => line.kind === "item" && line.type === "recovery" && line.data?.record).at(-1);
     const record = saved ? { phase: Number.parseInt(saved.data.record.slice(2, 4), 16), clean: (Number.parseInt(saved.data.record.slice(4, 6), 16) & 1) === 1 } : null;
     if (lines[0].role === "root") {
@@ -477,11 +477,25 @@ function writeHostSwitchSkill(home: string, name: string) {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
 }
 
+// The releases of every held reply not yet released. `withFx` releases them
+// when its test ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 // A reply the test holds back until it calls `release`.
 function held() {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // The seconds a "worker" row in the agent list shows after "working", or -1
@@ -608,6 +622,8 @@ interface Run {
   /// Every request the fake gateway answered, in order, with its headers: the
   /// model rides `ai-language-model-id`, not the body.
   requests: Array<{ body: string; headers: Headers }>;
+  /// Every safety review the fake gateway answered, in order.
+  classifierRequests: Array<{ body: string; headers: Headers }>;
   /// The file the first fx writes its stderr to, when `withFx` keeps it.
   stderrPath?: string;
 }
@@ -623,57 +639,76 @@ async function withFx(
   keepStderr = false,
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
-  const home = createIsolatedTestHome();
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
-  const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
-  setupHome(home);
   const sessions: TmuxSession[] = [];
-  const tape = join(workspace, "fx.fxtape");
-  // Every fx here traces the input scope, so a test can see why a switch key
-  // opened no list. A test that reads its own trace passes its path in `env`.
-  switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
-  const launch = async (args = "") => {
-    const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
-      cwd: workspace,
-      stderrPath,
-      env: {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "fake-switch-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: switchTrace,
-        // A test that reads its own trace decides what it records; every other
-        // fx here records the input scope, which holds the refusal lines.
-        ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
-        ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
-        ...env,
-      },
-      width: 120,
-      height: 40,
-    });
-    sessions.push(session);
-    await session.waitForComposer(30_000);
-    return session;
-  };
+  let home: string | undefined;
+  let workspace: string | undefined;
+  let bodyFailed = false;
   try {
-    await run(await launch(launchArgs), { workspace, home, launch, tape, requests: gateway.requests, stderrPath });
+    home = createIsolatedTestHome();
+    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    setupHome(home);
+    const tape = join(workspace, "fx.fxtape");
+    // Every fx here traces the input scope, so a test can see why a switch key
+    // opened no list. A test that reads its own trace passes its path in `env`.
+    switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
+    const activeHome = home;
+    const activeWorkspace = workspace;
+    const launch = async (args = "") => {
+      const session = await TmuxSession.create({
+        cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
+        cwd: activeWorkspace,
+        stderrPath,
+        env: {
+          HOME: activeHome,
+          AI_GATEWAY_API_KEY: "fake-switch-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: switchTrace,
+          // A test that reads its own trace decides what it records; every other
+          // fx here records the input scope, which holds the refusal lines.
+          ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
+          ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
+          ...env,
+        },
+        width: 120,
+        height: 40,
+      });
+      sessions.push(session);
+      await session.waitForComposer(30_000);
+      return session;
+    };
+    await run(await launch(launchArgs), {
+      workspace,
+      home,
+      launch,
+      tape,
+      requests: gateway.requests,
+      classifierRequests: gateway.classifierRequests,
+      stderrPath,
+    });
     return gateway.requests.map((request) => request.body);
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    try {
-      for (const session of sessions) await session.kill();
-    } finally {
-      cleanupIsolatedTestHome(home);
-      rmSync(workspace, { recursive: true, force: true });
-    }
+    await runTeardown(
+      [
+        ["releaseOpenHolds", () => releaseOpenHolds()],
+        ["gateway.stop", () => gateway.stop()],
+        ...sessions.map((session) => ["session.kill", () => session.kill()] as const),
+        ["cleanupIsolatedTestHome", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 }
 
@@ -1976,10 +2011,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "a line typed on a subagent's screen that joins main's work reaches main with the subagent's next message, and a message before it carries none",
     async () => {
-      let release = () => {};
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const childHold = held();
       const frames: { before?: Record<string, unknown>; joined?: Record<string, unknown> } = {};
       const frameWith = (body: string, marker: string) => {
         const frame = userTexts(body).find((t) => t.includes(marker) && t.includes('"child_id"'));
@@ -2001,7 +2033,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           }
           if (!body.includes("SWITCH_JOINED_LINE")) {
             // Held until the user has typed on its screen, so the line joins this turn.
-            await held;
+            await childHold.promise;
             return text("child_waited", "SWITCH_CHILD_WAITED");
           }
           if (!body.includes('"child_after"')) {
@@ -2026,7 +2058,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_JOINED_LINE tell main the deploy is off");
         await session.waitForText("SWITCH_JOINED_LINE", 15_000);
-        release();
+        childHold.release();
         await until(() => frames.joined !== undefined, 30_000);
       });
       // Before the user typed, the message carries no words of the user's.
@@ -6163,22 +6195,20 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const env: Record<string, string> = {};
       let tapePath = "";
       let tracePath = "";
-      let mainWaiting = () => {};
-      const mainWaits = new Promise<void>((resolve) => { mainWaiting = resolve; });
-      let releaseMain = () => {};
-      const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
+      const mainWaits = held();
+      const mainReleased = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // The report reaches main only while main waits on the model.
-          await mainWaits;
+          await mainWaits.promise;
           return text("solo_reply", "SOLO_DONE");
         }
         if (latestUserText(body).includes('"child_id"')) return text("main_report", "MAIN_SAW_REPORT");
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK answer at once" } });
         }
-        mainWaiting();
-        await mainReleased;
+        mainWaits.release();
+        await mainReleased.promise;
         return text("main_done", "MAIN_DONE");
       }, async (session) => {
         await session.sendText("SWITCH_USER go");
@@ -6187,7 +6217,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("the report to reach main", () => traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         // Give the screen time to draw what main's queue holds.
         await Bun.sleep(1_000);
-        releaseMain();
+        mainReleased.release();
         await session.waitForReplyAndTurnEnd("MAIN_SAW_REPORT", 60_000);
         await session.waitForComposer(30_000);
         await session.sendText("/quit");
@@ -6223,11 +6253,10 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const noEarlyYield = () => {
         if (mainWentOnEarly) throw new Error("main's command yielded before its gate opened");
       };
-      let releaseSolo = () => {};
-      const soloReleased = new Promise<void>((resolve) => { releaseSolo = resolve; });
+      const soloReleased = held();
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
-          await soloReleased;
+          await soloReleased.promise;
           return text("solo_reply", "SOLO_DONE");
         }
         if (body.includes('"main_solo"') && gate !== "" && !existsSync(gate)) mainWentOnEarly = true;
@@ -6251,7 +6280,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The user's own message waits for main's command, in the footer.
         await session.sendText("MY_STEER");
         await session.waitForPane((pane) => pane.includes("\u250b MY_STEER"), 10_000);
-        releaseSolo();
+        soloReleased.release();
         await until("the report to reach main", () => mainWentOnEarly || traceHas(tracePath, "event=child_delivery_posted"), 30_000);
         noEarlyYield();
         // The report is now the newest steering, but ↑ brings back the
@@ -6293,20 +6322,23 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       let home = "";
       let mainSends = 0;
       let subagentSends = 0;
-      const never = new Promise<Response>(() => {});
+      // Held for the whole test; withFx releases it when the test ends.
+      const unanswered = held();
+      // Each waiting request gets its own response: a body can be read once.
+      const never = () => unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // A short command first, so the subagent's next request starts
           // after main's.
           if (!body.includes('"solo_sleep"')) return toolCall("solo_sleep", "shell", { action: "run", command: "sleep 1" });
           subagentSends += 1;
-          return never;
+          return never();
         }
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
         }
         mainSends += 1;
-        return never;
+        return never();
       }, async (session, context) => {
         await session.sendText("SWITCH_USER go");
         await until("main's request", () => mainSends === 1, 30_000);
@@ -7559,7 +7591,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2K_DRAFT"), 10_000);
           // Ctrl+P sets the draft aside, and its catalog searches "mini".
           await session.sendKeys("C-p");
-          await session.waitForPane((pane) => pane.includes("Models") && pane.includes(secondModel), 10_000);
+          await session.waitForPane((pane) => pane.includes("models") && pane.includes(secondModel), 10_000);
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
@@ -7569,7 +7601,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           );
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
           // The Ctrl+P catalog gives way to the subagent's own picker.
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Models "), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("models "), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
@@ -8005,7 +8037,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
   // picker's speed stage shows the speed of the agent the picker changes, the
   // subagent, not the one on screen.
   async function stepBackFromSubagentSpeed(mainFastOn: boolean, subagentFastOn: boolean) {
-    const pickedModel = "openai/gpt-6-alt";
+    const pickedModel = "openai/test-picked-model";
     const bolt = "\u26a1";
     const pickerModel = (id: string) => ({
       id,
@@ -8020,7 +8052,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       },
     });
-    const pickerStatusLine = (pane: string) => pane.split("\n").filter((line) => line.includes("gpt-6-alt")).at(-1) ?? "";
+    const pickerStatusLine = (pane: string) => pane.split("\n").filter((line) => line.includes("test-picked-model")).at(-1) ?? "";
     const childWaits = held();
     let childCalls = 0;
     await withFx(
@@ -8063,7 +8095,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
         );
         await session.sendKeys(cardDigit(card, "Change model"));
         await session.waitForPane((pane) => composerContains(pane, "/model"), 15_000);
-        await session.sendLiteral("gpt-6-alt");
+        await session.sendLiteral("test-picked-model");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("default") && pane.includes("high") && pane.includes("xhigh"), 15_000);
         // Enter takes the level and opens the speed stage.
@@ -8194,7 +8226,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
         [
           { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
           { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
-          { id: "openai/gpt-5-alt", type: "language", tags: ["tool-use"] },
+          { id: "openai/test-other-model", type: "language", tags: ["tool-use"] },
         ],
         { mainRow: "listed" },
       );
@@ -9317,3 +9349,150 @@ test(
   },
   TIMEOUT,
 );
+
+// A turn on a subagent is its parent's run only when its prompt carries that
+// run's work id (`src/core/app/app_agent_runtime.zig` parentRunOf). Any other
+// turn on it, such as a prompt the person types there or a report from the
+// subagent's own child, is a root turn, so its safety review never reads
+// main's request as the person's.
+describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are reviewed as their own", () => {
+  test(
+    "a $skill prompt typed on a subagent's screen while main's run on it goes on is reviewed against that prompt, not main's request",
+    async () => {
+      const parentTurn = held();
+      let parentTurnAsked = false;
+      let probeAsked = false;
+      const traceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-handoff-trace-")));
+      const tracePath = join(traceDir, "trace.log");
+      try {
+        await withFx(
+          async (body) => {
+            const users = userTexts(body);
+            if (users.some((text) => text.includes("HANDOFF_MAIN_REQUEST"))) {
+              if (!body.includes('"main_handoff_message"')) {
+                return toolCall("main_handoff_message", "subagent", {
+                  request: { action: "message", agent: "helper", message: "HANDOFF_PARENT_TASK" },
+                });
+              }
+              return text("main_handoff_done", "HANDOFF_MAIN_DONE");
+            }
+            if (users.some((text) => text.includes("HANDOFF_USER_REQUEST"))) {
+              if (!probeAsked) {
+                probeAsked = true;
+                return toolCall("handoff_probe", "shell", { action: "run", command: "sh -c 'echo HANDOFF_PROBE'" });
+              }
+              return text("handoff_user_done", "HANDOFF_USER_DONE");
+            }
+            // Main's run on the helper: its reply waits, so the person's
+            // prompt comes while that run goes on.
+            parentTurnAsked = true;
+            await parentTurn.promise;
+            return text("handoff_parent_done", "HANDOFF_PARENT_DONE");
+          },
+          async (session, { classifierRequests }) => {
+            await session.sendText("HANDOFF_MAIN_REQUEST delegate to the helper");
+            await waitForSent(session, "helper");
+            await until("main's run on the helper", () => parentTurnAsked, 20_000);
+            await showAgent(session, "helper");
+            await session.waitForText("HANDOFF_PARENT_TASK", 15_000);
+            // A $skill prompt is handed off to run next, after main's turn.
+            await session.sendLiteralText("$handoff-check");
+            await session.waitForPane((pane) => /handoff-check/.test(pane) && pane.includes("enter use"), 10_000);
+            await session.sendKeys("Enter");
+            await session.sendLiteralText(" HANDOFF_USER_REQUEST run the probe");
+            await session.sendKeys("Enter");
+            await until("the helper's worker took the prompt to run next", () => traceHas(tracePath, "plain=false"), 15_000);
+            parentTurn.release();
+            await session.waitForPane((pane) => pane.includes("HANDOFF_USER_DONE") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+            const reviews = classifierRequests.filter((request) => request.body.includes("HANDOFF_PROBE"));
+            expect(reviews.length).toBeGreaterThanOrEqual(1);
+            expect(reviews[0]!.body).toContain("HANDOFF_USER_REQUEST");
+            expect(reviews[0]!.body).not.toContain("HANDOFF_MAIN_REQUEST");
+            expect(reviews[0]!.body).not.toContain("HANDOFF_PARENT_TASK");
+          },
+          (home) => writeHostSwitchSkill(home, "handoff-check"),
+          false,
+          { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,worker,host" },
+        );
+      } finally {
+        parentTurn.release();
+        rmSync(traceDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a report from a subagent's own child after main's run on it ended is not reviewed as main's request",
+    async () => {
+      const childReply = held();
+      let childAsked = false;
+      let childStarted = false;
+      let probeAsked = false;
+      try {
+        await withFx(
+          async (body) => {
+            const users = userTexts(body);
+            if (users.some((text) => text.includes("GC_MAIN_REQUEST"))) {
+              if (body.includes("GC_WORKER_PARENT_DONE")) return text("gc_main_heard", "GC_MAIN_HEARD");
+              if (!body.includes('"gc_main_message"')) {
+                return toolCall("gc_main_message", "subagent", {
+                  request: { action: "message", agent: "worker", message: "GC_PARENT_TASK start your own helper" },
+                });
+              }
+              return text("gc_main_waiting", "GC_MAIN_WAITING");
+            }
+            // The worker's own child: its reply waits until main's run on
+            // the worker has ended.
+            if (users.some((text) => text.includes("GC_CHILD_TASK")) && !users.some((text) => text.includes("GC_PARENT_TASK"))) {
+              childAsked = true;
+              await childReply.promise;
+              return text("gc_child_reply", "GC_CHILD_REPORT run the probe");
+            }
+            // The worker's turn that its child's report woke.
+            if (users.some((text) => text.includes("GC_CHILD_REPORT"))) {
+              if (!probeAsked) {
+                probeAsked = true;
+                return toolCall("gc_probe", "shell", { action: "run", command: "sh -c 'echo GC_PROBE'" });
+              }
+              return text("gc_worker_done", "GC_WORKER_DONE");
+            }
+            // Main's run on the worker starts the worker's own child and ends.
+            if (!childStarted) {
+              childStarted = true;
+              return toolCall("gc_worker_message", "subagent", {
+                request: { action: "message", agent: "grandchild", message: "GC_CHILD_TASK report when done", report: "final" },
+              });
+            }
+            return text("gc_worker_parent_done", "GC_WORKER_PARENT_DONE");
+          },
+          async (session, { classifierRequests }) => {
+            await session.sendText("GC_MAIN_REQUEST delegate to the worker");
+            // Main hears that its run on the worker ended while the worker's
+            // child still works.
+            await session.waitForPane((pane) => pane.includes("GC_MAIN_HEARD") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+            await until("the worker's child's request", () => childAsked, 20_000);
+            childReply.release();
+            await showAgent(session, "worker");
+            // The woken turn holds no request of the person's and none of
+            // main's, so the probe is reviewed on what it does alone: never
+            // against main's request, and never put to the person.
+            const done = await session.waitForPane(
+              (pane) => pane.includes("Safety review unavailable") || (pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
+              30_000,
+            );
+            expect(done).not.toContain("Safety review unavailable");
+            const reviews = classifierRequests.filter((request) => request.body.includes("GC_PROBE"));
+            expect(reviews).toHaveLength(1);
+            expect(reviews[0]!.body).toContain("review_context_kind: normal");
+            expect(reviews[0]!.body).not.toContain("GC_MAIN_REQUEST");
+            expect(reviews[0]!.body).not.toContain("GC_PARENT_TASK");
+          },
+        );
+      } finally {
+        childReply.release();
+      }
+    },
+    TIMEOUT,
+  );
+});

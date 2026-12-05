@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
-  createIsolatedTestHome,
+  createIsolatedTestHome as createBareTestHome,
   FX_BIN,
   fxChildEnv,
   REPO_ROOT,
@@ -21,7 +21,21 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
-import { parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines } from "./saved-sessions";
+
+/**
+ * The Google provider ships dark: fx offers it only when the profile sets
+ * `experimental.google` (`src/core/config/experiments.zig`), so each test home
+ * here turns it on.
+ */
+const GOOGLE_ON = { experimental: { google: true } };
+
+function createIsolatedTestHome(_prefix?: string): string {
+  const home = createBareTestHome();
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(GOOGLE_ON) + "\n", { mode: 0o600 });
+  return home;
+}
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -507,6 +521,70 @@ test("fx logout google --disconnect posts refresh token to /revoke with no DPoP 
   expect(existsSync(revocationsPath)).toBe(false);
 }, TIMEOUT);
 
+test("fx logout google revokes the Google sign-outs that an earlier disconnect kept", async () => {
+  const home = createIsolatedTestHome("fx-google-logout-kept-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "kept@example.com", sub: "sub-kept" });
+  cleanups.push(() => google.stop());
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  google.setRevokeStatus(503);
+  const disconnect = await runFx(["logout", "google", "--disconnect"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(disconnect.code).toBe(0);
+  const revocationsPath = join(home, ".fx", "google-revocations.json");
+  expect(existsSync(revocationsPath)).toBe(true);
+  const failedCalls = google.revokeCalls.length;
+
+  google.setRevokeStatus(200);
+  const logout = await runFx(["logout", "google"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(logout.code).toBe(0);
+  expect(logout.stdout).toContain("No Google API key found.");
+  expect(google.revokeCalls.length).toBe(failedCalls + 1);
+  expect(google.revokeCalls.at(-1)!.token).toBe("1//fake-refresh-1");
+  expect(existsSync(revocationsPath)).toBe(false);
+}, TIMEOUT);
+
+test("fx logout google --disconnect with no saved session revokes the Google sign-outs that an earlier disconnect kept", async () => {
+  const home = createIsolatedTestHome("fx-google-disconnect-kept-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "kept-disconnect@example.com", sub: "sub-kept-disconnect" });
+  cleanups.push(() => google.stop());
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  google.setRevokeStatus(503);
+  const failed = await runFx(["logout", "google", "--disconnect"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(failed.code).toBe(0);
+  const revocationsPath = join(home, ".fx", "google-revocations.json");
+  expect(existsSync(revocationsPath)).toBe(true);
+  const failedCalls = google.revokeCalls.length;
+
+  google.setRevokeStatus(200);
+  const again = await runFx(["logout", "google", "--disconnect"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(again.code).toBe(0);
+  expect(again.stdout).toContain("No Google Account session found.");
+  expect(google.revokeCalls.length).toBe(failedCalls + 1);
+  expect(google.revokeCalls.at(-1)!.token).toBe("1//fake-refresh-1");
+  expect(existsSync(revocationsPath)).toBe(false);
+}, TIMEOUT);
+
 tmuxTest(
   "TUI /provider shows Sign in with Google (AI Ultra) before and Google AI Ultra plan with email after sign-in",
   async () => {
@@ -951,7 +1029,7 @@ test("fx login google announces provider switch when changing from gateway and s
   cleanups.push(() => google.stop());
 
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "gateway" }) + "\n", {
     mode: 0o600,
   });
 
@@ -1066,7 +1144,7 @@ function rootSessionLogs(home: string): LogEntry[][] {
   for (const name of readdirSync(store)) {
     const path = join(store, name, "log.jsonl");
     if (!existsSync(path)) continue;
-    const lines = parseEndedJsonlLines<LogEntry & { role?: string }>(readFileSync(path, "utf8"));
+    const lines = endedLogLines(home, name) as (LogEntry & { role?: string })[];
     if (lines[0] && (lines[0] as { role?: string }).role === "child") continue;
     logs.push(lines);
   }
@@ -1142,7 +1220,7 @@ for (const scenario of accountErrorCases) {
         expect((await login.closePromise).code).toBe(0);
       } else {
         mkdirSync(join(home, ".fx"), { recursive: true });
-        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "google", model: "gemini-4-hydrogen" }));
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "google", model: "gemini-4-hydrogen" }));
       }
 
       const launch = async (fxHome: string, args: string, label: string) => {

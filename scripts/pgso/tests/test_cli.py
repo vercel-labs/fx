@@ -3,6 +3,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -64,6 +66,37 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("x86_64-linux", arguments.target)
         self.assertEqual("stable", arguments.update_channel)
         self.assertEqual("zig", arguments.zig)
+        self.assertIsNone(arguments.shard)
+        sharded = parse_args(
+            [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", "2/3"]
+        )
+        self.assertEqual((2, 3), sharded.shard)
+        for bad in ("0/3", "4/3", "bad"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                parse_args(
+                    [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", bad]
+                )
+        for huge_shard in ("1/" + "9" * 5000, "1/" + "9" * 4300, "1/" + "9" * 4300 + "a"):
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.pgso",
+                    *self.required_arguments("unit-tests"),
+                    "--target",
+                    "aarch64-linux",
+                    "--shard",
+                    huge_shard,
+                ],
+                cwd=pathlib.Path(__file__).resolve().parents[3],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(2, cli.returncode, cli.stdout + cli.stderr)
+            self.assertNotIn("Traceback", cli.stderr)
+            self.assertIn("invalid --shard", cli.stderr)
+            self.assertLess(len(cli.stderr), 512)
         for target in (None, "aarch64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])

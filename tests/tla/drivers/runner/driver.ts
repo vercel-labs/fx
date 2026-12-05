@@ -34,6 +34,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
@@ -482,6 +483,7 @@ function setupCfg(s: SetupObs): string {
     "CONSTANTS",
     `    Calls = {${calls.map(str).join(", ")}}`,
     `    SubCalls = {${subs.map(str).join(", ")}}`,
+    `    GetFailureCalls = {}`,
     `    Repos = {${repos.map(str).join(", ")}}`,
     `    Requests = ${set(calls.map((c) => s.calls[c]!.req))}`,
     `    RuleChoices = ${set(calls.map((c) => s.calls[c]!.rule))}`,
@@ -732,11 +734,13 @@ async function schemaBlocker(): Promise<string | null> {
   const evalHelpers = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-helpers.ts")).href);
   const home: string = evalHelpers.createIsolatedTestHome();
   const bodies: string[] = [];
-  const gateway = startDynamicFakeGateway((body: string) => {
-    bodies.push(body);
-    return fakeGatewayFinalText("schema probe done");
-  }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
+  let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+  let bodyFailed = false;
   try {
+    gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      return fakeGatewayFinalText("schema probe done");
+    }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { sandbox_execution: true } }));
     const proc = Bun.spawn([binary, "ask", "--json", "--no-save", "Probe the shell schema."], {
@@ -760,9 +764,17 @@ async function schemaBlocker(): Promise<string | null> {
       return "the built fx's shell tool has no runner field with experimental.sandbox_execution on";
     }
     return null;
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    evalHelpers.cleanupIsolatedTestHome(home);
+    runTeardownSync(
+      [
+        ["gateway.stop", () => gateway?.stop()],
+        ["cleanupIsolatedTestHome", () => evalHelpers.cleanupIsolatedTestHome(home)],
+      ],
+      bodyFailed,
+    );
   }
 }
 
@@ -909,355 +921,380 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   const remoteSetup = await import(pathToFileURL(join(worktree, "tests", "e2e", "remote-setup-fixture.ts")).href);
   // The real path, so the pwd a local run prints matches it.
   const home: string = realpathSync(evalHelpers.createIsolatedTestHome());
-  const repos = [...new Set(Object.values(world.calls).map((c) => c.repo))].sort() as Repo[];
-  // No folder name is a prefix of another: the fake API rewrites Mac paths with a plain string replace.
-  const paths = Object.fromEntries(REPOS.map((repo) => [repo, join(home, "work", repo === "A" ? "repo" : "second-repo")])) as Record<Repo, string>;
-  for (const repo of repos) mkdirSync(paths[repo], { recursive: true });
-  mkdirSync(join(home, ".fx", "sandbox"), { recursive: true, mode: 0o700 });
-  const problems: string[] = [];
-  const file = f.drive.file ? join(paths.A, f.drive.file) : null;
-  const pushed = "mac version 0\n";
-  if (file) writeFileSync(file, pushed);
-  const surface: Surface = world.surface;
-  const calls = Object.keys(world.calls).sort();
-  const repoOf = (call: string): Repo => world.calls[call]!.repo;
-  const settings: Record<string, unknown> = { experimental: { sandbox_execution: true }, permission_mode: "full-access" };
-  if (f.drive.teamSetting !== undefined) settings.sandbox_team = f.drive.teamSetting;
-  if (f.drive.projectSetting !== undefined) settings.sandbox_project = f.drive.projectSetting;
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
-  const configPath = join(home, ".fx", "sandbox", "config.json");
-  writeFileSync(configPath, sandboxConfig(f, world, paths), { mode: 0o600 });
-  writeLogin(home, world.login, f.drive.cliTeam ?? null);
-  // The consent records start as the fixture says, for the login's user.
-  const loginUser = world.login === "other_user" ? OTHER_USER : USER;
-  for (const repo of repos) {
-    const record = world.records[repo] ?? "none";
-    if (record !== "none") {
-      remoteSetup.seedConsent(home, loginUser.id, paths[repo], TEAM_ONE.id, record === "dest" ? SANDBOX_PROJECT.id : FAKE_WEB.id);
-    }
-  }
-
-  let loginChanged = false;
-  const defaultTeamId = f.drive.defaultTeam === false ? null : TEAM_ONE.id;
-  const api = startFakeVercelApi({
-    users: {
-      [VALID_TOKEN]: { ...USER, defaultTeamId },
-      [OTHER_TOKEN]: { ...OTHER_USER, defaultTeamId },
-      [TEST_TOKEN]: { ...(world.login === "other_user" ? OTHER_USER : USER), defaultTeamId },
-    },
-    teams: [TEAM_ONE, TEAM_TWO],
-    projects: {
-      [TEAM_ONE.id]: world.sandbox ? [FAKE_WEB, SANDBOX_PROJECT] : [FAKE_WEB],
-      [TEAM_TWO.id]: [],
-    },
-    privateRoot: join(home, "vercel-private"),
-    macRoots: repos.map((repo) => paths[repo]),
-    // A login change lands after fx read the login and before it is read again (V1):
-    // the test override signs in the other account from then on, and the login file changes too.
-    afterRequest: (entry: { route: string }) => {
-      if (world.loginChange && !loginChanged && entry.route === "user") {
-        loginChanged = true;
-        api.signInAs(TEST_TOKEN, OTHER_USER);
-        writeLogin(home, world.loginChange.to, f.drive.cliTeam ?? null);
-      }
-    },
-  });
-  Object.assign(api.faults, f.drive.faults ?? {});
-
-  // Where each call is in the script, by turn.
-  let turn = 1;
-  const answersLeft = [...(s?.answers ?? [])];
-  const answered: Answer[] = [];
-  let prompts = 0;
-  const cancelsLeft: Record<string, number> = { ...(s?.cancels ?? {}) };
-  const cancels: Record<string, number> = Object.fromEntries(calls.map((c) => [c, 0]));
-  // ACP only: fx's own status for each tool call, the stop reason of each prompt
-  // by repository and turn, and each call the driver cancelled, with its turn.
-  const toolStatus = new Map<string, string>();
-  const stopReasons = new Map<string, string>();
-  const cancelledAt: Array<{ call: string; turn: number }> = [];
-  let stopAt: number | null = null;
-  let cmdEditAt: number | null = null;
-  let macEditAt: number | null = null;
-  const results = new Map<string, ToolResult>();
-
-  const shellCall = (call: string, attempt: number) => ({
-    type: "tool-call",
-    toolCallId: callId(call, turn, attempt),
-    toolName: "shell",
-    input: {
-      request: {
-        action: "run",
-        command: commandFor(f, call),
-        ...(world.calls[call]!.req === "none" ? {} : { runner: world.calls[call]!.req }),
-        yield_time_ms: f.drive.stop ? 0 : 60_000,
-      },
-    },
-  });
-  const finishToolCalls = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
-
-  const gateway = startDynamicFakeGateway(async (body: string) => {
-    const seen = toolResults(body);
-    for (const [id, text] of seen) {
-      const parsed = parseCallId(id);
-      if (parsed && !results.has(id)) results.set(id, { id, ...parsed, text, json: parseJson(text) });
-    }
-    // The prompt names the repository of its session, so each session sees only its own calls.
-    const label = (/for repo ([AB]), turn/.exec(body)?.[1] ?? repos[0]) as Repo;
-    const session = calls.filter((c) => repoOf(c) === label);
-    // A scenario with no sub-agent call has no child. The subagent tool is not
-    // advertised on every surface, so its absence does not mark a child.
-    const isChild = session.some((c) => world.calls[c]!.sub) && !body.includes("\"name\":\"subagent\"");
-    const mine = session.filter((c) => world.calls[c]!.sub === isChild);
-    if (!isChild && session.some((c) => world.calls[c]!.sub)) {
-      const delegate = `sub_${label}_t${turn}`;
-      if (!seen.has(delegate)) {
-        return fakeGatewaySse([{
-          type: "tool-call",
-          toolCallId: delegate,
-          toolName: "subagent",
-          input: { request: { action: "message", agent: "runner-child", message: "Run the shell command you are given." } },
-        }, finishToolCalls]);
-      }
-    }
-    // The first attempts of this turn go out together, in one response.
-    const first = mine.filter((c) => !seen.has(callId(c, turn, 0)));
-    if (first.length === mine.length && first.length > 0) return fakeGatewaySse([...first.map((c) => shellCall(c, 0)), finishToolCalls]);
-    for (const c of mine) {
-      for (let attempt = 0; ; attempt += 1) {
-        const id = callId(c, turn, attempt);
-        if (!seen.has(id)) break;
-        const result = results.get(id)!;
-        if (f.drive.stop && result.json?.state === "running" && !seen.has(`${id}_stop`)) {
-          // A stop while the runner awaits the id stops once the exec request
-          // reached the fake (`stopWhenExecSent`: its command line is held back).
-          // Any other stop waits until the fake sent the command line, so the
-          // id is out before the stop.
-          const reached = f.drive.stopWhenExecSent
-            ? await until(() => api.log.some((e: any) => e.kind === "exec"), 30_000)
-            : await until(() => api.log.some((e: any) => e.kind === "exec" && e.notes.includes("command line sent")), 30_000);
-          if (!reached) problems.push("the command never reached the runner before the stop");
-          stopAt = Date.now();
-          return fakeGatewaySse([{
-            type: "tool-call",
-            toolCallId: `${id}_stop`,
-            toolName: "shell",
-            input: { request: { action: "stop", session_id: result.json.session_id } },
-          }, finishToolCalls]);
-        }
-        if (refused(result) && attempt < (s?.retries[c] ?? 0) && !seen.has(callId(c, turn, attempt + 1))) {
-          return fakeGatewaySse([shellCall(c, attempt + 1), finishToolCalls]);
-        }
-      }
-    }
-    return fakeGatewayFinalText(`turn ${turn} done`);
-  }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
-
-  const env = testEnvironment({
-    HOME: home,
-    XDG_DATA_HOME: join(home, ".local", "share"),
-    AI_GATEWAY_API_KEY: "fake-runner-key",
-    VERCEL_OIDC_TOKEN: "",
-    FX_GATEWAY_BASE_URL: gateway.baseUrl,
-    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_TEST_VERCEL_API_URL: api.url,
-    FX_MODEL: NEXT_MODEL,
-  });
-
-  // Watch the remote and Mac copies of the file while the run goes on (AC-12).
-  const watcher = setInterval(() => {
-    if (!file || cmdEditAt !== null) return;
-    const remote = api.remotePath(file);
-    if (existsSync(remote) && readFileSync(remote, "utf8") !== pushed) {
-      cmdEditAt = Date.now();
-      if (f.drive.macEdit) {
-        writeFileSync(file, "mac version 1\n");
-        macEditAt = Date.now();
-      }
-    }
-  }, 20);
-
-  let headlessMs = 0;
+  let api: ReturnType<typeof startFakeVercelApi> | undefined;
+  let bodyFailed = false;
   try {
-    if (surface === "headless") {
-      for (const repo of repos) {
-        const started = Date.now();
-        const proc = Bun.spawn([binary, "ask", "--json", "--no-save", `Run the runner fixture for repo ${repo}, turn 1.`], {
-          cwd: paths[repo], env, stdout: "pipe", stderr: "pipe",
-        });
-        const [stdout, stderr, exitCode] = await Promise.all([
-          new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
-        ]);
-        headlessMs += Date.now() - started;
-        writeFileSync(join(dir, `fx-ask-${repo}.log`), `exit ${exitCode}\n${stdout}\n[stderr]\n${stderr}\n`);
+    const repos = [...new Set(Object.values(world.calls).map((c) => c.repo))].sort() as Repo[];
+    // No folder name is a prefix of another: the fake API rewrites Mac paths with a plain string replace.
+    const paths = Object.fromEntries(REPOS.map((repo) => [repo, join(home, "work", repo === "A" ? "repo" : "second-repo")])) as Record<Repo, string>;
+    for (const repo of repos) mkdirSync(paths[repo], { recursive: true });
+    mkdirSync(join(home, ".fx", "sandbox"), { recursive: true, mode: 0o700 });
+    const problems: string[] = [];
+    const file = f.drive.file ? join(paths.A, f.drive.file) : null;
+    const pushed = "mac version 0\n";
+    if (file) writeFileSync(file, pushed);
+    const surface: Surface = world.surface;
+    const calls = Object.keys(world.calls).sort();
+    const repoOf = (call: string): Repo => world.calls[call]!.repo;
+    const settings: Record<string, unknown> = { experimental: { sandbox_execution: true }, permission_mode: "full-access" };
+    if (f.drive.teamSetting !== undefined) settings.sandbox_team = f.drive.teamSetting;
+    if (f.drive.projectSetting !== undefined) settings.sandbox_project = f.drive.projectSetting;
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+    const configPath = join(home, ".fx", "sandbox", "config.json");
+    writeFileSync(configPath, sandboxConfig(f, world, paths), { mode: 0o600 });
+    writeLogin(home, world.login, f.drive.cliTeam ?? null);
+    // The consent records start as the fixture says, for the login's user.
+    const loginUser = world.login === "other_user" ? OTHER_USER : USER;
+    for (const repo of repos) {
+      const record = world.records[repo] ?? "none";
+      if (record !== "none") {
+        remoteSetup.seedConsent(home, loginUser.id, paths[repo], TEAM_ONE.id, record === "dest" ? SANDBOX_PROJECT.id : FAKE_WEB.id);
       }
-    } else {
-      const acps = new Map<Repo, Acp>();
-      const sessionIds = new Map<Repo, string>();
-      const onMessageFor = (repo: Repo, acp: Acp) => (m: any) => {
-        if (m.method === "session/request_permission" && m.id !== undefined) {
-          acp.send({ id: m.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+    }
+
+    let loginChanged = false;
+    const defaultTeamId = f.drive.defaultTeam === false ? null : TEAM_ONE.id;
+    const fakeApi = startFakeVercelApi({
+      users: {
+        [VALID_TOKEN]: { ...USER, defaultTeamId },
+        [OTHER_TOKEN]: { ...OTHER_USER, defaultTeamId },
+        [TEST_TOKEN]: { ...(world.login === "other_user" ? OTHER_USER : USER), defaultTeamId },
+      },
+      teams: [TEAM_ONE, TEAM_TWO],
+      projects: {
+        [TEAM_ONE.id]: world.sandbox ? [FAKE_WEB, SANDBOX_PROJECT] : [FAKE_WEB],
+        [TEAM_TWO.id]: [],
+      },
+      privateRoot: join(home, "vercel-private"),
+      macRoots: repos.map((repo) => paths[repo]),
+      // A login change lands after fx read the login and before it is read again (V1):
+      // the test override signs in the other account from then on, and the login file changes too.
+      afterRequest: (entry: { route: string }) => {
+        if (world.loginChange && !loginChanged && entry.route === "user") {
+          loginChanged = true;
+          fakeApi.signInAs(TEST_TOKEN, OTHER_USER);
+          writeLogin(home, world.loginChange.to, f.drive.cliTeam ?? null);
         }
-        if (m.method === "session/update" && m.params?.update?.sessionUpdate === "tool_call_update") {
-          const update = m.params.update;
-          if (typeof update.toolCallId === "string" && typeof update.status === "string") toolStatus.set(update.toolCallId, update.status);
+      },
+    });
+    api = fakeApi;
+    Object.assign(fakeApi.faults, f.drive.faults ?? {});
+
+    // Where each call is in the script, by turn.
+    let turn = 1;
+    const answersLeft = [...(s?.answers ?? [])];
+    const answered: Answer[] = [];
+    let prompts = 0;
+    const cancelsLeft: Record<string, number> = { ...(s?.cancels ?? {}) };
+    const cancels: Record<string, number> = Object.fromEntries(calls.map((c) => [c, 0]));
+    // ACP only: fx's own status for each tool call, the stop reason of each prompt
+    // by repository and turn, and each call the driver cancelled, with its turn.
+    const toolStatus = new Map<string, string>();
+    const stopReasons = new Map<string, string>();
+    const cancelledAt: Array<{ call: string; turn: number }> = [];
+    let stopAt: number | null = null;
+    let cmdEditAt: number | null = null;
+    let macEditAt: number | null = null;
+    const results = new Map<string, ToolResult>();
+
+    const shellCall = (call: string, attempt: number) => ({
+      type: "tool-call",
+      toolCallId: callId(call, turn, attempt),
+      toolName: "shell",
+      input: {
+        request: {
+          action: "run",
+          command: commandFor(f, call),
+          ...(world.calls[call]!.req === "none" ? {} : { runner: world.calls[call]!.req }),
+          yield_time_ms: f.drive.stop ? 0 : 60_000,
+        },
+      },
+    });
+    const finishToolCalls = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
+
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    let watcher: ReturnType<typeof setInterval> | undefined;
+    let headlessMs = 0;
+    let runFailed = false;
+    try {
+      gateway = startDynamicFakeGateway(async (body: string) => {
+        const seen = toolResults(body);
+        for (const [id, text] of seen) {
+          const parsed = parseCallId(id);
+          if (parsed && !results.has(id)) results.set(id, { id, ...parsed, text, json: parseJson(text) });
         }
-        if (m.method !== "elicitation/create" || m.id === undefined) return;
-        const message = String(m.params?.message ?? "");
-        if (!message.startsWith("fx asks: ")) problems.push(`elicitation without the fx asks prefix: ${message}`);
-        prompts += 1;
-        const pending = calls.find((c) => repoOf(c) === repo && (cancelsLeft[c] ?? 0) > 0);
-        if (pending) {
-          cancelsLeft[pending]! -= 1;
-          cancels[pending]! += 1;
-          cancelledAt.push({ call: pending, turn });
-          acp.send({ method: "session/cancel", params: { sessionId: m.params?.sessionId } });
-          return;
-        }
-        const answer = answersLeft.shift();
-        if (answer === undefined) {
-          problems.push(`a copy question with no scripted answer: ${message}`);
-          acp.send({ id: m.id, result: { action: "cancel" } });
-          return;
-        }
-        if (answer === "no_answer") throw new HarnessError("no_answer waits 15 minutes; --next does not drive it");
-        if (!message.includes("Copy this repository to Vercel team")) {
-          problems.push(`an elicitation that is not the copy question: ${message}`);
-          acp.send({ id: m.id, result: { action: "cancel" } });
-          return;
-        }
-        answered.push(answer);
-        if (answer === "decline") {
-          if (f.drive.dismiss) acp.send({ id: m.id, result: { action: "decline" } });
-          else acp.send({ id: m.id, result: { action: "accept", content: { copy: "No" } } });
-          return;
-        }
-        acp.send({ id: m.id, result: { action: "accept", content: { copy: "Yes" } } });
-      };
-      try {
-        for (const repo of repos) {
-          const acp = new Acp(Bun.spawn([binary, "acp"], { cwd: paths[repo], env, stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
-          acps.set(repo, acp);
-          await acp.request(1, "initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
-          const created = await acp.request(2, "session/new", { cwd: paths[repo], mcpServers: [] });
-          if (created.error) throw new HarnessError(`session/new failed: ${JSON.stringify(created.error)}`);
-          sessionIds.set(repo, created.result.sessionId);
-        }
-        for (; turn <= (s?.newTurns ?? 0) + 1; turn += 1) {
-          for (const repo of repos) {
-            const acp = acps.get(repo)!;
-            const reply = await acp.request(10 + turn, "session/prompt", {
-              sessionId: sessionIds.get(repo),
-              prompt: [{ type: "text", text: `Run the runner fixture for repo ${repo}, turn ${turn}.` }],
-            }, onMessageFor(repo, acp));
-            stopReasons.set(`${repo}:${turn}`, String(reply.result?.stopReason ?? ""));
+        // The prompt names the repository of its session, so each session sees only its own calls.
+        const label = (/for repo ([AB]), turn/.exec(body)?.[1] ?? repos[0]) as Repo;
+        const session = calls.filter((c) => repoOf(c) === label);
+        // A scenario with no sub-agent call has no child. The subagent tool is not
+        // advertised on every surface, so its absence does not mark a child.
+        const isChild = session.some((c) => world.calls[c]!.sub) && !body.includes("\"name\":\"subagent\"");
+        const mine = session.filter((c) => world.calls[c]!.sub === isChild);
+        if (!isChild && session.some((c) => world.calls[c]!.sub)) {
+          const delegate = `sub_${label}_t${turn}`;
+          if (!seen.has(delegate)) {
+            return fakeGatewaySse([{
+              type: "tool-call",
+              toolCallId: delegate,
+              toolName: "subagent",
+              input: { request: { action: "message", agent: "runner-child", message: "Run the shell command you are given." } },
+            }, finishToolCalls]);
           }
         }
-        turn -= 1;
-      } finally {
-        for (const [repo, acp] of acps) {
-          writeFileSync(join(dir, `fx-acp-${repo}.stderr`), acp.stderr);
-          acp.close();
+        // The first attempts of this turn go out together, in one response.
+        const first = mine.filter((c) => !seen.has(callId(c, turn, 0)));
+        if (first.length === mine.length && first.length > 0) return fakeGatewaySse([...first.map((c) => shellCall(c, 0)), finishToolCalls]);
+        for (const c of mine) {
+          for (let attempt = 0; ; attempt += 1) {
+            const id = callId(c, turn, attempt);
+            if (!seen.has(id)) break;
+            const result = results.get(id)!;
+            if (f.drive.stop && result.json?.state === "running" && !seen.has(`${id}_stop`)) {
+              // A stop while the runner awaits the id stops once the exec request
+              // reached the fake (`stopWhenExecSent`: its command line is held back).
+              // Any other stop waits until the fake sent the command line, so the
+              // id is out before the stop.
+              const reached = f.drive.stopWhenExecSent
+                ? await until(() => api.log.some((e: any) => e.kind === "exec"), 30_000)
+                : await until(() => api.log.some((e: any) => e.kind === "exec" && e.notes.includes("command line sent")), 30_000);
+              if (!reached) problems.push("the command never reached the runner before the stop");
+              stopAt = Date.now();
+              return fakeGatewaySse([{
+                type: "tool-call",
+                toolCallId: `${id}_stop`,
+                toolName: "shell",
+                input: { request: { action: "stop", session_id: result.json.session_id } },
+              }, finishToolCalls]);
+            }
+            if (refused(result) && attempt < (s?.retries[c] ?? 0) && !seen.has(callId(c, turn, attempt + 1))) {
+              return fakeGatewaySse([shellCall(c, attempt + 1), finishToolCalls]);
+            }
+          }
+        }
+        return fakeGatewayFinalText(`turn ${turn} done`);
+      }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
+
+      const env = testEnvironment({
+        HOME: home,
+        XDG_DATA_HOME: join(home, ".local", "share"),
+        AI_GATEWAY_API_KEY: "fake-runner-key",
+        VERCEL_OIDC_TOKEN: "",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_VERCEL_API_URL: api.url,
+        FX_MODEL: NEXT_MODEL,
+      });
+
+      // Watch the remote and Mac copies of the file while the run goes on (AC-12).
+      watcher = setInterval(() => {
+        if (!file || cmdEditAt !== null) return;
+        const remote = api.remotePath(file);
+        if (existsSync(remote) && readFileSync(remote, "utf8") !== pushed) {
+          cmdEditAt = Date.now();
+          if (f.drive.macEdit) {
+            writeFileSync(file, "mac version 1\n");
+            macEditAt = Date.now();
+          }
+        }
+      }, 20);
+
+      if (surface === "headless") {
+        for (const repo of repos) {
+          const started = Date.now();
+          const proc = Bun.spawn([binary, "ask", "--json", "--no-save", `Run the runner fixture for repo ${repo}, turn 1.`], {
+            cwd: paths[repo], env, stdout: "pipe", stderr: "pipe",
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([
+            new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+          ]);
+          headlessMs += Date.now() - started;
+          writeFileSync(join(dir, `fx-ask-${repo}.log`), `exit ${exitCode}\n${stdout}\n[stderr]\n${stderr}\n`);
+        }
+      } else {
+        const acps = new Map<Repo, Acp>();
+        const sessionIds = new Map<Repo, string>();
+        const onMessageFor = (repo: Repo, acp: Acp) => (m: any) => {
+          if (m.method === "session/request_permission" && m.id !== undefined) {
+            acp.send({ id: m.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+          }
+          if (m.method === "session/update" && m.params?.update?.sessionUpdate === "tool_call_update") {
+            const update = m.params.update;
+            if (typeof update.toolCallId === "string" && typeof update.status === "string") toolStatus.set(update.toolCallId, update.status);
+          }
+          if (m.method !== "elicitation/create" || m.id === undefined) return;
+          const message = String(m.params?.message ?? "");
+          if (!message.startsWith("fx asks: ")) problems.push(`elicitation without the fx asks prefix: ${message}`);
+          prompts += 1;
+          const pending = calls.find((c) => repoOf(c) === repo && (cancelsLeft[c] ?? 0) > 0);
+          if (pending) {
+            cancelsLeft[pending]! -= 1;
+            cancels[pending]! += 1;
+            cancelledAt.push({ call: pending, turn });
+            acp.send({ method: "session/cancel", params: { sessionId: m.params?.sessionId } });
+            return;
+          }
+          const answer = answersLeft.shift();
+          if (answer === undefined) {
+            problems.push(`a copy question with no scripted answer: ${message}`);
+            acp.send({ id: m.id, result: { action: "cancel" } });
+            return;
+          }
+          if (answer === "no_answer") throw new HarnessError("no_answer waits 15 minutes; --next does not drive it");
+          if (!message.includes("Copy this repository to Vercel team")) {
+            problems.push(`an elicitation that is not the copy question: ${message}`);
+            acp.send({ id: m.id, result: { action: "cancel" } });
+            return;
+          }
+          answered.push(answer);
+          if (answer === "decline") {
+            if (f.drive.dismiss) acp.send({ id: m.id, result: { action: "decline" } });
+            else acp.send({ id: m.id, result: { action: "accept", content: { copy: "No" } } });
+            return;
+          }
+          acp.send({ id: m.id, result: { action: "accept", content: { copy: "Yes" } } });
+        };
+        try {
+          for (const repo of repos) {
+            const acp = new Acp(Bun.spawn([binary, "acp"], { cwd: paths[repo], env, stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
+            acps.set(repo, acp);
+            await acp.request(1, "initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
+            const created = await acp.request(2, "session/new", { cwd: paths[repo], mcpServers: [] });
+            if (created.error) throw new HarnessError(`session/new failed: ${JSON.stringify(created.error)}`);
+            sessionIds.set(repo, created.result.sessionId);
+          }
+          for (; turn <= (s?.newTurns ?? 0) + 1; turn += 1) {
+            for (const repo of repos) {
+              const acp = acps.get(repo)!;
+              const reply = await acp.request(10 + turn, "session/prompt", {
+                sessionId: sessionIds.get(repo),
+                prompt: [{ type: "text", text: `Run the runner fixture for repo ${repo}, turn ${turn}.` }],
+              }, onMessageFor(repo, acp));
+              stopReasons.set(`${repo}:${turn}`, String(reply.result?.stopReason ?? ""));
+            }
+          }
+          turn -= 1;
+        } finally {
+          for (const [repo, acp] of acps) {
+            writeFileSync(join(dir, `fx-acp-${repo}.stderr`), acp.stderr);
+            acp.close();
+          }
         }
       }
+    } catch (err) {
+      runFailed = true;
+      throw err;
+    } finally {
+      runTeardownSync(
+        [
+          ["clearInterval", () => { if (watcher) clearInterval(watcher); }],
+          ["gateway.stop", () => gateway?.stop()],
+        ],
+        runFailed,
+      );
     }
-  } finally {
-    clearInterval(watcher);
-    gateway.stop();
-  }
-  writeFileSync(join(dir, "vercel-log.json"), `${JSON.stringify(api.log, null, 2)}\n`);
-  writeFileSync(join(dir, "results.json"), `${JSON.stringify([...results.values()], null, 2)}\n`);
+    writeFileSync(join(dir, "vercel-log.json"), `${JSON.stringify(api.log, null, 2)}\n`);
+    writeFileSync(join(dir, "results.json"), `${JSON.stringify([...results.values()], null, 2)}\n`);
 
-  const commands: Array<any> = api.commands();
-  // Where a call ran, from positive evidence only: its exec in the fake, or
-  // the local folder path that its pwd printed.
-  const whereRan = (result: ToolResult): Outcome => {
-    if (result.json?.error?.executed === false) {
-      problems.push(`${result.id} was refused as an invalid request: ${result.text}`);
+    const commands: Array<any> = api.commands();
+    // Where a call ran, from positive evidence only: its exec in the fake, or
+    // the local folder path that its pwd printed.
+    const whereRan = (result: ToolResult): Outcome => {
+      if (result.json?.error?.executed === false) {
+        problems.push(`${result.id} was refused as an invalid request: ${result.text}`);
+        return "refused";
+      }
+      if (refused(result)) return "refused";
+      const ran = commands.find((cmd) => cmd.kind === "exec" && cmd.args.join(" ").includes(marker(result.call)));
+      if (ran) return ran.sandbox.startsWith("fx-iso-") ? "isolated" : "remote";
+      // A local run prints its own pwd. The floor notice names the folder too,
+      // so only the command's output counts as evidence.
+      const root = paths[repoOf(result.call)];
+      const output = String(result.json?.output_delta ?? "");
+      if (output.includes(root) && !output.includes(api.remotePath(root))) return "local";
+      problems.push(`${result.id}: cannot tell where it ran: ${result.text.slice(0, 200)}`);
       return "refused";
-    }
-    if (refused(result)) return "refused";
-    const ran = commands.find((cmd) => cmd.kind === "exec" && cmd.args.join(" ").includes(marker(result.call)));
-    if (ran) return ran.sandbox.startsWith("fx-iso-") ? "isolated" : "remote";
-    // A local run prints its own pwd. The floor notice names the folder too,
-    // so only the command's output counts as evidence.
-    const root = paths[repoOf(result.call)];
-    const output = String(result.json?.output_delta ?? "");
-    if (output.includes(root) && !output.includes(api.remotePath(root))) return "local";
-    problems.push(`${result.id}: cannot tell where it ran: ${result.text.slice(0, 200)}`);
-    return "refused";
-  };
-
-  // A call the driver cancelled while its prompt was open returns no tool result.
-  // fx's own status for the call decides; with none, the turn's cancelled stop
-  // reason does. A cancelled call never ran, so the model's outcome is refused.
-  const canceledOutcome = (cancel: { call: string; turn: number }): Outcome | null => {
-    const prefix = `${cancel.call}_t${cancel.turn}_`;
-    const statuses = [...toolStatus.entries()].filter(([id]) => id.startsWith(prefix)).map(([, status]) => status);
-    if (statuses.some((status) => status === "failed" || status === "canceled")) return "refused";
-    if (stopReasons.get(`${repoOf(cancel.call)}:${cancel.turn}`) === "cancelled") return "refused";
-    problems.push(`${cancel.call}: cancelled in turn ${cancel.turn}, with no tool status or cancelled stop reason`);
-    return null;
-  };
-
-  // The consent record of each repository at the end: "dest" when it is the
-  // record of the destination now in the sandbox config, "other" for any other.
-  const consentsAfter = (): Record<string, Consent> => {
-    const config = existsSync(configPath) ? parseJson(readFileSync(configPath, "utf8")) : null;
-    const slot = config?.remote ?? null;
-    return Object.fromEntries(repos.map((repo): [string, Consent] => {
-      const file = join(home, ".fx", "sandbox", "state", remoteSetup.repoKeyFor(loginUser.id, paths[repo]), "consent.json");
-      if (!existsSync(file)) return [repo, "none"];
-      const record = parseJson(readFileSync(file, "utf8"));
-      const same = slot !== null && record?.team_id === slot.team_id && record?.project_id === slot.project_id;
-      return [repo, same ? "dest" : "other"];
-    })) as Record<string, Consent>;
-  };
-
-  let setup: SetupObs | undefined;
-  if (s) {
-    const outcomes: Record<string, Outcome[]> = Object.fromEntries(calls.map((c) => [c, [] as Outcome[]]));
-    const ordered = [...results.values()].filter((r) => !r.stop && r.json?.state !== "running").sort((a, b) => a.turn - b.turn || a.attempt - b.attempt);
-    const placed: Array<{ call: string; turn: number; attempt: number; outcome: Outcome }> = ordered.map((r) => ({
-      call: r.call, turn: r.turn, attempt: r.attempt, outcome: whereRan(r),
-    }));
-    for (const cancel of cancelledAt) {
-      const outcome = canceledOutcome(cancel);
-      if (outcome !== null) placed.push({ call: cancel.call, turn: cancel.turn, attempt: -1, outcome });
-    }
-    placed.sort((a, b) => a.turn - b.turn || a.attempt - b.attempt);
-    for (const item of placed) outcomes[item.call]!.push(item.outcome);
-    const retries = Object.fromEntries(calls.map((c) => [c, Math.max(0, ...ordered.filter((r) => r.call === c).map((r) => r.attempt))]));
-    if (surface === "headless" && headlessMs > HEADLESS_REFUSAL_MS && Object.values(outcomes).flat().every((o) => o === "refused")) {
-      problems.push(`headless refusal took ${headlessMs} ms, over ${HEADLESS_REFUSAL_MS} ms (AC-7)`);
-    }
-    setup = {
-      ...s,
-      answers: answered,
-      cancels,
-      retries,
-      newTurns: turn - 1,
-      loginChange: s.loginChange && loginChanged ? s.loginChange : null,
-      outcomes,
-      prompts: surface === "headless" ? 0 : prompts,
-      // Each yes runs the locked write of config.remote and the consent record.
-      writes: answered.filter((a) => a === "accept").length,
-      sandboxAfter: world.sandbox || api.log.some((e) => e.route === "createProject" && e.status === 200),
-      recordsAfter: consentsAfter(),
     };
-    if (setup.writes > 0 && !Object.values(setup.recordsAfter).includes("dest")) {
-      problems.push(`${f.name}: a yes wrote no consent record for its destination`);
-    }
-  }
 
-  let run: RunObs | undefined;
-  if (f.run) {
-    run = { events: remoteRunEvents(f, api, commands, [...results.values()], { stopAt, cmdEditAt, macEditAt, file, remoteFile: file ? api.remotePath(file) : null, pushed }) };
+    // A call the driver cancelled while its prompt was open returns no tool result.
+    // fx's own status for the call decides; with none, the turn's cancelled stop
+    // reason does. A cancelled call never ran, so the model's outcome is refused.
+    const canceledOutcome = (cancel: { call: string; turn: number }): Outcome | null => {
+      const prefix = `${cancel.call}_t${cancel.turn}_`;
+      const statuses = [...toolStatus.entries()].filter(([id]) => id.startsWith(prefix)).map(([, status]) => status);
+      if (statuses.some((status) => status === "failed" || status === "canceled")) return "refused";
+      if (stopReasons.get(`${repoOf(cancel.call)}:${cancel.turn}`) === "cancelled") return "refused";
+      problems.push(`${cancel.call}: cancelled in turn ${cancel.turn}, with no tool status or cancelled stop reason`);
+      return null;
+    };
+
+    // The consent record of each repository at the end: "dest" when it is the
+    // record of the destination now in the sandbox config, "other" for any other.
+    const consentsAfter = (): Record<string, Consent> => {
+      const config = existsSync(configPath) ? parseJson(readFileSync(configPath, "utf8")) : null;
+      const slot = config?.remote ?? null;
+      return Object.fromEntries(repos.map((repo): [string, Consent] => {
+        const file = join(home, ".fx", "sandbox", "state", remoteSetup.repoKeyFor(loginUser.id, paths[repo]), "consent.json");
+        if (!existsSync(file)) return [repo, "none"];
+        const record = parseJson(readFileSync(file, "utf8"));
+        const same = slot !== null && record?.team_id === slot.team_id && record?.project_id === slot.project_id;
+        return [repo, same ? "dest" : "other"];
+      })) as Record<string, Consent>;
+    };
+
+    let setup: SetupObs | undefined;
+    if (s) {
+      const outcomes: Record<string, Outcome[]> = Object.fromEntries(calls.map((c) => [c, [] as Outcome[]]));
+      const ordered = [...results.values()].filter((r) => !r.stop && r.json?.state !== "running").sort((a, b) => a.turn - b.turn || a.attempt - b.attempt);
+      const placed: Array<{ call: string; turn: number; attempt: number; outcome: Outcome }> = ordered.map((r) => ({
+        call: r.call, turn: r.turn, attempt: r.attempt, outcome: whereRan(r),
+      }));
+      for (const cancel of cancelledAt) {
+        const outcome = canceledOutcome(cancel);
+        if (outcome !== null) placed.push({ call: cancel.call, turn: cancel.turn, attempt: -1, outcome });
+      }
+      placed.sort((a, b) => a.turn - b.turn || a.attempt - b.attempt);
+      for (const item of placed) outcomes[item.call]!.push(item.outcome);
+      const retries = Object.fromEntries(calls.map((c) => [c, Math.max(0, ...ordered.filter((r) => r.call === c).map((r) => r.attempt))]));
+      if (surface === "headless" && headlessMs > HEADLESS_REFUSAL_MS && Object.values(outcomes).flat().every((o) => o === "refused")) {
+        problems.push(`headless refusal took ${headlessMs} ms, over ${HEADLESS_REFUSAL_MS} ms (AC-7)`);
+      }
+      setup = {
+        ...s,
+        answers: answered,
+        cancels,
+        retries,
+        newTurns: turn - 1,
+        loginChange: s.loginChange && loginChanged ? s.loginChange : null,
+        outcomes,
+        prompts: surface === "headless" ? 0 : prompts,
+        // Each yes runs the locked write of config.remote and the consent record.
+        writes: answered.filter((a) => a === "accept").length,
+        sandboxAfter: world.sandbox || api.log.some((e) => e.route === "createProject" && e.status === 200),
+        recordsAfter: consentsAfter(),
+      };
+      if (setup.writes > 0 && !Object.values(setup.recordsAfter).includes("dest")) {
+        problems.push(`${f.name}: a yes wrote no consent record for its destination`);
+      }
+    }
+
+    let run: RunObs | undefined;
+    if (f.run) {
+      run = { events: remoteRunEvents(f, api, commands, [...results.values()], { stopAt, cmdEditAt, macEditAt, file, remoteFile: file ? api.remotePath(file) : null, pushed }) };
+    }
+    return { setup, run, problems };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
+  } finally {
+    runTeardownSync(
+      [
+        ["api.stop", () => api?.stop()],
+        ["cleanupIsolatedTestHome", () => evalHelpers.cleanupIsolatedTestHome(home)],
+      ],
+      bodyFailed,
+    );
   }
-  api.stop();
-  evalHelpers.cleanupIsolatedTestHome(home);
-  return { setup, run, problems };
 }
 
 /// The remote run's events from the fake API's log, its commands, the

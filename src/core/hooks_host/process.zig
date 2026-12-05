@@ -9,6 +9,7 @@ const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 /// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
@@ -51,7 +52,9 @@ pub fn run(
             else => return .{ .spawn_failed = try alloc.dupe(u8, "fx could not read its environment") },
         };
     defer env.deinit();
-    try env.put("AI_AGENT", "fx");
+    // No identity here, so a session id fx inherited from an outer fx is
+    // removed; the hooks engine's own entries, set next, give the event's.
+    try child_env.apply(&env, .{});
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
     var child = std.process.spawn(io, .{
@@ -472,6 +475,41 @@ test "hook environment adds AI_AGENT and the request entries win" {
     defer freeResult(alloc, result);
 
     try std.testing.expectEqualStrings("PreToolUse:fx", result.exited.stdout);
+}
+
+test "a hook sees the session its event names, never one fx inherited" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    try env.put("FX_SESSION_ID", "outer-session");
+    const print_session = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}\"" };
+
+    const without = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &print_session,
+        .stdin = "",
+        .cwd = "/tmp",
+        .env = &.{},
+        .timeout_ms = 5000,
+        .stdout_limit = 1024 * 1024,
+        .stderr_limit = 64 * 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, without);
+    try std.testing.expectEqualStrings("unset", without.exited.stdout);
+
+    const with = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &print_session,
+        .stdin = "",
+        .cwd = "/tmp",
+        .env = &.{.{ .name = "FX_SESSION_ID", .value = "own-session" }},
+        .timeout_ms = 5000,
+        .stdout_limit = 1024 * 1024,
+        .stderr_limit = 64 * 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, with);
+    try std.testing.expectEqualStrings("own-session", with.exited.stdout);
 }
 
 test "a hook starts in the directory it is given" {

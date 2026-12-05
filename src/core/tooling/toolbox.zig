@@ -27,12 +27,18 @@ pub const built = build_options.builtin_tools;
 /// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
+/// The name a call has when it is the toolbox tool, or null in a build
+/// without it, where a host's own tool may have the name. Code that cannot
+/// import this file, such as the compactor, is handed it; every other reader
+/// of a call's name asks `isCall`.
+pub const call_name: ?[]const u8 = if (built) tool_name else null;
+
 /// Whether a call or tool named `name` is the toolbox tool. Never in a build
 /// without it, where a host's own tool may have the name: there this is false
 /// at compile time, so every toolbox branch after it drops out of the build.
 pub inline fn isCall(name: []const u8) bool {
-    if (comptime !built) return false;
-    return std.mem.eql(u8, name, tool_name);
+    if (comptime call_name == null) return false;
+    return std.mem.eql(u8, name, call_name.?);
 }
 
 /// Whether a request's advertised tools include toolbox.
@@ -209,7 +215,7 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
 /// `call` and `arena`.
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (std.mem.eql(u8, run.name, tool_name) or core_types.isMcpToolName(run.name)) return null;
+    if (isCall(run.name) or core_types.isMcpToolName(run.name)) return null;
     const tool = registry.lookup(run.name) orelse return null;
     if (!runs(tool.*)) return null;
     var shown = call;
@@ -655,7 +661,11 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
     const sentence = trimmed[0..end];
     if (sentence.len <= max_bytes) return .{ .text = sentence, .cut = false };
     const prefix = text_utils.utf8PrefixByBytes(sentence, max_bytes);
-    const at_word = if (std.mem.findScalarLast(u8, prefix, ' ')) |space|
+    // A cut right before whitespace keeps the whole word before it, as the
+    // skill catalog's cut does.
+    const at_word = if (std.ascii.isWhitespace(sentence[prefix.len]))
+        prefix
+    else if (std.mem.findLastAny(u8, prefix, &std.ascii.whitespace)) |space|
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
@@ -838,6 +848,17 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     // A cut never splits a UTF-8 sequence.
     const unicode = shortLine("Ünïcödé ünïcödé ünïcödé ünïcödé", 9);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
+}
+
+test "a short line cut that falls right on whitespace keeps the word before it" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long file name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 12).text);
+}
+
+test "a short line cut ends a word at any ASCII whitespace, not only a space" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 13).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 13).text);
 }
 
 test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {

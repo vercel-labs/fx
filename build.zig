@@ -140,7 +140,10 @@ pub fn build(b: *std.Build) void {
     // a library extern in a static executable that is not. `install-test`
     // does not install fx, so the build links only the tests. Run it from the
     // repository root after `zig build` with the same prefix.
-    const pgso_tests = b.addTest(.{ .root_module = exe.root_module });
+    const pgso_tests = b.addTest(.{
+        .root_module = exe.root_module,
+        .filters = test_filters,
+    });
     pgso_tests.pie = true;
     const install_pgso_tests = b.addInstallArtifact(pgso_tests, .{ .dest_sub_path = "fx-test" });
     b.step("install-test", "Install the unit test executable without running it").dependOn(&install_pgso_tests.step);
@@ -154,6 +157,16 @@ pub fn build(b: *std.Build) void {
         .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
     });
     session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
+    const session_manager_hook_surface_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tla/session_manager/trace/hooks_surface_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    session_manager_hook_surface_tests.root_module.addImport("session_manager", session_manager_hook_tests.root_module);
+    session_manager_hook_surface_tests.root_module.sanitize_thread = sanitize_thread;
     if (sanitize_thread and target.result.os.tag == .linux and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
     {
@@ -173,9 +186,11 @@ pub fn build(b: *std.Build) void {
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
     }
     const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
+    const run_session_manager_hook_surface_tests = b.addRunArtifact(session_manager_hook_surface_tests);
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
+    session_manager_test_step.dependOn(&run_session_manager_hook_surface_tests.step);
 
     const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
@@ -184,6 +199,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
+    test_step.dependOn(&run_session_manager_hook_surface_tests.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
 
     const fuzz_step = b.step(
@@ -426,8 +442,13 @@ pub fn build(b: *std.Build) void {
             output_name,
         );
         pgso_ir_step.dependOn(&install_ir.step);
-        // The tests launch the fx installed under this build's prefix.
-        if (artifact == .unit_tests) pgso_ir_step.dependOn(b.getInstallStep());
+        // The tests launch the fx installed under this build's prefix. Run `fx`
+        // before the unit test IR compile so their LLVM passes do not overlap on
+        // a 16 GiB runner.
+        if (artifact == .unit_tests) {
+            selected.step.dependOn(b.getInstallStep());
+            pgso_ir_step.dependOn(b.getInstallStep());
+        }
     } else {
         const missing_artifact = b.addFail(
             "pgso-ir requires -Dpgso-artifact",
@@ -505,6 +526,11 @@ fn addWasmArtifact(
     b.getInstallStep().dependOn(&install_wasm.step);
 }
 
+/// The Node addon's mode, whatever `-Doptimize` says. It parses untrusted
+/// JavaScript and protocol input, so it keeps every safety check;
+/// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
+const napi_optimize: std.lang.Optimize = .safe;
+
 fn addNapiArtifact(
     b: *std.Build,
     surface: NapiSurface,
@@ -540,7 +566,7 @@ fn addNapiArtifact(
         .root_module = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
-            .optimize = .safe,
+            .optimize = napi_optimize,
             .link_libc = true,
             // Node never unwinds C++ exceptions through the addon, and its Zig
             // code already bounds-checks in ReleaseSafe, so unwind tables and
@@ -557,7 +583,7 @@ fn addNapiArtifact(
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
-    _ = addSessionManager(b, lib.root_module, target, .safe, null, &.{});
+    _ = addSessionManager(b, lib.root_module, target, napi_optimize, null, &.{});
     const node_include = b.option(
         []const u8,
         "node-include-dir",
@@ -566,7 +592,7 @@ fn addNapiArtifact(
     const node_api = b.addTranslateC(.{
         .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ node_include, "node_api.h" }) },
         .target = target,
-        .optimize = .safe,
+        .optimize = napi_optimize,
     });
     node_api.addSystemIncludePath(.{ .cwd_relative = node_include });
     lib.root_module.addImport("node_api", node_api.createModule());

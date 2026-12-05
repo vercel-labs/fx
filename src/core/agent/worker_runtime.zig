@@ -25,6 +25,7 @@ const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const StartupState = @import("../config/startup_state.zig").StartupState;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
@@ -51,6 +52,12 @@ pub const ActiveTurnSelection = struct {
     }
 };
 
+/// The settings a turn runs with, one value for every host. Each field is
+/// the `StartupState` field of the same name (`fromStartup`), so a new turn
+/// setting needs no host edit; `outside_turn_settings` names the startup
+/// fields that are not turn settings. A copy borrows its lists, except one
+/// from `clone` or `forChild`, which owns them until `deinit`;
+/// `WorkerRuntime.agent_turn_settings` is such a copy.
 pub const AgentTurnSettings = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
     auto_compact_percent: u8 = compactor.default_percent,
@@ -58,12 +65,161 @@ pub const AgentTurnSettings = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Gateway provider routing for turns built from these settings. When set
-    /// on WorkerRuntime.agent_turn_settings the slice is owned by the worker
-    /// and released in WorkerRuntime.deinit; every other copy borrows it.
+    /// Gateway provider slugs in preference order; empty leaves routing to
+    /// the gateway.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
+    /// The automatic permission reviewer's model; empty keeps its default.
+    review_model: []const u8 = "",
+
+    /// The turn settings startup resolved, borrowing `startup`'s lists.
+    pub fn fromStartup(startup: *const StartupState) AgentTurnSettings {
+        var settings: AgentTurnSettings = .{};
+        inline for (@typeInfo(AgentTurnSettings).@"struct".field_names) |name| {
+            @field(settings, name) = @field(startup, name);
+        }
+        return settings;
+    }
+
+    /// A copy that owns its lists; the caller frees it with `deinit`.
+    pub fn clone(self: AgentTurnSettings, alloc: std.mem.Allocator) std.mem.Allocator.Error!AgentTurnSettings {
+        var owned = self;
+        owned.provider_order = &.{};
+        owned.review_model = "";
+        errdefer owned.deinit(alloc);
+        if (self.provider_order.len > 0) {
+            const slugs = try alloc.alloc([]const u8, self.provider_order.len);
+            @memset(slugs, "");
+            owned.provider_order = slugs;
+            for (self.provider_order, slugs) |slug, *slot| slot.* = try alloc.dupe(u8, slug);
+        }
+        if (self.review_model.len > 0) owned.review_model = try alloc.dupe(u8, self.review_model);
+        return owned;
+    }
+
+    /// Frees the lists of a copy from `clone` or `forChild`.
+    pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
+        for (self.provider_order) |slug| if (slug.len > 0) alloc.free(slug);
+        if (self.provider_order.len > 0) alloc.free(self.provider_order);
+        if (self.review_model.len > 0) alloc.free(self.review_model);
+        self.provider_order = &.{};
+        self.review_model = "";
+    }
+
+    /// What a child run brings of its own to its parent's settings.
+    pub const Child = struct {
+        /// The effort its admission chose.
+        effort: types.ReasoningEffort,
+        /// Its own fast mode, not its parent's.
+        fast_mode: bool,
+        /// Whether its admission allows ultrafast; it runs ultrafast only
+        /// when its parent does too.
+        ultrafast_allowed: bool,
+    };
+
+    /// A child run's settings: its parent's, with what `child` brings. The
+    /// copy owns its lists, so the child frees only its own (FXC-3129); the
+    /// caller frees it with `deinit`.
+    pub fn forChild(alloc: std.mem.Allocator, parent: AgentTurnSettings, child: Child) std.mem.Allocator.Error!AgentTurnSettings {
+        var settings = try parent.clone(alloc);
+        settings.effort = child.effort;
+        settings.fast_mode = child.fast_mode;
+        settings.ultrafast_mode = parent.ultrafast_mode and child.ultrafast_allowed;
+        return settings;
+    }
 };
+
+/// A `StartupState` field that is not a turn setting, and why.
+pub const OutsideSetting = struct {
+    field: []const u8,
+    reason: []const u8,
+};
+
+/// Every `StartupState` field that `AgentTurnSettings` does not carry. A new
+/// startup field is a turn setting (a field of `AgentTurnSettings`) or is
+/// listed here with its reason; the build fails until it is one of them.
+pub const outside_turn_settings = [_]OutsideSetting{
+    .{ .field = "workspace_root", .reason = "where the session works; the host's tool context and Config carry it" },
+    .{ .field = "workspace_access", .reason = "the folders the session may reach; the host's tool context carries them" },
+    .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
+    .{ .field = "deferred_credential", .reason = "sign-in the terminal resolves after its first frame" },
+    .{ .field = "credential_load_failure", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "auth_mode", .reason = "how the host signs in" },
+    .{ .field = "credential_source_preference", .reason = "which sign-in the host prefers" },
+    .{ .field = "credential_onboarding_skipped", .reason = "sign-in onboarding state" },
+    .{ .field = "stored_key_status", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "fx_login_status", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "configured_providers", .reason = "the custom connection registry the host's provider set holds" },
+    .{ .field = "model_requests_blocked", .reason = "a startup check result, not a setting" },
+    .{ .field = "provider", .reason = "the session's selection; the job carries it" },
+    .{ .field = "selected_model", .reason = "the session's selection; the job carries it" },
+    .{ .field = "configured_model", .reason = "the saved model preference behind the selection" },
+    .{ .field = "model_source", .reason = "where the selection came from, for saving preferences" },
+    .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
+    .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
+    .{ .field = "permission_rules", .reason = "the session's permissions; admission carries them" },
+    .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "tool_placement", .reason = "which tools the host offers; its tool projection reads it" },
+    .{ .field = "context_enabled", .reason = "whether the host gathers project context, a host service" },
+    .{ .field = "configured_ultrafast_mode", .reason = "where ultrafast came from, for saving preferences; `ultrafast_mode` is the resolved value" },
+    .{ .field = "ultrafast_process_override", .reason = "where ultrafast came from, for saving preferences; `ultrafast_mode` is the resolved value" },
+    .{ .field = "ultrafast_mode_source", .reason = "where ultrafast came from, for saving preferences" },
+    .{ .field = "fast_mode_model_bound", .reason = "the terminal's fast indicator only; no request reads it" },
+    .{ .field = "fast_mode_source", .reason = "where fast mode came from, for saving preferences" },
+    .{ .field = "slash_menu_categories", .reason = "a terminal preference" },
+    .{ .field = "collapse_tool_calls", .reason = "a terminal preference" },
+    .{ .field = "auto_upgrade", .reason = "an update preference" },
+    .{ .field = "rex_resume_rule", .reason = "a terminal preference" },
+    .{ .field = "update_channel", .reason = "an update preference" },
+    .{ .field = "prompt_history_enabled", .reason = "a terminal preference" },
+    .{ .field = "prompt_history_store_allowed", .reason = "a terminal preference" },
+    .{ .field = "config_diagnostics", .reason = "a settings load report" },
+    .{ .field = "statusline_context", .reason = "a terminal preference" },
+    .{ .field = "statusline_session", .reason = "a terminal preference" },
+    .{ .field = "statusline_workspace", .reason = "a terminal preference" },
+    .{ .field = "session_title_generation", .reason = "a host service that titles a session" },
+    .{ .field = "cache_warming", .reason = "a host service between turns" },
+    .{ .field = "rex_session_rename", .reason = "a terminal preference" },
+    .{ .field = "message_background", .reason = "a terminal preference" },
+    .{ .field = "notification_turn_end", .reason = "a terminal preference" },
+    .{ .field = "workspace_capture", .reason = "a host service around each turn" },
+    .{ .field = "sandbox_execution", .reason = "a host service: the sandbox policy the host loads" },
+    .{ .field = "monitor", .reason = "a host service: whether the host offers the monitor tool" },
+    .{ .field = "sandbox_team", .reason = "read only by the terminal's sandbox setup command" },
+    .{ .field = "sandbox_project", .reason = "read only by the terminal's sandbox setup command" },
+    .{ .field = "notification_attention_required", .reason = "a terminal preference" },
+    .{ .field = "notification_max", .reason = "a terminal preference" },
+    .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
+    .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
+    .{ .field = "theme", .reason = "a terminal preference" },
+    .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
+    .{ .field = "theme_source", .reason = "a terminal preference" },
+    .{ .field = "theme_notice", .reason = "a terminal notice" },
+};
+
+/// The first field of `Startup` that is neither a field of `AgentTurnSettings`
+/// nor listed in `outside`, or the first entry of `outside` that names no
+/// field of `Startup` or one `AgentTurnSettings` carries; null when every
+/// field has exactly one place.
+fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?[]const u8 {
+    for (@typeInfo(Startup).@"struct".field_names) |name| {
+        if (@hasField(AgentTurnSettings, name)) continue;
+        for (outside) |entry| {
+            if (std.mem.eql(u8, entry.field, name)) break;
+        } else return name;
+    }
+    for (outside) |entry| {
+        if (!@hasField(Startup, entry.field) or @hasField(AgentTurnSettings, entry.field)) return entry.field;
+    }
+    return null;
+}
+
+comptime {
+    @setEvalBranchQuota(200_000);
+    if (misclassifiedSetting(StartupState, &outside_turn_settings)) |name| @compileError("StartupState." ++ name ++
+        " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason (src/core/agent/worker_runtime.zig)");
+}
 
 pub const SkillBinding = struct {
     name: []u8,
@@ -158,6 +314,26 @@ pub const SteeringBoundaryResult = union(enum) {
     interrupt,
 };
 
+/// What a turn takes over from a turn that stopped, set as one value for the
+/// turn that resumes it (`QueuedPrompt.resumed`).
+pub const ResumedTurn = struct {
+    /// Present only when an explicit host action resumes a durable paused
+    /// model turn. The same ownership rules as the other queued fields apply.
+    checkpoint: ?session_codec.RecoveryCheckpoint = null,
+    /// The request a previous fx process left unfinished, which this turn's
+    /// first model request resumes.
+    request: ?types.RecoveryResume = null,
+    /// Continues a turn a previous fx process stopped, from `checkpoint`, as
+    /// the same turn: the user's own message and the turn's pieces, never a
+    /// note in place of the user's message. `request` still decides whether
+    /// the first request goes at once.
+    stop: ?continuation.Stop = null,
+    /// True when this output surface already contains the checkpoint's
+    /// assistant source. Recovery still restores the source for overlap and
+    /// persistence, but publishes only novel continuation text.
+    source_presented: bool = false,
+};
+
 pub const QueuedPrompt = struct {
     turn_id: u64 = 0,
     input_id: ?u64 = null,
@@ -206,21 +382,10 @@ pub const QueuedPrompt = struct {
     attached_files: context_contract.AttachedFiles = .{},
     agent_settings: AgentTurnSettings = .{},
     snapshot_file_ownerships: []types.SnapshotFileOwnership = &.{},
-    /// Present only when an explicit host action resumes a durable paused
-    /// model turn. The same ownership rules as the other queued fields apply.
-    recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null,
-    /// The request a previous fx process left unfinished, which this turn's
-    /// first model request resumes.
-    recovery_resume: ?types.RecoveryResume = null,
-    /// Continues a turn a previous fx process stopped, from
-    /// `recovery_checkpoint`, as the same turn: the user's own message and the
-    /// turn's pieces, never a note in place of the user's message. `recovery_resume`
-    /// still decides whether the first request goes at once.
-    continuation: ?continuation.Stop = null,
-    /// True when this output surface already contains the checkpoint's
-    /// assistant source. Recovery still restores the source for overlap and
-    /// persistence, but publishes only novel continuation text.
-    recovery_source_already_presented: bool = false,
+    /// What this turn resumes of a stopped one. Only the turn that resumes it
+    /// carries it: a turn copied from this one, as a report's turn is, starts
+    /// with none (`.{}`).
+    resumed: ResumedTurn = .{},
     /// The interactive transcript already contains this exact user turn.
     /// Worker begin publishes only its identity so the UI can consume the
     /// pending owner without painting a duplicate card.
@@ -662,6 +827,35 @@ pub const ContinueSelection = struct {
     }
 };
 
+/// Whether an upgrade's restart waits for the turns to stop (Ctrl+G): one
+/// fact for the whole app, which every agent's worker reads
+/// (`WorkerRuntime.restart_phase`). A worker that comes to exist while the
+/// restart waits, such as a subagent the app lists after the ask or an
+/// instance launched then, reads the ask too, so no turn starts unasked
+/// (`tests/tla/recovery/RestartWait.tla` EveryWorkerAsked). The main loop
+/// asks and takes the ask back, and then wakes each worker it lists, so a
+/// held turn or a waiting queue reads it again.
+pub const RestartPhase = struct {
+    asked: std.atomic.Value(bool) = .init(false),
+
+    pub fn waits(self: *const RestartPhase) bool {
+        return self.asked.load(.seq_cst);
+    }
+
+    /// Asks the turns to stop. Each worker that exists then is told next
+    /// (`WorkerRuntime.noteRestartAsked`), after the ask, so a worker that
+    /// reads the phase between the two refuses already.
+    pub fn ask(self: *RestartPhase) void {
+        self.asked.store(true, .seq_cst);
+    }
+
+    /// Takes the ask back, as the restart was cancelled. False when the
+    /// phase did not ask, so there is nothing to tell the workers.
+    pub fn takeBack(self: *RestartPhase) bool {
+        return self.asked.swap(false, .seq_cst);
+    }
+};
+
 pub const WorkerRuntime = struct {
     worker_mutex: std.Io.Mutex = .init,
     worker_cond: std.Io.Condition = .init,
@@ -787,17 +981,19 @@ pub const WorkerRuntime = struct {
     /// work until a fresh-session scrollback handoff succeeds or is cancelled.
     session_transition_held: bool = false,
     accepted_input_hooks: ?AcceptedInputHooks = null,
-    /// Set on the main loop when an upgrade's restart waits for this agent
-    /// (Ctrl+G). The running turn reads it at each step boundary and stops
-    /// there (`Config.yield_flag`), and no other work starts while it is set:
-    /// fx exits once every turn has stopped, unless a second Ctrl+G cancels
-    /// the restart and clears it (`cancelYield`).
-    yield_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The app's restart phase, the one stop request every agent's worker
+    /// reads (`RestartPhase`). The running turn reads it at each step
+    /// boundary and stops there (`Config.yield_flag`), the worker reads it
+    /// under its lock before it admits another agent's message, and no other
+    /// work starts while it asks. The app sets it when the agent comes to
+    /// exist. Null in a host that never restarts for an upgrade, such as
+    /// fx ask, ACP, and libfx.
+    restart_phase: ?*RestartPhase = null,
     /// The main loop let a turn held for the restart return. Guarded by `worker_mutex`.
     yield_released: bool = false,
     /// The running turn holds at its step boundary for the restart. Guarded by `worker_mutex`.
     yield_held: bool = false,
-    /// `requestYield` set `mail_nudged` and no wait took it yet. Guarded by `worker_mutex`.
+    /// `noteRestartAsked` set `mail_nudged` and no wait took it yet. Guarded by `worker_mutex`.
     yield_nudged: bool = false,
     next_permission_request_id: u64 = 1,
     pending_permission_response: ?permission_request.OwnedPermissionResponse = null,
@@ -965,41 +1161,22 @@ pub const WorkerRuntime = struct {
         for (self.worker_events.items) |event| freeWorkerEvent(alloc, event);
         self.worker_events.deinit(alloc);
 
-        if (self.agent_turn_settings.provider_order.len > 0) {
-            for (self.agent_turn_settings.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.agent_turn_settings.provider_order);
-            self.agent_turn_settings.provider_order = &.{};
-        }
+        self.agent_turn_settings.deinit(alloc);
     }
 
-    /// Copies a gateway provider routing list into worker ownership for
-    /// subsequent turns. `alloc` must match the allocator later passed to
-    /// deinit (hosts use the C allocator for worker-owned memory). Copied
-    /// turn settings borrow the worker-owned list.
-    pub fn setProviderRouting(self: *WorkerRuntime, alloc: std.mem.Allocator, order: []const []const u8, strict: bool) !void {
-        var owned: []const []const u8 = &.{};
-        if (order.len > 0) {
-            const slugs = try alloc.alloc([]const u8, order.len);
-            var filled: usize = 0;
-            errdefer {
-                for (slugs[0..filled]) |slug| alloc.free(@constCast(slug));
-                alloc.free(slugs);
-            }
-            for (order, 0..) |slug, index| {
-                slugs[index] = try alloc.dupe(u8, slug);
-                filled += 1;
-            }
-            owned = slugs;
-        }
-        if (self.agent_turn_settings.provider_order.len > 0) {
-            for (self.agent_turn_settings.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.agent_turn_settings.provider_order);
-        }
-        self.agent_turn_settings.provider_order = owned;
-        self.agent_turn_settings.provider_strict = strict;
+    /// Gives this worker's later turns `settings`, a copy from
+    /// `AgentTurnSettings.clone` or `forChild` that the worker now owns and
+    /// frees in `deinit` with `alloc` (hosts use the C allocator for
+    /// worker-owned memory). Queued prompts borrow its lists in place of the
+    /// old ones, which it frees. Call it while the worker runs no turn: an
+    /// active turn's settings borrow the old lists.
+    pub fn adoptTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, settings: AgentTurnSettings) void {
+        self.agent_turn_settings.deinit(alloc);
+        self.agent_turn_settings = settings;
         for (self.queued_prompts.items) |*prompt| {
-            prompt.agent_settings.provider_order = owned;
-            prompt.agent_settings.provider_strict = strict;
+            prompt.agent_settings.provider_order = settings.provider_order;
+            prompt.agent_settings.provider_strict = settings.provider_strict;
+            prompt.agent_settings.review_model = settings.review_model;
         }
     }
 
@@ -1497,7 +1674,7 @@ pub const WorkerRuntime = struct {
     pub const PostWake = enum {
         posted,
         nudged,
-        /// The nudge came from `requestYield`: an upgrade's restart ended the
+        /// The nudge came from `noteRestartAsked`: an upgrade's restart ended the
         /// wait. Read under `worker_mutex` with the nudge, since a prompt
         /// or a second Ctrl+G can cancel the restart right after.
         nudged_for_restart,
@@ -1795,7 +1972,7 @@ pub const WorkerRuntime = struct {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.WorkerStopped;
         }
-        if (queued.recovery_checkpoint != null and
+        if (queued.resumed.checkpoint != null and
             !recoveryContinuationAdmission(
                 self.worker_processing,
                 self.queuedWorkCountLocked(),
@@ -1813,8 +1990,8 @@ pub const WorkerRuntime = struct {
             if (queued.input_id == null and
                 queued.author == .user and
                 queued.work_id == null and
-                queued.recovery_checkpoint == null and
-                queued.recovery_resume == null)
+                queued.resumed.checkpoint == null and
+                queued.resumed.request == null)
             {
                 if (accepted_hooks) |hooks| {
                     if (hooks.record_accepted(hooks.ctx, queued.prompt, queued.images)) |input_id| {
@@ -1855,7 +2032,7 @@ pub const WorkerRuntime = struct {
             withdrawUnadmittedInput(accepted_hooks, queued.input_id);
             return error.WorkerStopped;
         }
-        if (queued.recovery_checkpoint != null and
+        if (queued.resumed.checkpoint != null and
             !recoveryContinuationAdmission(
                 self.worker_processing,
                 self.queuedWorkCountLocked(),
@@ -1868,6 +2045,7 @@ pub const WorkerRuntime = struct {
         }
         queued.agent_settings = self.agent_turn_settings;
         var interrupt_after_admission = false;
+        var yields_running_tool = false;
         const explicitly_cancelled = self.worker_cancel_requested.load(.seq_cst) and
             self.steering_cancel_turn_id != self.active_turn_id;
         const older_waits = self.olderMailWaitsLocked();
@@ -1876,7 +2054,7 @@ pub const WorkerRuntime = struct {
         {
             queued.delivery = .{ .active_turn = self.active_turn_id };
             interrupt_after_admission = !self.hasSteeringWaitBoundaryLocked();
-            if (!interrupt_after_admission) self.requestToolYieldForLocked(queued);
+            yields_running_tool = !interrupt_after_admission;
         } else if (steer_if_active and older_waits and sameTurnSteeringEligible(queued)) {
             queued.delivery = .continuation;
             debug_trace.eventf("worker", "steering_behind_waiting", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} queue_depth={d}", .{ queued.turn_id, self.queuedWorkCountLocked() });
@@ -1887,6 +2065,10 @@ pub const WorkerRuntime = struct {
             withdrawUnadmittedInput(accepted_hooks, queued.input_id);
             return err;
         };
+        // Only a prompt the worker took asks its running tool to yield, so a
+        // refused one, such as a message the restart turns away, leaves the
+        // tool as it was.
+        if (yields_running_tool) self.requestToolYieldForLocked(queued);
         if (steer_if_active and self.worker_processing) {
             debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, queued.delivery.activeTurnId() == self.active_turn_id, sameTurnSteeringEligible(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
         }
@@ -1910,14 +2092,13 @@ pub const WorkerRuntime = struct {
     /// Every newly submitted user/parent prompt stays visible from admission
     /// until its turn paints it: as steering while it can join the running
     /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`), already-presented turns, recovery
-    /// checkpoints, resumed requests (`recovery_resume != null`), and continued
-    /// continued turns (`continuation`) are omitted so internal notes
+    /// reports/messages (`author == .child`), already-presented turns, and
+    /// turns that resume a stopped one (`resumed`) are omitted so internal notes
     /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
         if (prompt.author == .child) return false;
-        if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
-        if (prompt.recovery_resume != null or prompt.continuation != null) return false;
+        if (prompt.user_prompt_already_presented or prompt.resumed.checkpoint != null) return false;
+        if (prompt.resumed.request != null or prompt.resumed.stop != null) return false;
         return true;
     }
 
@@ -1954,11 +2135,14 @@ pub const WorkerRuntime = struct {
         // An agent that stops its turn for fx's restart takes no message from
         // another agent: nothing saves one across the restart, and fx would
         // exit without it, so its sender hears now. Every admission passes
-        // here under this lock, and Ctrl+G asks under it too, so each message
-        // is either in the queue Ctrl+G reads after it asks, or refused
-        // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit). A report
-        // stays owed in its child's log, so it still queues.
-        if (self.yield_requested.load(.seq_cst) and fromAnotherAgent(queued_value)) {
+        // here under this lock and reads the app's one restart phase, which
+        // Ctrl+G asks before it reads the queues under their locks, so each
+        // message is either in a queue Ctrl+G reads after it asks, or
+        // refused, in a worker that came to exist after the ask too
+        // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit,
+        // EveryWorkerAsked). A report stays owed in its child's log, so it
+        // still queues.
+        if (self.stopsForRestart() and fromAnotherAgent(queued_value)) {
             debug_trace.eventf("worker", "message_refused", .{ .turn_id = self.active_turn_id }, "reason=upgrade_restart author={s} mail={s}", .{ @tagName(queued_value.author), @tagName(queued_value.mail) });
             return error.ReceiverRestarting;
         }
@@ -2084,10 +2268,11 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    /// Whether the user typed `prompt` on this agent's screen. Main's
-    /// messages to a subagent are queued as the user's too, but carry the
-    /// work id of main's request; another agent's report or steering has its
-    /// own author.
+    /// Whether the user typed `prompt` on this agent's screen. Another
+    /// agent's message, report, or steering has its own author. A turn an
+    /// older fx saved for main's message has the user as its author, but it
+    /// carries the work id of main's request, so its continuation does not
+    /// count.
     fn typedByUser(prompt: QueuedPrompt) bool {
         return prompt.author == .user and prompt.work_id == null;
     }
@@ -2099,7 +2284,7 @@ pub const WorkerRuntime = struct {
     /// though it carries main's work id: that turn is in its log, so the
     /// next launch continues it again (`tests/tla/recovery/ChildResume.tla`).
     fn fromAnotherAgent(prompt: QueuedPrompt) bool {
-        if (prompt.continuation != null) return false;
+        if (prompt.resumed.stop != null) return false;
         return switch (prompt.mail) {
             .message => true,
             .report => false,
@@ -2435,14 +2620,17 @@ pub const WorkerRuntime = struct {
     /// What a worker's turn does now, for the restart's wait.
     const TurnActivity = enum { idle, running, held_for_restart };
 
-    /// Asks the running turn to stop at its next step boundary and holds
-    /// every queued work, for an upgrade's restart. The turn then holds there
-    /// (`holdForRestart`) until the main loop lets it return (`releaseYield`)
-    /// or the restart is cancelled (`cancelYield`).
-    pub fn requestYield(self: *WorkerRuntime) void {
+    /// The app's restart phase now asks the turns to stop for an upgrade's
+    /// restart (`RestartPhase`): the running turn stops at its next step
+    /// boundary and holds there (`holdForRestart`) until the main loop lets
+    /// it return (`releaseYield`) or the restart is cancelled
+    /// (`noteRestartCancelled`), and queued work waits. This wakes the worker,
+    /// so a turn blocked in the subagent `wait` tool returns and reaches its
+    /// boundary. A worker that comes to exist after the ask reads it from the
+    /// phase, and has no wait to end.
+    pub fn noteRestartAsked(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        self.yield_requested.store(true, .seq_cst);
         self.yield_released = false;
         // A turn blocked in the subagent `wait` tool returns, so it reaches
         // its step boundary without waiting for the subagent's report.
@@ -2454,32 +2642,40 @@ pub const WorkerRuntime = struct {
         debug_trace.logf("worker", "event=yield_requested processing={} queued={d}", .{ self.worker_processing, self.queuedWorkCountLocked() });
     }
 
-    /// Whether this agent's turn is asked to stop for an upgrade's restart
-    /// (`requestYield`). A wasm host never restarts itself, so its turns
-    /// never are.
+    /// Whether this agent's turn is asked to stop for an upgrade's restart:
+    /// what the app's restart phase says. A wasm host never restarts itself,
+    /// so its turns never are.
     pub fn stopsForRestart(self: *const WorkerRuntime) bool {
         if (comptime host_target.is_wasm) return false;
-        return self.yield_requested.load(.seq_cst);
+        const phase = self.restart_phase orelse return false;
+        return phase.waits();
+    }
+
+    /// The stop request the running turn reads at each step boundary
+    /// (`Config.yield_flag`): the app's restart phase, or null where the
+    /// host never restarts for an upgrade.
+    pub fn restartFlag(self: *const WorkerRuntime) ?*const std.atomic.Value(bool) {
+        const phase = self.restart_phase orelse return null;
+        return &phase.asked;
     }
 
     /// Lets a turn held for the restart return, so fx can exit for it.
     pub fn releaseYield(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.yield_requested.load(.seq_cst)) return;
+        if (!self.stopsForRestart()) return;
         self.yield_released = true;
         self.worker_cond.broadcast(io_mod.getIo());
         debug_trace.logf("worker", "event=yield_released held={}", .{self.yield_held});
     }
 
-    /// Takes back `requestYield` when the restart is cancelled: a held turn
-    /// goes on, queued work flows again, and a nudge the request made that no
-    /// wait took is dropped, so it cannot end a later `wait`.
-    pub fn cancelYield(self: *WorkerRuntime) void {
+    /// The app's restart phase took its ask back, as the restart was
+    /// cancelled: a held turn goes on, queued work flows again, and a nudge
+    /// the ask made that no wait took is dropped, so it cannot end a later
+    /// `wait`.
+    pub fn noteRestartCancelled(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.yield_requested.load(.seq_cst)) return;
-        self.yield_requested.store(false, .seq_cst);
         self.yield_released = false;
         if (self.yield_nudged) {
             self.mail_nudged = false;
@@ -2505,7 +2701,7 @@ pub const WorkerRuntime = struct {
         debug_trace.logf("worker", "event=turn_held_for_restart turn_id={d}", .{self.active_turn_id});
         while (true) {
             if (self.worker_cancel_requested.load(.seq_cst)) return .cancelled;
-            if (!self.yield_requested.load(.seq_cst)) return .go_on;
+            if (!self.stopsForRestart()) return .go_on;
             if (self.yield_released or self.worker_stop_requested) return .stop;
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch return .stop;
         }
@@ -2787,7 +2983,7 @@ pub const WorkerRuntime = struct {
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.session_transition_held or
-                gate_ms != null or self.yield_requested.load(.seq_cst)) and
+                gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -2811,7 +3007,7 @@ pub const WorkerRuntime = struct {
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
                 self.queued_context_compaction == null) or self.turn_start_held or
-                self.session_transition_held or gate_ms != null or self.yield_requested.load(.seq_cst)) and
+                self.session_transition_held or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -2869,7 +3065,7 @@ pub const WorkerRuntime = struct {
         if (self.queued_prompts.items.len == 0 or
             self.turn_start_held or self.session_transition_held or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
-            self.yield_requested.load(.seq_cst))
+            self.stopsForRestart())
         {
             return null;
         }
@@ -2883,7 +3079,7 @@ pub const WorkerRuntime = struct {
         if ((self.queued_prompts.items.len == 0 and
             self.queued_context_compaction == null) or self.turn_start_held or
             self.session_transition_held or self.worker_stop_requested or
-            self.commitGateRemainingMsLocked() != null or self.yield_requested.load(.seq_cst))
+            self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
             return null;
         }
@@ -2933,19 +3129,19 @@ pub const WorkerRuntime = struct {
         errdefer if (!transfer_history) {
             types.freeHistoryTurnSlice(alloc, job_history);
         };
-        if (queued.continuation == .yielded) {
+        if (queued.resumed.stop == .yielded) {
             try self.worker_events.append(alloc, .{
                 .begin_continued_prompt = .{ .turn_id = queued.turn_id, .author = queued.author },
             });
-        } else if (queued.recovery_resume != null) {
+        } else if (queued.resumed.request != null) {
             try self.worker_events.append(alloc, .{
                 .begin_resumed_prompt = .{ .turn_id = queued.turn_id, .author = queued.author },
             });
-        } else if (queued.recovery_checkpoint == null and queued.user_prompt_already_presented) {
+        } else if (queued.resumed.checkpoint == null and queued.user_prompt_already_presented) {
             try self.worker_events.append(alloc, .{
                 .begin_presented_prompt = queued.turn_id,
             });
-        } else if (queued.recovery_checkpoint == null) {
+        } else if (queued.resumed.checkpoint == null) {
             const begin_prompt = try types.dupeUserTurn(alloc, .{ .text = queued.prompt, .images = queued.images, .work_id = queued.work_id, .author = queued.author, .input_id = queued.input_id });
             errdefer types.freeUserTurn(alloc, begin_prompt);
             if (queued.skill_bindings.len > 0 or queued.skill_display_spans.len > 0) {
@@ -4525,7 +4721,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     if (prompt.snapshot_file_ownerships.len > 0) {
         alloc.free(prompt.snapshot_file_ownerships);
     }
-    if (prompt.recovery_checkpoint) |checkpoint| {
+    if (prompt.resumed.checkpoint) |checkpoint| {
         var owned = checkpoint;
         owned.deinit(alloc);
     }
@@ -4557,7 +4753,7 @@ fn discardQueuedPrompt(
     if (prompt.stale_shell_handles) {
         debug_trace.logf("worker", "stale shell handles note dropped with queued prompt turn_id={d}", .{prompt.turn_id});
     }
-    if (prompt.recovery_checkpoint == null) {
+    if (prompt.resumed.checkpoint == null) {
         image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
@@ -6274,6 +6470,20 @@ fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []con
     return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path), .shell_epoch = shell_epoch };
 }
 
+/// Asks `phase` for `runtime`'s agent, as Ctrl+G does for each agent the app
+/// lists (`AgentsAppRuntime.requestYields`).
+fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+    runtime.restart_phase = phase;
+    phase.ask();
+    runtime.noteRestartAsked();
+}
+
+/// Takes back `askRestartForTest`, as a second Ctrl+G does
+/// (`AgentsAppRuntime.cancelYields`).
+fn cancelRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+    if (phase.takeBack()) runtime.noteRestartCancelled();
+}
+
 /// Fails unless the admission refused `prompt` as fx's restart does. A refused
 /// prompt stays the caller's; one the worker took is its own.
 fn expectRestartRefusal(alloc: std.mem.Allocator, prompt: QueuedPrompt, admitted: anyerror!void) !void {
@@ -6287,10 +6497,11 @@ fn expectRestartRefusal(alloc: std.mem.Allocator, prompt: QueuedPrompt, admitted
 test "a turn that stops for fx's restart refuses another agent's message under its lock and still takes a report and the user's text" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     try std.testing.expect(runtime.beginDirectProcessing(41));
     // Ctrl+G asks the turn to stop.
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
 
     // The parent's steering into the running turn, as `managed_owner.steer`
     // sends it after it found the worker processing.
@@ -6320,16 +6531,43 @@ test "a turn that stops for fx's restart refuses another agent's message under i
     try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
 }
 
+test "a prompt the restart refuses changes nothing in the worker, not even its running tool's yield" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .call_id = "call_shell" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+    askRestartForTest(&runtime, &phase);
+
+    // Main's message for the subagent's work would ask the running shell
+    // command to yield, so the turn takes it at once. The restart refuses
+    // it, so nothing waits for that yield.
+    var work = try makePrompt(alloc, "main's task", "model");
+    work.work_id = try alloc.dupe(u8, "fxop:main-work");
+    try expectRestartRefusal(alloc, work, runtime.admitInteractivePrompt(alloc, work));
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+    try std.testing.expect(!runtime.isCancelRequested());
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
 test "a subagent's continuation of a turn a restart stopped still queues while the next restart waits" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     // The next Ctrl+G asks the turns to stop before the continuation queues.
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     // fx continues the subagent's stopped turn, which carries main's work id.
     var continued = try makePrompt(alloc, "work", "model");
     continued.work_id = try alloc.dupe(u8, "fxop:main-work");
-    continued.continuation = .yielded;
+    continued.resumed.stop = .yielded;
     try runtime.admitInteractivePrompt(alloc, continued);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
@@ -6750,8 +6988,8 @@ test "a turn that continues a yielded one begins as continued, not resumed" {
     defer runtime.deinit(alloc);
     var prompt = try makePrompt(alloc, "ok", "model");
     prompt.turn_id = 42;
-    prompt.recovery_resume = .{};
-    prompt.continuation = .yielded;
+    prompt.resumed.request = .{};
+    prompt.resumed.stop = .yielded;
     try runtime.enqueuePrompt(alloc, prompt);
     const next = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, next);
@@ -7581,9 +7819,9 @@ test "snapshotSteeringPresentation hides queued recovery_resume note" {
     var prompt = try makePrompt(alloc, session_runtime.resumed_request_prompt, "model");
     prompt.author = .user;
     prompt.delivery = .ordinary;
-    prompt.recovery_checkpoint = null;
+    prompt.resumed.checkpoint = null;
     prompt.user_prompt_already_presented = false;
-    prompt.recovery_resume = .{};
+    prompt.resumed.request = .{};
     try runtime.enqueuePrompt(alloc, prompt);
 
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
@@ -7603,9 +7841,9 @@ test "snapshotSteeringPresentation hides a queued continued turn's prompt" {
     var prompt = try makePrompt(alloc, "continued-prompt", "model");
     prompt.author = .user;
     prompt.delivery = .ordinary;
-    prompt.recovery_checkpoint = null;
+    prompt.resumed.checkpoint = null;
     prompt.user_prompt_already_presented = false;
-    prompt.continuation = .yielded;
+    prompt.resumed.stop = .yielded;
     try runtime.enqueuePrompt(alloc, prompt);
 
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
@@ -7652,15 +7890,15 @@ test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-b
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(presented));
 
     var with_checkpoint = base;
-    with_checkpoint.recovery_checkpoint = checkpoint;
+    with_checkpoint.resumed.checkpoint = checkpoint;
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_checkpoint));
 
     var with_resume = base;
-    with_resume.recovery_resume = .{};
+    with_resume.resumed.request = .{};
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_resume));
 
     var continued = base;
-    continued.continuation = .yielded;
+    continued.resumed.stop = .yielded;
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(continued));
 
     try std.testing.expectEqualStrings(
@@ -8087,11 +8325,12 @@ test "another agent's messages past the cap are refused, and reports never are" 
 test "a message to an agent that stops for fx's restart is refused, and a report still waits" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     // The message's place was held before the yield.
     try std.testing.expect(runtime.reserveAgentMessage());
     var message = try makePrompt(alloc, "a message", "model");
@@ -9335,6 +9574,119 @@ test "taken prompt keeps original fast mode and effort after later sync" {
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), job.agent_settings.effort);
     try std.testing.expect(!runtime.agent_turn_settings.fast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), runtime.agent_turn_settings.effort);
+}
+
+test "forChild gives a child its own lists and its own effort, fast mode and ultrafast, so freeing it leaves the parent's intact" {
+    const alloc = std.testing.allocator;
+    var parent = try (AgentTurnSettings{
+        .max_tool_result_bytes = 4096,
+        .fast_mode = true,
+        .ultrafast_mode = true,
+        .effort = types.ReasoningEffort.literal("high"),
+        .provider_order = &.{ "openai", "anthropic" },
+        .provider_strict = true,
+        .review_model = "openai/test-review-model",
+    }).clone(alloc);
+    defer parent.deinit(alloc);
+
+    var child = try AgentTurnSettings.forChild(alloc, parent, .{
+        .effort = types.ReasoningEffort.literal("low"),
+        .fast_mode = false,
+        .ultrafast_allowed = false,
+    });
+    try std.testing.expect(child.provider_order.ptr != parent.provider_order.ptr);
+    for (child.provider_order, parent.provider_order) |slug, parent_slug| {
+        try std.testing.expect(slug.ptr != parent_slug.ptr);
+        try std.testing.expectEqualStrings(parent_slug, slug);
+    }
+    try std.testing.expect(child.review_model.ptr != parent.review_model.ptr);
+    try std.testing.expectEqualStrings("openai/test-review-model", child.review_model);
+    try std.testing.expect(child.provider_strict);
+    try std.testing.expectEqual(@as(usize, 4096), child.max_tool_result_bytes);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), child.effort);
+    try std.testing.expect(!child.fast_mode);
+    try std.testing.expect(!child.ultrafast_mode);
+    child.deinit(alloc);
+
+    // A list the child freed would read as garbage here, and the testing
+    // allocator would report the parent's later free as a second one.
+    try std.testing.expectEqualStrings("openai", parent.provider_order[0]);
+    try std.testing.expectEqualStrings("anthropic", parent.provider_order[1]);
+    try std.testing.expectEqualStrings("openai/test-review-model", parent.review_model);
+
+    var allowed = try AgentTurnSettings.forChild(alloc, parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
+    defer allowed.deinit(alloc);
+    try std.testing.expect(allowed.ultrafast_mode and allowed.fast_mode);
+}
+
+test "a clone that runs out of memory frees what it copied" {
+    const Clone = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const from: AgentTurnSettings = .{ .provider_order = &.{ "openai", "anthropic" }, .review_model = "openai/test-review-model" };
+            var copy = try from.clone(alloc);
+            copy.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Clone.run, .{});
+}
+
+test "fromStartup takes each turn setting from the startup field of the same name" {
+    var order = [_][]const u8{ "azure", "anthropic" };
+    var review_model = "openai/test-review-model".*;
+    const startup: StartupState = .{
+        .agent_step_limit = 7,
+        .max_tool_result_bytes = 4096,
+        .auto_compact_percent = 60,
+        .first_call_tool_choice = .none,
+        .fast_mode = true,
+        .ultrafast_mode = true,
+        .effort = types.ReasoningEffort.literal("high"),
+        .provider_order = &order,
+        .provider_strict = true,
+        .review_model = &review_model,
+    };
+    const settings = AgentTurnSettings.fromStartup(&startup);
+    try std.testing.expectEqual(@as(usize, 4096), settings.max_tool_result_bytes);
+    try std.testing.expectEqual(@as(u8, 60), settings.auto_compact_percent);
+    try std.testing.expectEqual(types.ToolChoice.none, settings.first_call_tool_choice);
+    try std.testing.expect(settings.fast_mode and settings.ultrafast_mode and settings.provider_strict);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), settings.effort);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), settings.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", settings.review_model);
+}
+
+test "the turn settings guard names a startup field with no place, and a stale or doubled entry" {
+    const outside = [_]OutsideSetting{.{ .field = "theme", .reason = "a terminal preference" }};
+    const Classified = struct { fast_mode: bool, theme: u8 };
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime misclassifiedSetting(Classified, &outside));
+    // A new startup field that is neither a turn setting nor listed.
+    const NewField = struct { fast_mode: bool, theme: u8, new_setting: u8 };
+    try std.testing.expectEqualStrings("new_setting", comptime misclassifiedSetting(NewField, &outside).?);
+    // An entry for a field that startup no longer has.
+    const Removed = struct { fast_mode: bool };
+    try std.testing.expectEqualStrings("theme", comptime misclassifiedSetting(Removed, &outside).?);
+    // An entry for a field the turn settings carry.
+    const doubled = [_]OutsideSetting{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "fast_mode", .reason = "doubled" } };
+    try std.testing.expectEqualStrings("fast_mode", comptime misclassifiedSetting(Classified, &doubled).?);
+}
+
+test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {
+    const alloc = std.testing.allocator;
+    var worker = WorkerRuntime{};
+    defer worker.deinit(alloc);
+    worker.adoptTurnSettings(alloc, try (AgentTurnSettings{ .provider_order = &.{"old"}, .review_model = "old/model" }).clone(alloc));
+    var queued: QueuedPrompt = .{ .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} };
+    queued.agent_settings = worker.agent_turn_settings;
+    try worker.queued_prompts.append(alloc, queued);
+    // The prompt borrows everything it names; the worker frees only the list.
+    defer worker.queued_prompts.clearRetainingCapacity();
+
+    worker.adoptTurnSettings(alloc, try (AgentTurnSettings{ .provider_order = &.{ "new", "next" }, .provider_strict = true, .review_model = "new/model" }).clone(alloc));
+    const prompt = worker.queued_prompts.items[0].agent_settings;
+    try std.testing.expect(prompt.provider_order.ptr == worker.agent_turn_settings.provider_order.ptr);
+    try std.testing.expectEqualStrings("next", prompt.provider_order[1]);
+    try std.testing.expect(prompt.provider_strict);
+    try std.testing.expectEqualStrings("new/model", prompt.review_model);
 }
 
 test "effectiveAgentTurnSettings prefers active turn settings until cleared" {
@@ -10830,7 +11182,7 @@ test "discarding queued recovery releases metadata without deleting saved images
     var owned = true;
     defer if (owned) freeQueuedPrompt(alloc, prompt);
     prompt.images = try types.dupeImageAttachmentSlice(alloc, &images);
-    prompt.recovery_checkpoint = try (session_codec.RecoveryCheckpoint{
+    prompt.resumed.checkpoint = try (session_codec.RecoveryCheckpoint{
         .turn_id = 1,
         .user = .{ .text = @constCast("recover"), .images = @constCast(&images) },
         .assistant_source = @constCast(""),
@@ -10868,10 +11220,11 @@ test "session transition hold keeps an existing queued prompt until released" {
 test "a yield request holds queued work and stays held" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "test/model"));
-    runtime.requestYield();
-    try std.testing.expect(runtime.yield_requested.load(.seq_cst));
+    askRestartForTest(&runtime, &phase);
+    try std.testing.expect(runtime.stopsForRestart());
     try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
     try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
     // The held prompt stays queued for the process to drop when it exits.
@@ -10880,20 +11233,22 @@ test "a yield request holds queued work and stays held" {
 
 test "a yield request ends a wait for subagent mail" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged_for_restart, runtime.waitForPostOrNudge());
 }
 
 test "a wait names the restart's nudge by what it took, not by the restart flag read later" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged_for_restart), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
     // The restart is put off after the wait took its nudge.
-    runtime.cancelYield();
+    cancelRestartForTest(&runtime, &phase);
     // A subagent's own nudge is a plain one, even while a restart waits.
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.nudgeWaiter();
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, runtime.waitForPostOrNudge());
 }
@@ -10901,11 +11256,12 @@ test "a wait names the restart's nudge by what it took, not by the restart flag 
 test "a cancelled restart lets the work it held go" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "held", "test/model"));
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
-    runtime.cancelYield();
+    cancelRestartForTest(&runtime, &phase);
     const work = (try runtime.tryTakeNextWork(alloc)).?;
     defer freeWorkItem(alloc, work);
     try std.testing.expectEqualStrings("held", work.prompt.prompt);
@@ -10913,24 +11269,27 @@ test "a cancelled restart lets the work it held go" {
 
 test "a turn held for the restart goes on once the restart is cancelled" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
-    runtime.cancelYield();
+    askRestartForTest(&runtime, &phase);
+    cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.go_on, runtime.holdForRestart());
 }
 
 test "a turn held for the restart stops once it is released" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.releaseYield();
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.stop, runtime.holdForRestart());
 }
 
 test "a held turn that is cancelled ends cancelled even after the release" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.releaseYield();
     runtime.requestInteractiveCancel();
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, runtime.holdForRestart());
@@ -10944,9 +11303,10 @@ test "a held turn wakes when the restart is cancelled" {
     };
     const io = io_mod.getIo();
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
     var result: WorkerRuntime.RestartHoldEnd = .stop;
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.worker_processing = true;
     const thread = try std.Thread.spawn(.{}, Holder.run, .{ &runtime, &result });
 
@@ -10955,7 +11315,7 @@ test "a held turn wakes when the restart is cancelled" {
     while (!runtime.yield_held) try runtime.worker_cond.wait(io, &runtime.worker_mutex);
     runtime.worker_mutex.unlock(io);
     const held_while_waiting = runtime.turnActivity();
-    runtime.cancelYield();
+    cancelRestartForTest(&runtime, &phase);
     thread.join();
     const activity_after = runtime.turnActivity();
     runtime.worker_processing = false;
@@ -10967,18 +11327,20 @@ test "a held turn wakes when the restart is cancelled" {
 
 test "a cancelled restart takes back the nudge it made" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
-    runtime.cancelYield();
+    askRestartForTest(&runtime, &phase);
+    cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
     runtime.nudgeWaiter();
-    runtime.requestYield();
-    runtime.cancelYield();
+    askRestartForTest(&runtime, &phase);
+    cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
 }
 
@@ -12555,7 +12917,7 @@ test "eb03: recovery_resume prompt never calls record_accepted and gets no input
 
     var resume_prompt = try makePrompt(alloc, "Resuming the interrupted request.", "model");
     resume_prompt.author = .user;
-    resume_prompt.recovery_resume = .{};
+    resume_prompt.resumed.request = .{};
     try runtime.enqueuePrompt(alloc, resume_prompt);
 
     try std.testing.expectEqual(@as(usize, 0), state.calls);

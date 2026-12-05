@@ -909,6 +909,7 @@ fn callRun(
         .environment = environment,
         .authority = authority,
         .sandbox = placed_ctx.sandbox,
+        .identity = ctx.program_identity,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
@@ -2000,6 +2001,7 @@ fn callTtyRun(
         .wait_ceiling_ms = @max(@as(u64, 1), input.yield_time_ms),
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
+        .identity = ctx.program_identity,
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -6765,6 +6767,9 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         t.release(fillers[0..filled], 0);
         return error.SkipZigTest;
     };
+    // The release task borrows `t` and its fillers: a test that fails before
+    // the await leaves nothing running against them.
+    errdefer _ = releaser.await(io) catch {};
     try stopSteeringDetached(t.context(), 5);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();
@@ -7157,4 +7162,65 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(trace);
     _ = try traceLineWith(trace, "unpublished TTY cleanup refused session_id=", " reason=terminal_busy");
     _ = try traceLineWith(trace, "unpublished TTY cleanup gave up session_id=", " reason=runtime_stopping dropped=unpublished_tty_close");
+}
+
+test "captured shell run exports the chat and the agent of its call, not the session that owns its terminals" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    const command = "printf 'ids=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"";
+    const env = try commandEnvironment(alloc, .{ .allocator = alloc }, .clean);
+    defer switch (env) {
+        .clean => |path| alloc.free(path),
+        .user => |path| alloc.free(path),
+        .legacy, .workspace_clean => {},
+    };
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = command,
+            .resolved_cwd = cwd,
+            .target_os = builtin.target.os.tag,
+            .environment = env,
+        }),
+        .source = .yolo,
+    } };
+
+    var with_session = try callRun(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = cwd,
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .terminal_owner_session_id = "subagent-session-42",
+        .program_identity = .{ .session_id = "chat-42", .agent = "reviewer/helper" },
+        .max_command_output_bytes = 4096,
+    }, .{
+        .action = .run,
+        .command = command,
+        .profile = .clean,
+    }, null);
+    defer with_session.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, with_session.success, "ids=chat-42/reviewer/helper") != null);
+
+    var without_session = try callRun(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = cwd,
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .terminal_owner_session_id = "subagent-session-42",
+        .max_command_output_bytes = 4096,
+    }, .{
+        .action = .run,
+        .command = command,
+        .profile = .clean,
+    }, null);
+    defer without_session.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
 }

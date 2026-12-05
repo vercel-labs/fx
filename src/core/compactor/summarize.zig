@@ -118,6 +118,9 @@ pub const Request = struct {
     /// the previous compaction is not folded away. The provider's own block
     /// stands for the turns; this text is what any other model reads.
     notes: bool = true,
+    /// The name of a call to fx's toolbox tool, or null where there is none
+    /// (`compactor.Request.toolbox_name`).
+    toolbox_name: ?[]const u8 = null,
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -150,6 +153,7 @@ pub const Model = struct {
 
 pub const Error = ModelError || error{
     StoreFailed,
+    SessionPersistenceUncertain,
     NothingToCompact,
     EmptySummary,
     /// The compacted conversation code built breaks its own shape, a bug; it
@@ -327,7 +331,7 @@ fn foldable(previous: Compacted) bool {
 /// its rules, status and open entries still in force, word for word, the
 /// skills and MCP tools used, and of a turn it left in progress the user
 /// messages and exact text. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous);
     try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
@@ -635,7 +639,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     for (entries[earlier.entries.len..], written.entries) |*slot, entry| slot.* = .{ .id = try kept.dupe(u8, entry.id), .text = try kept.dupe(u8, entry.text) };
     const compacted: Compacted = .{
         .entries = entries,
-        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns)),
+        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),
         .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
@@ -998,9 +1002,10 @@ fn tokens(texts: []const []const u8) usize {
 
 /// Saves one record unchanged. A number is never saved twice with different
 /// content.
-fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, OutOfMemory }!void {
+fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!void {
     compacted_records.save(alloc, store, id, content) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
         else => {
             trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
             return error.StoreFailed;

@@ -4,6 +4,30 @@
 
 const std = @import("std");
 
+/// Makes `std.testing.allocator` refuse every allocation until `restore`.
+/// Code that allocates on it, such as on
+/// `tool_dispatch.presentation_scratch_allocator`, then fails, which shows
+/// that the leak check after each test covers that code; code on
+/// `std.heap.c_allocator`, which no leak check covers, still succeeds.
+pub fn refuse() std.heap.SafeAllocator {
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = .init(std.testing.failing_allocator, .{});
+    return saved;
+}
+
+pub fn restore(saved: std.heap.SafeAllocator) void {
+    std.testing.allocator_instance = saved;
+}
+
+test "refuse makes the testing allocator refuse until restore" {
+    const saved = refuse();
+    const refused = std.testing.allocator.alloc(u8, 4);
+    restore(saved);
+    try std.testing.expectError(error.OutOfMemory, refused);
+    const memory = try std.testing.allocator.alloc(u8, 4);
+    std.testing.allocator.free(memory);
+}
+
 /// `std.testing.allocator` without in-place resizing.
 ///
 /// `std.heap.SafeAllocator` never reuses memory, so whether a small allocation

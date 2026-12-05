@@ -313,6 +313,8 @@ const InterruptedReadServer = struct {
     fn run(self: *InterruptedReadServer) void {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
+        // A listener closed by `deinit` accepts nothing; the test has its
+        // result by then.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         self.slot.publish(conn.socket.handle);
@@ -1573,6 +1575,8 @@ const HandshakeHangup = struct {
     fn run(self: *HandshakeHangup) void {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
+        // A listener closed by `deinit` accepts nothing; the test has its
+        // result, and its own wait reports a connection that never came.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         var buf: [1]u8 = undefined;
@@ -1581,8 +1585,8 @@ const HandshakeHangup = struct {
         // waits for `greeted`, and its own wait reports it.
         _ = reader.interface.takeByte() catch return;
         self.greeted.store(true, .seq_cst);
-        // Holds the half-read hello until the test ends it; a cancel from
-        // `deinit` ends this wait, and the test has its result.
+        // Holds the half-read hello until the test ends it: `deinit` sets
+        // `released`, and the test has its result by then.
         self.released.wait(z) catch {};
     }
 };
@@ -1619,6 +1623,8 @@ test "a TLS handshake that hangs up while the user is canceling is a cancel" {
     defer second_server.deinit();
     var second_hop: HopCall = .{ .client = &client, .port = second_server.port, .control = .{} };
     var second_task = try io_mod.getIo().concurrent(hopTo, .{&second_hop});
+    // The same guard as the first: a test that fails before this answer
+    // leaves nothing running against this stack.
     errdefer {
         second_server.released.set(io_mod.getIo());
         _ = second_task.cancel(io_mod.getIo()) catch {};

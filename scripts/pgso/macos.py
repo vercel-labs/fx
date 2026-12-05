@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import platform
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
@@ -26,7 +27,7 @@ from scripts.pgso.pipeline import (
     validate_archive_unchanged,
 )
 from scripts.pgso.runner import CommandResult, run_checked
-from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable
+from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable, llvm_profile_runtime
 
 TARGET = "aarch64-macos"
 DISPLAY_NAME = "macOS arm64"
@@ -100,6 +101,9 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     return sdk, version
 
 
+PROFILE_RUNTIME = "darwin/libclang_rt.profile_osx.a"
+
+
 def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, pathlib.Path]:
     """Apple's linker, signing, and inspection tools, and the LLVM profile runtime."""
     strip = _resolve_executable("strip", "strip")
@@ -136,18 +140,7 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
     if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", sdk_version) is None:
         raise PgsoError(f"invalid macOS SDK version: {sdk_version}")
 
-    resource_output = _capture(
-        (str(clang), "--print-resource-dir"),
-        "clang resource directory",
-    )
-    resource_dir = pathlib.Path(resource_output).expanduser().resolve()
-    profile_runtime = (
-        resource_dir / "lib" / "darwin" / "libclang_rt.profile_osx.a"
-    )
-    if not profile_runtime.is_file() or profile_runtime.stat().st_size == 0:
-        raise PgsoError(
-            f"missing LLVM profile runtime: {profile_runtime}"
-        )
+    profile_runtime = llvm_profile_runtime(clang, PROFILE_RUNTIME)
 
     return (
         Tools(
@@ -678,12 +671,16 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
 
 
+_ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
+
+
 def _parse_architecture(header: str) -> str:
-    if re.search(r"\bARM64\b", header, re.IGNORECASE):
-        return "arm64"
-    if re.search(r"\bX86_64\b", header, re.IGNORECASE):
-        return "x86_64"
-    raise PgsoError("could not parse candidate architecture")
+    # `otool -hv` prints the binary's path, then one `MH_MAGIC_64 <cputype>`
+    # row for each architecture; a thin 64-bit binary has exactly one.
+    cputypes = re.findall(r"^[ \t]*MH_MAGIC_64[ \t]+(\S+)", header, re.MULTILINE)
+    if len(cputypes) != 1 or cputypes[0] not in _ARCHITECTURES:
+        raise PgsoError("could not parse candidate architecture")
+    return _ARCHITECTURES[cputypes[0]]
 
 
 def _parse_minos(load_commands: str) -> str:
@@ -808,9 +805,12 @@ def validate_candidate_metadata(
             "candidate minimum macOS version mismatch: "
             f"expected {expected_minos}, got {metadata.min_macos}"
         )
-    if "libclang_rt.profile" in metadata.dependencies:
+    # `otool -L` prints the binary's path, then one `<path> (compatibility
+    # version ...)` row for each library it loads.
+    loaded = re.findall(r"^[ \t]*(\S.*?) \(compatibility version ", metadata.dependencies, re.MULTILINE)
+    if any(posixpath.basename(path).startswith("libclang_rt.profile") for path in loaded):
         raise PgsoError("candidate has an LLVM profile runtime dependency")
-    if "__llvm_prf_" in metadata.load_commands:
+    if re.search(r"^[ \t]*sectname[ \t]+__llvm_prf_\S*[ \t]*$", metadata.load_commands, re.MULTILINE):
         raise PgsoError("candidate retains an LLVM profile section")
     validate_macos_link_contract(parse_macos_link_contract(metadata.load_commands), expected_contract)
 

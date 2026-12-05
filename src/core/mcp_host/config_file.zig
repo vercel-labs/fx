@@ -219,7 +219,7 @@ fn write(alloc: Allocator, file: File, path: []const u8, text: []const u8) !void
             // A link isn't replaced, which forks the file it points to, nor
             // followed, which could write outside the project.
             // The profile's own replace refuses one too.
-            if (std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false })) |stat| {
+            if (io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false })) |stat| {
                 if (stat.kind == .sym_link or stat.nlink > 1) return error.Linked;
             } else |err| if (err != error.FileNotFound) return err;
             try io_mod.writeFileAtomic(alloc, path, text);
@@ -914,12 +914,57 @@ fn fuzzAddReaderAgree(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files" {
-    try std.testing.fuzz({}, fuzzAddReaderAgree, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "garbage!garbage!garbage!",
-        }) ++ @import("fuzz_corpus").mcp_add_reader_agree.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const yes = comptime fuzz_seed.value(bool, true);
+    const no = comptime fuzz_seed.value(bool, false);
+    // Each input is the file, the name's index, the file before (`fuzzBefore`), the entry (`fuzzEntry`),
+    // and the index of how deep the nested file is.
+    const seeds = [_][]const u8{
+        "",
+        // A profile with servers and a misspelled key beside them, and an address with an
+        // Authorization header from a variable.
+        fuzz_seed.encode(&.{ yes, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, yes, .{ .int = 1 }, .{ .int = 0 }, yes, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 0 } }),
+        // No .mcp.json yet, and a command with arguments and a variable that are not all valid,
+        // beside a file nested 256 deep.
+        fuzz_seed.encode(&.{ no, .{ .int = 0 }, .{ .int = 0 }, no, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 6 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 5 }, .{ .int = 0 }, .{ .int = 8 } }),
+        // A profile of 80 other keys, servers under "mcp", and a wide misspelled key, and an address
+        // the reader skips, beside a file nested 1000 deep.
+        fuzz_seed.encode(&.{ yes, .{ .int = 2 }, .{ .int = 1 }, .{ .int = 80 }, .{ .int = 3 }, yes, .{ .int = 4 }, .{ .int = 70 }, yes, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 5 }, .{ .int = 4 }, .{ .int = 0 }, .{ .int = 11 } }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzAddReaderAgree, &seeds);
+    try std.testing.fuzz({}, fuzzAddReaderAgree, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_add_reader_agree.*) });
+}
+
+test "project config write and read return NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", ".mcp.json" });
+    defer alloc.free(missing_path);
+    try std.testing.expectEqual(@as(?[]u8, null), try read(alloc, missing_path));
+
+    const project_path = try std.Io.Dir.path.join(alloc, &.{ root, "project", ".mcp.json" });
+    defer alloc.free(project_path);
+    try write(alloc, .project, project_path, "{\"mcpServers\":{}}");
+    const loaded = (try read(alloc, project_path)).?;
+    defer alloc.free(loaded);
+    try std.testing.expectEqualStrings("{\"mcpServers\":{}}", loaded);
+
+    // Use failing_allocator so write() must reject at statFile rather than falling through to writeFileAtomic.
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", ".mcp.json" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, write(std.testing.failing_allocator, .project, parent_blocked, "{}"));
+    try std.testing.expectError(error.NotDir, read(alloc, parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", ".mcp.json" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, write(std.testing.failing_allocator, .project, ancestor_blocked, "{}"));
+    try std.testing.expectError(error.NotDir, read(alloc, ancestor_blocked));
 }

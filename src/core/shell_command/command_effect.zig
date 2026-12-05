@@ -28,7 +28,9 @@ pub fn knownReversibleAutoCommand(
         return false;
     }
 
-    var argv = command_lex.tokenize_argv(alloc, trimmed) catch |err| switch (err) {
+    // tokenize_argv skips the blanks at the ends itself, and keeps an escaped
+    // one, as in `node\ `, in its word.
+    var argv = command_lex.tokenize_argv(alloc, command) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -64,14 +66,7 @@ fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
 fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
     if (std.mem.eql(u8, token.value, "&&")) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, ";") or
-        std.mem.eql(u8, token.value, "(") or
-        std.mem.eql(u8, token.value, ")") or
-        std.mem.eql(u8, token.value, "{") or
-        std.mem.eql(u8, token.value, "}");
+    return command_lex.isControlOperator(token.value);
 }
 
 /// `tokens` without a trailing unquoted `2>&1`, the one redirection a
@@ -288,6 +283,16 @@ const PrintfPolicy = struct {
     format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
 };
 
+test "an escaped blank at the end of a review-free command stays in its last word" {
+    // sh runs `which 'node '`, and fx reads the same words: a trim of the
+    // command's ends would leave a `\` that escapes nothing.
+    for ([_][]const u8{ "which node\\ ", "which node\\\t", "  which node\\  " }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A `\` at the very end still escapes nothing.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "which node\\", false));
+}
+
 test "known reversible auto commands exclude destructive and hidden effects" {
     for ([_][]const u8{
         "node -v",
@@ -498,7 +503,7 @@ fn planWithGit(
         return .{ .approval_required = .unsupported_platform };
     }
 
-    const trimmed = std.mem.trim(u8, command, " \t\n");
+    const trimmed = std.mem.trim(u8, command, command_lex.whitespace);
     if (trimmed.len == 0) return .{ .approval_required = .unknown_command };
     if (trimmed.len > max_command_bytes) return .{ .approval_required = .unsupported_argument };
     if (validateShellShape(trimmed)) |reason| {
@@ -640,11 +645,7 @@ fn parseStage(
 
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, "&&") or
-        std.mem.eql(u8, token.value, ";") or
+    return command_lex.isListOperator(token.value) or
         command_lex.redirection_kind(token.value) != null;
 }
 
@@ -2162,7 +2163,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     var expectations: std.ArrayList(ParityExpectation) = .empty;
     if (try knownReversibleAutoCommand(arena, command, false)) {
         // Splits the way `knownReversibleAutoCommand` does.
-        const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
+        const argv = try command_lex.tokenize_argv(arena, command);
         var stages: std.ArrayList([]const []const u8) = .empty;
         var start: usize = 0;
         for (0..argv.tokens.len + 1) |index| {
@@ -2175,7 +2176,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
-        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
+        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
             const argv = try command_lex.tokenize_argv(arena, segment.text);
@@ -2443,6 +2444,9 @@ const parity_review_free_commands = [_][]const u8{
     "npm -v",
     "which node",
     "which node npm bun",
+    // An escaped blank at the end is part of the last word.
+    "which node\\ ",
+    "which node\\\t",
     "git status",
     "git status --short --branch",
     "git remote -v",

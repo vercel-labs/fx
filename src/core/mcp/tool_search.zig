@@ -885,13 +885,21 @@ fn fuzzSearchPage(_: void, smith: *std.testing.Smith) !void {
         else => return error.TestUnexpectedError,
     };
     defer result.deinit(alloc);
-    try expectConsistentSearchPage(alloc, result, tools[0..count], limits);
+    try expectConsistentSearchPage(alloc, result, tools[0..count], instructions, limits);
 }
 
 /// The page, its notice, and its loaded schemas agree: each tool the page
 /// marks loaded is the next loaded schema, which carries the tool's whole
-/// description, and only a tool left unloaded is called truncated.
-fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchResult, tools: []const McpTool, limits: context_limits.Values) !void {
+/// description, and only a tool left unloaded is called truncated. With the
+/// server's instructions after it, the schema's description drops its
+/// trailing whitespace, as `selected_schema.project` writes it.
+fn expectConsistentSearchPage(
+    alloc: Allocator,
+    result: tool_mcp_runtime.SearchResult,
+    tools: []const McpTool,
+    instructions: ?[]const u8,
+    limits: context_limits.Values,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
     defer parsed.deinit();
     const shown = parsed.value.object.get("tools").?.array.items;
@@ -910,8 +918,6 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
         var line_buffer: [64]u8 = undefined;
         const line = try std.mem.print(&line_buffer, "MCP description for \"{s}\"", .{name});
         const in_notice = if (result.notice) |notice| std.mem.find(u8, notice, line) != null else false;
-        const encoded = try encodeScalarAlloc(alloc, tool.description);
-        defer alloc.free(encoded);
         if (object.get("schema_loaded")) |flag| {
             try std.testing.expect(flag.bool);
             try std.testing.expect(object.get("context_limit") == null);
@@ -921,10 +927,15 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
             try std.testing.expectEqualStrings(name, selected.name);
             var schema = try std.json.parseFromSlice(std.json.Value, alloc, selected.schema_json, .{});
             defer schema.deinit();
-            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded));
+            const described = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
+            const encoded_described = try encodeScalarAlloc(alloc, described);
+            defer alloc.free(encoded_described);
+            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded_described));
             schema_bytes += selected.schema_json.len;
             loaded += 1;
         } else {
+            const encoded = try encodeScalarAlloc(alloc, tool.description);
+            defer alloc.free(encoded);
             const truncated = encoded.len > limits.mcp_description_bytes.effectiveBytes();
             try std.testing.expectEqual(truncated, object.get("context_limit") != null);
             try std.testing.expectEqual(truncated, in_notice);
@@ -934,14 +945,37 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
     try std.testing.expect(schema_bytes <= limits.mcp_selected_schema_bytes.effectiveBytes());
 }
 
+/// The reads of `fuzzText` that make a text of `piece` said `repeats` times.
+fn fuzzTextSeed(comptime piece: []const u8, comptime repeats: u16) [3]@import("fuzz_seed").Read {
+    const at = for (fuzz_text_pieces, 0..) |known, i| {
+        if (std.mem.eql(u8, known, piece)) break i;
+    } else @compileError("not a fuzz text piece: " ++ piece);
+    return .{ .{ .int = piece.len * repeats }, .{ .int = at }, .{ .int = repeats } };
+}
+
 test "MCP search pages agree with the schemas they load under fuzzed tools and limits" {
-    try std.testing.fuzz({}, fuzzSearchPage, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x03\x01\x08\x00\x00\x08\x00\x00\x08\x00\x00",
-            "\x06\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        }) ++ @import("fuzz_corpus").mcp_search_page.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    // A limit is its kind (0 off, 1 the default, 3 a byte count) and, for a byte count, the bytes.
+    const default_limit = [_]Read{.{ .int = 1 }};
+    const wide_tool = comptime [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("\x01", 1);
+    const seeds = [_][]const u8{
+        "",
+        // Three tools under server instructions: the schema budget loads the first, whose
+        // description is past the description limit, and the others are cut.
+        fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
+            [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
+            [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
+            [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
+        // Six tools with no instructions and the widest schemas, under budgets that load none: each
+        // one-byte description, encoded as \u0001, is one byte past the description limit.
+        fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
+            wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzSearchPage, &seeds);
+    try std.testing.fuzz({}, fuzzSearchPage, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_search_page.*) });
 }
 
 fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: context_limits.Values) !tool_mcp_runtime.SearchResult {

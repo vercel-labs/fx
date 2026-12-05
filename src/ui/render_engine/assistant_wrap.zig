@@ -2,6 +2,7 @@ const std = @import("std");
 const build_checkpoint = @import("build_checkpoint.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
+const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 
 const Allocator = std.mem.Allocator;
@@ -40,6 +41,47 @@ const WordBreaks = struct {
     }
 };
 
+/// Whether text can still come on the last line. While a reply streams, the
+/// end of the bytes is not the end of the line.
+pub const LastLine = enum { closed, open };
+
+/// A word on an open last line. `break_before` is the latest space run before
+/// it on its row: only a word with another word before it on its row can move
+/// down, to join the word after it.
+const OpenWord = struct { break_before: ?WordBreak };
+
+/// The last two words of an open last line. The orphan rule moves only the
+/// second to last word of a finished line, and only when the last word starts
+/// a row. On an open line either of these two words can still become that
+/// word: a later word that starts a row moves `last`, and when the line ends
+/// after `last`, a row start before it moves `previous`. `last` can also start
+/// a row itself, since it can still grow, as a run with no spaces does. So the
+/// wrap holds back each of the two that a word comes before on its row.
+const OpenLineWords = struct {
+    previous: ?OpenWord = null,
+    last: ?OpenWord = null,
+
+    fn start(self: *OpenLineWords, break_before: ?WordBreak) void {
+        self.previous = self.last;
+        self.last = .{ .break_before = break_before };
+    }
+
+    /// The space run where the held words start, or null when every word stays.
+    fn heldFrom(self: OpenLineWords) ?WordBreak {
+        if (self.previous) |previous| if (previous.break_before) |word_break| return word_break;
+        if (self.last) |last| if (last.break_before) |word_break| return word_break;
+        return null;
+    }
+};
+
+fn lastLineStart(text: []const u8) usize {
+    var i = text.len;
+    while (i > 0) : (i -= 1) {
+        if (text[i - 1] == '\n' or text[i - 1] == '\r') return i;
+    }
+    return 0;
+}
+
 const Osc8Update = union(enum) {
     open: []const u8,
     close,
@@ -59,7 +101,7 @@ const AssistantContinuation = union(enum) {
 /// Pre-existing hard newlines in `text` are honoured. The returned slice is
 /// owned by the caller and freed with `alloc`.
 pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
-    return wrapAssistantTextWithBaseGutter(alloc, text, cols, 0, false, .prose, null, null, null);
+    return wrapAssistantTextWithBaseGutter(alloc, text, cols, 0, false, .prose, null, null, null, .closed);
 }
 
 /// How rows are laid out. Prose reflows at word breaks under its markers.
@@ -78,8 +120,14 @@ fn wrapAssistantTextWithBaseGutter(
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
     finalized_prefix_bytes: ?*usize,
     source_map: ?*RetentionSourceMap,
+    last_line: LastLine,
 ) ![]u8 {
     const literal_command = literal != .prose;
+    // Held words are cut from the output, which a source map does not follow.
+    std.debug.assert(last_line == .closed or source_map == null);
+    const open_line_start: ?usize = if (last_line == .open and !literal_command) lastLineStart(text) else null;
+    var open_words: OpenLineWords = .{};
+    var open_after_space = true;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     if (finalized_prefix_bytes) |bytes| bytes.* = 0;
@@ -129,6 +177,7 @@ fn wrapAssistantTextWithBaseGutter(
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const ch = text[i];
+        const in_open_line = if (open_line_start) |line_start| i >= line_start else false;
 
         if (ch == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, i);
@@ -177,6 +226,7 @@ fn wrapAssistantTextWithBaseGutter(
             col = @max(col, next_col);
             i += 1;
             zero_width_run_bytes = 0;
+            open_after_space = true;
             continue;
         }
         if (ch < 32) {
@@ -228,6 +278,7 @@ fn wrapAssistantTextWithBaseGutter(
             if (word_breaks.last) |word_break| {
                 const next_word_start = i + unit.byte_len;
                 if (remainingWordWidth(text, next_word_start) > 0 and
+                    !in_open_line and
                     isFinalWordOnLine(text, next_word_start) and
                     wordBreakFits(out.items[word_break.end..], text, next_word_start, continuation, cols, base_gutter))
                 {
@@ -269,6 +320,7 @@ fn wrapAssistantTextWithBaseGutter(
                 row_has_content = true;
                 i += unit.byte_len;
                 if (source_map) |map| try map.rows.append(alloc, i);
+                if (in_open_line) open_after_space = true;
                 continue;
             }
         }
@@ -278,6 +330,7 @@ fn wrapAssistantTextWithBaseGutter(
                 var break_to_use = word_break;
                 if (word_breaks.previous) |previous| {
                     if (previous.has_preceding_word and
+                        !in_open_line and
                         isFinalWordOnLine(text, i) and
                         wordBreakFits(out.items[previous.end..], text, i, continuation, cols, base_gutter))
                     {
@@ -300,6 +353,11 @@ fn wrapAssistantTextWithBaseGutter(
                     word_breaks = .{};
                     row_has_content = true;
                     if (source_map) |map| try map.rows.append(alloc, break_to_use.source_end);
+                    // On an open line the reflow moves only the word being
+                    // written, which now starts its row.
+                    if (in_open_line and !open_after_space) {
+                        if (open_words.last) |*word| word.break_before = null;
+                    }
                 }
             }
         }
@@ -347,7 +405,20 @@ fn wrapAssistantTextWithBaseGutter(
         } else if (ch != ' ') {
             has_word_on_row = true;
         }
+        if (in_open_line) {
+            if (ch == ' ') {
+                open_after_space = true;
+            } else if (open_after_space) {
+                open_words.start(word_breaks.last);
+                open_after_space = false;
+            }
+        }
         i += unit.byte_len;
+    }
+
+    if (open_words.heldFrom()) |held| {
+        out.items.len = held.start;
+        try closeAssistantRowStyles(alloc, &out, held.sgr, held.hyperlink);
     }
 
     if (source_map) |map| try map.record(alloc, text.len, out.items.len);
@@ -429,6 +500,7 @@ pub fn wrapTranscriptAssistantTextInterruptible(
         checkpoint,
         null,
         null,
+        .closed,
     );
 }
 
@@ -439,11 +511,13 @@ pub const TranscriptAssistantWrap = struct {
     finalized_prefix_bytes: usize,
 };
 
+/// An open `last_line` leaves out its words that a later word could still move.
 pub fn wrapTranscriptAssistantTextWithFinalityInterruptible(
     alloc: Allocator,
     text: []const u8,
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    last_line: LastLine,
 ) !TranscriptAssistantWrap {
     var finalized_prefix_bytes: usize = 0;
     const bytes = try wrapAssistantTextWithBaseGutter(
@@ -456,6 +530,7 @@ pub fn wrapTranscriptAssistantTextWithFinalityInterruptible(
         checkpoint,
         &finalized_prefix_bytes,
         null,
+        last_line,
     );
     return .{
         .bytes = bytes,
@@ -511,6 +586,7 @@ pub fn retentionSourceMap(alloc: Allocator, text: []const u8, cols: u16) !Retent
         null,
         null,
         &map,
+        .closed,
     );
     defer alloc.free(wrapped);
     var leading: usize = 0;
@@ -549,6 +625,7 @@ pub fn wrapLiteralCommandOutput(
         null,
         null,
         null,
+        .closed,
     );
 }
 
@@ -587,6 +664,7 @@ pub fn wrapLiteralToolOutputInterruptible(
         checkpoint,
         null,
         null,
+        .closed,
     );
 }
 
@@ -722,7 +800,7 @@ fn appendAssistantContinuation(
                 .blockquote => |blockquote| {
                     try out.appendNTimes(alloc, ' ', blockquote.indent);
                     for (0..blockquote.depth) |_| {
-                        try out.appendSlice(alloc, "\x1b[2m\xe2\x94\x82 \x1b[22m");
+                        try ansi.writeMarked(alloc, out, shared_theme.current().quote_open, ansi.vertical_rule_prefix, .dim);
                     }
                 },
             }
@@ -1045,47 +1123,41 @@ fn dimCloseEnd(text: []const u8, start: usize) ?usize {
 }
 
 fn blockquoteMarkerEnd(text: []const u8, start: usize) ?usize {
-    const dim_open = "\x1b[2m";
-    const dim_close = "\x1b[22m";
+    const themed = shared_theme.current().quote_open;
     const vertical_rule = "\xe2\x94\x82";
 
-    var i = start;
-    if (!std.mem.startsWith(u8, text[i..], dim_open)) return null;
-    i += dim_open.len;
-    i = skipPacerDimReassertions(text, i);
+    var i = markerOpenEnd(text, start, themed) orelse return null;
+    i = skipPacerMarkerReassertions(text, i);
     if (!std.mem.startsWith(u8, text[i..], vertical_rule)) return null;
     i += vertical_rule.len;
-    i = skipPacerDimReassertions(text, i);
+    i = skipPacerMarkerReassertions(text, i);
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
-    i = skipPacerDimReassertions(text, i);
-    if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
-    return i + dim_close.len;
+    i = skipPacerMarkerReassertions(text, i);
+    return markerCloseEnd(text, i, themed);
 }
 
-/// Recognizes MarkdownProcessor's list prefix and pacer dim reassertions.
+/// Recognizes MarkdownProcessor's list prefix and pacer reassertions.
 fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
-    const dim_open = "\x1b[2m";
-    const dim_close = "\x1b[22m";
+    const themed = shared_theme.current().list_marker_open;
     const bullet = "\xe2\x80\xa2";
 
     var i = line_start;
     while (i < text.len and text[i] == ' ') : (i += 1) {}
     const indent = i - line_start;
     if (taskMarkerWidth(text, i)) |task_width| return indent + task_width;
-    if (!std.mem.startsWith(u8, text[i..], dim_open)) return null;
-    i += dim_open.len;
-    i = skipPacerDimReassertions(text, i);
+    i = markerOpenEnd(text, i, themed) orelse return null;
+    i = skipPacerMarkerReassertions(text, i);
 
     if (dimTaskMarkerWidth(text, i)) |task_width| return indent + task_width;
 
     if (std.mem.startsWith(u8, text[i..], bullet)) {
         i += bullet.len;
-        i = skipPacerDimReassertions(text, i);
+        i = skipPacerMarkerReassertions(text, i);
         if (i >= text.len or text[i] != ' ') return null;
         i += 1;
-        i = skipPacerDimReassertions(text, i);
-        if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
+        i = skipPacerMarkerReassertions(text, i);
+        _ = markerCloseEnd(text, i, themed) orelse return null;
         return indent + 2;
     }
 
@@ -1093,14 +1165,13 @@ fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
     while (i < text.len and text[i] >= '0' and text[i] <= '9') {
         i += 1;
         marker_width += 1;
-        i = skipPacerDimReassertions(text, i);
+        i = skipPacerMarkerReassertions(text, i);
     }
     if (marker_width == 0 or i >= text.len or (text[i] != '.' and text[i] != ')')) return null;
     i += 1;
     marker_width += 1;
-    i = skipPacerDimReassertions(text, i);
-    if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
-    i += dim_close.len;
+    i = skipPacerMarkerReassertions(text, i);
+    i = markerCloseEnd(text, i, themed) orelse return null;
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
 
@@ -1165,6 +1236,56 @@ fn skipPacerDimReassertions(text: []const u8, start: usize) usize {
     return i;
 }
 
+/// The end of a list or quote marker's open at `start`: dim, as the builtin
+/// themes draw it, or `themed`, the theme's color for the marker
+/// (`block_render.zig` `writeListLine` and `writeBlockquoteLine`).
+fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
+    const dim_open = "\x1b[2m";
+    if (std.mem.startsWith(u8, text[start..], dim_open)) return start + dim_open.len;
+    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return start + themed.len;
+    return null;
+}
+
+/// The end of the close that matches `markerOpenEnd`'s open.
+fn markerCloseEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
+    const dim_close = "\x1b[22m";
+    if (std.mem.startsWith(u8, text[start..], dim_close)) return start + dim_close.len;
+    if (themed.len == 0) return null;
+    const close = shared_theme.closingFor(themed);
+    if (std.mem.startsWith(u8, text[start..], close)) return start + close.len;
+    return null;
+}
+
+/// Skips the pacer's restores inside a marker: a reset, then the opens it
+/// writes back (`pacer.zig` `SgrState.writeOpens`), which for a themed marker
+/// are its color and attributes rather than dim.
+fn skipPacerMarkerReassertions(text: []const u8, start: usize) usize {
+    const reset = "\x1b[0m";
+    var i = start;
+    while (std.mem.startsWith(u8, text[i..], reset)) {
+        i += reset.len;
+        while (sgrOpenEnd(text, i)) |end| i = end;
+    }
+    return i;
+}
+
+/// The end of an SGR at `start` that turns a style or a color on, never one
+/// that turns it off, so a marker's close is never skipped.
+fn sgrOpenEnd(text: []const u8, start: usize) ?usize {
+    if (!std.mem.startsWith(u8, text[start..], "\x1b[")) return null;
+    var i = start + 2;
+    while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';')) : (i += 1) {}
+    if (i >= text.len or text[i] != 'm') return null;
+    const body = text[start + 2 .. i];
+    const first = body[0 .. std.mem.findScalar(u8, body, ';') orelse body.len];
+    const param = std.fmt.parseInt(u8, first, 10) catch return null;
+    const opens = switch (param) {
+        1, 2, 3, 4, 9, 38, 48, 30...37, 90...97 => true,
+        else => false,
+    };
+    return if (opens) i + 1 else null;
+}
+
 test "wrapAssistantText preserves explicit paragraph indentation" {
     const alloc = std.testing.allocator;
     const out = try wrapAssistantText(alloc, "1. Heading\n   alpha beta gamma delta\n\n  alpha beta gamma delta\nalpha beta gamma delta", 16);
@@ -1206,13 +1327,64 @@ test "wrapAssistantText explicit indentation respects narrow widths and wide uni
 test "paragraph indentation preserves finalized source boundaries" {
     const alloc = std.testing.allocator;
     const text = "   alpha beta gamma delta\n  unfinished";
-    const partial = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, 18, null);
+    const partial = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, 18, null, .closed);
     defer alloc.free(partial.bytes);
-    const finished = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text ++ "\n", 18, null);
+    const finished = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text ++ "\n", 18, null, .closed);
     defer alloc.free(finished.bytes);
     try std.testing.expectEqualStrings("     alpha beta\n     gamma delta\n", partial.bytes[0..partial.finalized_prefix_bytes]);
     try std.testing.expectEqualStrings(partial.bytes, finished.bytes[0 .. finished.bytes.len - 1]);
     try std.testing.expectEqual(finished.bytes.len, finished.finalized_prefix_bytes);
+}
+
+fn expectOpenWrap(text: []const u8, cols: u16, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const wrapped = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .open);
+    defer alloc.free(wrapped.bytes);
+    try std.testing.expectEqualStrings(expected, wrapped.bytes);
+}
+
+test "an open last line holds the words that a later word could still move" {
+    // `gamma` shares its row with `beta`: a long next word that ends the line
+    // would take it down. `beta` waits too, since `gamma` can still grow onto
+    // the next row.
+    try expectOpenWrap("alpha beta gamma", 20, "  alpha");
+    // `delta` starts a row: if the line ends there, `gamma` goes down to it.
+    try expectOpenWrap("alpha beta gamma delta", 20, "  alpha beta");
+    // A word alone on its row stays, as does a line's only word.
+    try expectOpenWrap("alpha beta gamma delta epsilon", 20, "  alpha beta gamma\n  delta");
+    try expectOpenWrap("alpha", 20, "  alpha");
+    // Finished lines keep the orphan rule; only the open last line holds words.
+    try expectOpenWrap("alpha beta gamma delta\nalpha beta", 20, "  alpha beta\n  gamma delta\n  alpha");
+}
+
+test "an open last line closes the styles of the words it holds" {
+    try expectOpenWrap("\x1b[1malpha beta\x1b[22m", 20, "  \x1b[1malpha\x1b[0m");
+    const link = "\x1b]8;;https://fx.sh\x1b\\";
+    try expectOpenWrap(link ++ "alpha beta" ++ "\x1b]8;;\x1b\\", 20, "  " ++ link ++ "alpha\x1b]8;;\x1b\\");
+}
+
+test "the held words of an open line are the ones the closed line moves" {
+    const alloc = std.testing.allocator;
+    const line = "aa bbb c dddd ee f gggg hhh i jjjjj kk l mmm nnnnnn o pp";
+    for (8..40) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        var end: usize = 1;
+        while (end <= line.len) : (end += 1) {
+            const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, line[0..end], cols, null, .open);
+            defer alloc.free(open.bytes);
+            // The line can end at any later byte.
+            for (end..line.len + 1) |final_end| {
+                const final = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, line[0..final_end], cols, null, .closed);
+                defer alloc.free(final.bytes);
+                var shown_rows = std.mem.splitScalar(u8, open.bytes, '\n');
+                var final_rows = std.mem.splitScalar(u8, final.bytes, '\n');
+                while (shown_rows.next()) |shown| {
+                    const final_row = final_rows.next() orelse "";
+                    try std.testing.expect(std.mem.startsWith(u8, final_row, std.mem.trimEnd(u8, shown, " ")));
+                }
+            }
+        }
+    }
 }
 
 test "wrapAssistantText wraps plain ascii at cols" {
@@ -1401,6 +1573,33 @@ test "wrapAssistantText recognizes paced list markers" {
     );
     defer alloc.free(blockquote);
     try std.testing.expectEqualStrings("\x1b[2m\xe2\x94\x82\x1b[0m\x1b[2m \x1b[0m\x1b[2m\x1b[22mabcde\n\x1b[2m\xe2\x94\x82 \x1b[22mfghij", blockquote);
+}
+
+test "wrapAssistantText recognizes paced list and quote markers in a theme's colors" {
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.list_marker_open = "\x1b[1;38;5;2m";
+    theme.quote_open = "\x1b[38;2;240;240;240m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+
+    // The pacer restores a bold color as a reset, bold, and the color.
+    const list_restore = "\x1b[0m\x1b[1m\x1b[1;38;5;2m";
+    const unordered_marker = "\x1b[1;38;5;2m\xe2\x80\xa2" ++ list_restore ++ " " ++ list_restore ++ "\x1b[39m\x1b[22m";
+    const unordered = try wrapAssistantText(alloc, unordered_marker ++ "abcdefghij", 7);
+    defer alloc.free(unordered);
+    try std.testing.expectEqualStrings(unordered_marker ++ "abcde\n  fghij", unordered);
+
+    const ordered_marker = "\x1b[1;38;5;2m1" ++ list_restore ++ "2" ++ list_restore ++ "." ++ list_restore ++ "\x1b[39m\x1b[22m";
+    const ordered = try wrapAssistantText(alloc, ordered_marker ++ " abcdefgh", 10);
+    defer alloc.free(ordered);
+    try std.testing.expectEqualStrings(ordered_marker ++ " abcdef\n    gh", ordered);
+
+    const quote_restore = "\x1b[0m\x1b[38;2;240;240;240m";
+    const rail = "\x1b[38;2;240;240;240m\xe2\x94\x82" ++ quote_restore ++ " " ++ quote_restore ++ "\x1b[39m";
+    const blockquote = try wrapAssistantText(alloc, rail ++ "abcdefghij", 7);
+    defer alloc.free(blockquote);
+    try std.testing.expectEqualStrings(rail ++ "abcde\n\x1b[38;2;240;240;240m\xe2\x94\x82 \x1b[39mfghij", blockquote);
 }
 
 test "wrapAssistantText indents paren-style ordered list continuations" {
@@ -1783,7 +1982,7 @@ test "a link opening a guttered row keeps its theme color" {
     const link_style = shared_theme.current().link_style;
     const input = try alloc.print("\x1b]8;id=fx-1;https://example.com\x1b\\{s}\x1b[4mdocs\x1b[24m\x1b[39m\x1b]8;;\x1b\\", .{link_style});
     defer alloc.free(input);
-    const out = try wrapAssistantTextWithBaseGutter(alloc, input, 40, 2, false, .prose, null, null, null);
+    const out = try wrapAssistantTextWithBaseGutter(alloc, input, 40, 2, false, .prose, null, null, null, .closed);
     defer alloc.free(out);
     // Pre-content escapes are not copied verbatim into a guttered row; the
     // row-start restore must re-emit the link color with the underline.

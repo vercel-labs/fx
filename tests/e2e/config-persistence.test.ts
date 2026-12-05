@@ -742,7 +742,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-model-picker-dismissal-"));
       const gateway = startFakeGateway([], {
         models: [{
-          id: "xai/grok-build-1",
+          id: "xai/grok-build-0.1",
           type: "language",
           released: 1,
           tags: ["tool-use"],
@@ -771,27 +771,27 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendLiteral("/model");
         await session.sendKeys("Tab");
-        await session.waitForText("xai/grok-build-1", TIMEOUT);
+        await session.waitForText("xai/grok-build-0.1", TIMEOUT);
 
         await session.sendKeys("Escape");
         await session.waitForPane(
           (pane) =>
             composerContains(pane, "/model") &&
-            !pane.includes("xai/grok-build-1"),
+            !pane.includes("xai/grok-build-0.1"),
           TIMEOUT,
         );
         await session.sendLiteral("x");
         await session.waitForPane(
           (pane) =>
             composerContains(pane, "/model x") &&
-            !pane.includes("xai/grok-build-1"),
+            !pane.includes("xai/grok-build-0.1"),
           TIMEOUT,
         );
 
         await session.sendKeys("C-u");
         await session.sendLiteral("/model");
         await session.sendKeys("Tab");
-        await session.waitForText("xai/grok-build-1", TIMEOUT);
+        await session.waitForText("xai/grok-build-0.1", TIMEOUT);
 
         await session.sendKeys("C-u");
         await session.sendText("/quit");
@@ -1139,9 +1139,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("anthropic/claude-opus-4.8", TIMEOUT);
         expect(readFileSync(settingsPath, "utf8")).toBe(initialSettings);
         await session.sendKeys("Enter");
-        // Gateway order is preserved after fx's default sentinel.
+        // Gateway order is preserved after fx's default sentinel. The effort
+        // step starts on the saved high, so one Down reaches xhigh.
         await session.waitForText("default", TIMEOUT);
-        for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
+        await session.sendKeys("Down");
         await session.waitForText("xhigh", TIMEOUT);
         await session.sendKeys("Enter");
         await session.waitForText("normal", TIMEOUT);
@@ -1203,7 +1204,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-openai-capabilities-"));
       const gateway = startFakeGateway(
         [
-          fakeGatewayFinalText("GPT 5.6 stale effort filtered"),
+          fakeGatewayFinalText("GPT 5.6 stale effort fitted"),
           fakeGatewayFinalText("GPT 5.6 max fast complete"),
         ],
         {
@@ -1263,9 +1264,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(staleResult.code).toBe(0);
         expect(gateway.requests).toHaveLength(1);
-        expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty(
-          "reasoning",
-        );
+        // The model lists no level at or below minimal, so it runs at the
+        // lowest level it lists; future-tier is not on the ladder.
+        expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
+          reasoning: "max",
+        });
         expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("fast");
         expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
           providerOptions: { gateway: { speed: "fast" } },
@@ -1287,7 +1290,8 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.sendKeys("Enter");
         const efforts = await session.waitForText("default", TIMEOUT);
         expect(efforts).not.toContain("minimal");
-        for (let i = 0; i < 2; i += 1) await session.sendKeys("Down");
+        // The effort step starts on max, the level the model runs at for the
+        // saved minimal.
         await session.waitForText("max", TIMEOUT);
         await session.sendKeys("Enter");
         await session.waitForText("normal", TIMEOUT);
@@ -1301,9 +1305,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         const stored = JSON.parse(
           readFileSync(settingsPath, "utf8"),
         );
+        // Enter kept the preselected max, the level the model runs at for the
+        // saved minimal, so the saved wish stays minimal.
         expect(stored).toMatchObject({
           models: { gateway: "openai/gpt-5.6-sol" },
-          effort: "max",
+          effort: "minimal",
           fast_mode: true,
         });
 
@@ -1402,7 +1408,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-model-picker-skill-"));
       const gateway = startFakeGateway([], {
         models: [{
-          id: "xai/grok-build-1",
+          id: "xai/grok-build-0.1",
           type: "language",
           released: 1,
           tags: ["tool-use"],
@@ -1433,10 +1439,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendLiteral("/model");
         await session.sendKeys("Tab");
-        const pickerPane = await session.waitForText("xai/grok-build-1", TIMEOUT);
-        expect(pickerPane).toContain("xai/grok-build-1");
+        const pickerPane = await session.waitForText("xai/grok-build-0.1", TIMEOUT);
+        expect(pickerPane).toContain("xai/grok-build-0.1");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to xai/grok-build-1", TIMEOUT);
+        await session.waitForText("* Switched to xai/grok-build-0.1", TIMEOUT);
         await session.waitForPane(
           (pane) =>
             hasEmptyComposer(pane) &&
@@ -1446,14 +1452,14 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(await session.capturePane()).not.toContain("saved to global settings");
 
         const stored = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
-        expect(stored.models.gateway).toBe("xai/grok-build-1");
+        expect(stored.models.gateway).toBe("xai/grok-build-0.1");
         expect(stored).not.toHaveProperty("effort");
         expect(stored.fast_mode).toBe(false);
         expect(stored.fast_mode_model_bound).toBe(true);
 
         const scrollback = await session.captureFullScrollbackEscapes();
-        expect(scrollback).toContain("grok-build-1");
-        expect(scrollback).toContain("* Switched to xai/grok-build-1");
+        expect(scrollback).toContain("grok-build-0.1");
+        expect(scrollback).toContain("* Switched to xai/grok-build-0.1");
         expect(gateway.requests).toHaveLength(0);
 
         await session.sendText("/quit");
@@ -1728,14 +1734,20 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect([bad.code, bad.stdout, bad.stderr]).toEqual([
           2,
           "",
-          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .)\n",
+          "fx config: invalid value for sandbox_project: acme corp (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
         ]);
         const tooLong = await runFx(["config", "set", "sandbox_project", "a".repeat(101)], { cwd, env });
         expect(tooLong.code).toBe(2);
         const dotTeam = await runFx(["config", "set", "sandbox_team", ".."], { cwd, env });
-        expect(dotTeam.code).toBe(2);
+        expect([dotTeam.code, dotTeam.stderr]).toEqual([
+          2,
+          "fx config: invalid value for sandbox_team: .. (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
+        ]);
         const dotProj = await runFx(["config", "set", "sandbox_project", "."], { cwd, env });
-        expect(dotProj.code).toBe(2);
+        expect([dotProj.code, dotProj.stderr]).toEqual([
+          2,
+          "fx config: invalid value for sandbox_project: . (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)\n",
+        ]);
         expect(settings()).toEqual({ sandbox_team: "acme" });
 
         const unset = await runFx(["config", "unset", "sandbox_team"], { cwd, env });

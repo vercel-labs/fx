@@ -169,7 +169,7 @@ fn parseHex32(digits: *const [8]u8) ?u32 {
 // ---------------------------------------------------------------------------
 // Pure core: scanning
 
-pub const Verdict = union(enum) {
+const Verdict = union(enum) {
     /// Every line is good and the file ends with a newline.
     clean,
     /// The final line is incomplete or fails a check. It never counted:
@@ -198,12 +198,12 @@ const Scanner = struct {
     suspect: ?u64 = null,
     stopped: ?Verdict = null,
 
-    pub fn init(offset: u64, next_seq: ?u64) Scanner {
+    fn init(offset: u64, next_seq: ?u64) Scanner {
         return .{ .next_seq = next_seq, .good_end = offset };
     }
 
     /// Returns false once a verdict is reached; later lines are ignored.
-    pub fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
+    fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
         if (sc.stopped != null) return false;
         if (sc.suspect) |at| {
             sc.stopped = .{ .corrupt = .{ .at = at } };
@@ -228,7 +228,7 @@ const Scanner = struct {
         return true;
     }
 
-    pub fn finish(sc: *const Scanner, trailing_bytes: u64) Verdict {
+    fn finish(sc: *const Scanner, trailing_bytes: u64) Verdict {
         if (sc.stopped) |verdict| return verdict;
         if (sc.suspect) |at| {
             return if (trailing_bytes == 0) .{ .torn = .{ .cut_at = at } } else .{ .corrupt = .{ .at = at } };
@@ -253,18 +253,20 @@ fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scann
 // ---------------------------------------------------------------------------
 // Effectful shell: the log
 
-pub const Status = enum { open, writing, down };
+const Status = enum { open, writing, down };
 
-/// Test hooks, compiled only with `-Dhooks=true`.
+/// Test hooks, compiled only with `-Dhooks=true`. Kept `pub` for the
+/// standalone trace driver and crash matrix outside this repo
+/// (`tests/tla/session_manager/trace/README.md`).
 pub const Hook = if (hooks) struct {
     tracer: ?*trace.SessionLogTracer = null,
     planted: trace.Planted = .none,
 } else struct {};
 
-pub const OpenError = storage.Error || error{OutOfMemory};
+const OpenError = storage.Error || error{OutOfMemory};
 pub const AppendError = storage.Error || error{NotWritable};
 
-pub const Opened = struct {
+const Opened = struct {
     log: Log,
     verdict: Verdict,
     /// Bytes cut from a torn tail, when a writable open cut one.
@@ -362,7 +364,9 @@ pub const Log = struct {
         log.next_seq += line_count;
     }
 
-    /// A durability point: every line appended so far survives a crash.
+    /// A durability point: every line appended so far survives a crash. Kept
+    /// `pub` for the standalone trace driver (`SessionLog.tla` `Fsync`,
+    /// `tests/tla/session_manager/trace/README.md`).
     pub fn sync(log: *Log) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
         log.s.sync(log.file) catch |err| {
@@ -798,12 +802,15 @@ test "scanning never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzScan, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_log_scan.*) });
 }
 
-test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_log_scan);
+test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_log_scan, log_scan_buffer_bytes);
 }
 
+/// The most bytes of log bytes `fuzzScan` reads. A longer one reads as empty.
+const log_scan_buffer_bytes = 512;
+
 fn fuzzScan(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [log_scan_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const result = scanBytes(buffer[0..len], 0, 1);
     try testing.expect(result.scanner.good_end <= len);

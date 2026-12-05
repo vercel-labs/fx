@@ -466,10 +466,13 @@ const Doc = struct {
     }
 
     fn parse(alloc: Allocator, bytes: []const u8) !Doc {
-        // An older fx's `imported_v1` flag is ignored.
+        // An older fx's `imported_v1` flag is ignored. The name, address,
+        // mod and credential read only from JSON strings, as fx writes them.
+        // The workspace is a folder's path, which need not be UTF-8 and then
+        // is saved as an array of numbers, so it reads from either.
         const Saved = struct {
             version: u32,
-            servers: []const struct { name: []const u8, url: []const u8, workspace: ?[]const u8 = null, mod_name: ?[]const u8 = null, credential: []const u8 },
+            servers: []const struct { name: json_decode.Text, url: json_decode.Text, workspace: ?[]const u8 = null, mod_name: ?json_decode.Text = null, credential: json_decode.Text },
         };
         var arena: std.heap.ArenaAllocator = .init(alloc);
         defer arena.deinit();
@@ -479,8 +482,9 @@ const Doc = struct {
         errdefer doc.deinit(alloc);
         try doc.entries.ensureTotalCapacity(alloc, saved.servers.len);
         for (saved.servers) |entry| {
-            doc.entries.appendAssumeCapacity(try Entry.of(alloc, .{ .name = entry.name, .url = entry.url, .workspace = entry.workspace, .mod_name = entry.mod_name }, entry.credential));
-            std.crypto.secureZero(u8, @constCast(entry.credential));
+            const mod_name = if (entry.mod_name) |name| name.text else null;
+            doc.entries.appendAssumeCapacity(try Entry.of(alloc, .{ .name = entry.name.text, .url = entry.url.text, .workspace = entry.workspace, .mod_name = mod_name }, entry.credential.text));
+            std.crypto.secureZero(u8, @constCast(entry.credential.text));
         }
         return doc;
     }
@@ -709,20 +713,68 @@ fn fuzzStoreDocument(_: void, smith: *std.testing.Smith) !void {
         try testing.expectEqualStrings(a.credential, b.credential);
         try testing.expectEqualStrings(a.workspace orelse "", b.workspace orelse "");
         try testing.expectEqual(a.workspace == null, b.workspace == null);
+        try testing.expectEqualStrings(a.mod_name orelse "", b.mod_name orelse "");
+        try testing.expectEqual(a.mod_name == null, b.mod_name == null);
     }
+}
+
+test "a saved server's name, address, mod and credential read only from JSON strings, and its workspace from either" {
+    const alloc = testing.allocator;
+    const saved = "{\"version\":2,\"servers\":[{\"name\":\"github\",\"url\":\"https://mcp.example.com/mcp\",\"workspace\":\"/w\",\"mod_name\":\"alpha\",\"credential\":\"{}\"}]}";
+    // `parse` wipes the credential in the bytes it reads, so each parse gets
+    // its own copy.
+    const whole = try alloc.dupe(u8, saved);
+    defer alloc.free(whole);
+    var doc = try Doc.parse(alloc, whole);
+    doc.deinit(alloc);
+    // Each as an array of its bytes, which `encode` never writes.
+    for ([_][2][]const u8{
+        .{ "\"github\"", "[103,105,116,104,117,98]" },
+        .{ "\"https://mcp.example.com/mcp\"", "[104,116,116,112,115]" },
+        .{ "\"alpha\"", "[97,108,112,104,97]" },
+        .{ "\"{}\"", "[123,125]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        try testing.expectError(error.UnexpectedToken, Doc.parse(alloc, bytes));
+    }
+    // A workspace whose path is not UTF-8 is saved as an array of numbers,
+    // and reads back.
+    const bytes = try std.mem.replaceOwned(u8, alloc, saved, "\"/w\"", "[47,255]");
+    defer alloc.free(bytes);
+    var read = try Doc.parse(alloc, bytes);
+    defer read.deinit(alloc);
+    try testing.expectEqualSlices(u8, "/\xff", read.entries.items[0].workspace.?);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try read.encode(&out.writer);
+    var again = try Doc.parse(alloc, out.written());
+    defer again.deinit(alloc);
+    try testing.expectEqualSlices(u8, "/\xff", again.entries.items[0].workspace.?);
 }
 
 test "a store document that parses always saves back readable" {
     try std.testing.fuzz({}, fuzzStoreDocument, .{
-        .corpus = &.{
+        // Its first read is a slice, so each seed is saved with its length.
+        .corpus = &(@import("fuzz_seed").slices(.{
             "{\"version\":2,\"servers\":[]}",
             "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"github\",\"url\":\"https://mcp.example.com/mcp\",\"workspace\":\"/Users/example/a\",\"credential\":\"{\\\"access\\\":\\\"a\\\"}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"\\u00e9\",\"url\":\"\",\"credential\":\"\\n\\t\\\"\"}]}",
             "{\"version\":3,\"servers\":[]}",
+            // A name as an array of its bytes, which fx never writes, and a
+            // workspace path that is not UTF-8, which it does.
+            "{\"version\":2,\"servers\":[{\"name\":[103],\"url\":\"u\",\"credential\":\"{}\"}]}",
+            "{\"version\":2,\"servers\":[{\"name\":\"g\",\"url\":\"u\",\"workspace\":[47,255],\"credential\":\"{}\"}]}",
+            // A mod server's login.
+            "{\"version\":2,\"servers\":[{\"name\":\"fs\",\"url\":\"https://a.example/mcp\",\"mod_name\":\"alpha\",\"credential\":\"{}\"}]}",
             "not json",
-        },
+        }) ++ @import("fuzz_corpus").mcp_credential_store.*),
     });
+}
+
+test "every saved input of the mcp_credential_store fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_credential_store);
 }
 
 test "one fx holds a login's refresh lock at a time, and each login has its own" {
@@ -807,14 +859,23 @@ fn fuzzLockWait(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "the store and refresh locks' wait rules hold for fuzzed stamps and times" {
-    try std.testing.fuzz({}, fuzzLockWait, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "garbage!garbage!garbage!",
-        }) ++ @import("fuzz_corpus").mcp_store_lock_wait.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const wait = call_budget_ms + hold_slack_ms;
+    // The start, how long after it now is, the store lock's stamp (by how it is drawn), the refresh
+    // step, and the refresh lock's stamp.
+    const seeds = [_][]const u8{
+        "",
+        // A stamp a moment old while the waiter is still inside the wait, and no refresh stamp.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, call_budget_ms), .{ .int = 3 }, fuzz_seed.ranged(i64, 10), fuzz_seed.ranged(i64, 5_000), .{ .int = 0 } }),
+        // A stamp taken after the start but long ago, and a refresh stamp from just now.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, 4 * wait), .{ .int = 2 }, fuzz_seed.ranged(i64, call_budget_ms), fuzz_seed.ranged(i64, 1_000), .{ .int = 3 }, fuzz_seed.ranged(i64, 0) }),
+        // Stamps at the ends of i64, read as they are.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1 << 40), fuzz_seed.ranged(i64, wait), .{ .int = 1 }, fuzz_seed.value(i64, std.math.maxInt(i64)), fuzz_seed.ranged(i64, 60_000), .{ .int = 1 }, fuzz_seed.value(i64, std.math.minInt(i64)) }),
+        // No store stamp, now exactly a wait after the start, and a refresh stamp from before it.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 0), fuzz_seed.ranged(i64, wait), .{ .int = 0 }, fuzz_seed.ranged(i64, 2_000), .{ .int = 2 }, fuzz_seed.ranged(i64, -4_000) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzLockWait, &seeds);
+    try std.testing.fuzz({}, fuzzLockWait, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_store_lock_wait.*) });
 }
 
 test "the Keychain store's lock is stamped when taken and before each call, and a waiter that has waited 12 s behind a frozen holder gives up" {

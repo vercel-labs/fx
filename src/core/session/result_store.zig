@@ -369,6 +369,8 @@ pub fn loadDiffContentManaged(
     if (!diffContentHandleMatchesContentDigest(handle, digest)) {
         return error.DiffContentArtifactChanged;
     }
+    // A file's whole contents, which can be any bytes: `std.json` writes
+    // bytes that are not UTF-8 as an array of numbers, so this reads both.
     const Wire = struct {
         previous_content: ?[]const u8 = null,
         after_content: ?[]const u8 = null,
@@ -805,6 +807,7 @@ fn compactorStoreError(operation: []const u8, name: []const u8, err: anyerror) c
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.FileNotFound => error.FileNotFound,
+        error.SessionPersistenceUncertain => error.SessionPersistenceUncertain,
         else => {
             compactor.traceLog(true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
             return error.StoreFailed;

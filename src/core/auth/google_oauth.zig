@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const experiments = @import("../config/experiments.zig");
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
@@ -587,7 +588,13 @@ pub fn runLoginWithOptions(
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
-    defer runtime.deinit(alloc);
+    defer {
+        // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
+        // `fx login`, `fx logout`, or TUI start, which revokes them.
+        _ = runtime.cancel(alloc);
+        runtime.keepDiscarded(alloc, .google);
+        runtime.deinit(alloc);
+    }
     if (!try startSignInWithOptions(&runtime, alloc, transport, options)) return error.GoogleLoginBusy;
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
@@ -1341,12 +1348,14 @@ pub fn disconnectAccount(
     };
 }
 
-/// Revokes kept Google sign-outs queued in `pending_revocation`.
+/// Revokes kept Google sign-outs queued in `pending_revocation`. While
+/// `experimental.google` is off they stay queued and nothing reaches Google.
 pub fn retryKeptSignOuts(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     before_revocation: ?oauth.BeforeRevocation,
 ) pending_revocation.RetryOutcome {
+    if (!experiments.on(.google)) return .{};
     return pending_revocation.retry(alloc, .google, .{ .context = &transport, .run = revokeKept }, before_revocation);
 }
 

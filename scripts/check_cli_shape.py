@@ -32,6 +32,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.zig_imports import WHITESPACE
+
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
 MAIN = "src/main.zig"
@@ -76,13 +78,13 @@ LIBFX_MODEL_FIELD = re.compile(r"^\s+([a-z][A-Za-z]*)\??:")
 LIBFX_PROVIDER_TYPES = ("FxGatewayProvider", "FxSubscriptionProvider", "FxCustomProvider")
 TOP_LEVEL_KEY_READ = re.compile(r'\broot\.object\.(?:get|getPtr|contains)\("([^"]+)"\)')
 SETTING_ENTRY = re.compile(r'\.name = "([^"]+)", \.where = \.([a-z_]+)')
-TEST_START = re.compile(r"^\s*test\b")
+TEST_START = re.compile(rf"^{WHITESPACE}*test\b")
 HAND_FLAG = r'(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)'
 # `eql(u8, arg, "--x")` and `eql(u8, "--x", arg)`.
-HAND_COMPARE = re.compile(r'(?:eql|startsWith)\(u8,\s*[^,"]+,\s*"' + HAND_FLAG + '"')
-HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"\s*,')
+HAND_COMPARE = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*[^,"]+,{WHITESPACE}*"' + HAND_FLAG + '"')
+HAND_COMPARE_FIRST = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*"' + HAND_FLAG + rf'"{WHITESPACE}*,')
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
-FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
+FLAG_CONSTANT = re.compile(rf'\bconst{WHITESPACE}+(\w+){WHITESPACE}*={WHITESPACE}*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
 # A string, a char literal, a multiline string line, or a line comment, read
 # left to right in one pass so a quote inside one cannot start another. None
@@ -128,12 +130,15 @@ def code_only(text: str) -> str:
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose."""
+    """Every line outside `test` blocks, which use odd arguments on purpose.
+    A line ends at a line feed, as Zig counts lines: str.splitlines() also
+    breaks at U+2028, U+0085, and others, which would misnumber every line
+    after one."""
     lines: list[Line] = []
     depth = 0
     in_test = False
     opened = False
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(text.split("\n"), 1):
         code = code_only(raw)
         if not in_test and TEST_START.match(raw):
             in_test, depth, opened = True, 0, False
@@ -153,13 +158,13 @@ def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
     flags = [m.group(1) for m in HAND_COMPARE.finditer(text)]
     flags += [m.group(1) for m in HAND_COMPARE_FIRST.finditer(text)]
     for name, flag in constants.items():
-        if re.search(r"(?:eql|startsWith)\(u8,\s*(?:[^,]+,\s*" + name + r"\b|" + name + r"\s*,)", text):
+        if re.search(rf"(?:eql|startsWith)\(u8,{WHITESPACE}*(?:[^,]+,{WHITESPACE}*" + name + rf"\b|" + name + rf"{WHITESPACE}*,)", text):
             flags.append(flag)
     return flags
 
 
 def function_body(lines: list[Line], name: str) -> list[Line]:
-    header = re.compile(rf"^\s*(?:pub\s+)?fn\s+{re.escape(name)}\s*\(")
+    header = re.compile(rf"^{WHITESPACE}*(?:pub{WHITESPACE}+)?fn{WHITESPACE}+{re.escape(name)}{WHITESPACE}*\(")
     for index, line in enumerate(lines):
         if not header.match(line.text):
             continue
@@ -209,7 +214,9 @@ class Checker:
 
     def lines(self, path: str) -> list[Line]:
         if path not in self.cache:
-            self.cache[path] = non_test_lines(path, (self.root / path).read_text())
+            # The bytes as they are: read_text() would make a lone carriage
+            # return a line feed, which Zig does not count as a line break.
+            self.cache[path] = non_test_lines(path, (self.root / path).read_bytes().decode("utf-8"))
         return self.cache[path]
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:

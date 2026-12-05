@@ -179,6 +179,43 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
 
+    def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
+        # Python's \s also takes a form feed, a vertical tab, and a no-break
+        # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
+        # Each pattern that reads white space: the flag first or second, the
+        # flag through a named constant either way, and the constant itself.
+        def found(space: str) -> list[object]:
+            return [
+                check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8, arg,{space}"--x")', {}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}x_flag{space}, arg)', {"x_flag": "--x"}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8, arg,{space}x_flag)', {"x_flag": "--x"}),
+                [m.group(1, 2) for m in check_cli_shape.FLAG_CONSTANT.finditer(f'const{space}x_flag{space}={space}"--x";')],
+            ]
+
+        for space in ("\t", "\r\n    ", " "):
+            with self.subTest(space=repr(space)):
+                self.assertEqual([["--x"], ["--x"], ["--x"], ["--x"], [("x_flag", "--x")]], found(space))
+                self.assertIsNotNone(check_cli_shape.TEST_START.match(f'{space.strip(" ")}test "x" {{'))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            with self.subTest(space=repr(space)):
+                self.assertEqual([[], [], [], [], []], found(space))
+                self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
+        # The function header that `function_body` looks for, with the space
+        # in each place it can be.
+        headers = ("{s}pub fn collect() void {{", "pub{s}fn collect() void {{", "pub fn{s}collect() void {{", "pub fn collect{s}() void {{")
+        for space in ("\t", " "):
+            for header in headers:
+                with self.subTest(space=repr(space), header=header):
+                    lines = check_cli_shape.non_test_lines("a.zig", header.format(s=space) + "\n}\n")
+                    self.assertEqual(2, len(check_cli_shape.function_body(lines, "collect")))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            for header in headers:
+                with self.subTest(space=repr(space), header=header):
+                    lines = check_cli_shape.non_test_lines("a.zig", header.format(s=space) + "\n}\n")
+                    with self.assertRaises(check_cli_shape.ShapeSourceError):
+                        check_cli_shape.function_body(lines, "collect")
+
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
         # One line of 20,000 unclosed quote pairs. A closed-only pattern
         # retries from every quote, which is quadratic: seconds here.
@@ -230,6 +267,18 @@ class CheckCliShapeTests(unittest.TestCase):
         problems = self.run_check()
         self.assertOnly(problems, "env", "FX_FAST_DIFF is not in")
         self.assertEqual(("src/env.zig", 3), (problems[0].path, problems[0].number))
+
+    def test_a_problem_is_on_its_line_as_zig_counts_lines(self) -> None:
+        # The deep review of #4221: str.splitlines() also broke at U+2028 and
+        # the others below, and read_text() made a lone carriage return a line
+        # feed, so every problem after one was reported a line too late.
+        env = self.files["src/env.zig"] + 'const extra = io_mod.getenv("FX_FAST_DIFF");\n'
+        for odd in ("\u2028", "\u2029", "\u0085", "\x1c", "\x1d", "\x1e", "\x0b", "\x0c", "\r"):
+            with self.subTest(odd=repr(odd)):
+                self.files["src/env.zig"] = f"// a note{odd}that Zig reads as one line\n" + env
+                problems = self.run_check()
+                self.assertOnly(problems, "env", "FX_FAST_DIFF is not in")
+                self.assertEqual(("src/env.zig", 4), (problems[0].path, problems[0].number))
 
     def test_env_name_read_through_a_constant_still_counts(self) -> None:
         self.files["src/env.zig"] += 'const name = "FX_HIDDEN";\nconst value = io_mod.getenv(name);\n'

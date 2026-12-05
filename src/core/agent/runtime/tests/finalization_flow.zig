@@ -18,7 +18,8 @@ const runtime_lifecycle = @import("../lifecycle.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const runtime_user_hooks = @import("../user_hooks.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
-const hooks_engine = @import("../../../../hooks/hooks.zig");
+const agent_stream_provider = @import("../../stream_provider.zig");
+const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
@@ -1287,7 +1288,7 @@ const UserStopFixture = struct {
         defer alloc.free(file_path);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        try self.trustHooks(alloc, hooks_json);
+        try self.trustHooks(alloc);
         var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
             .enabled = true,
             .home = self.home,
@@ -1298,22 +1299,11 @@ const UserStopFixture = struct {
         return runtime;
     }
 
-    /// Trusts every hook in `hooks_json`, as `fx hook trust --all` does, so the runtime runs them. The digests
-    /// come from the trust API, and the file keeps the trust it already has.
-    fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !void {
-        var parsed = try hooks_engine.config.parse(alloc, hooks_json, .{ .layer = .profile, .workspace_root = self.workspace });
-        defer parsed.deinit(alloc);
-        const trust_file = try hooks_host.trust.path(alloc, self.home);
-        defer alloc.free(trust_file);
-        var store = try hooks_host.trust.load(alloc, trust_file);
-        defer store.deinit(alloc);
-        for (parsed.hooks) |*hook| {
-            var named = try hooks_host.trust.namedFiles(alloc, hook.command, self.workspace, self.home);
-            defer named.deinit(alloc);
-            const value = try hooks_host.trust.digest(alloc, hook, self.workspace, named.files);
-            try store.add(alloc, value, hook.id);
-        }
-        try hooks_host.trust.save(alloc, trust_file, &store);
+    /// Approves the fixture's hook files, as `fx hook trust` does, so the runtime runs their hooks.
+    fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
+        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
+        defer listed.deinit();
+        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
     }
 };
 
@@ -3854,6 +3844,89 @@ test "a PostModelRequest hook sees a failed model request" {
     defer alloc.free(post);
     try std.testing.expect(std.mem.find(u8, post, "\"outcome\":\"") != null);
     try std.testing.expect(std.mem.find(u8, post, "\"outcome\":\"completed\"") == null);
+}
+
+/// Runs a prompt with user hooks on its own thread, so a test can look at the
+/// turn while a close holds it.
+const ClosingHookedPrompt = struct {
+    gateway: *FakeGateway,
+    deps: *FakeAgentRuntimeDeps,
+    lifecycle: runtime_lifecycle.LifecycleContext,
+    fixture: PromptFixture = .{},
+    done: std.atomic.Value(bool) = .init(false),
+    failure: ?anyerror = null,
+
+    fn run(self: *ClosingHookedPrompt) void {
+        var job = self.fixture.job();
+        // Signs in with fx login, whose refused token a refresh replaces.
+        job.credential_source = .fx_login;
+        runFakePromptWithLifecycle(self.gateway, self.deps, self.fixture.config(), job, self.lifecycle) catch |err| {
+            self.failure = err;
+        };
+        self.done.store(true, .seq_cst);
+    }
+
+    fn waitHeldOrDone(self: *ClosingHookedPrompt) void {
+        while (RequestRecovery.heldTurnsForTest() == 0 and !self.done.load(.seq_cst)) {
+            // A yield that fails only spins this loop once more.
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "a closed window runs no PreModelRequest hook for the request a refreshed sign-in sends again" {
+    defer RequestRecovery.resetClosingForTest();
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const pre_path = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "pre_model.txt" });
+    defer alloc.free(pre_path);
+    const pre_command = try std.mem.concat(alloc, u8, &.{ "echo ran >> '", pre_path, "'" });
+    defer alloc.free(pre_command);
+    const hooks_json = try startEventHooksJson(alloc, "PreModelRequest", pre_command);
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"expired\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // The window closes while the first request is on the wire, before the
+    // gateway refuses its login.
+    const CloseOnFirstRequest = struct {
+        var requests: usize = 0;
+        fn observe(_: agent_stream_provider.ModelRequest) !void {
+            requests += 1;
+            if (requests == 1) _ = RequestRecovery.closeActive();
+        }
+    };
+    CloseOnFirstRequest.requests = 0;
+    gateway.observe_request = CloseOnFirstRequest.observe;
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.enable_session_log = true;
+    deps.enable_recovery_record = true;
+    // Another fx process stored a new token, so the request is sent again
+    // with it.
+    deps.credential_refresh_tokens = &.{ "read-before-401", "stored-by-other-fx", "must-not-use" };
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    var prompt = ClosingHookedPrompt{ .gateway = &gateway, .deps = &deps, .lifecycle = lifecycle };
+    const thread = try std.Thread.spawn(.{}, ClosingHookedPrompt.run, .{&prompt});
+    prompt.waitHeldOrDone();
+    const requests = gateway.request_bodies.items.len;
+    const ran = try readHookOutput(alloc, &user_fixture, "workspace/pre_model.txt");
+    defer alloc.free(ran);
+    RequestRecovery.resetClosingForTest();
+    thread.join();
+
+    // NoStepAfterClose: the hook ran for the first request only, before the
+    // close, and the second send never reached the provider.
+    try std.testing.expectEqualStrings("ran\n", ran);
+    try std.testing.expectEqual(@as(usize, 1), requests);
+    try std.testing.expectEqual(@as(?anyerror, null), prompt.failure);
 }
 
 test "eb03: full turn carries job.input_id to UserTurn.input_id and steering boundary input_id to PersistedSteering.input_id" {
