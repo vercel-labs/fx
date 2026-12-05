@@ -761,6 +761,8 @@ class AcpClient {
     // The model-backed tests below start fx on the developer's own key.
     const inheritedEnv: Record<string, string | undefined> = fxChildEnv({}, { keepCredentials: true });
     if (opts?.omitHome) delete inheritedEnv.HOME;
+    // A test never plays sound, unless it sets FX_SOUND itself.
+    inheritedEnv.FX_SOUND = "0";
     for (const [key, value] of Object.entries(opts?.env ?? {})) {
       if (value === undefined) {
         delete inheritedEnv[key];
