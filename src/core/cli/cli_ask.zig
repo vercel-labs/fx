@@ -5754,8 +5754,8 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     try std.testing.expect(semantic_presentation == null);
     try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
     // One-second refreshes of the same kind print once.
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 2s (try 2) · 0s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 1s (try 2) · 1s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying (try 2) · 2s"), .attempt = 2 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
@@ -5769,7 +5769,7 @@ fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *co
     const begin = deps.begin_route_recovery_request.?;
     // The first step's request recovers from a 503.
     begin(deps.ctx);
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 1s · attempt 1 · 0s"), .attempt = 1 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 1s (try 2) · 0s"), .attempt = 1 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
     // The second step's request fails with HTTP 400 on its first try.
@@ -5782,7 +5782,7 @@ fn testProcessQueuedPromptRetryAdmissionFailure(_: *agent_runtime.Agent, deps: *
     try std.testing.expect(semantic_presentation == null);
     try deps.push_route_recovery_status(deps.ctx, .{
         .kind = .waiting,
-        .text = testRecoveryText("Gateway error · next try in 4s · attempt 1 · 0s"),
+        .text = testRecoveryText("Gateway error · retrying in 4s (try 2) · 0s"),
         .attempt = 1,
     });
     try deps.push_route_recovery_status(deps.ctx, .{
@@ -10600,7 +10600,7 @@ test "fx ask JSON recovery keeps stdout structured and reports progress on stder
     try std.testing.expect(recovery.get("message") == null);
     // A host that cannot redraw prints a status only when its kind or attempt changes.
     try std.testing.expectEqualStrings(
-        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
+        "[notice] Offline · retrying in 2s (try 2) · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
         stderr_capture.bytes.items,
     );
 }
@@ -10650,7 +10650,7 @@ test "fx ask JSON reports the consumed attempt after retry admission failure" {
         "TestProviderSerializationFailed",
         parsed.value.object.get("error").?.string,
     );
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "next try in 4s") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "retrying in 4s (try 2)") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "stopped after 1 attempt") != null);
 }
 

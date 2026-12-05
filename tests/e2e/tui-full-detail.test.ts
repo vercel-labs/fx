@@ -392,7 +392,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
       await session.sendText("Wait, then stop");
-      await session.waitForText("next try in", TIMEOUT);
+      await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText("What can fx do differently?", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -456,7 +456,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(binary), env.workspace, env.env);
       await session.sendText("Wait, then stop");
-      await session.waitForText("next try in", TIMEOUT);
+      await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText("What can fx do differently?", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
