@@ -18,7 +18,7 @@
 (*    fx leaves out answers refusal and a turn fx keeps never does.        *)
 (*                                                                         *)
 (* A failed turn is kept or dropped. TurnFinalizationGuard.finish in       *)
-(* src/core/agent/runtime/finalization.zig attaches a finished prompt      *)
+(* src/libfx/agent/runtime/finalization.zig attaches a finished prompt      *)
 (* exactly where the turn is saved in the history, and a failed finish     *)
 (* with a finished prompt and no disposition of its own is a kept failure. *)
 (* The rule, per cause:                                                    *)

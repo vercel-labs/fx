@@ -5,11 +5,11 @@
 
 const std = @import("std");
 const configured_provider = @import("../config/configured_provider.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const bounded_process = @import("../shared/bounded_process.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const bounded_process = @import("shared").bounded_process;
 const secret = @import("secret.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 pub const max_output_bytes: usize = 16 * 1024;
 pub const max_stderr_bytes: usize = 4 * 1024;
@@ -362,7 +362,7 @@ test "decode refuses a token over max_token_bytes" {
 }
 
 test "decoding or refusing a helper's output gives back no block that still holds its token" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const alloc = scan.allocator();
@@ -432,7 +432,7 @@ test "running a helper gives back no block that still holds its output" {
     // buffers show in every build mode. A buffer freed unread, on a time
     // limit or an allocation failure, shows only in ReleaseFast and
     // ReleaseSmall, since safe modes overwrite every freed block.
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     // A token over 1 KiB, so the read buffer grows while the helper prints it.
     const long_token = "printf '{\"token\":\"SECRET_MARK'; head -c 2048 /dev/zero | tr '\\0' a; printf '\"}'";
     {

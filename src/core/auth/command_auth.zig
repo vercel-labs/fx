@@ -7,10 +7,10 @@ const std = @import("std");
 const command_helper = @import("command_helper.zig");
 const command_token = @import("command_token.zig");
 const configured_provider = @import("../config/configured_provider.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const secret = @import("secret.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const expiry_margin_s: i64 = 60;
 const wait_poll_ms: i64 = 25;

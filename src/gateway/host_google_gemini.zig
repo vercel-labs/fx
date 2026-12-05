@@ -3,7 +3,7 @@
 //! parsing are the CLI's own; only the HTTP client differs. The host adds the
 //! Gemini API key header; only the API key route is supported today.
 const std = @import("std");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
@@ -239,7 +239,7 @@ test "host Google stream maps a 429 rate-limit body like the CLI path" {
 }
 
 test "host Google stream refuses non-host credentials and unsupported effort without sending" {
-    const types = @import("../core/shared/types.zig");
+    const types = @import("shared").types;
     var fake = FakeTransport{
         .model = "gemini-4-carbon",
         .responses = &.{.{ .status = 200, .body = reply_sse }},

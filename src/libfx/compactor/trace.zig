@@ -8,9 +8,9 @@
 //! failed events, so a failure stays in the report however many events come
 //! after it.
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const text_utils = @import("shared").text_utils;
 
 const trace_scope = "context_compaction";
 

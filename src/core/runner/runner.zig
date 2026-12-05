@@ -4,7 +4,7 @@ const std = @import("std");
 const policy = @import("policy.zig");
 const launch = @import("launch.zig");
 const runner_main = @import("runner_main.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 /// The word after the binary name that starts the built-in runner (spec L4).
 pub const subcommand = runner_main.subcommand;

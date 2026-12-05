@@ -21,10 +21,10 @@ const model_catalog = libfx.model_catalog;
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = libfx.oauth_transport;
 const output_contracts = libfx.output_contracts;
-const builtin_gateway = libfx.builtin_gateway;
+const builtin_gateway = @import("builtins/gateway.zig");
 const provider_catalog = libfx.provider_catalog;
 const vercel_model_policy = libfx.vercel_model_policy;
-const builtin_modes = libfx.builtin_modes;
+const builtin_modes = @import("builtins/modes.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,7 +37,7 @@ comptime {
     }
 }
 
-pub const panic = libfx.wasm_panic.panic;
+pub const panic = @import("core/hosts/wasm_panic.zig").panic;
 
 pub fn main(init: std.process.Init) !void {
     io_mod.setIo(init.io);
@@ -137,7 +137,7 @@ fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_com
     if (configured) |context| {
         const provider = model_provider.parse(raw) orelse return error.InvalidProvider;
         if (provider != .configured) return error.InvalidProvider;
-        return provider.bind(context.registry) catch error.InvalidProvider;
+        return model_provider.bind(provider, context.registry) catch error.InvalidProvider;
     }
     if (std.mem.eql(u8, raw, "gateway")) return .gateway;
     if (std.mem.eql(u8, raw, "codex")) return .codex;

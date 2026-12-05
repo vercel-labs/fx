@@ -1,6 +1,6 @@
 // Runs the built fx binary along tests/tla/subagent/SteerQueue.tla: main's
 // messages into its subagents' running turns (Owner.steer in
-// src/core/subagent/managed_owner.zig).
+// src/libfx/subagent/managed_owner.zig).
 //
 // Each walk is one `fx ask` against a local fake gateway. The driver plays
 // main's model and every subagent's model. Main's replies call the subagent

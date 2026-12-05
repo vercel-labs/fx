@@ -1,6 +1,6 @@
 const std = @import("std");
 const vercel_protocol = @import("vercel_protocol.zig");
-const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+const gateway_error_format = @import("shared").gateway_error_format;
 
 const Allocator = std.mem.Allocator;
 

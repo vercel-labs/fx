@@ -1,4 +1,4 @@
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const host_stream_provider = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
 

@@ -6,9 +6,9 @@
 //! (`tests/tla/mcp_host/ConfigEdit.tla` `AddedIsLoaded`, `NoRewriteOfMisspelled`).
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const project_config = @import("../../libfx/mcp/mcp.zig").project_config;
-const json_depth = @import("../shared/json_depth.zig");
+const json_depth = @import("shared").json_depth;
 
 const Allocator = std.mem.Allocator;
 const json = std.json;

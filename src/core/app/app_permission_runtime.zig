@@ -5,12 +5,12 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const permissions = @import("../../libfx/lib.zig").permissions;
 const render_request = @import("../../ui/render_request.zig");
 const session_commands = @import("session_commands.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 
 pub const State = struct {

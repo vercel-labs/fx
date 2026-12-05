@@ -1,7 +1,7 @@
 ------------------------------ MODULE Toolbox ------------------------------
 (***************************************************************************)
-(* The toolbox (src/core/tooling/toolbox.zig, with the request building in *)
-(* src/core/agent/runtime/orchestrator.zig).                               *)
+(* The toolbox (src/libfx/tools/toolbox.zig, with the request building in  *)
+(* src/libfx/agent/runtime/orchestrator.zig).                               *)
 (*                                                                         *)
 (* fx sends its built-in tools and one `toolbox` tool, and a menu of the   *)
 (* skills, MCP servers, custom tools, and tools moved behind toolbox that  *)

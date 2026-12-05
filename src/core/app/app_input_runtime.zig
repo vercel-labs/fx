@@ -1,15 +1,15 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const ctrl_o_byte: u8 = 15;
 const ctrl_p_byte: u8 = 16;
 const ctrl_r_byte: u8 = 18;
 const ctrl_t_byte: u8 = 20;
 const ctrl_v_byte: u8 = 22;
 const ctrl_d_byte: u8 = 4;
-const file_picker_path = @import("../input/file_picker_path.zig");
-const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
+const file_picker_path = @import("shared").file_picker_path;
+const question_prompt = @import("../../host/agent/question_prompt.zig");
+const wait_card = @import("../../host/agent/wait_card.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -21,7 +21,7 @@ const app_commands = @import("app_commands.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const composer_insertion = @import("../input/composer_insertion.zig");
 const composer_stash = @import("../input/composer_stash.zig");
@@ -37,10 +37,10 @@ const input_reset = @import("../input/input_reset.zig");
 const picker_state = @import("../input/picker_state.zig");
 const paste_framing = @import("../input/paste_framing.zig");
 const text_scalar = @import("../input/text_scalar.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const config_runtime = @import("../config/config_runtime.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const image_attachments = @import("../images/image_attachments.zig");
 const image_commands = @import("../images/image_commands.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -58,7 +58,7 @@ const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const file_index = @import("../workspace/file_index.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const command_router = @import("../slash_commands/command_router.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
@@ -73,7 +73,7 @@ const info_panel_presentation = @import("../../ui/footer/info_panel_presentation
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const prompt_history_runtime = @import("prompt_history_runtime.zig");
-const prompt_history_store = @import("../session/prompt_history_store.zig");
+const prompt_history_store = @import("../../host/session/prompt_history_store.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
@@ -16233,7 +16233,7 @@ test "stale approval escape cancels and wakes the worker current request" {
 }
 
 const routing_file_approval_preview_lines =
-    [_]@import("../output/diff.zig").PreviewLine{
+    [_]@import("shared").diff.PreviewLine{
         .{
             .op = .deletion,
             .old_line = 2,
@@ -20658,7 +20658,7 @@ test "app input bridge installs durable history into the unified input owner" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
-    const Entry = @import("../session/prompt_history_store.zig").LoadedPromptHistoryEntry;
+    const Entry = @import("../../host/session/prompt_history_store.zig").LoadedPromptHistoryEntry;
     var entries = [_]Entry{
         .{ .text = try alloc.dupe(u8, "older") },
         .{ .text = try alloc.dupe(u8, "newer") },

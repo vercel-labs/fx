@@ -306,7 +306,7 @@ function firstZigFile(tree: string, folder: string): string {
   return `${folder}/${name}`;
 }
 
-const NEW_CROSSING: Edge = ["src/core/agent/worker_runtime.zig", "src/ui/render.zig"];
+const NEW_CROSSING: Edge = ["src/libfx/agent/worker_runtime.zig", "src/ui/render.zig"];
 
 function addNewCrossing(tree: string) {
   appendFileSync(join(tree, NEW_CROSSING[0]), PLANT_LINE("../../ui/render.zig"));

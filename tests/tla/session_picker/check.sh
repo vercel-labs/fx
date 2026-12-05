@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-check SessionOpen.tla, opening a saved session from the session
 # picker (`fx -r`, `/resume`): SessionPickerOpen in
-# src/core/session/session_persistence.zig and its steps in
+# src/libfx/session/session_persistence.zig and its steps in
 # src/core/app/app_session_runtime.zig. Each config must meet its verdict.
 #
 # design-b.cfg is the design and must pass, with its liveness rules.

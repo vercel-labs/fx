@@ -6,7 +6,7 @@
 //! for the scopes the app has.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 /// Slack's MCP server, which `add slack` uses when no URL is given.
 pub const server_url = "https://mcp.slack.com/mcp";

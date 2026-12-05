@@ -1,6 +1,6 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
 
 const Error = error{ OutOfMemory, ReadFailed, Cancelled, EventTooLarge, StreamTooLarge };
 

@@ -13,15 +13,15 @@ const remote_slot = @import("remote_slot.zig");
 const config = @import("config.zig");
 const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
-const tool_mcp_runtime = @import("../tooling/tooling.zig").tool_mcp_runtime;
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const model_context_encoding = @import("shared").model_context_encoding;
 const command_lex = @import("../shell_command/command_lex.zig");
 
 const testing = std.testing;
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const test_server = @import("vercel/test_server.zig");
 
 const TokenHash = remote_slot.TokenHash;

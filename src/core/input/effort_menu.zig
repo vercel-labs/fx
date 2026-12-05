@@ -3,9 +3,9 @@
 //! filters the levels, as it filters the `/model` menu's models.
 
 const std = @import("std");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const fuzzy_match = @import("shared").fuzzy_match;
 const model_capabilities = @import("../config/model_capabilities.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

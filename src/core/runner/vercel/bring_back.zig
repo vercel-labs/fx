@@ -6,13 +6,13 @@
 
 const std = @import("std");
 const config_write = @import("../config_write.zig");
-const display_width = @import("../../shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const exec = @import("exec.zig");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 const credentials = @import("credentials.zig");
 const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
-const debug_trace = @import("../../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const stream = @import("stream.zig");
 const sync = @import("sync.zig");
 const transport = @import("transport.zig");

@@ -12,8 +12,8 @@
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 const share_key = @import("share_key.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const json_depth = @import("../shared/json_depth.zig");
+const text_utils = @import("shared").text_utils;
+const json_depth = @import("shared").json_depth;
 
 const Allocator = std.mem.Allocator;
 

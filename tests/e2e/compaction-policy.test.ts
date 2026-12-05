@@ -238,7 +238,7 @@ test("two automatic compactions in one session keep the toolbox menu the convers
   expectMenuKept(run);
 }, 120_000);
 
-// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
+// How a toolbox change note opens (src/libfx/tools/toolbox.zig renderChangeNote).
 const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 function writeProfileSkill(home: string, name: string) {

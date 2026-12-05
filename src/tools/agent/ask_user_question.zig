@@ -1,14 +1,14 @@
 const std = @import("std");
-const observation = @import("../../core/agent/runtime/observation.zig");
-const question_answer = @import("../../core/agent/question_answer.zig");
-const question_prompt = @import("../../core/agent/question_prompt.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const core_types = @import("../../core/shared/types.zig");
-const subagent_model_contract = @import("../../core/subagent/model_contract.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
+const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
+const question_prompt = @import("../../host/agent/question_prompt.zig");
+const display_width = @import("shared").display_width;
+const core_types = @import("shared").types;
+const subagent_model_contract = @import("../../libfx/subagent/subagent.zig").model_contract;
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 
 const Allocator = std.mem.Allocator;
 
@@ -224,7 +224,7 @@ test "question observer records answers cancellation and failure at the real req
         }
     };
     var fixture: Fixture = .{};
-    var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "question-call" };
+    var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "question-call" };
     var observer = capture.observer();
     for ([_]bool{ false, true }) |cancelled| {
         fixture.cancelled = cancelled;
@@ -1330,7 +1330,7 @@ const ParentRouteFixture = struct {
     no_provider: bool = false,
     asked_user: bool = false,
 
-    fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../core/subagent/tool_provider.zig").ExecuteError!@import("../../core/subagent/tool_provider.zig").Result {
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../libfx/subagent/subagent.zig").tool_provider.ExecuteError!@import("../../libfx/subagent/subagent.zig").tool_provider.Result {
         const self: *ParentRouteFixture = @ptrCast(@alignCast(raw.?));
         self.agent = try std.testing.allocator.dupe(u8, request.message.agent);
         self.sent = try std.testing.allocator.dupe(u8, request.message.message);

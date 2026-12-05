@@ -4,7 +4,7 @@
 //! and the signature noise all come in as arguments.
 
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const b64 = std.base64.url_safe_no_pad;
 const Sha256 = std.crypto.hash.sha2.Sha256;

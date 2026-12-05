@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const file_picker_path = @import("../input/file_picker_path.zig");
+const file_picker_path = @import("shared").file_picker_path;
 const file_index = @import("file_index.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const pathing = @import("pathing.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 pub const QueryMode = enum {
     workspace_index,

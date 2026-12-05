@@ -1,6 +1,6 @@
 const std = @import("std");
 const catalog_freshness = @import("catalog_freshness.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const Allocator = std.mem.Allocator;
 
 const max_tool_display_title_bytes: usize = 200;
