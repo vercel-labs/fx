@@ -779,6 +779,29 @@ print('{{}}')""",
                 with self.assertRaisesRegex(PgsoError, "dropped-outputs printed no"):
                     _outline_excluding_dropped_outputs(toolchain, self.paths, source, self.paths.outlined_bitcode, name)
 
+    def test_profile_summary_hot_cutoff_never_exceeds_cold_cutoff(self) -> None:
+        # LLVM ProfileSummaryBuilder defaults: hot=990000, cold=999999.
+        # Lower percentiles yield higher MinCount thresholds, so hot <= cold
+        # is required to keep ColdCountThreshold < HotCountThreshold.
+        def cutoff(flags: tuple[str, ...], name: str, default: int) -> int:
+            prefix = f"-profile-summary-cutoff-{name}="
+            for flag in flags:
+                if flag.startswith(prefix):
+                    return int(flag[len(prefix) :])
+            return default
+
+        for label, flags in (
+            ("USE_FLAGS", USE_FLAGS),
+            ("BENCHMARK_USE_FLAGS", BENCHMARK_USE_FLAGS),
+        ):
+            hot = cutoff(flags, "hot", 990000)
+            cold = cutoff(flags, "cold", 999999)
+            self.assertLessEqual(
+                hot,
+                cold,
+                f"{label} inverts LLVM hot/cold thresholds ({hot} > {cold})",
+            )
+
     def test_profile_pipelines_use_the_exact_accepted_flags(self) -> None:
         self.assertEqual(
             (
@@ -795,6 +818,7 @@ print('{{}}')""",
                 "--disable-vp",
                 "-pgo-kind=pgo-instr-use-pipeline",
                 "-pgo-cold-func-opt=minsize",
+                "-profile-summary-cutoff-hot=600000",
                 "-profile-summary-cutoff-cold=600000",
                 "-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc",
             ),

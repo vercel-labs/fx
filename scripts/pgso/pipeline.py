@@ -44,10 +44,16 @@ GENERATION_FLAGS = (
 
 # Apply the profile to the whole program before outlining, so the outliner
 # sees the accepted whole-program optimization and profile metadata.
+# Keep the hot percentile at or below the cold percentile: LLVM's
+# ProfileSummaryInfo computes descending cumulative count thresholds and
+# requires ColdCountThreshold < HotCountThreshold (its tie-breaker decrements
+# ColdCountThreshold when both cutoffs match). Leaving cutoff-hot at its
+# 990000 default inverted the thresholds and treated 60%-99% blocks as hot.
 USE_FLAGS = (
     "--disable-vp",
     "-pgo-kind=pgo-instr-use-pipeline",
     "-pgo-cold-func-opt=minsize",
+    "-profile-summary-cutoff-hot=600000",
     "-profile-summary-cutoff-cold=600000",
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
