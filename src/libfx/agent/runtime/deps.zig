@@ -7,6 +7,7 @@ const auth_runtime = @import("../../../core/auth/auth_runtime.zig");
 const session_codec = @import("../../session/session.zig").session_codec;
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
 const call_permission = @import("../../permissions/permissions.zig").call_permission;
+const profiles = @import("../../profiles/profiles.zig");
 const review_contract = @import("review_contract.zig");
 const model_capabilities = @import("../../../core/config/model_capabilities.zig");
 const model_provider = @import("../../../core/config/model_provider.zig");
@@ -335,6 +336,13 @@ pub const AgentRuntimeDeps = struct {
     /// the grant follows the target as the person's check saw it. Only a
     /// subagent's live authority walks again after the prompt, and keeps
     /// nothing from that walk.
+    /// Loads an agent profile's files for the engine: a subagent's profile
+    /// the first time its authority is resolved, and a saved child's prompt
+    /// from its saved source alone. Null gives what a loader with no profile
+    /// folders gives (`profiles.loadWithoutFiles`). The subagent host's
+    /// profile cache takes the same loader (`src/host/subagent/tool_host.zig`
+    /// `Runtime.create`).
+    load_profile: ?profiles.Loader = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!call_permission.PermissionTarget,
     /// Resolves on disk the paths a ready call acts on: a captured command's
     /// working folder, or a builtin file tool's paths. The engine reads only

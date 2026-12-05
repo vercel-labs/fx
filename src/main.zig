@@ -9946,7 +9946,7 @@ const IdleSubagentHost = struct {
     const authority = @import("libfx/lib.zig").subagent_authority;
 
     fn create(alloc: Allocator, parent: *@import("libfx/lib.zig").subagent_child_state.TestParent) !*subagent_tool_host.Runtime {
-        return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run });
+        return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run }, profiles.loadForSocket);
     }
 
     fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11546,7 +11546,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
     defer parent.deinit();
     // The host the subagent runs on. Its owner messages the subagent once, so
     // the subagent exists and is idle.
-    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Child.resolve }, .{ .run_fn = Child.run });
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Child.resolve }, .{ .run_fn = Child.run }, profiles.loadForSocket);
     defer parent_host.deinit();
     var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer request.deinit(alloc);
@@ -11667,7 +11667,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run }, profiles.loadForSocket);
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
     try AnsweringReviewer.waitQuiet(parent_host);
@@ -11724,7 +11724,7 @@ test "a message to a persistent subagent not opened in this process is refused w
         .context = &app,
         .run_fn = AnsweringReviewer.run,
         .restart_waits_fn = App.subagentRestartWaits,
-    });
+    }, profiles.loadForSocket);
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
     try AnsweringReviewer.waitQuiet(parent_host);

@@ -32,6 +32,7 @@ const diff_mod = @import("shared").diff;
 const file_mutation = @import("../../host/tools/file_mutation.zig");
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tool_admission = @import("../../host/tools/tool_admission.zig");
+const profile_loader = @import("../../host/profiles/profile_loader.zig");
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const gateway_error_format = @import("shared").gateway_error_format;
 const execution_memory = @import("../../libfx/lib.zig").execution_memory;
@@ -371,6 +372,7 @@ pub fn Bindings(comptime App: type) type {
                 .permission_target_for_call = agentPermissionTargetForCall,
                 .resolve_call_targets = permission_targets.resolveCallTargets,
                 .describe_target_failure = tool_admission.describeTargetFailure,
+                .load_profile = profile_loader.loadForSocket,
                 .prepare_file_mutation = tool_admission.prepareFileMutation,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
@@ -3827,6 +3829,7 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .permission_target_for_call = B.agentPermissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = B.agentExecuteToolCall,
         .publish_committed_file_handoff = B.agentPublishCommittedFileHandoff,

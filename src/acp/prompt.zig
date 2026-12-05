@@ -99,6 +99,7 @@ const text_utils = @import("shared").text_utils;
 const tool_projection_mod = @import("../libfx/tools/tools.zig").tool_projection;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
+const profile_loader = @import("../host/profiles/profile_loader.zig");
 const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
 const tool_specs = @import("../libfx/tools/tools.zig").tool_specs;
 const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
@@ -2827,6 +2828,7 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -8461,6 +8463,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,

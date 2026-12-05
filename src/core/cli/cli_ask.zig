@@ -100,6 +100,7 @@ const shell_projection = @import("../../builtins/shell_projection.zig");
 const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
 const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
 const tool_admission = @import("../../host/tools/tool_admission.zig");
+const profile_loader = @import("../../host/profiles/profile_loader.zig");
 const tool_args = @import("../../libfx/lib.zig").tool_args;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
@@ -1215,6 +1216,7 @@ const AskContext = struct {
             children,
             .{ .context = self, .resolve_fn = resolveAskSubagentAuthority },
             .{ .context = self, .run_fn = runAskChild },
+            profile_loader.loadForSocket,
         ) catch |err| {
             if (err == error.OutOfMemory) return err;
             debug_trace.logf("subagent", "ask subagent host unavailable root_id={s} err={s}", .{ v2.id(), @errorName(err) });
@@ -2708,6 +2710,7 @@ fn askSocketCore(ctx: *AskContext) libfx.socket.Core {
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -11209,6 +11212,7 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,

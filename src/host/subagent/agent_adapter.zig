@@ -532,6 +532,7 @@ fn childSocketCore(context: *Context) libfx.socket.Core {
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profiles.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -665,7 +666,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try parent.init(alloc);
     defer parent.deinit();
     const root = parent.home;
-    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Fixture.resolve }, .{}, profiles.loadForSocket);
     defer host.deinit();
     const child = try parent.openChild("capability-child", &.{});
     defer child.close();
@@ -779,6 +780,7 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profiles.loadForSocket,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -837,7 +839,7 @@ const TestChildTurn = struct {
         self.parent_cancel = .init(false);
         try self.parent.init(alloc);
         errdefer self.parent.deinit();
-        self.host = try tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
+        self.host = try tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = Fixture.resolve }, .{}, profiles.loadForSocket);
         errdefer self.host.deinit();
         self.child = try self.parent.openChild("socket-child", &.{});
         errdefer self.child.close();

@@ -141,6 +141,46 @@ pub fn builtin(name: []const u8) ?Profile {
     return null;
 }
 
+/// Where the socket's profile loader may look for a profile: every source in
+/// order, as `fx --profile` does, or one saved source alone, so a profile of
+/// the same name elsewhere can neither take a saved child's prompt away nor
+/// supply its own.
+pub const LoadFrom = union(enum) {
+    any,
+    home,
+    project,
+    /// The enabled mod of this name.
+    mod: []const u8,
+};
+
+/// The folders a profile loads from: the fx home and the session's
+/// workspace root. Both borrowed.
+pub const LoadRoots = struct { home: ?[]const u8, workspace_root: ?[]const u8 };
+
+/// The host's profile loader (`Socket.load_profile`): loads `name` from
+/// `roots` as `from` allows. On failure, `failure` may hold a message. Every
+/// slice of the result, and the message, belong to `arena`.
+pub const Loader = *const fn (arena: Allocator, roots: LoadRoots, name: []const u8, from: LoadFrom, failure: *?[]const u8) LoadError!Profile;
+
+/// The answer for `name` when the host gives no profile loader: what the
+/// host's loader answers with no profile folders to read, so fx's own
+/// `main` and `agent` load and any other name is unknown, with the same
+/// words (`src/host/profiles/profile_loader.zig` pins that the two agree).
+pub fn loadWithoutFiles(arena: Allocator, name: []const u8, from: LoadFrom, failure: *?[]const u8) LoadError!Profile {
+    if (!validName(name)) return fail(arena, failure, "profile name '{s}' must use lowercase letters, digits, '-', or '_'", .{name});
+    switch (from) {
+        .mod => {
+            if (std.mem.eql(u8, name, main_name)) return builtin(main_name).?;
+            return error.ProfileNotFound;
+        },
+        .any, .home, .project => {
+            if (builtin(name)) |profile| return profile;
+            failure.* = try arena.print("no profile named '{s}'. Profiles: {s}, {s}", .{ name, agent_name, main_name });
+            return error.ProfileNotFound;
+        },
+    }
+}
+
 /// Parses a profile's `profile.json` and `prompt.md` text. On failure,
 /// `failure` holds a message naming the profile and the problem. Every slice
 /// of the result, and the message, belong to `arena`.

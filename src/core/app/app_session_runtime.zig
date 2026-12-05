@@ -55,6 +55,7 @@ const session_store = @import("../../libfx/lib.zig").session_store;
 const session_catalog_cache = @import("../../libfx/lib.zig").session_catalog_cache;
 const session_summary_codec = @import("../../libfx/lib.zig").session_summary_codec;
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
+const profile_loader = @import("../../host/profiles/profile_loader.zig");
 const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
 const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
 const agent_frame = @import("shared").agent_frame;
@@ -6816,6 +6817,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 else
                     .{},
+                profile_loader.loadForSocket,
             ) catch |err| {
                 debug_trace.logf("session", "interactive subagent host unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
                 children.deinit();

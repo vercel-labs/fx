@@ -240,10 +240,13 @@ pub const ProfileCache = struct {
     /// Where profiles load from: the fx home, and the workspace root of the
     /// session whose children these are, which the child registry holds
     /// (`child_state.V2Children.workspace`). Both borrowed.
-    pub const LoadRoots = struct { home: ?[]const u8, workspace_root: ?[]const u8 };
+    pub const LoadRoots = profiles.LoadRoots;
 
     alloc: Allocator,
     roots: LoadRoots,
+    /// The host's profile loader (`Socket.load_profile`). Null gives what a
+    /// loader with no profile folders gives (`profiles.loadWithoutFiles`).
+    loader: ?profiles.Loader = null,
     mutex: std.Io.Mutex = .init,
     /// Keyed by child id, owned. Entries live until `deinit`.
     entries: std.array_hash_map.String(*profiles.Held) = .empty,

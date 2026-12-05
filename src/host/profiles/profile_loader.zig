@@ -51,6 +51,10 @@ pub const permissionMode = profiles.permissionMode;
 pub const systemPrompt = profiles.systemPrompt;
 pub const cloneNames = profiles.cloneNames;
 pub const listEntry = profiles.listEntry;
+pub const LoadFrom = profiles.LoadFrom;
+pub const LoadRoots = profiles.LoadRoots;
+pub const Loader = profiles.Loader;
+pub const loadWithoutFiles = profiles.loadWithoutFiles;
 
 pub const ModRoot = struct {
     mod_name: []const u8,
@@ -160,6 +164,55 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     const names = try listNames(arena, roots);
     failure.* = try arena.print("no profile named '{s}'. Profiles: {s}", .{ name, names });
     return error.ProfileNotFound;
+}
+
+/// The socket's profile loader (`Socket.load_profile`) as every fx host
+/// fills it: `.any` loads as `fx --profile` does, `.home` and `.project` read
+/// that one folder and never mods, and `.mod` reads that enabled mod alone.
+pub fn loadForSocket(arena: Allocator, roots: profiles.LoadRoots, name: []const u8, from: profiles.LoadFrom, failure: *?[]const u8) LoadError!Profile {
+    switch (from) {
+        .any => return load(arena, try Roots.init(arena, roots.home, roots.workspace_root), name, failure),
+        .home, .project => {
+            var one = try Roots.init(
+                arena,
+                if (from == .home) roots.home else null,
+                if (from == .project) roots.workspace_root else null,
+            );
+            // A saved source is read alone, never mods.
+            one.mods_dir = null;
+            return load(arena, one, name, failure);
+        },
+        .mod => |mod_name| {
+            const mods_dir = if (roots.home) |home| try profile_paths.modsDir(arena, home) else null;
+            return loadFromMod(arena, mods_dir, mod_name, name, failure);
+        },
+    }
+}
+
+test "with no profile folders, the socket's loader answers as libfx does when a host gives none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const names = [_][]const u8{ "main", "agent", "reviewer", "Bad Name", "" };
+    const froms = [_]profiles.LoadFrom{ .any, .home, .project, .{ .mod = "some-mod" } };
+    for (froms) |from| for (names) |name| {
+        var host_failure: ?[]const u8 = null;
+        var engine_failure: ?[]const u8 = null;
+        const host = loadForSocket(arena, .{ .home = null, .workspace_root = null }, name, from, &host_failure);
+        const engine = profiles.loadWithoutFiles(arena, name, from, &engine_failure);
+        if (host) |host_profile| {
+            const engine_profile = try engine;
+            try testing.expectEqualStrings(host_profile.name, engine_profile.name);
+            try testing.expectEqual(host_profile.source, engine_profile.source);
+            try testing.expectEqualStrings(host_profile.description, engine_profile.description);
+        } else |err| {
+            try testing.expectError(err, engine);
+        }
+        if (host_failure) |text| try testing.expectEqualStrings(text, engine_failure.?) else try testing.expect(engine_failure == null);
+    };
+    var failure: ?[]const u8 = null;
+    try testing.expectError(error.ProfileNotFound, profiles.loadWithoutFiles(arena, "reviewer", .any, &failure));
+    try testing.expectEqualStrings("no profile named 'reviewer'. Profiles: agent, main", failure.?);
 }
 
 /// Loads `name` only from the enabled mod `mod_name` (used on child resume so
