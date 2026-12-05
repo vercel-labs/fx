@@ -4896,6 +4896,98 @@ test "a joiner whose write waits on one session does not hold up a follower's re
     try std.testing.expect(std.mem.find(u8, other_frames.bytes.items, "\"id\":2,\"result\":null") != null);
 }
 
+/// A drain sink that holds each frame until the test releases it, as a client that reads too
+/// slowly holds a joiner's queue full.
+const HeldSink = struct {
+    gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{},
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        _ = frame;
+        const self: *HeldSink = @ptrCast(@alignCast(raw.?));
+        self.gate.park();
+    }
+
+    fn end(_: ?*anyopaque) void {}
+
+    fn sink(self: *HeldSink) frame_writer.Outbox.Sink {
+        return .{ .context = self, .write = write, .end = end };
+    }
+};
+
+/// How long a close may wait for a joiner that is still in its walk. The close cuts that
+/// joiner's stream in its first hold, so the walk's next write fails at once, and a write that
+/// waits for room in its queue is woken; a write already on the wire ends within the leader's
+/// per-frame cut (`max_write_wait_ms` in leader.zig, 1000 ms).
+const close_join_wait_bound_ms: u64 = 1_000;
+
+// A client that reads slowly keeps a join's walk going for as long as it likes. The owner's
+// close must not wait for it: it ends that joiner as a cut does, and goes on.
+test "a close ends a joiner that is still in its walk, and waits no longer than the cut bound" {
+    if (comptime !server.follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSessionNamed(&owner, "session_closing_walk");
+    // Three saved turns: the walk writes more frames than the joiner's queue takes.
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try commitJoinTestTurn(alloc, session, "question two", "answer two");
+    try commitJoinTestTurn(alloc, session, "question three", "answer three");
+
+    var held: HeldSink = .{};
+    var outbox = frame_writer.Outbox.init(alloc, 1);
+    defer outbox.deinit();
+    const drain = try std.Thread.spawn(.{}, frame_writer.Outbox.drain, .{ &outbox, held.sink() });
+    var joiner = try joinTestStateOn(alloc, &test_host, frame_writer.Writer.initQueued(&outbox), "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    const Join = struct {
+        fn run(state: *server.ServerState) void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/load", .params_raw = "{\"sessionId\":\"session_closing_walk\",\"mcpServers\":[]}" };
+            // A cut walk fails here; the test checks the close, not this join's result.
+            handleLoadSession(state, std.testing.allocator, &msg) catch {};
+        }
+    };
+    const join_thread = try std.Thread.spawn(.{}, Join.run, .{&joiner});
+    // The drain holds the first frame, and the walk waits for room for a later one.
+    held.gate.awaitReached();
+    var waited: u64 = 0;
+    while (waited < close_join_wait_bound_ms) : (waited += 1) {
+        outbox.mutex.lockUncancelable(io_mod.getIo());
+        const queued = outbox.bytes > 0;
+        outbox.mutex.unlock(io_mod.getIo());
+        if (queued) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+
+    var closed = std.atomic.Value(bool).init(false);
+    const Close = struct {
+        fn run(state: *server.ServerState, open: *server.ActiveSessionState, done: *std.atomic.Value(bool)) void {
+            server.closeSession(state, open);
+            done.store(true, .release);
+        }
+    };
+    const started = io_mod.milliTimestamp();
+    const close_thread = try std.Thread.spawn(.{}, Close.run, .{ &owner, session, &closed });
+    waited = 0;
+    while (!closed.load(.acquire) and waited < close_join_wait_bound_ms) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
+    const closed_in_bound = closed.load(.acquire);
+    const close_ms = io_mod.milliTimestamp() - started;
+    held.gate.release();
+    close_thread.join();
+    join_thread.join();
+    joiner.deinit();
+    outbox.stop(0);
+    drain.join();
+    if (!closed_in_bound) {
+        std.debug.print("the close waited {d} ms for the joiner's walk\n", .{close_ms});
+        return error.CloseWaitedForTheJoinersWalk;
+    }
+}
+
 /// The number of times `needle` occurs in `bytes`.
 fn countOccurrences(bytes: []const u8, needle: []const u8) usize {
     var seen: usize = 0;
