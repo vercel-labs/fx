@@ -118,7 +118,43 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
+    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words);
     return false;
+}
+
+/// `fx session current`, with `--json` and `--tail <1-1000>` in any order:
+/// it reads the session the command runs in and changes nothing.
+fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
+    if (words.len < 2 or
+        !std.mem.eql(u8, words[0].value, "session") or
+        !std.mem.eql(u8, words[1].value, "current"))
+    {
+        return false;
+    }
+    var index: usize = 2;
+    while (index < words.len) : (index += 1) {
+        const word = words[index].value;
+        if (std.mem.eql(u8, word, "--json")) continue;
+        if (std.mem.startsWith(u8, word, "--tail=")) {
+            if (!isTailCount(word["--tail=".len..])) return false;
+            continue;
+        }
+        if (std.mem.eql(u8, word, "--tail") and index + 1 < words.len and
+            isTailCount(words[index + 1].value))
+        {
+            index += 1;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// A turn count that `fx session --tail` takes: a whole number from 1 to 1000.
+fn isTailCount(value: []const u8) bool {
+    if (!boundedDecimal(value, 1000)) return false;
+    // Only digits are left, so a count of 0 is all zeros.
+    return std.mem.trimStart(u8, value, "0").len > 0;
 }
 
 // `^` and `#` are globs in zsh with `extendedglob`, which fx replays from the
@@ -379,6 +415,45 @@ test "known reversible auto commands exclude destructive and hidden effects" {
         "npm run dev",
         true,
     ));
+}
+
+test "fx session current runs in auto mode without review, and no other fx command does" {
+    for ([_][]const u8{
+        "fx session current",
+        "fx session current --json",
+        "fx session current --tail 1",
+        "fx session current --tail 3",
+        "fx session current --tail=3 --json",
+        "fx session current --json --tail 1000",
+        "fx session current 2>&1",
+        "git status && fx session current",
+    }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    for ([_][]const u8{
+        "fx",
+        "fx session",
+        "fx session last",
+        "fx session --id current",
+        "fx session fork current",
+        "fx session current extra",
+        "fx session current --tail",
+        "fx session current --tail x",
+        "fx session current --tail=",
+        "fx session current --tail 1001",
+        // fx refuses a tail of 0, so the form it would run is not this one.
+        "fx session current --tail 0",
+        "fx session current --tail=0",
+        "fx session current --tail 000 --json",
+        "fx session current --id x",
+        "fx ask hi",
+        "\"$FX_BIN\" session current",
+        "./fx session current",
+        "fx session current > out.json",
+        "fx session current; rm -rf x",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
 }
 
 const LsSymlinkSemantics = enum {
@@ -2060,6 +2135,7 @@ test "planner bounds ls operands at sixty four" {
 const parity_programs = [_][]const u8{
     "printf", "pwd",  "ls",    "wc",  "cat", "head", "tail", "grep",
     "git",    "node", "which", "npm", "bun", "pnpm", "yarn", "zig",
+    "fx",
 };
 
 /// Builtins that a function can replace in every shell here, including bash
@@ -2498,6 +2574,10 @@ const parity_review_free_commands = [_][]const u8{
     "ls | wc -l",
     "printf x | cat",
     "git log -n 5 | head -n 3",
+    "fx session current",
+    "fx session current --json",
+    "fx session current --tail 3",
+    "fx session current --tail=3 --json",
 };
 
 /// Near misses that fx may or may not run without review. When it does,

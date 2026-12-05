@@ -292,6 +292,11 @@ class PipelinePaths:
         """The startup functions in first-use order, for the candidate link."""
         return self.logs / "startup-order.txt"
 
+    @property
+    def startup_exempt(self) -> pathlib.Path:
+        """The exempted cold startup functions, marked `optsize` before profile use."""
+        return self.logs / "startup-exempt.txt"
+
 
 @dataclasses.dataclass(frozen=True)
 class CandidateEvidence:
@@ -430,6 +435,7 @@ def profile_use_argv(
     profile_path: pathlib.Path | None = None,
     output: pathlib.Path | None = None,
     *,
+    input_bitcode: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> tuple[str, ...]:
     # A benchmark trained on its own workload uses the higher cold cutoff, so
@@ -442,7 +448,7 @@ def profile_use_argv(
         str(toolchain.opt),
         *flags,
         f"-profile-file={profile}",
-        str(paths.bitcode),
+        str(input_bitcode or paths.bitcode),
         "-o",
         str(output or paths.profile_use_base_bitcode),
     )
@@ -746,11 +752,24 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     zero_filled.unlink()
     cleanup_input = compacted
     if paths.selector in ("fx", "unit_tests"):
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        compacted.unlink()
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", compacted, memops),
+            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -758,7 +777,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        compacted.unlink()
+        tail_merged.unlink()
         cleanup_input = memops
     run_checked(
         (
@@ -1201,6 +1220,7 @@ def exempt_cold_startup_functions(
     ]
     order = first_use + sorted(startup - set(first_use))
     paths.startup_order.write_text("".join(f"{name}\n" for name in order), encoding="utf-8")
+    paths.startup_exempt.write_text("".join(f"{name}\n" for name in sorted(exempt)), encoding="utf-8")
     return {
         "scenarios": list(scenarios),
         "startup_profile_sha256": sha256_file(startup_profile),
@@ -1214,6 +1234,7 @@ def exempt_cold_startup_functions(
         "profile_sha256": sha256_file(paths.merged_profile),
         "startup_order_functions": len(order),
         "startup_order_sha256": sha256_file(paths.startup_order),
+        "startup_exempt_sha256": sha256_file(paths.startup_exempt),
     }
 
 
@@ -1261,32 +1282,64 @@ def apply_profile(
     expected_bitcode_sha256: str,
     *,
     profile_path: pathlib.Path | None = None,
+    opt_size_functions: pathlib.Path | None = None,
     no_outline_functions: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
+    The functions listed in `opt_size_functions`, one per line, are marked
+    `optsize` (never `minsize`) before profile use so exempted cold startup
+    functions compile for size at `-Os` without `minsize` or `cold-memops`.
     The functions listed in `no_outline_functions`, one per line, are marked
-    `nooutline` first, so neither outliner moves their code into shared
-    helpers placed elsewhere. `production_flags` gives a benchmark the
+    `nooutline` before outlining, so neither outliner moves their code into
+    shared helpers placed elsewhere. `production_flags` gives a benchmark the
     production profile-use flags.
     """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
     _require_nonempty_file(profile, "merged profile")
-    run_checked(
-        profile_use_argv(
-            toolchain,
-            paths,
-            profile,
-            production_flags=production_flags,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "profile-use.json",
-        require_empty_stderr=True,
-    )
+    profile_use_input: pathlib.Path | None = None
+    staged_opt_size: pathlib.Path | None = None
+    if opt_size_functions is not None:
+        if not opt_size_functions.is_file():
+            raise PgsoError(f"opt-size function list is missing: {opt_size_functions}")
+        if opt_size_functions.read_text(encoding="utf-8").strip():
+            staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "opt-size",
+                    paths.bitcode,
+                    staged_opt_size,
+                    ("--functions", str(opt_size_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "opt-size.json",
+                require_empty_stderr=True,
+            )
+            _require_bitcode_header(staged_opt_size)
+            profile_use_input = staged_opt_size
+    try:
+        run_checked(
+            profile_use_argv(
+                toolchain,
+                paths,
+                profile,
+                input_bitcode=profile_use_input,
+                production_flags=production_flags,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "profile-use.json",
+            require_empty_stderr=True,
+        )
+    finally:
+        if staged_opt_size is not None and staged_opt_size.exists():
+            staged_opt_size.unlink()
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",

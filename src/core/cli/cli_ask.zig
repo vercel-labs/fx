@@ -1384,9 +1384,9 @@ const AskContext = struct {
 
     fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
+        const reviewer = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -5032,7 +5032,7 @@ const AskFlag = enum {
     resume_id,
 };
 
-const ask_flag_ids = cli_flags.idTable(AskFlag, &builtin_commands.ask_options);
+const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
 fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
     var problem: AskUsageProblem = .none;
@@ -5049,7 +5049,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
     var prompt_parts: std.ArrayList([]const u8) = .empty;
     defer prompt_parts.deinit(alloc);
 
-    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    var parser = cli_flags.Parser.init(builtin_commands.ask_options, args);
     while (parser.next() catch {
         problem.* = .{ .flag = parser.failure.? };
         return error.InvalidAskArgs;
@@ -5169,7 +5169,7 @@ fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
 
 fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
     problem.* = .{ .invalid_value = .{
-        .flag = cli_flags.flagName(builtin_commands.ask_options[match.index]),
+        .flag = cli_flags.flagName(builtin_commands.ask_options.flag(match.index)),
         .value = value,
     } };
     return error.InvalidAskArgs;
@@ -5212,7 +5212,7 @@ const ParseErrorMode = enum { text, json, stream_events };
 
 fn parseErrorModeFromArgs(args: []const [:0]const u8) ParseErrorMode {
     var mode: ParseErrorMode = .text;
-    var parser = cli_flags.Parser.init(&builtin_commands.ask_options, args);
+    var parser = cli_flags.Parser.init(builtin_commands.ask_options, args);
     while (true) {
         const item = (parser.next() catch continue) orelse break;
         const match = switch (item) {
@@ -6677,6 +6677,88 @@ test "fx ask refuses a refreshed login on another team" {
     try std.testing.expectEqualStrings("team_123", ctx.gateway_team.?);
 }
 
+test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+    const configured_provider = @import("../config/configured_provider.zig");
+    const Reviewer = struct {
+        var calls: usize = 0;
+
+        fn review(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: permission_auto_classifier.ProviderInput,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            calls += 1;
+            return .evidence_incomplete;
+        }
+
+        fn configuredBundle(_: ?*anyopaque, _: *const configured_provider.Definition) provider_set.Bundle {
+            return .{ .permission_reviewer = .{ .review_fn = review } };
+        }
+    };
+    Reviewer.calls = 0;
+
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    var cfg = testConfig();
+    cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
+    cfg.provider_set.definitions = &definitions;
+    cfg.provider_set.configured_fn = Reviewer.configuredBundle;
+    var ctx = AskContext.init(
+        alloc,
+        cfg,
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    const call: ToolCall = .{
+        .id = "review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch review.txt\"}",
+    };
+    const review_turn = TestReviewTurn.init("Create review.txt.", call);
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = review_turn.context(),
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = call.name, .arguments_json = call.arguments_json } },
+    };
+
+    // A ChatGPT token never goes to AI Gateway's reviewer, and the review
+    // is unavailable, which never approves (R4.2, R4.8).
+    ctx.provider = .gateway;
+    ctx.api_key = "tok_test_chatgpt";
+    ctx.credential_source = .chatgpt_subscription;
+    try std.testing.expectEqual(
+        permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing },
+        try ctx.admissionAutoClassifier().review(alloc, request),
+    );
+    try std.testing.expectEqual(@as(usize, 0), Reviewer.calls);
+
+    // An AI Gateway key, a sign-in the host manages, and a custom
+    // connection with no key each still reach their reviewer.
+    ctx.api_key = "tok_test_123";
+    ctx.credential_source = .ai_gateway_api_key;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), Reviewer.calls);
+    ctx.api_key = "";
+    ctx.credential_source = .host_managed;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 2), Reviewer.calls);
+    ctx.provider = model_provider.parse("local").?;
+    ctx.credential_source = .configured;
+    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+    try std.testing.expectEqual(@as(usize, 3), Reviewer.calls);
+}
+
 test "fx ask ChatGPT route disables Gateway-backed auxiliary providers" {
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
@@ -7632,6 +7714,8 @@ test "fx ask automatic review observes worker cancellation" {
         "/tmp/workspace",
     );
     defer ctx.deinit();
+    // A sign-in AI Gateway takes, so the review reaches its reviewer.
+    ctx.credential_source = .ai_gateway_api_key;
     ctx.worker.worker_cancel_requested.store(true, .seq_cst);
 
     const call: ToolCall = .{

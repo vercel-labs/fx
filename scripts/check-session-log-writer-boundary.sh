@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Only Session.writeHeld appends to a session's log. Once a close reached the
-# session, it refuses every end of a turn that did not complete, so the turn
+# Only Session.writeHeld appends to a session's log, each batch of a write that
+# Session.admit let through. Once a close reached the session, admit refuses
+# every end of a turn that did not complete, so the turn
 # stays open for the next launch (tests/tla/recovery/HeadlessClose.tla
 # CloseResumes). Production code, everything above each file's first test,
 # never appends to a session's log through its handle anywhere else; Zig's own

@@ -5,6 +5,7 @@
 //! (`tests/tla/subagent/ViewWaits.tla` ShownWhenFree, NoStaleShown).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const recovery = @import("../recovery/recovery.zig");
 const types = @import("../shared/types.zig");
 
@@ -140,8 +141,8 @@ pub const WaitCardPrompt = struct {
             .retry => "Retry",
             .sign_in => "Sign in",
             .change_model => "Change model",
-            .open_screen => std.mem.print(buf, "Open {s}'s screen", .{self.nameText()}) catch "Open its screen",
-            .stop => std.mem.print(buf, "Stop {s}", .{self.nameText()}) catch "Stop the subagent",
+            .open_screen => fmt_rt.bufPrint(buf, "Open {s}'s screen", .{self.nameText()}) catch "Open its screen",
+            .stop => fmt_rt.bufPrint(buf, "Stop {s}", .{self.nameText()}) catch "Stop the subagent",
             .cancel => "Cancel this turn",
         };
     }

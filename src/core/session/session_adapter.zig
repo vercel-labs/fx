@@ -489,6 +489,20 @@ pub const Store = struct {
         return store.manager.isBusy(id) catch true;
     }
 
+    /// The PID of the process that has session `id` open, with one try of
+    /// its lock and no wait (`lockStatus`); null when the lock is free, the
+    /// holder recorded no PID, or the try fails, which is traced.
+    pub fn holderPid(store: *Store, id: []const u8) ?i64 {
+        const status = store.manager.lockStatus(id) catch |err| {
+            debug_trace.logf("session", "event=holder_pid_unread session={s} err={s}", .{ id, @errorName(err) });
+            return null;
+        };
+        return switch (status) {
+            .free => null,
+            .busy => |pid| pid,
+        };
+    }
+
     /// A child's whole history, read without its lock: every turn, oldest
     /// first. Free with `types.freeHistoryTurnSlice`.
     pub fn childHistory(store: *Store, alloc: Allocator, child_id: []const u8) ![]types.HistoryTurn {
@@ -2265,7 +2279,7 @@ pub const Session = struct {
     /// (D108).
     turn_cancel_marked: bool = false,
     /// The close reached this session (`markClosing`): from then on, until
-    /// fx exits, `writeHeld` refuses every end of a turn that did not
+    /// fx exits, `admit` refuses every end of a turn that did not
     /// complete, but the close's own, as it does for every session once the
     /// close began its marks (`close_latch.marksBegan`). Set and read only
     /// with `host.write_lock` held, which every write of the session holds,
@@ -2451,7 +2465,12 @@ pub const Session = struct {
     }
 
     /// As `resumeSession`, but SessionBusy at once when another process has
-    /// the session open, for the session picker (D38).
+    /// the session open, for the session picker (D38) and ACP's
+    /// `session/load` and `session/resume` (D109). An fx that is exiting
+    /// still holds the lock for a few ms, so this one try can say busy just
+    /// before the session frees. That is safe for ACP: the desktop app
+    /// watches the holder's PID with a kernel exit event and loads again the
+    /// moment it exits.
     pub fn resumeSessionWithoutWaiting(alloc: Allocator, store: *Store, target: Target, workspace: []const u8, host: Host) !*Session {
         return resumeWaiting(alloc, store, target, workspace, host, 0, store.notice);
     }
@@ -2561,18 +2580,28 @@ pub const Session = struct {
     fn write(self: *Session, events: []const sm.Event) WriteError!u64 {
         self.host.write_lock.lockUncancelable(io_mod.getIo());
         defer self.host.write_lock.unlock(io_mod.getIo());
-        return self.writeHeld(events);
+        return self.writeLocked(events);
     }
 
     pub const WriteError = sm.AppendError || error{
         /// The close reached the session, and the write would end a turn
-        /// that did not complete (`writeHeld`).
+        /// that did not complete (`admit`).
         TurnEndHeld,
     };
 
-    /// `write`'s body, for a caller that already holds `host.write_lock`.
-    /// The only place that appends to the session's log
-    /// (`scripts/check-session-log-writer-boundary.sh`).
+    /// `write`'s body, for a caller that already holds `host.write_lock`:
+    /// one batch, admitted and appended.
+    fn writeLocked(self: *Session, events: []const sm.Event) WriteError!u64 {
+        return self.writeHeld(try self.admit(events), events);
+    }
+
+    /// Proof that `admit` let one write of the session's log through;
+    /// `writeHeld` takes it for each batch of that write.
+    const Admitted = struct {};
+
+    /// The close's one decision on a write, read under `host.write_lock`,
+    /// which the caller holds for the whole write. `ends` holds the lines
+    /// of the write that can end a turn.
     ///
     /// Once the close began its marks (`close_latch.marksBegan`) or reached
     /// the session (`markClosing`), a turn that did not complete never ends
@@ -2594,11 +2623,25 @@ pub const Session = struct {
     /// doors: a request at `net_proxy.open`, a hook in the hooks host, a
     /// tool at its start, the session's close at `close`, and its host's
     /// exit at `closer.claimExit`.
-    fn writeHeld(self: *Session, events: []const sm.Event) WriteError!u64 {
-        if (endsTurnUnfinished(events) and !self.commit_completes and (self.closing or close_latch.marksBegan()) and !close_latch.runsClose()) {
+    ///
+    /// A write in more than one batch, such as a turn's first pieces that
+    /// need a blob (`writePieces`), is decided once, before any line or blob
+    /// of it lands, and its batches all append under that decision: a
+    /// refused write leaves the log and the blobs as they were
+    /// (`tests/tla/recovery/SessionHold.tla` RefusedWritesNothing).
+    fn admit(self: *Session, ends: []const sm.Event) error{TurnEndHeld}!Admitted {
+        if (endsTurnUnfinished(ends) and !self.commit_completes and (self.closing or close_latch.marksBegan()) and !close_latch.runsClose()) {
             debug_trace.logf("app", "event=close_hold step=turn_end session={s}", .{self.id()});
             return error.TurnEndHeld;
         }
+        return .{};
+    }
+
+    /// Appends one batch of a write that `admit` let through. The caller
+    /// holds `host.write_lock`. The only place that appends to the
+    /// session's log (`scripts/check-session-log-writer-boundary.sh`).
+    fn writeHeld(self: *Session, admitted: Admitted, events: []const sm.Event) sm.AppendError!u64 {
+        _ = admitted;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -2659,12 +2702,6 @@ pub const Session = struct {
     /// A copy of its capability that a background reader still holds keeps
     /// reading, and stores nothing more (D44).
     pub fn close(self: *Session) void {
-        // Once the close began its marks, the handle's close would end the
-        // open turn (`turn_interrupted` closed), a write `writeHeld` never
-        // sees, so it holds here until the closer ends fx, and the turn stays
-        // as the close left it (`tests/tla/recovery/HeadlessClose.tla`
-        // NoStepAfterClose).
-        if (self.turn_open and close_latch.marksBegan() and !close_latch.runsClose()) close_latch.holdWhileClosing("session_close");
         // Before the close, which forgets whether the log is on disk.
         const was_saved = self.saved();
         // A failed turn left open is closed as superseded, so readers drop it
@@ -2687,8 +2724,21 @@ pub const Session = struct {
                 debug_trace.logf("session", "event=sessions_v2_turn_closing_marked session={s} by=close", .{self.id()});
             }
         }
+        if (builtin.is_test) if (test_registry_leave) |hook| hook();
         unregisterOpenTurn(self);
         if (builtin.is_test) if (test_handle_closing) |hook| hook();
+        // The handle's close ends the open turn (`turn_interrupted` closed),
+        // a write `writeHeld` never sees. Once the close began its marks, it
+        // holds here until the closer ends fx, and the turn stays as the
+        // close left it. The marks are read only now, after the session left
+        // the closer's list: a close that read them earlier could be marked
+        // by the closer and still end the turn. A read that finds them not
+        // begun comes before the closer's list scan, which no longer finds
+        // the session, so its end stands as an early one
+        // (`tests/tla/recovery/SessionHold.tla` NoEndAfterMark). The turn's
+        // own mark comes before the leave, so a session that holds here
+        // carries a close mark either way (HeldIsMarked).
+        if (self.turn_open and close_latch.marksBegan() and !close_latch.runsClose()) close_latch.holdWhileClosing("session_close");
         self.host.detach();
         self.handle.close() catch |err| debug_trace.logf("session", "event=sessions_v2_close_failed session={s} err={s}", .{ self.id(), @errorName(err) });
         if (self.root) traceWiring("Close", self.id(), "", self.store.pid);
@@ -3558,7 +3608,7 @@ pub const Session = struct {
     /// of an open turn, decides.
     fn writeCancelMarkHeld(self: *Session) void {
         self.turn_cancel_marked = true;
-        _ = self.writeHeld(&.{.turn_cancelling}) catch |err| {
+        _ = self.writeLocked(&.{.turn_cancelling}) catch |err| {
             debug_trace.logf("session", "event=sessions_v2_cancel_mark_failed session={s} err={s}", .{ self.id(), @errorName(err) });
             return;
         };
@@ -3568,7 +3618,7 @@ pub const Session = struct {
 
     /// Writes the close mark into the open turn, once, and leaves the turn
     /// open; from then on the session refuses every other thread's end of a
-    /// turn that did not complete (`closing`, `writeHeld`). Called by
+    /// turn that did not complete (`closing`, `admit`). Called by
     /// `closeOpenTurns` under the registry lock, and by `close`. A turn the
     /// person cancelled gets no close mark: its cancel mark decides, and a
     /// cancel that reached the session after the close's wait for the marks,
@@ -3586,16 +3636,16 @@ pub const Session = struct {
             return false;
         }
         defer self.host.write_lock.unlock(io);
-        // Under the write lock, which `writeHeld` reads it under: from here
+        // Under the write lock, which `admit` reads it under: from here
         // on no end of a turn that did not complete lands, whatever the turn.
         self.closing = true;
         if (!self.turn_open or self.turn_stale or self.turn_closing_marked) return false;
-        // The cancel's mark is no end of the turn, so `writeHeld` takes it.
+        // The cancel's mark is no end of the turn, so `admit` lets it through.
         if (self.cancelAskedLocked()) {
             if (!self.turn_cancel_marked) self.writeCancelMarkHeld();
             return false;
         }
-        _ = self.writeHeld(&.{.{ .item = .{ .type = closing_type, .data = "{}" } }}) catch |err| {
+        _ = self.writeLocked(&.{.{ .item = .{ .type = closing_type, .data = "{}" } }}) catch |err| {
             debug_trace.logf("session", "event=sessions_v2_closing_failed session={s} err={s}", .{ self.id(), @errorName(err) });
             return false;
         };
@@ -4324,7 +4374,8 @@ pub const Session = struct {
 
     /// Appends `events` (already encoded) as items, then `tail`, starting
     /// the turn first if none is open. One durable batch, except that a
-    /// blob needs a published session with an open turn before it.
+    /// blob needs a published session with an open turn before it. Either
+    /// way one write, under one hold of `host.write_lock` and one `admit`.
     /// Writes `events` as the open turn's items, opening it first if it is
     /// not open. When the user piece is among them and someone other than
     /// the user wrote it, an `author` item follows it, once: a stream writes
@@ -4332,6 +4383,12 @@ pub const Session = struct {
     /// `opener` is the capture token of the turn written, as for
     /// `openTurnLocked`.
     fn writePieces(self: *Session, a: Allocator, events: []const Event, encoded: []const []u8, tail: []const sm.Event, author: types.MessageAuthor, opener: u64) !void {
+        const io = io_mod.getIo();
+        self.host.write_lock.lockUncancelable(io);
+        defer self.host.write_lock.unlock(io);
+        // One decision for every batch, blob, and line of this write, before
+        // any of it lands; only `tail` can end the turn (`admit`).
+        const admitted = try self.admit(tail);
         // Encoded before the turn opens: an item above the inline limit goes
         // to a blob, which needs a published session (`itemAs`).
         const reviews = try a.alloc(?[]u8, events.len);
@@ -4350,7 +4407,7 @@ pub const Session = struct {
                 if (display) |data| if (data.len > max_inline_piece_bytes) break true;
             } else false;
             if (needs_blob) {
-                _ = try self.write(batch.items);
+                _ = try self.writeHeld(admitted, batch.items);
                 self.startedTurn(opener);
                 batch.clearRetainingCapacity();
             }
@@ -4390,7 +4447,7 @@ pub const Session = struct {
         }
         try batch.appendSlice(a, tail);
         if (batch.items.len == 0) return;
-        _ = try self.write(batch.items);
+        _ = try self.writeHeld(admitted, batch.items);
         if (!self.turn_open) self.startedTurn(opener);
     }
 
@@ -8365,7 +8422,7 @@ const continued_extends_data = "{\"extends\":true}";
 const closing_type = "turn_closing";
 
 /// Holds the calling thread when the close refused its end of a turn
-/// (`Session.writeHeld`), until the closer ends fx: whatever it would do
+/// (`Session.admit`), until the closer ends fx: whatever it would do
 /// next, such as close its session, answer its client, or print the error,
 /// would say the turn ended, which the close left open
 /// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). Call it once
@@ -15668,6 +15725,112 @@ test "after the close's marks, closing a session whose turn is open holds and wr
     try testing.expectEqual(lines_before, lines_while_held);
 }
 
+test "a session's close that the closer's marks overtake, before or after it leaves the closer's list, holds with its turn marked once" {
+    // `tests/tla/recovery/SessionHold.tla` NoEndAfterMark and HeldIsMarked:
+    // the closer begins its marks and scans its list while the session's
+    // own close runs, once just before the session leaves the list and once
+    // just after. Each hook runs the closer on the close's own thread, which
+    // does not run the close.
+    const Closer = struct {
+        fn run() void {
+            test_registry_leave = null;
+            test_handle_closing = null;
+            close_latch.close();
+            close_latch.beginMarks();
+            _ = closeOpenTurns();
+        }
+    };
+    const Closing = struct {
+        session: *Session,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn close(self: *@This()) void {
+            self.session.close();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    defer close_latch.resetForTest();
+    defer test_registry_leave = null;
+    defer test_handle_closing = null;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    for ([_]bool{ true, false }) |before_leave| {
+        close_latch.resetForTest();
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        if (before_leave) test_registry_leave = Closer.run else test_handle_closing = Closer.run;
+        var closing = Closing{ .session = s };
+        const host = try std.Thread.spawn(.{}, Closing.close, .{&closing});
+        while (close_latch.heldForTest() == 0 and !closing.returned.load(.seq_cst)) {
+            // A failed yield only makes this wait look again sooner.
+            std.Thread.yield() catch {};
+        }
+        const returned_while_closing = closing.returned.load(.seq_cst);
+        const ends_while_held = try countKind(t.store.manager, id, .turn_interrupted);
+        const marks_while_held = try countItems(t.store.manager, id, closing_type);
+        // Ends the hold, as only a test can, so the close goes on.
+        close_latch.resetForTest();
+        host.join();
+        try testing.expect(!returned_while_closing);
+        try testing.expectEqual(@as(usize, 0), ends_while_held);
+        try testing.expectEqual(@as(usize, 1), marks_while_held);
+    }
+}
+
+test "a refused unfinished end that needs a blob writes nothing: no turn start, no line, and no blob" {
+    // `tests/tla/recovery/SessionHold.tla` RefusedWritesNothing: the turn is
+    // not open, so its first pieces would publish a turn start before the
+    // blob its long text needs, and the end comes last in the same write.
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("first", "done"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    const big = try testing.allocator.alloc(u8, max_inline_piece_bytes + 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const lines_before = try lineCount(t.store.manager, id);
+    const blobs_before = try countBlobs(&t, id);
+    // As `closer.saveAndStop` runs, before it reaches this session. With no
+    // latch set, the refused end returns instead of holding.
+    close_latch.beginMarks();
+    try testing.expectError(error.TurnEndHeld, s.commitTurn(.{ .interrupted = .{
+        .user = .{ .text = @constCast("next") },
+        .assistant = big,
+        .terminal_reason = .cancelled,
+    } }, types.ConversationLanguage.default()));
+    try testing.expect(!s.turn_open);
+    try testing.expectEqual(lines_before, try lineCount(t.store.manager, id));
+    try testing.expectEqual(blobs_before, try countBlobs(&t, id));
+}
+
+fn countBlobs(t: *TestHome, id: []const u8) !usize {
+    const io = io_mod.getIo();
+    const path = try std.Io.Dir.path.join(testing.allocator, &.{ t.store.manager.root_path, id, "blobs" });
+    defer testing.allocator.free(path);
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .file) n += 1;
+    }
+    return n;
+}
+
 test "a session the close's marks skip still refuses an unfinished end: one busy past the close's wait, and one whose turn starts later" {
     close_latch.resetForTest();
     defer close_latch.resetForTest();
@@ -22648,6 +22811,8 @@ var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void =
 /// Tests only: runs in `Session.close` and `dropImport` as the handle is about
 /// to close, where the closer on another thread can run.
 var test_handle_closing: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+/// Runs in `Session.close` just before the session leaves the closer's list.
+var test_registry_leave: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 /// Tests only: runs on the writing thread as a turn end is about to take the
 /// session's lock, so a test can run the close right there.

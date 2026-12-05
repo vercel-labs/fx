@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -183,10 +184,10 @@ pub fn expiredWaitCause(buf: []u8, expired: ExpiredWait) ?[]const u8 {
     if (expired.wait != .awaiting_head) return null;
     var bound_buf: [32]u8 = undefined;
     const bound = if (expired.bound_ms % 1000 == 0)
-        std.mem.print(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
+        fmt_rt.bufPrint(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
     else
-        std.mem.print(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
-    return std.mem.print(
+        fmt_rt.bufPrint(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
+    return fmt_rt.bufPrint(
         buf,
         "{s} did not send a first response within {s}; raise {s}",
         .{ expired.connection, bound, expired.wait.setting() },
@@ -200,7 +201,7 @@ pub fn expiredWaitDiagnostic(expired: ExpiredWait) ?types.ModelFailureDiagnostic
     var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
     const cause = expiredWaitCause(&cause_buf, expired) orelse return null;
     var text_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
-    const text = std.mem.print(&text_buf, "{s} for this connection in settings", .{cause}) catch return null;
+    const text = fmt_rt.bufPrint(&text_buf, "{s} for this connection in settings", .{cause}) catch return null;
     return types.ModelFailureDiagnostic.init(text);
 }
 
