@@ -4,6 +4,7 @@
 //! the runner owns the deadline and the cancel flag. Imports only `std`.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 
 pub const clone_deadline_ms: u64 = 60_000;
 pub const max_source_bytes: usize = 1024;
@@ -286,7 +287,7 @@ fn cloneInto(
     const dir = try std.Io.Dir.path.join(alloc, &.{ temp, clone_folder_name });
     const commit_ref: ?[]const u8 = if (git.ref) |ref| (if (isCommit(ref)) ref else null) else null;
 
-    var clone_args: std.ArrayList([]const u8) = .empty;
+    var clone_args: collections.List([]const u8) = .empty;
     defer clone_args.deinit(alloc);
     // --quiet keeps git's progress lines off stderr, so the first line of a
     // failure is git's own reason (`gitFailed`), never a folder fx made.
@@ -373,7 +374,7 @@ fn runGit(
 }
 
 fn gitArgv(alloc: std.mem.Allocator, dir: ?[]const u8, args: []const []const u8) ![]const []const u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
+    var argv: collections.List([]const u8) = .empty;
     errdefer argv.deinit(alloc);
     try argv.appendSlice(alloc, &.{ "git", "-c", hooks_off_config });
     if (dir) |path| try argv.appendSlice(alloc, &.{ "-C", path });
