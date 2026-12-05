@@ -936,6 +936,17 @@ pub const TurnUpdates = struct {
         defer audience.release();
         try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, with, without);
     }
+    /// Tells each member that lists `sh.fx/toolPresentation` that a call's command output
+    /// ended, where fx's terminal ends the call's output block: the call returned. A command that
+    /// still runs then, as one its call left running past its wait, can send more output after
+    /// it. A call without a card sends nothing.
+    pub fn sendCommandOutputComplete(self: *TurnUpdates, tool_call_id: []const u8) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolOutputCompleteUpdate(&update.writer, tool_call_id);
+        try self.deliverPresented(update.writer.buffered());
+    }
     /// Sends what a call's command output held back, escaped, once its
     /// output ends or its card gets its final update. A yielded command that
     /// still runs keeps its held character: its next bytes complete it, and

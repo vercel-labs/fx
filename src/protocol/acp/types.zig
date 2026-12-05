@@ -683,6 +683,14 @@ pub fn writeToolCallOutputUpdate(w: *std.Io.Writer, tool_call_id: []const u8, co
     try w.writeAll("}}}}");
 }
 
+/// The update that says a call's command output ended, for a client that lists
+/// `sh.fx/toolPresentation`: no content, and `complete` in `sh.fx/toolCall`'s `output`.
+pub fn writeToolOutputCompleteUpdate(w: *std.Io.Writer, tool_call_id: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"output\":{\"complete\":true}}}}");
+}
+
 /// The leader socket's answer, written as `_meta["sh.fx/leader"]`: this
 /// process's pid and the sessions it leads.
 pub const LeaderMeta = struct {

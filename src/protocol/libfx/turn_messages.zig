@@ -260,9 +260,16 @@ fn pushContextNotice(updates: *TurnUpdates, host: Host, text: []const u8, meta: 
     turn_updates.deliverContextNotice(updates, text, meta);
 }
 
+/// A call's command output ended: what it held back goes out, and then the mark that it ended,
+/// for a member that lists `sh.fx/toolPresentation`. The mark is display only, so a failed send
+/// is traced and the turn goes on.
 fn pushCommandOutputComplete(updates: *TurnUpdates, lifecycle_id: ?types.ToolLifecycleId) !void {
     const id = lifecycle_id orelse return;
     try updates.finishCommandOutput(id.call_id);
+    updates.sendCommandOutputComplete(id.call_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => debug_trace.logf("acp", "dropped a command output's end for ACP: call_id={s}: {s}", .{ id.call_id, @errorName(err) }),
+    };
 }
 
 /// The subagent whose call `call_id` is, for a check the parent answers
