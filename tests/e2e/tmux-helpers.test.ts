@@ -2056,7 +2056,11 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
 // read as code. A template literal, and the code in its `${...}`, may span
 // lines and nest, and that code stays code. A `/` starts a regex literal
 // where a value can start: at the start of the code, after an operator or an
-// opening bracket, or after a keyword such as `return`.
+// opening bracket, or after a keyword such as `return` or `else`. After
+// `x++`, `x--`, or a non-null `x!` a value ends, so a `/` there divides, and
+// a keyword after a `.` is a property name. A regex right after a control
+// statement's `)`, as in `if (x) /re/`, is read as a division: telling that
+// `)` from a call's needs a parser, and no file this scan reads has one.
 function codeLines(text: string): string[] {
   let inBlock = false;
   // The last code before here, across lines, to tell a regex from a division.
@@ -2065,7 +2069,9 @@ function codeLines(text: string): string[] {
   const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
   const regexMayStart = () => {
     const before = last.trimEnd();
-    return before === "" || /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /\b(return|typeof|case|in|of|delete|void|throw|new|yield|await)$/.test(before);
+    if (before === "") return true;
+    if (/(\+\+|--)$/.test(before) || /[\w$)\]]!$/.test(before)) return false;
+    return /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /(?<![.\w$])(return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(before);
   };
   return text.split("\n").map((line) => {
     let code = "";
@@ -2268,6 +2274,16 @@ test("heldReplyProblems reads a regex literal as one token, also with quotes, ba
   }
   // A slash after a value is a division, not a regex.
   expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // A regex after `else` or `do`, and a division after a non-null
+  // assertion, an increment, or a property named like a keyword.
+  for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
+    expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+  expect(heldReplyProblems("a.ts", heldSource("const half = count! / 2; i++ / 2; const x = a.of / 2; // endPending(pending)", serverWith("pending"))).problems).toEqual([
+    "a.ts:2: the server that holds replies in pending never ends them after a stop",
+  ]);
 });
 
 test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
