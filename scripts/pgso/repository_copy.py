@@ -95,6 +95,10 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error
+        # This function reads both pipes, so it closes them, before the
+        # group is stopped.
+        owned.callback(archive.stderr.close)
+        owned.callback(archive.stdout.close)
         read_error: OSError | tarfile.TarError | None = None
         try:
             try:

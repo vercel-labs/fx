@@ -69,16 +69,18 @@ def _signal_group(process: subprocess.Popen, signum: int) -> None:
 @contextlib.contextmanager
 def started(argv: Sequence[str | os.PathLike[str]], **options: object) -> Iterator[subprocess.Popen]:
     """`argv` started with `start` for the block. Leaving the block, by any
-    way, stops the child's group, closes its pipes, and waits for it."""
+    way, stops the child's group and waits for it. Each pipe belongs to the
+    code that reads it, which closes it: closing a pipe that another thread
+    still reads would wait for that read, which a process outside the group
+    can hold open."""
     with _passed_on() as signals:
         process = start(argv, **options)
-        with process:
-            try:
-                signals.arm()
-                yield process
-            finally:
-                signals.disarm()
-                stop(process)
+        try:
+            signals.arm()
+            yield process
+        finally:
+            signals.disarm()
+            stop(process)
 
 
 def run(
@@ -98,20 +100,36 @@ def run(
     if input is not None:
         options["stdin"] = subprocess.PIPE
     with started(argv, **options) as process:
-        try:
-            stdout, stderr = process.communicate(input, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            stop(process)
+        # Only this thread reads the pipes, so it closes them, however the
+        # run ends.
+        with _pipes_closed(process):
             try:
-                stdout, stderr = process.communicate(timeout=STOP_GRACE_SECONDS)
+                stdout, stderr = process.communicate(input, timeout=timeout_s)
             except subprocess.TimeoutExpired:
-                # A process that left the group holds the pipes open.
-                stdout = stderr = None
-            raise subprocess.TimeoutExpired(process.args, timeout_s, output=stdout, stderr=stderr) from None
+                stop(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=STOP_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    # A process that left the group holds the pipes open.
+                    stdout = stderr = None
+                raise subprocess.TimeoutExpired(process.args, timeout_s, output=stdout, stderr=stderr) from None
     completed = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
     if check:
         completed.check_returncode()
     return completed
+
+
+@contextlib.contextmanager
+def _pipes_closed(process: subprocess.Popen) -> Iterator[None]:
+    """Closes `process`'s pipes when the block ends, by any way."""
+    try:
+        yield
+    finally:
+        for pipe in (process.stdout, process.stderr, process.stdin):
+            if pipe is not None:
+                # Input not yet written has nobody to read it now.
+                with contextlib.suppress(BrokenPipeError):
+                    pipe.close()
 
 
 class _Signals:

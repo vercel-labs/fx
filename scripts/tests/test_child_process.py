@@ -154,6 +154,10 @@ class ChildProcessTests(Scratch):
             child_process.run(["sh", "-c", "echo out; exit 4"], timeout_s=10, check=True)
         self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
 
+    def test_run_needs_a_time_limit(self) -> None:
+        with self.assertRaises(TypeError):
+            child_process.run(["true"])
+
     def test_a_time_limit_stops_a_grandchild_that_holds_the_pipes(self) -> None:
         pid_file = self.folder / "pid"
         began = time.monotonic()
@@ -228,6 +232,40 @@ class ChildProcessTests(Scratch):
         self.assertEqual((0, "pipeline cancelled by SIGTERM\n"), (script.returncode, output))
         self.assertTrue(gone(pid), "the child still runs")
 
+    def test_ctrl_c_is_not_held_by_a_pipe_that_a_process_outside_the_group_holds(self) -> None:
+        # The gate of #4410: leaving the block closed the pipes, and a close
+        # waits for a read that another thread is in, which a process that
+        # left the group can hold open for as long as it runs.
+        fifo = self.fifo()
+        script = self.script(
+            """
+            import subprocess, sys, threading
+            from scripts import child_process
+            outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)"
+            # The outside process keeps only the child's stdout, the pipe
+            # under test, and none of the test's own.
+            child = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+            with child_process.started([sys.executable, "-c", child, sys.argv[1]], stdout=subprocess.PIPE) as process:
+                process.wait()
+                reader = threading.Thread(target=process.stdout.read, daemon=True)
+                reader.start()
+                print("reading", flush=True)
+                reader.join()
+            """,
+            str(fifo),
+        )
+        self.watch(read_pid(fifo))
+        self.assertEqual("reading\n", script.stdout.readline())
+        time.sleep(0.3)
+        script.send_signal(signal.SIGINT)
+        sent = time.monotonic()
+        try:
+            output, _ = script.communicate(timeout=END_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the script still runs {END_SECONDS} s after Ctrl-C")
+        self.assertLess(time.monotonic() - sent, child_process.STOP_GRACE_SECONDS)
+        self.assertIn("KeyboardInterrupt", output)
+
     def test_leaving_the_block_stops_what_is_left_of_the_group(self) -> None:
         pid_file = self.folder / "pid"
         # The grandchild ignores SIGTERM, and its parent ends at once.
@@ -292,7 +330,7 @@ class TimeLimitTests(Scratch):
     def test_a_gh_that_does_not_end_fails_the_report(self) -> None:
         self.fake("gh", "exec sleep 20")
         with mock.patch.object(fuzz_nightly, "GH_SECONDS", 0.5):
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaisesRegex(fuzz_nightly.FuzzNightlyError, r"^gh issue did not finish in 0\.5 s$"):
                 fuzz_nightly.run_gh(["issue", "list"], None)
 
 

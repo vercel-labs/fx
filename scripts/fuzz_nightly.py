@@ -387,9 +387,12 @@ GhRunner = Callable[[Sequence[str], str | None], str]
 
 
 def run_gh(args: Sequence[str], stdin: str | None) -> str:
-    completed = child_process.run(
-        ["gh", *args], timeout_s=GH_SECONDS, input=stdin, text=True, check=True
-    )
+    try:
+        completed = child_process.run(
+            ["gh", *args], timeout_s=GH_SECONDS, input=stdin, text=True, check=True
+        )
+    except subprocess.TimeoutExpired:
+        raise FuzzNightlyError(f"gh {args[0]} did not finish in {GH_SECONDS} s") from None
     return completed.stdout
 
 
