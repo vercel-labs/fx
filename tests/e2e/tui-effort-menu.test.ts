@@ -1254,13 +1254,20 @@ test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does 
 // session list, the MCP list, the command skills menu, and the model picker.
 // Under each, the composer text is only that query.
 
+/// Waits for the catalog that Enter opens after "/help". The command menu
+/// that typing "/help" opens shows "Commands" too, so wait for the
+/// catalog's own footer.
+async function waitForHelpCatalog(session: TmuxSession): Promise<void> {
+  await session.waitForPane((pane) => pane.includes("tab category"), 5_000);
+}
+
 test.skipIf(!tmuxAvailable())("in the /help menu, a pasted image path stays query text and the next prompt carries no image", async () => {
   const current = await launch();
   const { session, gateway } = current;
   const image = join(current.root, "workspace", "secret.png");
   writeFileSync(image, Buffer.from(ONE_PIXEL_PNG, "base64"));
   await session.sendText("/help");
-  await session.waitForText("Commands", 5_000);
+  await waitForHelpCatalog(session);
   await bracketPaste(session, image);
   await session.waitForPane((pane) => pane.includes("secret.png") && !pane.includes("[Image 1]"), 5_000);
   await session.sendKeys("Escape");
@@ -1279,7 +1286,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, Space after a model name switc
   const current = await launch();
   const { session } = current;
   await session.sendText("/help");
-  await session.waitForText("Commands", 5_000);
+  await waitForHelpCatalog(session);
   await session.sendLiteral(`/model ${PLAIN_MODEL}`);
   await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
@@ -1303,7 +1310,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   });
   const { session } = current;
   await session.sendText("/help");
-  await session.waitForText("Commands", 5_000);
+  await waitForHelpCatalog(session);
   await bracketPaste(session, "$demo");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");

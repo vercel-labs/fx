@@ -11,6 +11,7 @@ import {
   type FSWatcher,
 } from "node:fs";
 import { join } from "node:path";
+import { endPending, untilStopped } from "../../../e2e/fixtures/held-replies";
 import { testEnvironment, worktree } from "../lib/context";
 import type { GeminiAuthEvent } from "./trace";
 
@@ -426,10 +427,12 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
     );
   }
 
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const tokenMatch = /^\/([^/]+)\/token$/.exec(url.pathname);
       if (request.method === "POST" && tokenMatch) {
@@ -439,7 +442,7 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
         return handleGemini(request);
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake Google stopped"),
   });
 
   const baseUrl = `http://127.0.0.1:${server.port}`;
@@ -447,6 +450,10 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
   return {
     home,
     baseUrl,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     events,
     tokenRequests,
     syncDiskState,
@@ -486,6 +493,7 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
       }
       openControllers.clear();
       server.stop(true);
+      endPending(pending);
     },
   };
 }

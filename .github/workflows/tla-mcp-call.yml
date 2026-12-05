@@ -31,7 +31,10 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'ci:tla-mcp-call') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-mcp-call'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # The model with agents and turns takes 24 to 41 minutes on this runner
+    # (616,525 states in MCMcpCall.cfg, 702,000 transitions driven through
+    # the core), so 60 leaves room without letting a hang run long.
+    timeout-minutes: 60
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""

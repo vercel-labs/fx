@@ -812,20 +812,21 @@ fn reasonText(state: *const State) []const u8 {
     };
 }
 
+/// A wait names the try at its end, as the resend's own line and the failed
+/// call's Ctrl+O line do (`nextAutomaticTry`), so one retry reads one way.
 fn waitingStatus(state: *const State, now_ms: u64) Status {
     const remaining_ms = state.wait_until_ms -| now_ms;
     const next = Clock.of(@max(1, (remaining_ms +| 999) / 1000));
-    const text = if (state.cause == .offline)
-        textOf("{s} · next try in {s}", .{ reasonText(state), next.slice() })
-    else
-        textOf("{s} · next try in {s} · attempt {d}", .{ reasonText(state), next.slice(), state.attempt });
-    return .{ .kind = .waiting, .text = text };
+    return .{
+        .kind = .waiting,
+        .text = textOf("{s} · retrying in {s} (try {d})", .{ reasonText(state), next.slice(), state.attempt +| 1 }),
+    };
 }
 
 fn retryingStatus(state: *const State) Status {
     const text = switch (state.retry_label) {
         .compacting => constText("Conversation too long · compacting, then retrying"),
-        .resuming => textOf("Resuming the interrupted request · attempt {d}", .{state.attempt}),
+        .resuming => textOf("Resuming the interrupted request (try {d})", .{state.attempt}),
         .after_sign_in => textOf("Signed in · retrying (try {d})", .{state.attempt}),
         .after_user => textOf("Retrying (try {d})", .{state.attempt}),
         // 34 columns, so it needs no short form.
@@ -1123,7 +1124,7 @@ test "a failure's own words name it in the wait and the resend, and a failure wi
 
     const named = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = words } }, 19_000);
     try testing.expectEqual(Status.Kind.waiting, named.status.?.kind);
-    try testing.expectEqualStrings(words ++ " · next try in 1s · attempt 1", named.status.?.text.slice());
+    try testing.expectEqualStrings(words ++ " · retrying in 1s (try 2)", named.status.?.text.slice());
     const named_retry = tickUntilSend(&state, 19_000);
     try testing.expectEqualStrings(words ++ " · retrying (try 2)", named_retry.plan.status.?.text.slice());
     // The record never holds the words.
@@ -1132,12 +1133,12 @@ test "a failure's own words name it in the wait and the resend, and a failure wi
     try testing.expectEqual(@as(u8, 0), restored.cause_text.len);
 
     const dropped = fail(&state, .dropped, named_retry.at_ms + 500);
-    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · next try in "));
+    try testing.expect(startsWith(dropped.status.?.text.slice(), "Connection lost · retrying in "));
     const dropped_retry = tickUntilSend(&state, named_retry.at_ms + 500);
     try testing.expectEqualStrings("Connection lost · retrying (try 3)", dropped_retry.plan.status.?.text.slice());
 
     const server = fail(&state, .server, dropped_retry.at_ms + 500);
-    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · next try in "));
+    try testing.expect(startsWith(server.status.?.text.slice(), "Gateway error · retrying in "));
 }
 
 test "words longer than the status line takes leave the kind's name" {
@@ -1145,7 +1146,7 @@ test "words longer than the status line takes leave the kind's name" {
     var state: State = .{};
     _ = startNew(&state, 10_000, false);
     const failed = step(&state, .{ .failed = .{ .kind = .dropped, .cause_text = &words } }, 19_000);
-    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", failed.status.?.text.slice());
 }
 
 test "an unreadable reply waits and resends as a dropped connection does, under its own name" {
@@ -1153,7 +1154,7 @@ test "an unreadable reply waits and resends as a dropped connection does, under 
     _ = startNew(&state, 10_000, false);
     const failed = fail(&state, .unreadable, 19_000);
     try testing.expect(failed.send == null);
-    try testing.expectEqualStrings("Unreadable reply · next try in 1s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Unreadable reply · retrying in 1s (try 2)", failed.status.?.text.slice());
     const retry = tickUntilSend(&state, 19_000);
     try testing.expectEqualStrings("Unreadable reply · retrying (try 2)", retry.plan.status.?.text.slice());
     // A relaunch reads the cause back from the record.
@@ -1172,7 +1173,7 @@ test "a dropped connection waits, retries, and clears at the first byte" {
     try testing.expect(failed.save != null);
     try testing.expect(failed.send == null);
     try testing.expectEqual(Status.Kind.waiting, failed.status.?.kind);
-    try testing.expectEqualStrings("Connection lost · next try in 1s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Connection lost · retrying in 1s (try 2)", failed.status.?.text.slice());
 
     const retry = tickUntilSend(&state, 19_000);
     try testing.expect(retry.plan.save != null);
@@ -1193,11 +1194,11 @@ test "the countdown updates once a second while waiting" {
     var state: State = .{};
     _ = startNew(&state, 0, false);
     const failed = step(&state, .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = 5_000 } }, 1_000);
-    try testing.expectEqualStrings("Rate limited · next try in 5s · attempt 1", failed.status.?.text.slice());
+    try testing.expectEqualStrings("Rate limited · retrying in 5s (try 2)", failed.status.?.text.slice());
     // The same second shows the same text, so there is nothing to redraw.
     try testing.expectEqual(Plan{}, step(&state, .tick, 1_000));
     const later = step(&state, .tick, 2_000);
-    try testing.expectEqualStrings("Rate limited · next try in 4s · attempt 1", later.status.?.text.slice());
+    try testing.expectEqualStrings("Rate limited · retrying in 4s (try 2)", later.status.?.text.slice());
 }
 
 test "a resend keeps its retry status while the model is silent, until the first byte" {
@@ -1265,7 +1266,7 @@ test "a resumed request's try goes on from the try that was cut off" {
     const plan = step(&resumed, .{ .start = .{ .resume_from = first.save.? } }, 60_000);
     try testing.expect(plan.send != null);
     try testing.expectEqual(@as(u16, 2), currentTry(&resumed));
-    try testing.expectEqualStrings("Resuming the interrupted request · attempt 2", plan.status.?.text.slice());
+    try testing.expectEqualStrings("Resuming the interrupted request (try 2)", plan.status.?.text.slice());
 }
 
 test "a quick refusal goes from the retry status straight to its countdown" {
@@ -1276,7 +1277,7 @@ test "a quick refusal goes from the retry status straight to its countdown" {
     try testing.expectEqual(Plan{}, step(&state, .tick, retry.at_ms + 1_000));
     const refused = step(&state, .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = 2_000 } }, retry.at_ms + 1_500);
     try testing.expectEqual(Status.Kind.waiting, refused.status.?.kind);
-    try testing.expectEqualStrings("Rate limited · next try in 2s · attempt 2", refused.status.?.text.slice());
+    try testing.expectEqualStrings("Rate limited · retrying in 2s (try 3)", refused.status.?.text.slice());
 }
 
 test "a resend that fails after a long silence shows its countdown again" {
@@ -1288,8 +1289,8 @@ test "a resend that fails after a long silence shows its countdown again" {
     // The dead-peer probes fail a silent connection after 45 seconds.
     const failed = fail(&state, .dropped, retry.at_ms + 45_000);
     try testing.expectEqual(Status.Kind.waiting, failed.status.?.kind);
-    try testing.expect(startsWith(failed.status.?.text.slice(), "Connection lost · next try in "));
-    try testing.expect(std.mem.endsWith(u8, failed.status.?.text.slice(), " · attempt 2"));
+    try testing.expect(startsWith(failed.status.?.text.slice(), "Connection lost · retrying in "));
+    try testing.expect(std.mem.endsWith(u8, failed.status.?.text.slice(), " (try 3)"));
 }
 
 test "a healthy request shows nothing" {
@@ -1349,7 +1350,7 @@ test "offline retries every few seconds and never escalates" {
     for (expected) |wait_ms| {
         const plan = fail(&state, .offline, now_ms);
         try testing.expectEqual(now_ms + wait_ms, state.wait_until_ms);
-        try testing.expect(startsWith(plan.status.?.text.slice(), "Offline · next try in "));
+        try testing.expect(startsWith(plan.status.?.text.slice(), "Offline · retrying in "));
         now_ms = tickUntilSend(&state, now_ms).at_ms;
     }
     try testing.expectEqual(Flags{}, state.flags);
@@ -1620,7 +1621,7 @@ test "a refused login waits and resends like a gateway error, and keeps Fast" {
         const plan = fail(&state, .refused, now_ms);
         try testing.expect(plan.send == null);
         try testing.expectEqual(Status.Kind.waiting, plan.status.?.kind);
-        try testing.expect(startsWith(plan.status.?.text.slice(), "Gateway refused the login · next try in "));
+        try testing.expect(startsWith(plan.status.?.text.slice(), "Gateway refused the login · retrying in "));
         if (i == 0) try testing.expect(state.wait_until_ms - now_ms >= 800 and state.wait_until_ms - now_ms <= 1_000);
         const retry = tickUntilSend(&state, now_ms);
         try testing.expect(!retry.plan.send.?.no_fast);
@@ -1708,7 +1709,7 @@ test "a closed window resumes without a question" {
         state = .{};
         const resumed = step(&state, .{ .start = .{ .resume_from = record } }, 100);
         try testing.expect(resumed.send != null);
-        try testing.expect(startsWith(resumed.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+        try testing.expect(startsWith(resumed.status.?.text.slice(), "Resuming the interrupted request (try "));
     }
 }
 
@@ -1772,7 +1773,7 @@ test "two crashes resend at once with no question" {
     const plan = step(&state, .{ .start = .{ .resume_from = record, .crashes = 2 } }, 50);
     try testing.expectEqual(Send{}, plan.send.?);
     try testing.expectEqual(Status.Kind.retrying, plan.status.?.kind);
-    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request (try "));
 }
 
 /// The record a request saved while it waited for a quota question, with its
@@ -1796,14 +1797,14 @@ test "a record waiting on the old crash question resends at once" {
     var state: State = .{};
     const plan = step(&state, .{ .start = .{ .resume_from = recordWithNeedByte(6) } }, 50);
     try testing.expectEqual(Send{}, plan.send.?);
-    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request (try "));
 }
 
 test "a record waiting on the old day-old question resends at once" {
     var state: State = .{};
     const plan = step(&state, .{ .start = .{ .resume_from = recordWithNeedByte(7) } }, 50);
     try testing.expectEqual(Send{}, plan.send.?);
-    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request · attempt "));
+    try testing.expect(startsWith(plan.status.?.text.slice(), "Resuming the interrupted request (try "));
 }
 
 test "a record an older fx saved with byte 7 set resumes and sends" {
