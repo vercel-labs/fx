@@ -14735,7 +14735,7 @@ test "handleKernelSteer refuses each bad steer with its code and text, and answe
 
     const oversized = try arena.alloc(u8, libfx_steering.max_message_bytes + 1);
     @memset(oversized, 'a');
-    const too_big = try std.fmt.allocPrint(arena, "{{\"sessionId\":\"s-steer\",\"text\":\"{s}\"}}", .{oversized});
+    const too_big = try arena.print("{{\"sessionId\":\"s-steer\",\"text\":\"{s}\"}}", .{oversized});
     try expectRefused(
         try steerReply(&state, arena, &frames, too_big),
         "\"code\":-32602",
