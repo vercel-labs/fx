@@ -633,6 +633,9 @@ pub const StateSnapshot = struct {
     cancel_continues_turn: bool = false,
     pending_permission_request: ?permission_request.OwnedPermissionRequest = null,
     pending_permission_review: ?PendingPermissionReview = null,
+    /// The pending request is a command's `fx mcp call`, which the person
+    /// answers whether or not a turn runs (`requestPermissionAnyTime`).
+    pending_permission_any_time: bool = false,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -3461,6 +3464,8 @@ pub const WorkerRuntime = struct {
                     null
             else
                 null,
+            .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
+                self.pending_permission_any_time,
         };
     }
 
@@ -10465,13 +10470,35 @@ test "a command's fx mcp call asks at once while no turn runs, and its answer re
     var state = PermissionThreadState{};
     const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fx mcp call?" });
     const request_id = try waitForPermissionLabel(&runtime, "Allow fx mcp call?");
+    // The screen learns that the person answers it, turn or not, so a
+    // subagent's is never left to main (`app_agents_runtime` parentRoutedApproval).
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(waiting.pending_permission_any_time);
     try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
     thread.join();
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), state.decision);
     var after = try runtime.snapshotState(alloc);
     defer after.deinit(alloc);
     try std.testing.expect(after.pending_permission_request == null);
+    try std.testing.expect(!after.pending_permission_any_time);
     try std.testing.expect(!runtime.pending_permission_any_time);
+}
+
+test "a turn's own permission request is not marked as a command's fx mcp call" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(!waiting.pending_permission_any_time);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    thread.join();
 }
 
 test "permission blocking handles submit and stop" {

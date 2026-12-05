@@ -2949,28 +2949,6 @@ pub fn workerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
     };
 }
 
-fn requestWorkerPermissionAnyTime(
-    raw: *anyopaque,
-    alloc: Allocator,
-    request: permission_request.PermissionRequest,
-    _: ToolCall,
-    review: ?*const diff_mod.FileReview,
-    _: ?[]const PermissionGrant,
-) anyerror!permission_request.OwnedPermissionResponse {
-    const worker: *WorkerRuntime = @ptrCast(@alignCast(raw));
-    return worker.requestPermissionAnyTime(alloc, request, review);
-}
-
-/// `workerPrompter` for a command's `fx mcp call` in the terminal app: the
-/// person is asked on screen at once, whether or not a turn runs.
-pub fn anyTimeWorkerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
-    return .{
-        .context = @ptrCast(worker),
-        .request_fn = requestWorkerPermissionAnyTime,
-        .person_answers = true,
-    };
-}
-
 fn copyPermissionFeedback(
     arena: Allocator,
     response: *const permission_request.OwnedPermissionResponse,
