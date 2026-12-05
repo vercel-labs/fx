@@ -300,7 +300,8 @@ const CommandPosition = union(enum) { effect: ?DestructiveEffect, su_script: SuS
 /// `<`, and `warning_in_su_script` refuses a first command that opens one.
 /// Its words are read with `nextCommandArgument`, so the program comes after
 /// the assignments and the redirections before it, as in `CI=a<(pwd) rm` or
-/// `&>/dev/null rm`.
+/// `&>/dev/null rm`. Here and in the readers it calls, a name or an option
+/// is compared without its line continuations (`max_joined_word_bytes`).
 fn readCommandPosition(command: []const u8, digits: command_classification.RedirectDigits) CommandPosition {
     var current = command;
     while (true) {
@@ -308,23 +309,33 @@ fn readCommandPosition(command: []const u8, digits: command_classification.Redir
         while (command_classification.startsAssignment(first.text)) {
             first = command_classification.nextCommandArgument(current, first.end, digits) orelse return .{ .effect = null };
         }
+        var name_buffer: [max_joined_word_bytes]u8 = undefined;
+        const name = command_classification.joinedWord(first.text, &name_buffer);
 
-        if (std.mem.eql(u8, first.text, "su")) {
+        if (std.mem.eql(u8, name, "su")) {
             return if (su_command_tail(current, first.end, digits)) |script| .{ .su_script = script } else .{ .effect = null };
         }
-        if (privileged_command_tail(current, first, digits)) |tail| {
+        if (privileged_command_tail(current, name, first.end, digits)) |tail| {
             current = tail;
             continue;
         }
 
         const rest = current[first.end..];
-        return .{ .effect = git_destructive_effect(first.text, rest, digits) orelse file_removal_effect(first.text, rest, digits) };
+        return .{ .effect = git_destructive_effect(name, rest, digits) orelse file_removal_effect(name, rest, digits) };
     }
 }
 
-fn privileged_command_tail(command: []const u8, first: command_classification.Token, digits: command_classification.RedirectDigits) ?[]const u8 {
-    if (std.mem.eql(u8, first.text, "sudo") or std.mem.eql(u8, first.text, "doas")) {
-        return sudo_like_command_tail(command, first.end, digits);
+/// The longest word that the readers of a command position compare without
+/// its line continuations, as the shell reads `r\<newline>m` as `rm` and
+/// `-\<newline>-hard` as `--hard`. They compare each word so, as a `$` before
+/// the word, as in `CI=$(echo 1) r\<newline>m`, keeps
+/// `joinLineContinuations` from joining the command first. A longer word is
+/// compared as written.
+const max_joined_word_bytes = 256;
+
+fn privileged_command_tail(command: []const u8, name: []const u8, end: usize, digits: command_classification.RedirectDigits) ?[]const u8 {
+    if (std.mem.eql(u8, name, "sudo") or std.mem.eql(u8, name, "doas")) {
+        return sudo_like_command_tail(command, end, digits);
     }
     return null;
 }
@@ -465,7 +476,9 @@ const SuScript = struct { text: []const u8, double_quoted: bool = false };
 fn sudo_like_command_tail(command: []const u8, start: usize, digits: command_classification.RedirectDigits) ?[]const u8 {
     var cursor = start;
     while (command_classification.nextCommandArgument(command, cursor, digits)) |token| {
-        if (std.mem.eql(u8, token.text, "--")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (std.mem.eql(u8, text, "--")) {
             const next = command_classification.nextCommandArgument(command, token.end, digits) orelse return null;
             return command[next.start..];
         }
@@ -473,8 +486,8 @@ fn sudo_like_command_tail(command: []const u8, start: usize, digits: command_cla
             cursor = token.end;
             continue;
         }
-        if (std.mem.startsWith(u8, token.text, "-")) {
-            if (privilege_option_takes_value(token.text)) {
+        if (std.mem.startsWith(u8, text, "-")) {
+            if (privilege_option_takes_value(text)) {
                 const value = command_classification.nextCommandArgument(command, token.end, digits) orelse return null;
                 cursor = value.end;
             } else {
@@ -511,7 +524,8 @@ fn privilege_option_takes_value(option: []const u8) bool {
 fn su_command_tail(command: []const u8, start: usize, digits: command_classification.RedirectDigits) ?SuScript {
     var cursor = start;
     while (command_classification.nextCommandArgument(command, cursor, digits)) |token| {
-        if (std.mem.eql(u8, token.text, "-c")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        if (std.mem.eql(u8, command_classification.joinedWord(token.text, &buffer), "-c")) {
             return parse_su_command_argument(command, token.end, digits);
         }
         cursor = token.end;
@@ -550,16 +564,18 @@ fn git_destructive_effect(command_name: []const u8, rest: []const u8, digits: co
     if (!std.mem.eql(u8, std.Io.Dir.path.basename(command_name), "git")) return null;
 
     const sub = git_subcommand(rest, digits) orelse return null;
-    const args = git_effect_args(sub.text, rest[sub.end..], digits);
+    var sub_buffer: [max_joined_word_bytes]u8 = undefined;
+    const sub_name = command_classification.joinedWord(sub.text, &sub_buffer);
+    const args = git_effect_args(sub_name, rest[sub.end..], digits);
 
     if (!args.supported or args.help_or_version) return null;
-    if (std.mem.eql(u8, sub.text, "reset") and args.hard_reset) {
+    if (std.mem.eql(u8, sub_name, "reset") and args.hard_reset) {
         return .discard_version_control_state;
     }
-    if (std.mem.eql(u8, sub.text, "clean") and !args.dry_run) {
+    if (std.mem.eql(u8, sub_name, "clean") and !args.dry_run) {
         return .remove_files;
     }
-    if (std.mem.eql(u8, sub.text, "rm") and
+    if (std.mem.eql(u8, sub_name, "rm") and
         !args.dry_run and
         args.has_operand)
     {
@@ -582,7 +598,9 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
         offset = token.end;
-        if (options and std.mem.eql(u8, token.text, "--")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (options and std.mem.eql(u8, text, "--")) {
             options = false;
             continue;
         }
@@ -591,14 +609,14 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
             continue;
         }
         if (std.mem.eql(u8, subcommand, "clean")) {
-            if (clean_exclude_short_index(token.text)) |exclude_index| {
-                if (std.mem.findScalar(u8, token.text[1..exclude_index], 'n') != null) {
+            if (clean_exclude_short_index(text)) |exclude_index| {
+                if (std.mem.findScalar(u8, text[1..exclude_index], 'n') != null) {
                     args.dry_run = true;
                 }
-                if (std.mem.findScalar(u8, token.text[1..exclude_index], 'h') != null) {
+                if (std.mem.findScalar(u8, text[1..exclude_index], 'h') != null) {
                     args.help_or_version = true;
                 }
-                if (exclude_index + 1 == token.text.len) {
+                if (exclude_index + 1 == text.len) {
                     const pattern = command_classification.nextCommandArgument(rest, offset, digits) orelse {
                         args.supported = false;
                         break;
@@ -607,7 +625,7 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
                 }
                 continue;
             }
-            if (std.mem.eql(u8, token.text, "--exclude")) {
+            if (std.mem.eql(u8, text, "--exclude")) {
                 const pattern = command_classification.nextCommandArgument(rest, offset, digits) orelse {
                     args.supported = false;
                     break;
@@ -615,20 +633,20 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
                 offset = pattern.end;
                 continue;
             }
-            if (std.mem.startsWith(u8, token.text, "--exclude=")) {
-                if (token.text.len == "--exclude=".len) args.supported = false;
+            if (std.mem.startsWith(u8, text, "--exclude=")) {
+                if (text.len == "--exclude=".len) args.supported = false;
                 continue;
             }
         }
-        if (std.mem.eql(u8, token.text, "--help") or
-            std.mem.eql(u8, token.text, "--version") or
-            std.mem.eql(u8, token.text, "-h") or
-            short_option_contains(token.text, 'h')) args.help_or_version = true;
-        if (std.mem.eql(u8, token.text, "--hard")) args.hard_reset = true;
-        if (std.mem.eql(u8, token.text, "--dry-run") or
-            std.mem.eql(u8, token.text, "-n") or
-            short_option_contains(token.text, 'n')) args.dry_run = true;
-        if (std.mem.eql(u8, token.text, "--pathspec-from-file") and
+        if (std.mem.eql(u8, text, "--help") or
+            std.mem.eql(u8, text, "--version") or
+            std.mem.eql(u8, text, "-h") or
+            short_option_contains(text, 'h')) args.help_or_version = true;
+        if (std.mem.eql(u8, text, "--hard")) args.hard_reset = true;
+        if (std.mem.eql(u8, text, "--dry-run") or
+            std.mem.eql(u8, text, "-n") or
+            short_option_contains(text, 'n')) args.dry_run = true;
+        if (std.mem.eql(u8, text, "--pathspec-from-file") and
             !std.mem.eql(u8, subcommand, "clean"))
         {
             const path = command_classification.nextCommandArgument(rest, offset, digits) orelse break;
@@ -637,13 +655,13 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
             continue;
         }
         if (!std.mem.eql(u8, subcommand, "clean") and
-            std.mem.startsWith(u8, token.text, "--pathspec-from-file=") and
-            token.text.len > "--pathspec-from-file=".len)
+            std.mem.startsWith(u8, text, "--pathspec-from-file=") and
+            text.len > "--pathspec-from-file=".len)
         {
             args.has_operand = true;
             continue;
         }
-        if (!std.mem.startsWith(u8, token.text, "-")) args.has_operand = true;
+        if (!std.mem.startsWith(u8, text, "-")) args.has_operand = true;
     }
     return args;
 }
@@ -664,17 +682,19 @@ fn short_option_contains(option: []const u8, needle: u8) bool {
 fn git_subcommand(rest: []const u8, digits: command_classification.RedirectDigits) ?command_classification.Token {
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
-        if (std.mem.eql(u8, token.text, "--")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (std.mem.eql(u8, text, "--")) {
             return command_classification.nextCommandArgument(rest, token.end, digits);
         }
-        if (!std.mem.startsWith(u8, token.text, "-")) return token;
-        if (git_global_option_takes_value(token.text)) {
+        if (!std.mem.startsWith(u8, text, "-")) return token;
+        if (git_global_option_takes_value(text)) {
             const value = command_classification.nextCommandArgument(rest, token.end, digits) orelse return null;
             offset = value.end;
             continue;
         }
-        if (git_global_option_has_inline_value(token.text) or
-            git_global_flag(token.text))
+        if (git_global_option_has_inline_value(text) or
+            git_global_flag(text))
         {
             offset = token.end;
             continue;
@@ -736,20 +756,22 @@ fn removal_has_operand(executable: []const u8, rest: []const u8, digits: command
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
         offset = token.end;
-        if (std.mem.eql(u8, token.text, "--help") or
-            std.mem.eql(u8, token.text, "--version")) return false;
-        if (std.mem.eql(u8, token.text, "--")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (std.mem.eql(u8, text, "--help") or
+            std.mem.eql(u8, text, "--version")) return false;
+        if (std.mem.eql(u8, text, "--")) {
             return command_classification.nextCommandArgument(rest, offset, digits) != null;
         }
         if (std.mem.eql(u8, executable, "shred") and
-            shred_option_takes_value(token.text))
+            shred_option_takes_value(text))
         {
             const value = command_classification.nextCommandArgument(rest, offset, digits) orelse return false;
             offset = value.end;
             continue;
         }
-        if (std.mem.eql(u8, token.text, "-") or
-            !std.mem.startsWith(u8, token.text, "-")) return true;
+        if (std.mem.eql(u8, text, "-") or
+            !std.mem.startsWith(u8, text, "-")) return true;
     }
     return false;
 }
@@ -1855,6 +1877,9 @@ test "semantic annotation reads a redirection to stdout as part of the command" 
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b <&0", 1, "").?);
     // `>|` writes the file `grep`, so `ls` ran last and its exit means nothing here.
     try std.testing.expect(semantic_exit_annotation("ls >| grep", 1, "") == null);
+    // A redirection before the program or in its word only redirects, so `grep` ran last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo ok; >/dev/null grep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("CI=1 grep>/dev/null foo", 1, "").?);
 }
 
 test "command risk note sees a substitution opened across a line continuation" {
@@ -2005,6 +2030,46 @@ test "command risk note joins the line continuations of an su -c script" {
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git \\\nreset --hard'").?);
     try std.testing.expect(command_risk_note_for("su -c 'rm \\\n--help'") == null);
     try std.testing.expect(command_risk_note_for("su -c 'rm \\\n'") == null);
+}
+
+test "command risk note reads names and options that line continuations split after a $" {
+    // A `$` keeps the policy from joining the lines first, and sh, dash,
+    // bash, and zsh still remove each pair before they split words, so they
+    // run `rm`, `sudo -u root rm`, and `git reset --hard`.
+    const remove = "note: command may remove files forcefully";
+    const discard = "note: command may discard version-control state";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "CI=$(echo 1) r\\\nm -rf /tmp/x", remove },
+        .{ "CI=$(echo 1) /bin/r\\\nm -rf /tmp/x", remove },
+        .{ "su -c 'CI=$(echo 1) s\\\nudo rm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=$(echo 1) sudo -\\\nu root rm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=$(echo 1) sudo -\\\n- r\\\nm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=$(echo 1) s\\\nu -\\\nc \"rm -rf /tmp/x\"'", remove },
+        .{ "CI=$(echo 1) g\\\nit reset -\\\n-hard", discard },
+        .{ "CI=$(echo 1) git cl\\\nean -f\\\nd", remove },
+        .{ "CI=$(echo 1) git -\\\nC /tmp/r reset --hard", discard },
+        // `-n` takes `3`, so shred gets no file.
+        .{ "CI=$(echo 1) shred -\\\nn 3", null },
+        .{ "CI=$(echo 1) r\\\nm -\\\n-help", null },
+        .{ "CI=$(echo 1) git reset -\\\n-soft", null },
+        .{ "CI=$(echo 1) git clean -\\\nn", null },
+        .{ "su -c 'CI=$(echo 1) sudo -\\\nu root'", null },
+        // In single quotes the pair is a part of the name, so the program is no `rm`.
+        .{ "CI=$(echo 1) 'r\\\nm' -rf /tmp/x", null },
+    }) |case| {
+        const note = command_risk_note_for(case[0]);
+        std.testing.expectEqualStrings(case[1] orelse "none", note orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+
+    // A word longer than the buffer is compared as written: an operand still
+    // starts with its first byte.
+    const alloc = std.testing.allocator;
+    const long = try std.mem.concat(alloc, u8, &.{ "CI=$(echo 1) rm -rf /tmp/", &@as([max_joined_word_bytes]u8, @splat('a')), "\\\nb" });
+    defer alloc.free(long);
+    try std.testing.expectEqualStrings(remove, command_risk_note_for(long).?);
 }
 
 test "command risk note reads a double-quoted su -c script as the outer shell passes it on" {

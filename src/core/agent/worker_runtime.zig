@@ -6472,7 +6472,7 @@ fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []con
 
 /// Asks `phase` for `runtime`'s agent, as Ctrl+G does for each agent the app
 /// lists (`AgentsAppRuntime.requestYields`).
-pub fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
     runtime.restart_phase = phase;
     phase.ask();
     runtime.noteRestartAsked();
@@ -6480,7 +6480,7 @@ pub fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
 
 /// Takes back `askRestartForTest`, as a second Ctrl+G does
 /// (`AgentsAppRuntime.cancelYields`).
-pub fn cancelRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+fn cancelRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
     if (phase.takeBack()) runtime.noteRestartCancelled();
 }
 
