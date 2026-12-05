@@ -250,6 +250,24 @@ fn resumeQuestionUnanswered(need: request_recovery_rules.Status.Need) TerminalOu
     } };
 }
 
+/// A resumed request asked `need` of a client that could answer, and no
+/// answer came, such as for a JSON-RPC error (`src/protocol/spec/sh-fx.md`,
+/// `sh.fx/continueRecovery`). Nobody chose, so the turn and its record stay
+/// as they are, and the next continueRecovery asks again, as the runner's
+/// copy question asks again after it fails (`src/core/runner/setup.zig`
+/// `prompt_failed`). The code is the one of every other resume that cannot
+/// go on now.
+fn resumeQuestionFailed(need: request_recovery_rules.Status.Need) TerminalOutcome {
+    const failed_hint = ": the question could not be shown or answered. Resume it again to be asked again.";
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = switch (need) {
+            .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ failed_hint,
+            else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ failed_hint,
+        },
+    } };
+}
+
 /// Sent to the client when the content filter blocked a reply and every
 /// resend of it.
 const content_filter_refusal_text = "Blocked by the content filter. Change your request and send it again.";
@@ -451,6 +469,10 @@ const AcpContext = struct {
     /// history, so a native resume's taken copy of the stopped turn is no
     /// longer the only one in memory.
     history_committed: bool = false,
+    /// A resumed request's question reached a client that could answer, and
+    /// no answer came, such as for a JSON-RPC error (`askResumeRetry`), so
+    /// the prompt's error says so (`resumeQuestionFailed`).
+    resume_question_failed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     /// The mode and permission policy the turn started with. They shape the
@@ -1743,7 +1765,7 @@ pub fn handlePromptWithInputId(
             // fx closed the request with its question, and the turn stays open
             // in the log, so it is not dropped. Closing the session ends it as
             // closed, and a later continueRecovery asks again.
-            return resumeQuestionUnanswered(.crash_loop);
+            return if (ctx.resume_question_failed) resumeQuestionFailed(.crash_loop) else resumeQuestionUnanswered(.crash_loop);
         } else if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
             // the turn as interrupted, as a cancel anywhere else does.
@@ -2699,9 +2721,13 @@ const resume_cancel_choice = "Cancel";
 /// `AgentRuntimeDeps.ask_resume_retry`: asks the client a resumed request's
 /// question as the runner asks its copy question
 /// (`src/core/runner/setup_host.zig` prompt): one choice, Retry or Cancel,
-/// through `elicitation/create`. A `session/cancel` while it waits cancels;
-/// a client that cannot answer, or leaves (even when fx then stops the turn
-/// for the disconnect), leaves it unanswered.
+/// through `elicitation/create`. A `session/cancel` while it waits cancels,
+/// and so does any answer but Retry, one outside the form too. A client that
+/// cannot answer, or leaves (even when fx then stops the turn for the
+/// disconnect), leaves it unanswered. So does a client that is there but
+/// sends no answer, such as a JSON-RPC error: nobody chose, so the request
+/// stays for the next resume, as the copy question asks again after it
+/// fails (`src/core/runner/setup.zig` `prompt_failed`).
 fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.ResumeRetryChoice {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -2749,8 +2775,20 @@ fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.Resu
         // A stop with a client left is the person's: `session/cancel`. One after the last
         // client's input ended is fx's own stop on disconnect, and nobody answered.
         error.Cancelled => return if (server.noClientCanAnswer(ctx.session)) .unanswered else .cancel,
+        // The client answered with something the form does not offer
+        // (`mcp_elicitation.validateResponse`), which is an answer but Retry.
+        error.InvalidResponse, error.UnsupportedAction, error.LimitExceeded => {
+            debug_trace.logf("recovery", "resume question answer refused err={s} choice=cancel", .{@errorName(err)});
+            ctx.stop_reason = .cancelled;
+            return .cancel;
+        },
         else => {
-            debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            if (!server.noClientCanAnswer(ctx.session)) {
+                ctx.resume_question_failed = true;
+                debug_trace.logf("recovery", "resume question failed err={s} kept=request", .{@errorName(err)});
+            } else {
+                debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            }
             return .unanswered;
         },
     };
