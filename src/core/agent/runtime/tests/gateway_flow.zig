@@ -5874,6 +5874,68 @@ test "steering that stops a reply on the wire joins its step, so a one-step turn
     try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_REPLY", "STEER_MID_REPLY" });
 }
 
+test "two steers that each stop a reply on the wire both join its step, so a one-step turn answers them" {
+    const alloc = std.testing.allocator;
+    const first = [_][]const u8{"STEER_ONE"};
+    const second = [_][]const u8{"STEER_TWO"};
+    // Each of the first two replies streams a start, then steering stops it.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"PARTIAL_ONE"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        .{ .chunks = &.{"PARTIAL_TWO"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &first;
+    hooks.second_immediate_steering_messages = &second;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 3, "STEER_TWO");
+    try expectBodyContainsInOrder(&gateway, 2, &.{ "PARTIAL_ONE", "STEER_ONE", "PARTIAL_TWO", "STEER_TWO" });
+}
+
+test "steering that comes after a reply the step kept starts the next step" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_REPLY"};
+    // The reply completes, and steering sets the cancel after it.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 2;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "FIRST_REPLY_DONE", "STEER_AFTER_REPLY" });
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The step spent its reply, so the steering is the second step.
+    try std.testing.expectEqual(@as(usize, 2), steps.starts);
+    try std.testing.expectEqual(@as(usize, 2), steps.ends);
+    try std.testing.expectEqual(@as(usize, 2), steps.highest);
+}
+
 /// A host's instrumentation that sets the cancel as the first step starts,
 /// as steering sent just then does.
 const CancelAtFirstStep = struct {

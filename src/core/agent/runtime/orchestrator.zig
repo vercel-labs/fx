@@ -829,9 +829,11 @@ const StepCancel = struct {
 
     /// Ends the step once its request stopped and its calls settled.
     /// `partial_assistant` is the text the request wrote. Steering that set
-    /// the flag joins the turn after that text, and the caller starts the
-    /// next step with it. With no steering, the turn is saved as interrupted
-    /// with that text, as a cancel of what `origin` names.
+    /// the flag joins the turn after that text. The caller runs this step
+    /// again with it when the step kept no reply, and starts the next step
+    /// after a reply the step kept (`steering_joins_step`). With no
+    /// steering, the turn is saved as interrupted with that text, as a cancel
+    /// of what `origin` names.
     fn end(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         // Nothing more comes of the step's calls, so their Ctrl+O lines that
