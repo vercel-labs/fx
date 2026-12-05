@@ -110,6 +110,14 @@
       "breaks": "With the hooks socket empty, the engine runs a user's PreToolUse hook for a ready call itself, as if it read the hook files on its own.",
       "change": "EngineRunsHook is enabled and records the call in ownHooks (only when Bug is engine_hooks)",
       "expect": "HooksThroughSocket"
+    },
+    {
+      "id": "engine_stats",
+      "config": "sockets-mutation-engine-stats.cfg",
+      "others": "sockets-mutation-engine-stats-others.cfg",
+      "breaks": "The engine stamps a delivered instruction file by its own stat of the local file instead of asking the host through the context registry.",
+      "change": "StampSource records the read as \"engine\" instead of \"host\" (only when Bug is engine_stats)",
+      "expect": "WorkspaceThroughSocket"
     }
   ]
 }

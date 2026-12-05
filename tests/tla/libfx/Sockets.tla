@@ -126,6 +126,23 @@
 \* authority allows the call (a denied call ends unrun, as a no does, which
 \* AskWithoutPolicy covers). The authority part runs only when AuthorityOn is
 \* TRUE (MCSocketsAuthority.tla).
+\*
+\* The workspace socket (Socket.context_registry, which the host fills) gives
+\* the engine what it knows of the workspace's files. The workspace part
+\* follows the stamps of delivered instruction files, as the code runs them:
+\*   src/libfx/agent/runtime/orchestrator.zig, commitContextNote and
+\*   seedNoteSources
+\*     each delivered rules file gets a stamp, and a later turn compares the
+\*     saved stamp with a new one to tell whether the file changed (D93);
+\*     the stamp comes from the registry's instruction files source, which
+\*     the host fills
+\* Before L18c the engine stamped a local file by its own stat
+\* (InstructionFiles.sourceStamp, .filesystem), the direct read that
+\* sockets-workspace-today.cfg keeps as history (EngineStatsToday). The
+\* workspace capture (Socket.start_workspace_capture and reach_workspace) and
+\* the /trace records are writes the host makes for the engine, which
+\* NoOwnEffects already states. The workspace part runs only when
+\* WorkspaceOn is TRUE (MCSocketsWorkspace.tla).
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
@@ -139,7 +156,8 @@ CONSTANTS
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
          "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
-         "drop_on_failure", "own_credential", "authority_kept", "engine_hooks"}
+         "drop_on_failure", "own_credential", "authority_kept", "engine_hooks",
+         "engine_stats"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -177,7 +195,8 @@ VARIABLES
     reads,          \* history: who read the credential store, "host" or "engine"
     holds,          \* the calls whose authority from the host the engine holds now
     authAsked,      \* history: the calls the engine asked the host's authority for
-    ownHooks        \* history: the calls the engine ran a user hook for without the hooks socket
+    ownHooks,       \* history: the calls the engine ran a user hook for without the hooks socket
+    wsReads         \* history: who read the workspace for the engine, "host" or "engine"
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
@@ -186,7 +205,8 @@ hookVars == <<hooksOn, hookLog, req, stepCalls>>
 leaseVars == <<lease, tracked, write, writes, turn>>
 providerVars == <<via, refused, reads>>
 authVars == <<holds, authAsked>>
-vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+wsVars == <<wsReads>>
+vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The lease part runs only when a config overrides these (MCSocketsLease.tla).
 LeasesOn == FALSE
@@ -199,6 +219,12 @@ WarmerReadsStore == FALSE
 \* The authority part runs only when a config overrides AuthorityOn
 \* (MCSocketsAuthority.tla).
 AuthorityOn == FALSE
+\* The workspace part runs only when a config overrides WorkspaceOn
+\* (MCSocketsWorkspace.tla). EngineStatsToday is the engine's own stat of a
+\* local instruction file, as the code did it before L18c
+\* (sockets-workspace-today.cfg).
+WorkspaceOn == FALSE
+EngineStatsToday == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -266,6 +292,7 @@ TypeOK ==
     /\ holds \subseteq Ids
     /\ authAsked \subseteq Ids
     /\ ownHooks \subseteq Ids
+    /\ wsReads \subseteq {"host", "engine"}
 
 Init ==
     /\ registry = InitRegistry
@@ -302,24 +329,25 @@ Init ==
     /\ holds = {}
     /\ authAsked = {}
     /\ ownHooks = {}
+    /\ wsReads = {}
 
 HostRegister(t) ==
     /\ t \in Names
     /\ t \notin registry
     /\ registry' = registry \cup {t}
-    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 HostSetPolicy ==
     /\ policy = "none"
     /\ policy' = "some"
-    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 HostEnableProviderTool(p) ==
     /\ p \in Providers
     /\ p \notin providerOn
     /\ providerOn' = providerOn \cup {p}
     /\ turnedOn' = turnedOn \cup {p}
-    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* PreModelRequest runs before a model request goes out. A request ends with at
 \* least one call, so nextId bounds the requests.
@@ -329,7 +357,7 @@ PreModelRequest ==
     /\ nextId < MaxCalls
     /\ req' = "open"
     /\ hookLog' = Log(<<Ev("PreModelRequest", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The model sees every tool that is available, and no other. The planted
 \* defect offer_all also offers every provider tool, on or off. With hooks,
@@ -348,7 +376,7 @@ ModelCalls(name) ==
         /\ stepCalls' = IF HooksRun THEN stepCalls \cup {id} ELSE stepCalls
         /\ hookLog' = Log(<<Ev("Call", id)>>)
         /\ via' = via \cup {"host"}
-    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, leaseVars, refused, reads, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, leaseVars, refused, reads, authVars, ownHooks, wsVars>>
 
 \* PostModelRequest runs once the request returned, and the step's calls start.
 PostModelRequest ==
@@ -357,7 +385,7 @@ PostModelRequest ==
     /\ stepCalls # {}
     /\ req' = "step"
     /\ hookLog' = Log(<<Ev("PostModelRequest", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* PreToolUse runs once for each ready call of the step.
 PreToolUse(c) ==
@@ -367,7 +395,7 @@ PreToolUse(c) ==
     /\ Ready(c)
     /\ ~Logged("PreToolUse", c)
     /\ hookLog' = Log(<<Ev("PreToolUse", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* A call to a host tool the host made available needs the host's authority
 \* when the host filled the authority socket. The planted defect
@@ -390,7 +418,7 @@ ResolveAuthority(c) ==
     /\ c \notin authAsked
     /\ holds' = holds \cup {c}
     /\ authAsked' = authAsked \cup {c}
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, ownHooks, wsVars>>
 
 \* The planted defect engine_hooks: with the hooks socket empty, the engine
 \* runs the user's PreToolUse hook for a ready call itself, as if it read the
@@ -403,7 +431,7 @@ EngineRunsHook(c) ==
     /\ Ready(c)
     /\ c \notin ownHooks
     /\ ownHooks' = ownHooks \cup {c}
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, wsVars>>
 
 \* When libfx would ask the host about c (decision 4).
 WouldAsk(c) ==
@@ -425,7 +453,7 @@ PermissionRequest(c) ==
     /\ WouldAsk(c)
     /\ ~Logged("PermissionRequest", c)
     /\ hookLog' = Log(<<Ev("PermissionRequest", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* Decision 4: with no policy, libfx asks the host on every tool call it runs.
 \* A turned-on provider tool is not libfx's to ask about: it runs at the provider.
@@ -436,7 +464,7 @@ AskHost(c) ==
     /\ asked' = asked \cup {c}
     /\ everAsked' = everAsked \cup {c}
     /\ hookLog' = Log(<<Ev("Ask", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* Decision 24: with no policy, the SDK answers yes. The planted defect
 \* sdk_answers_no lets it answer no.
@@ -446,7 +474,7 @@ HostAnswers(c, a) ==
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
     /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
-    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
 \* auto mode routes it to review, or it is a provider tool the host turned on
@@ -488,7 +516,7 @@ RunTool(c) ==
     /\ effects' = effects \cup {[kind |-> KindOf(callName[c]), by |-> CallBy(callName[c])]}
     /\ hookLog' = Log(RanSteps(c))
     /\ holds' = Released(c)
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authAsked, ownHooks>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authAsked, ownHooks, wsVars>>
 
 \* A call to a name the host did not make available ends with a tool error.
 \* The planted defect no_unknown_error never gives that error. The planted
@@ -503,7 +531,7 @@ ToolError(c) ==
     /\ effects' = effects \cup (IF Bug = "own_effect" THEN {[kind |-> "file", by |-> "libfx"]} ELSE {})
     /\ hookLog' = Log(<<Ev("Error", c)>>)
     /\ holds' = Released(c)
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authAsked, ownHooks>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars, authAsked, ownHooks, wsVars>>
 
 \* PostToolBatch runs once every call of the step has its outcome, and the
 \* next model request may start.
@@ -514,10 +542,10 @@ PostToolBatch ==
     /\ req' = "idle"
     /\ stepCalls' = {}
     /\ hookLog' = Log(<<Ev("PostToolBatch", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The lease part. NotLease is every variable the lease part leaves alone.
-NotLease == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, providerVars, authVars, ownHooks>>
+NotLease == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The turn tracks the session before a write call runs; a second write keeps
 \* the one entry.
@@ -606,7 +634,7 @@ TurnEnds ==
     /\ UNCHANGED <<NotLease, write, writes>>
 
 \* The provider part. NotProvider is every variable it leaves alone.
-NotProvider == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, authVars, ownHooks>>
+NotProvider == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, authVars, ownHooks, wsVars>>
 
 \* The warmer pings through the provider it was armed with, the socket's,
 \* once a request has gone out.
@@ -640,12 +668,28 @@ Renew ==
     /\ refused' = "none"
     /\ UNCHANGED <<NotProvider, via>>
 
+\* The workspace part. NotWorkspace is every variable it leaves alone.
+NotWorkspace == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+
+\* Once a request has gone out, the engine stamps an instruction file it
+\* delivered: when it commits a context note and when it seeds a later turn
+\* from saved notes. The stamp comes from the host through the context
+\* registry. The planted defect engine_stats makes the engine stat a local
+\* file itself, as InstructionFiles.sourceStamp did before L18c
+\* (EngineStatsToday).
+StampSource ==
+    /\ WorkspaceOn
+    /\ power = "on"
+    /\ nextId > 0
+    /\ wsReads' = wsReads \cup {IF Bug = "engine_stats" \/ EngineStatsToday THEN "engine" ELSE "host"}
+    /\ UNCHANGED NotWorkspace
+
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
     /\ asked' = {}
     /\ ranAtOff' = ran
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 Next ==
     \/ \E t \in Names : HostRegister(t)
@@ -676,6 +720,7 @@ Next ==
     \/ WarmerPing
     \/ \E who \in {"turn", "ping"} : ProviderRefuses(who)
     \/ Renew
+    \/ StampSource
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -789,5 +834,10 @@ LiveAuthorityPerCall ==
 \* run. HookOrder states the order in which the host runs them. The planted
 \* defect engine_hooks breaks it and no other rule.
 HooksThroughSocket == ownHooks = {}
+
+\* 14. The engine reads the workspace only through the socket: the stamp of
+\* each instruction file it delivered comes from the host. The planted defect
+\* engine_stats breaks it and no other rule.
+WorkspaceThroughSocket == wsReads \subseteq {"host"}
 
 ====

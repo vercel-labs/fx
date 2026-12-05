@@ -28,13 +28,15 @@
 #   own-credential         the engine reads the credential store       HostProviderOnly
 #   authority-kept         a call's authority outlives the call        LiveAuthorityPerCall
 #   engine-hooks           the engine runs a hook with no hooks socket HooksThroughSocket
+#   engine-stats           the engine stats an instruction file itself WorkspaceThroughSocket
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
 # sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack,
 # sockets-mutation-own-credential-others.cfg for HostProviderOnly,
-# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall, and
-# sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket.
+# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall,
+# sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket, and
+# sockets-mutation-engine-stats-others.cfg for WorkspaceThroughSocket.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -49,6 +51,12 @@
 # sockets-authority.cfg and the authority-kept configs run the authority part
 # (MCSocketsAuthority.tla): two calls, each of which asks the host for its
 # authority before it is asked about or run.
+#
+# sockets-workspace.cfg, sockets-workspace-today.cfg and the engine-stats
+# configs run the workspace part (MCSocketsWorkspace.tla): the stamps of
+# delivered instruction files. sockets-workspace-today.cfg is the code before
+# L18c (history): the engine stamped a local file by its own stat, so
+# WorkspaceThroughSocket must fail there.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -113,6 +121,10 @@ MCSocketsCreds sockets-mutation-own-credential-others -
 MCSocketsAuthority sockets-authority -
 MCSocketsAuthority sockets-mutation-authority-kept LiveAuthorityPerCall
 MCSocketsAuthority sockets-mutation-authority-kept-others -
+MCSocketsWorkspace sockets-workspace -
+MCSocketsWorkspace sockets-workspace-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-stats WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-stats-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins
