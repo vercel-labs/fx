@@ -25,10 +25,9 @@ const model_capabilities = @import("../../../../core/config/model_capabilities.z
 const model_catalog = @import("../../../../core/gateway/model_catalog.zig");
 const provider_set = @import("../../../../core/gateway/provider_set.zig");
 const file_mutation = @import("../../../../host/tools/file_mutation.zig");
-const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
+pub const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/workspace.zig").context_contract;
 const io_mod = @import("shared").io;
-const pathing = @import("../../../../core/workspace/pathing.zig");
 const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
 const tool_runtime = @import("../../../../host/tools/tool_runtime.zig");
 const command_output_content = @import("../../../tools/tools.zig").command_output_content;
@@ -595,9 +594,13 @@ pub const FakeAgentRuntimeDeps = struct {
     execute_timeout_started_ms: std.ArrayList(?i64) = .empty,
     permission_target: []const u8 = "/tmp/workspace/file.txt",
     resolve_permission_target: bool = false,
-    /// How the fake host resolves a call's paths. A host-side twin of an
-    /// engine test sets the host's real resolver here.
+    /// How the fake host resolves paths on disk: a call's paths, a file
+    /// change's targets, and a file's identity. Engine tests use the
+    /// stand-ins in fake_disk.zig; a host-side twin of an engine test sets
+    /// the host's own.
     call_target_resolver: @FieldType(AgentRuntimeDeps, "resolve_call_targets") = fake_disk.resolveCallTargets,
+    file_mutation_evaluator: *const @TypeOf(fake_disk.evaluateFileMutation) = fake_disk.evaluateFileMutation,
+    file_identity: *const @TypeOf(fake_disk.fileIdentity) = fake_disk.fileIdentity,
     tool_display_target: ?[]const u8 = null,
     tool_display_target_after_execute: ?[]const u8 = null,
     tool_display_target_resolve_count: usize = 0,
@@ -1543,11 +1546,12 @@ pub const FakeAgentRuntimeDeps = struct {
         defer request.deinit(arena);
         if (request.paths() == null) return null;
 
-        var targets = try permissions.permissionTargetsForCall(
+        var targets = try self.call_target_resolver.?(
+            self,
             arena,
-            self.workspace_root,
+            .primaryOnly(self.workspace_root),
             call,
-            .none,
+            .{ .paths = .none },
         );
         defer targets.deinit(arena);
         const execution_targets = try arena.alloc(
@@ -1566,10 +1570,7 @@ pub const FakeAgentRuntimeDeps = struct {
             const stat = try file.stat(io_mod.getIo());
             execution_target.* = .{
                 .canonical_path = try arena.dupe(u8, target.path),
-                .identity = pathing.fileIdentity(
-                    try pathing.descriptorDevice(file.handle),
-                    stat,
-                ),
+                .identity = try self.file_identity(file.handle, stat),
             };
         }
         return .{ .targets = execution_targets };
@@ -1612,13 +1613,11 @@ pub const FakeAgentRuntimeDeps = struct {
                 };
             },
         };
-        const evaluated = try permissions.evaluateFileMutationTargets(
+        const evaluated = try self.file_mutation_evaluator(
             arena,
             self.workspace_root,
             input,
             permission_mode,
-            .{},
-            &.{},
             local_grants,
         );
         const policy_targets = switch (evaluated) {
@@ -1690,12 +1689,8 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.refreshBeforeRecord();
         if (self.resolve_permission_target) {
-            return permissions.permissionTargetForCall(
-                arena,
-                self.permission_target,
-                call,
-                .none,
-            );
+            if (try permissions.staticPermissionTargetForCall(arena, call)) |target| return target;
+            return arena.dupe(u8, call.name);
         }
         return arena.dupe(u8, self.permission_target);
     }

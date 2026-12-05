@@ -1,12 +1,27 @@
-//! Context providers and request checks that engine tests share with their
-//! twins on the host side (`src/host/permissions/permission_targets_twins.zig`),
-//! which reach them through `lib.agent_test_support.context_fixtures`.
+//! Fixtures that engine tests share with their twins on the host side
+//! (`src/host/permissions/permission_targets_twins.zig`), which reach them
+//! through `lib.agent_test_support.context_fixtures`: context providers,
+//! request checks, and the vision approval run.
 
 const std = @import("std");
 const types = @import("shared").types;
 const context_contract = @import("../../../workspace/workspace.zig").context_contract;
 
+const io_mod = @import("shared").io;
+const permissions = @import("../../../permissions/permissions.zig");
+const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
+const runtime_deps = @import("../deps.zig");
+const test_support = @import("support.zig");
+
 const ChatMessage = types.ChatMessage;
+const PermissionGrant = types.PermissionGrant;
+const ToolCall = types.ToolCall;
+const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
+const FakeCompletion = test_support.FakeCompletion;
+const FakeGateway = test_support.FakeGateway;
+const PromptFixture = test_support.PromptFixture;
+const runFakePrompt = test_support.runFakePrompt;
+const toolCall = test_support.toolCall;
 
 pub const ApplicableContextDelta = struct {
     pub const content = "SCOPED_CONTEXT_DELTA";
@@ -354,4 +369,112 @@ pub fn expectReminderOnLastToolResult(alloc: std.mem.Allocator, body: []const u8
     const output = parts[parts.len - 1].object.get("output").?.object.get("value").?.string;
     const line = try arena.print("<scoped-rules-reminder from=\"{s}\" scope=\"{s}\">The rules fx added earlier for this folder still apply.</scoped-rules-reminder>", .{ rules, scope });
     try std.testing.expect(std.mem.endsWith(u8, output, line));
+}
+
+pub fn expectGrantListsEqual(
+    expected: []const PermissionGrant,
+    actual: []const PermissionGrant,
+) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |expected_grant, actual_grant| {
+        try std.testing.expectEqualStrings(
+            expected_grant.tool_name,
+            actual_grant.tool_name,
+        );
+        try std.testing.expectEqualStrings(
+            expected_grant.target_path,
+            actual_grant.target_path,
+        );
+    }
+}
+
+/// A subagent's live authority over one tool. The tool is allowed and asks,
+/// as it does for a subagent in `ask` mode, so every call reaches approval.
+pub const AskingChildAuthority = struct {
+    tool: []const u8,
+
+    pub fn resolve(
+        raw: *anyopaque,
+        _: std.mem.Allocator,
+        _: ToolCall,
+        _: []const u8,
+        _: []const u8,
+        _: tool_dispatch.PermissionTargetKind,
+    ) !runtime_deps.ResolvedLiveToolAuthority {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return .{
+            .authority = .{
+                .generation = 1,
+                .root_id = "root",
+                .tools = (&self.tool)[0..1],
+                .integrations = &.{},
+                .rules = .{ .rules = &.{} },
+                .grants = &.{},
+                .permission_mode = .auto,
+            },
+            .decision = .ask,
+        };
+    }
+};
+
+/// What a subagent's approval of a call that reads an image kept, as the turn
+/// reported it. The call's authority is the one for image paths, which stores
+/// its grants in a branch of its own.
+pub const VisionApprovalGrants = struct {
+    executed: usize,
+    propagated: usize,
+    events: usize,
+    covers_image: bool,
+};
+
+/// Runs a vision call on a real image under `decision`. `use_host_disk`, when
+/// set, lets a host-side twin fill the fake host with the host's resolvers.
+pub fn visionApproval(
+    decision: types.ToolPermissionDecision,
+    live: bool,
+    use_host_disk: ?*const fn (*FakeAgentRuntimeDeps) void,
+) !VisionApprovalGrants {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "photo.png",
+        .data = "\x89PNG\r\n\x1a\nimage bytes",
+    });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const image_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "photo.png");
+    defer alloc.free(image_path);
+
+    const calls = [_]ToolCall{toolCall(
+        "child_call",
+        "vision",
+        "{\"paths\":[\"photo.png\"],\"focus\":\"read the image\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
+    if (use_host_disk) |use| use(&hooks);
+    hooks.permission_decisions = &.{decision};
+    var authority = AskingChildAuthority{ .tool = "vision" };
+    if (live) hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AskingChildAuthority.resolve };
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.model = @constCast("zai/glm-5.2");
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    return .{
+        .executed = hooks.executed_names.items.len,
+        .propagated = hooks.propagated_grants.items.len,
+        .events = hooks.event_grants.items.len,
+        .covers_image = permissions.sessionGrantAllowed(hooks.propagated_grants.items, "vision", image_path),
+    };
 }

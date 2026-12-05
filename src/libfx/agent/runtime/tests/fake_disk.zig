@@ -6,7 +6,11 @@
 //! result depends on them has a twin there.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("shared").io;
+const workspace_path = @import("shared").workspace_path;
+// The file change contract is the host tools' own; support.zig names it.
+const file_mutation_contract = @import("support.zig").file_mutation_contract;
 const types = @import("shared").types;
 const permissions = @import("../../../permissions/permissions.zig");
 const tool_preparation = @import("../../tool_preparation.zig");
@@ -137,4 +141,163 @@ pub fn createPath(arena: Allocator, root: []const u8, raw: []const u8) ![]const 
     const path = try absolute(arena, root, raw);
     const parent = std.Io.Dir.path.dirname(path) orelse return arena.dupe(u8, path);
     return std.Io.Dir.path.join(arena, &.{ try io_mod.realpathAlloc(arena, parent), std.Io.Dir.path.basename(path) });
+}
+
+/// A file's identity as the host's tools check it before they act: its
+/// device, inode and kind, read from an open handle.
+pub fn fileIdentity(handle: std.Io.File.Handle, stat: std.Io.File.Stat) anyerror!file_mutation_contract.FileIdentity {
+    return .{ .device = try handleDevice(handle), .inode = @intCast(stat.inode), .kind = stat.kind };
+}
+
+fn handleDevice(handle: std.Io.File.Handle) !u64 {
+    switch (builtin.target.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var statx = std.mem.zeroes(linux.Statx);
+            if (linux.errno(linux.statx(handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &statx)) != .SUCCESS) {
+                return error.Unexpected;
+            }
+            const major: u64 = statx.dev_major;
+            const minor: u64 = statx.dev_minor;
+            return (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & ~@as(u64, 0xff)) << 12) | ((major & ~@as(u64, 0xfff)) << 32);
+        },
+        .macos, .ios, .tvos, .watchos, .visionos => {
+            var native = std.mem.zeroes(std.c.Stat);
+            if (std.c.errno(std.c.fstat(handle, &native)) != .SUCCESS) return error.Unexpected;
+            return @as(u32, @bitCast(native.dev));
+        },
+        else => return 0,
+    }
+}
+
+/// The identity of the file or folder at `path`, without following a final
+/// symlink. Null when nothing is there.
+fn identityAt(path: []const u8) !?file_mutation_contract.FileIdentity {
+    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{
+        .allow_directory = true,
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io_mod.getIo());
+    return try fileIdentity(file.handle, try file.stat(io_mod.getIo()));
+}
+
+/// The stand-in for the host's walk of a file change's target
+/// (`permission_targets.prepareFileMutationTargets`): the real path of the
+/// deepest folder that exists, the names still to create, and each existing
+/// folder's identity. It keeps the host's proof shape, so the engine's own
+/// policy step (`permissions.evaluatePreparedFileMutationTargets`) reads it.
+pub fn prepareFileMutation(
+    arena: Allocator,
+    root: []const u8,
+    input: file_mutation_contract.FileMutationInput,
+) !file_mutation_contract.FileTargetPreparationResult {
+    const target = absolute(arena, root, input.path()) catch return .{ .target_resolution_failure = .invalid_path };
+    var missing: std.ArrayList([]const u8) = .empty;
+    var existing = std.Io.Dir.path.dirname(target) orelse return .{ .target_resolution_failure = .invalid_path };
+    const real_existing = while (true) {
+        break io_mod.realpathAlloc(arena, existing) catch |err| switch (err) {
+            error.FileNotFound => {
+                try missing.insert(arena, 0, std.Io.Dir.path.basename(existing));
+                existing = std.Io.Dir.path.dirname(existing) orelse return .{ .target_resolution_failure = .invalid_path };
+                continue;
+            },
+            else => return err,
+        };
+    };
+    var parts: std.ArrayList([]const u8) = .empty;
+    try parts.append(arena, real_existing);
+    try parts.appendSlice(arena, missing.items);
+    try parts.append(arena, std.Io.Dir.path.basename(target));
+    const canonical = try std.Io.Dir.path.join(arena, parts.items);
+    const target_identity = if (missing.items.len == 0) try identityAt(canonical) else null;
+    if (input == .edit and target_identity == null) return .{ .target_resolution_failure = .file_not_found };
+
+    const inside = workspace_path.pathInside(root, canonical);
+    const anchor_end = if (inside) root.len else real_existing.len;
+    const anchor_identity = (try identityAt(canonical[0..anchor_end])) orelse return .{ .target_resolution_failure = .file_not_found };
+
+    var components: std.ArrayList(file_mutation_contract.PathSpan) = .empty;
+    defer components.deinit(arena);
+    var start = anchor_end + 1;
+    while (start <= canonical.len) {
+        const end = std.mem.indexOfScalarPos(u8, canonical, start, '/') orelse canonical.len;
+        try components.append(arena, .{ .start = start, .end = end });
+        start = end + 1;
+    }
+    const spans = try components.toOwnedSlice(arena);
+    const traversal = try arena.alloc(file_mutation_contract.TraversalDirectory, spans.len - 1);
+    for (traversal, spans[0..traversal.len], 0..) |*entry, span, index| {
+        const identity = if (span.end <= real_existing.len) try identityAt(canonical[0..span.end]) else null;
+        entry.* = .{
+            .component_index = index,
+            .path_end = span.end,
+            .state = if (identity) |value| .{ .existing = value } else .{ .create = .{ .permission_target_index = 0 } },
+        };
+    }
+
+    var items: std.ArrayList(file_mutation_contract.ResolvedPermissionTarget) = .empty;
+    try items.append(arena, .{ .kind = .target, .disposition = .target_entry, .path_end = canonical.len, .expected_identity = target_identity });
+    if (traversal.len == 0) {
+        try items.append(arena, .{ .kind = .parent, .disposition = .existing_parent, .path_end = anchor_end, .expected_identity = anchor_identity });
+    } else {
+        const parent = &traversal[traversal.len - 1];
+        switch (parent.state) {
+            .existing => |identity| try items.append(arena, .{ .kind = .parent, .disposition = .existing_parent, .path_end = parent.path_end, .expected_identity = identity }),
+            .create => {
+                parent.state.create.permission_target_index = items.items.len;
+                try items.append(arena, .{ .kind = .parent, .disposition = .create_parent, .path_end = parent.path_end, .expected_identity = null });
+            },
+        }
+        var index = traversal.len - 1;
+        while (index > 0) {
+            index -= 1;
+            switch (traversal[index].state) {
+                .existing => {},
+                .create => {
+                    traversal[index].state.create.permission_target_index = items.items.len;
+                    try items.append(arena, .{ .kind = .parent, .disposition = .create_parent, .path_end = traversal[index].path_end, .expected_identity = null });
+                },
+            }
+        }
+    }
+    return .{ .prepared = .{
+        .canonical_target_path = canonical,
+        .anchor = .{
+            .scope = if (inside) .workspace else .external,
+            .path_end = anchor_end,
+            .identity = anchor_identity,
+            .relative_components = spans,
+        },
+        .traversal_directories = traversal,
+        .items = try items.toOwnedSlice(arena),
+        .owns_memory = false,
+    } };
+}
+
+/// The fake host's full evaluation of a file change's targets: the walk
+/// above, then the engine's policy step.
+pub fn evaluateFileMutation(
+    arena: Allocator,
+    root: []const u8,
+    input: file_mutation_contract.FileMutationInput,
+    permission_mode: types.PermissionMode,
+    local_grants: []const types.PermissionGrant,
+) anyerror!file_mutation_contract.FileTargetPolicyResult {
+    var prepared = switch (try prepareFileMutation(arena, root, input)) {
+        .target_resolution_failure => |failure| return .{ .target_resolution_failure = failure },
+        .prepared => |value| value,
+    };
+    return permissions.evaluatePreparedFileMutationTargets(
+        arena,
+        root,
+        std.meta.activeTag(input),
+        &prepared,
+        permission_mode,
+        .{},
+        &.{},
+        local_grants,
+    );
 }

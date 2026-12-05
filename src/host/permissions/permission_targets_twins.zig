@@ -1,7 +1,8 @@
 //! Twins of the engine tests whose result depends on how the host resolves
 //! a call's paths on disk: a symlink, a missing or deleted target, a file
-//! made during the batch, a canonical path, or the folder whose rules a call
-//! brings (D93). Each runs the engine through `lib.zig` with the host's real
+//! made during the batch, a canonical path, the folder whose rules a call
+//! brings (D93), the grants a file change's targets bind, or the identity an
+//! image is read under. Each runs the engine through `lib.zig` with the host's real
 //! resolver filled in, where the libfx test it names runs the engine tests'
 //! fake (`src/libfx/agent/runtime/tests/fake_disk.zig`). The list of engine
 //! tests, twinned or not and why, is in the L18c-2 map of the libfx plan.
@@ -13,6 +14,7 @@ const types = @import("shared").types;
 const io_mod = @import("shared").io;
 const builtin_context = @import("../../builtins/context.zig");
 const permission_targets = @import("permission_targets.zig");
+const file_mutation_contract = @import("../tools/file_mutation_contract.zig");
 
 const tool_preparation = lib.tool_preparation;
 const tool_dispatch = lib.tool_dispatch;
@@ -46,6 +48,31 @@ const expectReminderOnLastToolResult = context_fixtures.expectReminderOnLastTool
 const expectRulesOnLastToolResult = context_fixtures.expectRulesOnLastToolResult;
 const expectSameInstructions = context_fixtures.expectSameInstructions;
 const lifecycleCallId = context_fixtures.lifecycleCallId;
+const expectGrantListsEqual = context_fixtures.expectGrantListsEqual;
+const visionApproval = context_fixtures.visionApproval;
+const VisionAgentToolRuntime = test_support.VisionAgentToolRuntime;
+
+/// Fills the fake host with the host's own resolution of paths on disk: a
+/// call's paths, a file change's targets, and a file's identity.
+fn useHostDisk(deps: *FakeAgentRuntimeDeps) void {
+    deps.call_target_resolver = permission_targets.resolveCallTargets;
+    deps.file_mutation_evaluator = hostEvaluateFileMutation;
+    deps.file_identity = hostFileIdentity;
+}
+
+fn hostFileIdentity(handle: std.Io.File.Handle, stat: std.Io.File.Stat) anyerror!file_mutation_contract.FileIdentity {
+    return permission_targets.fileIdentityOf(handle, stat);
+}
+
+fn hostEvaluateFileMutation(
+    arena: Allocator,
+    root: []const u8,
+    input: file_mutation_contract.FileMutationInput,
+    permission_mode: types.PermissionMode,
+    local_grants: []const types.PermissionGrant,
+) anyerror!file_mutation_contract.FileTargetPolicyResult {
+    return permission_targets.evaluateFileMutationTargets(arena, root, input, permission_mode, .{}, &.{}, local_grants);
+}
 
 const host_resolver_ctx: u8 = 0;
 
@@ -477,7 +504,7 @@ test "real resolver twin of tool_flow.zig: a tool's notice follows the rules its
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
-        hooks.call_target_resolver = permission_targets.resolveCallTargets;
+        useHostDisk(&hooks);
         defer hooks.deinit();
         hooks.context_enabled = true;
         hooks.context_registry = registry;
@@ -497,7 +524,7 @@ test "real resolver twin of tool_flow.zig: a tool's notice follows the rules its
         var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "Second answer" }});
         defer next_gateway.deinit();
         var next_hooks = FakeAgentRuntimeDeps.init(alloc);
-        next_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+        useHostDisk(&next_hooks);
         defer next_hooks.deinit();
         next_hooks.context_enabled = true;
         next_hooks.context_registry = registry;
@@ -586,7 +613,7 @@ test "real resolver twin of tool_flow.zig: a step that ends on a repeated failur
         var gateway = FakeGateway.init(alloc, case.completions);
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
-        hooks.call_target_resolver = permission_targets.resolveCallTargets;
+        useHostDisk(&hooks);
         defer hooks.deinit();
         hooks.context_enabled = true;
         hooks.context_registry = registry;
@@ -606,7 +633,7 @@ test "real resolver twin of tool_flow.zig: a step that ends on a repeated failur
         var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "Second answer" }});
         defer next_gateway.deinit();
         var next_hooks = FakeAgentRuntimeDeps.init(alloc);
-        next_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+        useHostDisk(&next_hooks);
         defer next_hooks.deinit();
         next_hooks.context_enabled = true;
         next_hooks.context_registry = registry;
@@ -640,7 +667,7 @@ test "real resolver twin of tool_flow.zig: rules a tool call reaches ride on the
     var first_gateway = FakeGateway.init(alloc, &completions);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
-    first_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&first_hooks);
     defer first_hooks.deinit();
     first_hooks.context_enabled = true;
     first_hooks.context_registry = registry;
@@ -674,7 +701,7 @@ test "real resolver twin of tool_flow.zig: rules a tool call reaches ride on the
     var second_gateway = FakeGateway.init(alloc, &second_completions);
     defer second_gateway.deinit();
     var second_hooks = FakeAgentRuntimeDeps.init(alloc);
-    second_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&second_hooks);
     defer second_hooks.deinit();
     second_hooks.context_enabled = true;
     second_hooks.context_registry = registry;
@@ -711,7 +738,7 @@ test "real resolver twin of tool_flow.zig: rules a tool call reaches ride on the
     var third_gateway = FakeGateway.init(alloc, &third_completions);
     defer third_gateway.deinit();
     var third_hooks = FakeAgentRuntimeDeps.init(alloc);
-    third_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&third_hooks);
     defer third_hooks.deinit();
     third_hooks.context_enabled = true;
     third_hooks.context_registry = registry;
@@ -732,7 +759,7 @@ test "real resolver twin of tool_flow.zig: rules a tool call reaches ride on the
     var plain_gateway = FakeGateway.init(alloc, &completions);
     defer plain_gateway.deinit();
     var plain_hooks = FakeAgentRuntimeDeps.init(alloc);
-    plain_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&plain_hooks);
     defer plain_hooks.deinit();
     plain_hooks.context_enabled = true;
     plain_hooks.context_registry = registry;
@@ -782,7 +809,7 @@ test "real resolver twin of tool_flow.zig: modern directory glob executes while 
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = .{ .default_provider = builtin_context.provider };
@@ -832,7 +859,7 @@ test "real resolver twin of tool_flow.zig: an edit to the file a symlinked AGENT
     var first_gateway = FakeGateway.init(alloc, &completions);
     defer first_gateway.deinit();
     var first_hooks = FakeAgentRuntimeDeps.init(alloc);
-    first_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&first_hooks);
     defer first_hooks.deinit();
     first_hooks.context_enabled = true;
     first_hooks.context_registry = registry;
@@ -844,7 +871,7 @@ test "real resolver twin of tool_flow.zig: an edit to the file a symlinked AGENT
     var second_gateway = FakeGateway.init(alloc, &completions);
     defer second_gateway.deinit();
     var second_hooks = FakeAgentRuntimeDeps.init(alloc);
-    second_hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&second_hooks);
     defer second_hooks.deinit();
     second_hooks.context_enabled = true;
     second_hooks.context_registry = registry;
@@ -906,7 +933,7 @@ test "real resolver twin of tool_flow.zig: modern context delta does not defer u
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = .{ .default_provider = builtin_context.provider };
@@ -970,7 +997,7 @@ test "real resolver twin of tool_flow.zig: same-batch missing target defers newl
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = FreshnessApplicableContext.registry;
@@ -1059,7 +1086,7 @@ test "real resolver twin of tool_flow.zig: same-batch read of a file an earlier 
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
@@ -1133,7 +1160,7 @@ test "real resolver twin of tool_flow.zig: same-batch read of a file an earlier 
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = CreatedFileScopedContext.registry;
@@ -1253,7 +1280,7 @@ test "real resolver twin of tool_flow.zig: same-batch retarget defers stale scop
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = FreshnessApplicableContext.registry;
@@ -1381,7 +1408,7 @@ test "real resolver twin of tool_flow.zig: same-batch target deletion or kind ch
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.call_target_resolver = permission_targets.resolveCallTargets;
+    useHostDisk(&hooks);
     defer hooks.deinit();
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
@@ -1406,4 +1433,219 @@ test "real resolver twin of tool_flow.zig: same-batch target deletion or kind ch
         types.target_unavailable_tool_result_output,
         execution.tool_steps[0].tool_results[2].output,
     );
+}
+
+test "real resolver twin of tool_flow.zig: processQueuedPrompt always permission retains external mutation session grants from approved targets" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "allowed");
+    try tmp.dir.createDirPath(io_mod.getIo(), "denied");
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const allowed = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "allowed");
+    defer alloc.free(allowed);
+    const denied = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "denied");
+    defer alloc.free(denied);
+
+    tmp.dir.symLink(io_mod.getIo(), allowed, "workspace/link", .{ .is_directory = true }) catch |err| {
+        if (err == error.AccessDenied or std.mem.eql(u8, @errorName(err), "Permission" ++ "Denied")) return error.SkipZigTest;
+        return err;
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const link_path = try std.Io.Dir.path.join(arena, &.{ workspace, "link" });
+    const requested = try std.Io.Dir.path.join(arena, &.{ link_path, "created.txt" });
+    const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{requested});
+    const calls = [_]ToolCall{toolCall("call_1", "write_file", args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    useHostDisk(&hooks);
+    hooks.permission_decisions = &.{.always};
+    hooks.permission_target = workspace;
+    hooks.resolve_permission_target = true;
+    hooks.swap_link_on_permission = link_path;
+    hooks.swap_link_target_on_permission = denied;
+    defer hooks.deinit();
+    var fixture = PromptFixture{ .workspace_root = workspace };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try expectGrantListsEqual(
+        hooks.last_frozen_file_grants.items,
+        hooks.propagated_grants.items,
+    );
+    try expectGrantListsEqual(
+        hooks.last_frozen_file_grants.items,
+        hooks.event_grants.items,
+    );
+    try expectGrantListsEqual(
+        hooks.last_frozen_file_grants.items,
+        hooks.last_execute_grants.items,
+    );
+    try std.testing.expect(
+        std.mem.find(
+            u8,
+            hooks.last_frozen_file_grants.items[0].target_path,
+            allowed,
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.find(
+            u8,
+            hooks.last_frozen_file_grants.items[0].target_path,
+            denied,
+        ) == null,
+    );
+}
+
+test "real resolver twin of tool_flow.zig: processQueuedPrompt once permission binds external mutation grants before prompt returns" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "allowed");
+    try tmp.dir.createDirPath(io_mod.getIo(), "denied");
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const allowed = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "allowed");
+    defer alloc.free(allowed);
+    const denied = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "denied");
+    defer alloc.free(denied);
+
+    tmp.dir.symLink(io_mod.getIo(), allowed, "workspace/link", .{ .is_directory = true }) catch |err| {
+        if (err == error.AccessDenied or std.mem.eql(u8, @errorName(err), "Permission" ++ "Denied")) return error.SkipZigTest;
+        return err;
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const link_path = try std.Io.Dir.path.join(arena, &.{ workspace, "link" });
+    const requested = try std.Io.Dir.path.join(arena, &.{ link_path, "created.txt" });
+    const args = try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{requested});
+    const calls = [_]ToolCall{toolCall("call_1", "write_file", args)};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    useHostDisk(&hooks);
+    hooks.permission_decisions = &.{.once};
+    hooks.swap_link_on_permission = link_path;
+    hooks.swap_link_target_on_permission = denied;
+    defer hooks.deinit();
+    var fixture = PromptFixture{ .workspace_root = workspace };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try expectGrantListsEqual(
+        hooks.last_frozen_file_grants.items,
+        hooks.last_execute_grants.items,
+    );
+    try std.testing.expect(
+        std.mem.find(
+            u8,
+            hooks.last_frozen_file_grants.items[0].target_path,
+            allowed,
+        ) != null,
+    );
+    try std.testing.expect(
+        std.mem.find(
+            u8,
+            hooks.last_frozen_file_grants.items[0].target_path,
+            denied,
+        ) == null,
+    );
+}
+
+test "real resolver twin of tool_flow.zig: a subagent's always approval of an image path stores the session grant" {
+    const child = try visionApproval(.always, true, useHostDisk);
+    try std.testing.expectEqual(@as(usize, 1), child.executed);
+    try std.testing.expect(child.propagated > 0);
+    try std.testing.expectEqual(child.propagated, child.events);
+    try std.testing.expect(child.covers_image);
+
+    // The same call from a turn with no live authority, which main's is.
+    const main = try visionApproval(.always, false, useHostDisk);
+    try std.testing.expectEqual(main.propagated, child.propagated);
+    try std.testing.expectEqual(main.events, child.events);
+    try std.testing.expect(main.covers_image);
+}
+
+test "real resolver twin of gateway_flow.zig: processQueuedPrompt routes a user-supplied image path through Vision" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "photo.png",
+        .data = "\x89PNG\r\n\x1a\nimage bytes",
+    });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const source_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "photo.png");
+    defer alloc.free(source_path);
+
+    const calls = [_]ToolCall{toolCall(
+        "call_path_vision",
+        "vision",
+        "{\"paths\":[\"photo.png\"],\"focus\":\"read the image\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{
+            .content = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"path evidence\",\"visible_text\":[],\"details\":[]}]}",
+        },
+        .{ .content = "Final path answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    useHostDisk(&hooks);
+    hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
+    defer hooks.deinit();
+    var vision_runtime = VisionAgentToolRuntime{
+        .alloc = alloc,
+        .workspace_root = workspace,
+    };
+    defer vision_runtime.deinit();
+    hooks.execute_delegate = vision_runtime.delegate();
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.model = @constCast("zai/glm-5.2");
+    job.prompt = @constCast("Inspect photo.png.");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"name\":\"vision\"");
+    try expectBodyContains(&gateway, 0, "\"paths\":{\"type\":\"array\"");
+    try expectBodyNotContains(&gateway, 0, "\"type\":\"file\"");
+    try expectBodyContains(&gateway, 1, "\"type\":\"file\"");
+    try expectBodyNotContains(&gateway, 1, source_path);
+    try expectBodyContains(&gateway, 2, "path evidence");
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqualStrings("vision", hooks.permission_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), vision_runtime.execution_count);
+    try std.testing.expectEqualStrings("Final path answer", hooks.finish_assistant_text.?);
 }

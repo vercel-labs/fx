@@ -69,7 +69,6 @@ src/libfx/agent/runtime/tests/support.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/provider_set.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/agent/runtime/tests/support.zig -> src/core/workspace/pathing.zig
 src/libfx/agent/runtime/tests/support.zig -> src/gateway/client.zig
 src/libfx/agent/runtime/tests/support.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tests/support.zig -> src/host/tools/file_mutation.zig
@@ -188,10 +187,8 @@ src/libfx/permissions/direct_command.zig -> src/core/shell_command/command_effec
 src/libfx/permissions/direct_command.zig -> src/core/shell_command/safe_git.zig
 src/libfx/permissions/permission_request.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/permissions/permissions.zig -> src/core/execution/command_environment.zig
-src/libfx/permissions/permissions.zig -> src/core/hooks_host/hooks_host.zig
 src/libfx/permissions/permissions.zig -> src/core/output/output_contracts.zig
 src/libfx/permissions/permissions.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/permissions/permissions.zig -> src/core/workspace/pathing.zig
 src/libfx/permissions/permissions.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/session/result_store.zig -> src/core/images/image_data.zig
 src/libfx/session/session.zig -> src/core/config/model_provider.zig

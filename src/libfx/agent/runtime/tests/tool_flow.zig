@@ -67,6 +67,10 @@ const EmptyApplicableContext = context_fixtures.EmptyApplicableContext;
 const FreshnessApplicableContext = context_fixtures.FreshnessApplicableContext;
 const CreatedFileScopedContext = context_fixtures.CreatedFileScopedContext;
 const lifecycleCallId = context_fixtures.lifecycleCallId;
+const expectGrantListsEqual = context_fixtures.expectGrantListsEqual;
+const AskingChildAuthority = context_fixtures.AskingChildAuthority;
+const VisionApprovalGrants = context_fixtures.VisionApprovalGrants;
+const visionApproval = context_fixtures.visionApproval;
 const leadingSystemContents = context_fixtures.leadingSystemContents;
 const expectSameInstructions = context_fixtures.expectSameInstructions;
 const expectRulesOnLastToolResult = context_fixtures.expectRulesOnLastToolResult;
@@ -160,23 +164,6 @@ fn executedToolCount(hooks: *FakeAgentRuntimeDeps) usize {
     hooks.execute_mutex.lockUncancelable(io_mod.getIo());
     defer hooks.execute_mutex.unlock(io_mod.getIo());
     return hooks.executed_names.items.len;
-}
-
-fn expectGrantListsEqual(
-    expected: []const PermissionGrant,
-    actual: []const PermissionGrant,
-) !void {
-    try std.testing.expectEqual(expected.len, actual.len);
-    for (expected, actual) |expected_grant, actual_grant| {
-        try std.testing.expectEqualStrings(
-            expected_grant.tool_name,
-            actual_grant.tool_name,
-        );
-        try std.testing.expectEqualStrings(
-            expected_grant.target_path,
-            actual_grant.target_path,
-        );
-    }
 }
 
 fn logContains(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) bool {
@@ -8629,35 +8616,6 @@ test "child live authority allow to ask requires current approval before effect"
     );
 }
 
-/// A subagent's live authority over one tool. The tool is allowed and asks,
-/// as it does for a subagent in `ask` mode, so every call reaches approval.
-const AskingChildAuthority = struct {
-    tool: []const u8,
-
-    fn resolve(
-        raw: *anyopaque,
-        _: std.mem.Allocator,
-        _: ToolCall,
-        _: []const u8,
-        _: []const u8,
-        _: tool_dispatch.PermissionTargetKind,
-    ) !runtime_deps.ResolvedLiveToolAuthority {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        return .{
-            .authority = .{
-                .generation = 1,
-                .root_id = "root",
-                .tools = (&self.tool)[0..1],
-                .integrations = &.{},
-                .rules = .{ .rules = &.{} },
-                .grants = &.{},
-                .permission_mode = .auto,
-            },
-            .decision = .ask,
-        };
-    }
-};
-
 const ChildApprovalKind = enum { ordinary, file_change, command };
 
 /// What a subagent's approval of one call stored, as the turn reported it.
@@ -8765,77 +8723,22 @@ test "an always answer to a shell command stores the epoch it was answered in wh
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "run_command", stored.target_path));
 }
 
-/// What a subagent's approval of a call that reads an image kept, as the turn
-/// reported it. The call's authority is the one for image paths, which stores
-/// its grants in a branch of its own.
-const VisionApprovalGrants = struct {
-    executed: usize,
-    propagated: usize,
-    events: usize,
-    covers_image: bool,
-};
-
-fn visionApproval(decision: types.ToolPermissionDecision, live: bool) !VisionApprovalGrants {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "photo.png",
-        .data = "\x89PNG\r\n\x1a\nimage bytes",
-    });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(workspace);
-    const image_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "photo.png");
-    defer alloc.free(image_path);
-
-    const calls = [_]ToolCall{toolCall(
-        "child_call",
-        "vision",
-        "{\"paths\":[\"photo.png\"],\"focus\":\"read the image\"}",
-    )};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "done" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
-    hooks.permission_decisions = &.{decision};
-    var authority = AskingChildAuthority{ .tool = "vision" };
-    if (live) hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AskingChildAuthority.resolve };
-    var fixture = PromptFixture{ .workspace_root = workspace };
-    var job = fixture.job();
-    job.model = @constCast("zai/glm-5.2");
-    job.permission_mode = .ask;
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-
-    return .{
-        .executed = hooks.executed_names.items.len,
-        .propagated = hooks.propagated_grants.items.len,
-        .events = hooks.event_grants.items.len,
-        .covers_image = permissions.sessionGrantAllowed(hooks.propagated_grants.items, "vision", image_path),
-    };
-}
-
 test "a subagent's always approval of an image path stores the session grant" {
-    const child = try visionApproval(.always, true);
+    const child = try visionApproval(.always, true, null);
     try std.testing.expectEqual(@as(usize, 1), child.executed);
     try std.testing.expect(child.propagated > 0);
     try std.testing.expectEqual(child.propagated, child.events);
     try std.testing.expect(child.covers_image);
 
     // The same call from a turn with no live authority, which main's is.
-    const main = try visionApproval(.always, false);
+    const main = try visionApproval(.always, false, null);
     try std.testing.expectEqual(main.propagated, child.propagated);
     try std.testing.expectEqual(main.events, child.events);
     try std.testing.expect(main.covers_image);
 }
 
 test "a subagent's one-time approval of an image path stores no session grant" {
-    const child = try visionApproval(.once, true);
+    const child = try visionApproval(.once, true, null);
     try std.testing.expectEqual(@as(usize, 1), child.executed);
     try std.testing.expectEqual(@as(usize, 0), child.propagated);
     try std.testing.expectEqual(@as(usize, 0), child.events);

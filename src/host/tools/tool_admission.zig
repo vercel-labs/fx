@@ -1,4 +1,5 @@
 const std = @import("std");
+const permission_targets = @import("../permissions/permission_targets.zig");
 const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -537,7 +538,7 @@ pub fn prepareFileMutationCallForExecution(
     defer if (input_owned) input.deinit(alloc);
 
     if (builtin.is_test) file_mutation_resolution_count += 1;
-    var targets = switch (try permissions.prepareFileMutationTargets(
+    var targets = switch (try permission_targets.prepareFileMutationTargets(
         alloc,
         request.workspace_root,
         input,
@@ -3768,7 +3769,7 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
     if (std.mem.eql(u8, permission_call.name, "shell")) {
         permission_call.name = "shell";
     }
-    return permissions.permissionTargetsForCallInScope(
+    return permission_targets.permissionTargetsForCallInScope(
         arena,
         accessScope(input),
         permission_call,
@@ -3813,7 +3814,7 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) !
     // A host tool that reuses a reserved file-mutation name has no typed
     // mutation target; its permission target is its own name.
     if (tool.executor_kind == .host) return arena.dupe(u8, call.name);
-    return permissions.permissionTargetForCallInScope(
+    return permission_targets.permissionTargetForCallInScope(
         arena,
         accessScope(input),
         call,
@@ -3835,7 +3836,7 @@ pub fn permissionTargetForLiveAuthority(
         if (tool.permission_target_kind != .path_existing) {
             return err;
         }
-        return permissions.missingPathTargetForCallInScope(
+        return permission_targets.missingPathTargetForCallInScope(
             arena,
             accessScope(input),
             call,
