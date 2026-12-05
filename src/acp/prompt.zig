@@ -9772,6 +9772,118 @@ test "three clients of a session get the same bytes while a call streams, and on
     ++ "\n", owner);
 }
 
+// Pins the bytes six clients of a shared session get for a context notice
+// and a session notice with a topic: each mix of showing notices, listing
+// `sh.fx/contextNotice` and listing `sh.fx/fxText`. Only a client that
+// lists `sh.fx/fxText` gets the notice's kind, and the session notice's
+// topic; the older `sh.fx/contextNotice` mark stays as it was.
+test "six clients of a session get the same bytes for a context notice and a session notice, and only the clients that list sh.fx/fxText get their kind and topic" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.fx_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+
+    var wires: [5]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [5]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Shows notices and lists nothing; then four that show none: both marks, only
+    // sh.fx/contextNotice, only sh.fx/fxText, and nothing.
+    const shows_notices = [_]bool{ true, false, false, false, false };
+    const lists = [_]sh_fx.Set{
+        sh_fx.Set.initMany(&.{}),
+        sh_fx.Set.initMany(&.{ .context_notice, .fx_text }),
+        sh_fx.Set.initMany(&.{.context_notice}),
+        sh_fx.Set.initMany(&.{.fx_text}),
+        sh_fx.Set.initMany(&.{}),
+    };
+    for (&followers, shows_notices, lists) |*follower, notices, listed| {
+        try server.joinMemberForTest(session, follower);
+        const last = session.members.items.len - 1;
+        session.members.items[last].client_notices = notices;
+        session.members.items[last].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .context_notice = "[context] skill descriptions shortened: 2" });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .session_notice = .{ .topic = "served model", .text = "Served by openai/gpt-5 in place of openai/gpt-5.5" } });
+
+    const head =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":
+    ;
+    const context_notice = head ++
+        \\{"sessionUpdate":"notice","severity":"info","title":"skill descriptions shortened: 2"}}}
+    ;
+    const session_notice = head ++
+        \\{"sessionUpdate":"notice","severity":"info","title":"Served by openai/gpt-5 in place of openai/gpt-5.5"}}}
+    ;
+    const context_chunk = head ++
+        \\{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"[context] skill descriptions shortened: 2"}
+    ;
+    const session_chunk = head ++
+        \\{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Served by openai/gpt-5 in place of openai/gpt-5.5"}
+    ;
+    const old_mark =
+        \\,"_meta":{"sh.fx/contextNotice":{}}}}}
+    ;
+    const expected = [_][]const u8{
+        // Shows notices, lists nothing: today's bytes.
+        context_notice ++ "\n" ++ session_notice ++ "\n",
+        // Shows none, lists both: the old mark, and the kind beside it.
+        context_chunk ++
+            \\,"_meta":{"sh.fx/contextNotice":{},"sh.fx/fxText":{"kind":"contextNotice"}}}}}
+        ++ "\n" ++ session_chunk ++
+            \\,"_meta":{"sh.fx/contextNotice":{},"sh.fx/fxText":{"kind":"sessionNotice","topic":"served model"}}}}}
+        ++ "\n",
+        // Shows none, lists only sh.fx/contextNotice: today's bytes.
+        context_chunk ++ old_mark ++ "\n" ++ session_chunk ++ old_mark ++ "\n",
+        // Shows none, lists only sh.fx/fxText: the kind alone.
+        context_chunk ++
+            \\,"_meta":{"sh.fx/fxText":{"kind":"contextNotice"}}}}}
+        ++ "\n" ++ session_chunk ++
+            \\,"_meta":{"sh.fx/fxText":{"kind":"sessionNotice","topic":"served model"}}}}}
+        ++ "\n",
+        // Shows none, lists nothing: today's bytes.
+        context_chunk ++ "}}}\n" ++ session_chunk ++ "}}}\n",
+    };
+    // The clients that list no sh.fx/fxText first: their bytes must not change.
+    for ([_]usize{ 0, 2, 4, 1, 3 }) |index| {
+        const got = try withMessageIdsHidden(alloc, wires[index].bytes.items);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(expected[index], got);
+    }
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings(context_notice[0 .. context_notice.len - 3] ++
+        \\,"_meta":{"sh.fx/fxText":{"kind":"contextNotice"}}}}}
+    ++ "\n" ++ session_notice[0 .. session_notice.len - 3] ++
+        \\,"_meta":{"sh.fx/fxText":{"kind":"sessionNotice","topic":"served model"}}}}}
+    ++ "\n", owner);
+}
+
 /// The 32-character id that follows the first `key` at or after `from` in `bytes`.
 fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
     const at = std.mem.findPos(u8, bytes, from, key) orelse return null;
