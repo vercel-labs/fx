@@ -117,8 +117,11 @@ function abandon(name: string): Promise<never> {
   onAbandoned(name);
   return new Promise<never>(() => {});
 }
+// The trace check a run makes; a test can hold it open.
+let traceCheck: typeof checkTrace = checkTrace;
 afterEach(() => {
   onAbandoned = () => {};
+  traceCheck = checkTrace;
 });
 
 async function withWorld(
@@ -164,7 +167,15 @@ async function withWorld(
       serverNonce: opts.initialServerNonce ?? initNonce,
     };
     const events = [...world.events];
-    const verdict = await checkTrace(events, fullConfig, join(artifacts, name));
+    // A timeout can also come while the trace check runs.
+    let verdict: Verdict;
+    try {
+      verdict = await traceCheck(events, fullConfig, join(artifacts, name));
+    } catch (error) {
+      if (!live.has(home)) return abandon(name);
+      throw error;
+    }
+    if (!live.has(home)) return abandon(name);
     runs.set(name, { events, config: fullConfig, verdict });
     return { events, verdict, world, authExistsAtEnd, diskAtEnd };
   } finally {
@@ -207,6 +218,36 @@ for (const ending of ["returns", "throws"] as const) {
     } finally {
       onAbandoned = () => {};
     }
+  });
+}
+
+// A timeout that comes while the trace check runs: the cleanup runs while a
+// held trace check waits, and withWorld must end without a result, whether
+// the check then returns or throws.
+for (const ending of ["returns", "throws"] as const) {
+  test(`the cleanup during a timed-out withWorld's trace check ends the run when the check ${ending}`, async () => {
+    const name = `abandoned-check-${ending}`;
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const abandoned = Promise.withResolvers<string>();
+    onAbandoned = abandoned.resolve;
+    traceCheck = async () => {
+      checking.resolve();
+      await release.promise;
+      if (ending === "throws") throw new Error("the check failed after the cleanup");
+      return { verdict: "ACCEPTED" } as Verdict;
+    };
+    let settled = "";
+    withWorld(name, {}, { procs: [] }, async () => {}).then(() => (settled = "resolved"), () => (settled = "rejected"));
+    try {
+      await checking.promise;
+      cleanupLive();
+    } finally {
+      release.resolve();
+    }
+    expect(await abandoned.promise).toBe(name);
+    await new Promise<void>((done) => setImmediate(done));
+    expect({ settled, traced: runs.has(name) }).toEqual({ settled: "", traced: false });
   });
 }
 
