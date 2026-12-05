@@ -670,6 +670,7 @@ pub fn Runtime(comptime App: type) type {
                     try app.alloc.dupe(u8, selected_model);
             }
             agent.session_persistence.process_effort_override = effort_process_override;
+            agent.session_persistence.process_effort_checked = false;
             agent.session_persistence.process_fast_override = fast_process_override;
             agent.session_persistence.process_ultrafast_override = ultrafast_process_override;
             agent.session_persistence.process_provider_override = provider_process_override;

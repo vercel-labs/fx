@@ -31,6 +31,9 @@ pub const Kind = enum {
     input_accepted,
     input_delivered,
     input_withdrawn,
+    /// The person cancelled the open turn; it stays open until its own end,
+    /// and a reopen or a close ends it as cancelled (D108).
+    turn_cancelling,
 };
 
 pub const Header = struct {
@@ -135,6 +138,7 @@ pub const Body = union(Kind) {
     input_accepted: InputAccepted,
     input_delivered: InputRef,
     input_withdrawn: InputRef,
+    turn_cancelling: Turn,
 
     pub const InputAcceptedImage = struct {
         id: u64,
@@ -213,7 +217,7 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
                 try out.print(gpa, ",\"seq\":{d}}}", .{origin.seq});
             }
         },
-        .turn_started, .turn_committed => |t| try w.number("turn", t.turn),
+        .turn_started, .turn_committed, .turn_cancelling => |t| try w.number("turn", t.turn),
         .item => |p| {
             try w.number("turn", p.turn);
             try w.string("type", p.type);
@@ -312,6 +316,7 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
         } },
         .turn_started => .{ .turn_started = .{ .turn = try f.req(u64, "turn") } },
         .turn_committed => .{ .turn_committed = .{ .turn = try f.req(u64, "turn") } },
+        .turn_cancelling => .{ .turn_cancelling = .{ .turn = try f.req(u64, "turn") } },
         .item => .{ .item = .{
             .turn = try f.req(u64, "turn"),
             .type = try f.req([]const u8, "type"),
@@ -1274,6 +1279,9 @@ test "every kind's fields round trip, raw values byte for byte" {
 
     const failed = (try roundTrip(arena, .{ .turn_interrupted = .{ .turn = 2, .reason = .failed } })).turn_interrupted;
     try testing.expectEqual(Reason.failed, failed.reason);
+
+    const marked = (try roundTrip(arena, .{ .turn_cancelling = .{ .turn = 3 } })).turn_cancelling;
+    try testing.expectEqual(@as(u64, 3), marked.turn);
 
     const snap = (try roundTrip(arena, .{ .snapshot = .{
         .covers_seq = 12,

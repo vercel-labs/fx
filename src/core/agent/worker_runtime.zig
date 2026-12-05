@@ -202,23 +202,40 @@ pub const outside_turn_settings = [_]OutsideSetting{
 /// nor listed in `outside`, or the first entry of `outside` that names no
 /// field of `Startup` or one `AgentTurnSettings` carries; null when every
 /// field has exactly one place.
-fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?[]const u8 {
+/// A startup field the guard cannot place, and why.
+const Misclassified = struct {
+    field: []const u8,
+    problem: enum {
+        /// Neither a turn setting nor listed in `outside_turn_settings`.
+        unplaced,
+        /// Listed, but startup has no such field.
+        stale,
+        /// Listed, but the turn settings carry it too.
+        doubled,
+    },
+};
+
+fn misclassifiedSetting(comptime Startup: type, comptime outside: []const OutsideSetting) ?Misclassified {
     for (@typeInfo(Startup).@"struct".field_names) |name| {
         if (@hasField(AgentTurnSettings, name)) continue;
         for (outside) |entry| {
             if (std.mem.eql(u8, entry.field, name)) break;
-        } else return name;
+        } else return .{ .field = name, .problem = .unplaced };
     }
     for (outside) |entry| {
-        if (!@hasField(Startup, entry.field) or @hasField(AgentTurnSettings, entry.field)) return entry.field;
+        if (!@hasField(Startup, entry.field)) return .{ .field = entry.field, .problem = .stale };
+        if (@hasField(AgentTurnSettings, entry.field)) return .{ .field = entry.field, .problem = .doubled };
     }
     return null;
 }
 
 comptime {
     @setEvalBranchQuota(200_000);
-    if (misclassifiedSetting(StartupState, &outside_turn_settings)) |name| @compileError("StartupState." ++ name ++
-        " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason (src/core/agent/worker_runtime.zig)");
+    if (misclassifiedSetting(StartupState, &outside_turn_settings)) |found| @compileError(switch (found.problem) {
+        .unplaced => "StartupState." ++ found.field ++ " needs one place: a field of AgentTurnSettings, or an entry in outside_turn_settings with its reason",
+        .stale => "outside_turn_settings lists " ++ found.field ++ ", which StartupState no longer has; remove the entry",
+        .doubled => "outside_turn_settings lists " ++ found.field ++ ", which AgentTurnSettings also carries; keep one",
+    } ++ " (src/core/agent/worker_runtime.zig)");
 }
 
 pub const SkillBinding = struct {
@@ -9727,16 +9744,16 @@ test "fromStartup takes each turn setting from the startup field of the same nam
 test "the turn settings guard names a startup field with no place, and a stale or doubled entry" {
     const outside = [_]OutsideSetting{.{ .field = "theme", .reason = "a terminal preference" }};
     const Classified = struct { fast_mode: bool, theme: u8 };
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime misclassifiedSetting(Classified, &outside));
+    try std.testing.expectEqual(@as(?Misclassified, null), comptime misclassifiedSetting(Classified, &outside));
     // A new startup field that is neither a turn setting nor listed.
     const NewField = struct { fast_mode: bool, theme: u8, new_setting: u8 };
-    try std.testing.expectEqualStrings("new_setting", comptime misclassifiedSetting(NewField, &outside).?);
+    try std.testing.expectEqualDeep(Misclassified{ .field = "new_setting", .problem = .unplaced }, comptime misclassifiedSetting(NewField, &outside).?);
     // An entry for a field that startup no longer has.
     const Removed = struct { fast_mode: bool };
-    try std.testing.expectEqualStrings("theme", comptime misclassifiedSetting(Removed, &outside).?);
+    try std.testing.expectEqualDeep(Misclassified{ .field = "theme", .problem = .stale }, comptime misclassifiedSetting(Removed, &outside).?);
     // An entry for a field the turn settings carry.
     const doubled = [_]OutsideSetting{ .{ .field = "theme", .reason = "a terminal preference" }, .{ .field = "fast_mode", .reason = "doubled" } };
-    try std.testing.expectEqualStrings("fast_mode", comptime misclassifiedSetting(Classified, &doubled).?);
+    try std.testing.expectEqualDeep(Misclassified{ .field = "fast_mode", .problem = .doubled }, comptime misclassifiedSetting(Classified, &doubled).?);
 }
 
 test "adoptTurnSettings frees the old lists and points queued prompts at the new ones" {

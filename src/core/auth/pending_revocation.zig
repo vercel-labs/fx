@@ -27,8 +27,10 @@
 //! provider.
 //!
 //! The fx that sends a sign-out leases it for as long as that can take, so
-//! another fx's retry at the same time does not send it again. A lease whose
-//! process is gone, killed during the request, no longer holds it back.
+//! another fx's retry at the same time does not send it again. A sender whose
+//! request failed gives its lease back (`release`), so the next retry sends
+//! it while that fx stays open. A lease whose process is gone, killed during
+//! the request, no longer holds it back.
 
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
@@ -135,7 +137,8 @@ comptime {
 }
 
 /// The fx that is sending a sign-out now, until `until_ms` on the wall clock.
-const Lease = struct {
+/// `keep` returns the one it takes, so its sender can give it back (`release`).
+pub const Lease = struct {
     pid: i64,
     until_ms: i64,
 
@@ -632,9 +635,10 @@ pub fn mcpMayHaveKept(home: []const u8) bool {
 }
 
 /// Keeps a sign-out's tokens before its revocation is sent, leased to this
-/// process while it sends them. Returns whether they were kept; when they
-/// were not, the debug trace says why. Not for `.mcp`, which uses `keepIn`.
-pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) bool {
+/// process while it sends them. Returns that lease, or null when they were
+/// not kept; the debug trace then says why. Not for `.mcp`, which uses
+/// `keepIn`.
+pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) ?Lease {
     return keepIn(alloc, .of(source), tokens);
 }
 
@@ -652,13 +656,28 @@ pub fn keepUnleased(alloc: Allocator, source: Source, tokens: Tokens) bool {
 }
 
 /// `keep`, at `place`.
-pub fn keepIn(alloc: Allocator, place: Place, tokens: Tokens) bool {
+pub fn keepIn(alloc: Allocator, place: Place, tokens: Tokens) ?Lease {
     const now_ms = io_mod.milliTimestamp();
-    keepAt(alloc, place, tokens, now_ms, .mine(place.source, now_ms)) catch |err| {
+    const lease: Lease = .mine(place.source, now_ms);
+    keepAt(alloc, place, tokens, now_ms, lease) catch |err| {
         debug_trace.logf("auth", "sign-out not kept source={t} err={s}", .{ place.source, @errorName(err) });
-        return false;
+        return null;
     };
-    return true;
+    return lease;
+}
+
+/// Gives back `lease`, which `keep` returned, on the kept sign-out of
+/// `refresh_token` once its revocation failed: no request sends it now, so
+/// the next retry, in this fx or another, sends it again. A lease another
+/// sender took meanwhile stays. A lease that cannot be given back ends at
+/// its time.
+pub fn release(alloc: Allocator, source: Source, refresh_token: []const u8, lease: Lease) void {
+    releaseIn(alloc, .of(source), refresh_token, lease);
+}
+
+/// `release`, at `place`.
+pub fn releaseIn(alloc: Allocator, place: Place, refresh_token: []const u8, lease: Lease) void {
+    releaseLease(alloc, place, lease, .{ .refresh_token = refresh_token });
 }
 
 fn keepAt(alloc: Allocator, place: Place, tokens: Tokens, now_ms: i64, lease: ?Lease) !void {
@@ -848,7 +867,7 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
             true => {
                 debug_trace.logf("auth", "kept sign-out retry failed source={t} err={s}; it and its server's later ones stay kept", .{ place.source, @errorName(err) });
                 outcome.failed = true;
-                releaseLease(alloc, place, lease, entry.server_url);
+                releaseLease(alloc, place, lease, .{ .server_url = entry.server_url });
                 failed_servers.append(alloc, entry.server_url) catch |append_err| {
                     debug_trace.logf("auth", "kept sign-outs retry stopped source={t} err={s}; the rest stay kept", .{ place.source, @errorName(append_err) });
                     return outcome;
@@ -864,17 +883,31 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
     return outcome;
 }
 
-/// Gives back `lease`, which a retry took, on the kept sign-outs of
-/// `server_url` once a revocation there failed: no request sends them now,
-/// so the next retry, in this fx too, sends them again. A lease another
-/// sender took meanwhile stays.
-fn releaseLease(alloc: Allocator, place: Place, lease: Lease, server_url: []const u8) void {
-    releaseLeaseAt(alloc, place, lease, server_url) catch |err| {
+/// The kept sign-outs whose lease a failed sender gives back.
+const Released = union(enum) {
+    /// Every one of a server's, once a retry's revocation there failed.
+    server_url: []const u8,
+    /// The one a logout or a cancelled sign-in sent.
+    refresh_token: []const u8,
+
+    fn has(self: Released, entry: Entry) bool {
+        return switch (self) {
+            .server_url => |url| std.mem.eql(u8, entry.server_url, url),
+            .refresh_token => |token| std.mem.eql(u8, entry.refresh_token, token),
+        };
+    }
+};
+
+/// Gives back `lease` on the kept sign-outs `released` names once their
+/// revocation failed: no request sends them now, so the next retry, in this
+/// fx too, sends them again. A lease another sender took meanwhile stays.
+fn releaseLease(alloc: Allocator, place: Place, lease: Lease, released: Released) void {
+    releaseLeaseAt(alloc, place, lease, released) catch |err| {
         debug_trace.logf("auth", "kept sign-out lease not given back source={t} err={s}; it ends at its time", .{ place.source, @errorName(err) });
     };
 }
 
-fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, server_url: []const u8) !void {
+fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, released: Released) !void {
     var mutation = (try Mutation.begin(place, .existing)) orelse return;
     defer mutation.deinit();
     var list = try mutation.load(alloc);
@@ -883,7 +916,7 @@ fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, server_url: []co
     for (list.entries.items) |*entry| {
         const held = entry.lease orelse continue;
         if (!std.meta.eql(held, lease)) continue;
-        if (!std.mem.eql(u8, entry.server_url, server_url)) continue;
+        if (!released.has(entry.*)) continue;
         entry.lease = null;
         changed = true;
     }
@@ -1542,6 +1575,49 @@ test "a refused retry leaves alone a lease another sender took meanwhile" {
     _ = try retryAt(testing.allocator, place, 11, second.revoker(), null);
     try testing.expectEqual(@as(usize, 0), second.sent.items.len);
     try expectKept(place, &.{"contested"});
+}
+
+test "a failed sender gives back its own lease on the sign-out it sent, and no other lease" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .codex);
+    const mine: Lease = .{ .pid = processId(), .until_ms = 50_000 };
+    const another: Lease = .{ .pid = processId(), .until_ms = 50_001 };
+    try keepAt(testing.allocator, place, .{ .refresh_token = "sent" }, 1, mine);
+    // The same lease on a sign-out this sender did not send stays, and so
+    // does another sender's on one it did not send.
+    try keepAt(testing.allocator, place, .{ .refresh_token = "also-mine" }, 2, mine);
+    try keepAt(testing.allocator, place, .{ .refresh_token = "contested" }, 3, another);
+    releaseIn(testing.allocator, place, "sent", mine);
+    releaseIn(testing.allocator, place, "contested", mine);
+
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    const outcome = try retryAt(testing.allocator, place, 10, fake.revoker(), null);
+    try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try testing.expectEqual(@as(usize, 1), fake.sent.items.len);
+    try testing.expectEqualStrings("sent", fake.sent.items[0]);
+    try expectKept(place, &.{ "also-mine", "contested" });
+}
+
+test "keep returns the lease it takes, which release gives back" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .grok);
+    const lease = keepIn(testing.allocator, place, .{ .refresh_token = "logout" }).?;
+    try testing.expectEqual(processId(), lease.pid);
+    // Leased to this live fx: a retry now leaves it.
+    var before: FakeRevoker = .{};
+    defer before.deinit();
+    _ = retryIn(testing.allocator, place, before.revoker(), null);
+    try testing.expectEqual(@as(usize, 0), before.sent.items.len);
+
+    releaseIn(testing.allocator, place, "logout", lease);
+    var after: FakeRevoker = .{};
+    defer after.deinit();
+    const outcome = retryIn(testing.allocator, place, after.revoker(), null);
+    try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try expectKept(place, &.{});
 }
 
 test "a retry with nothing kept sends nothing and creates no file" {
