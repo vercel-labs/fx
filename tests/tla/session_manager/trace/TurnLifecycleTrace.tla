@@ -3,7 +3,8 @@
 (* Trace validation for TurnLifecycle.tla (turn rules, close, reopen).    *)
 (*                                                                         *)
 (* One trace line per action:                                              *)
-(*   event   Create | Write (with kind) | Close | Crash | Reopen           *)
+(*   event   Create | Write (with kind) | Close | EndOpenTurn | Crash |    *)
+(*           Reopen                                                        *)
 (*   kind    for Write: start | item | compacted | commit | interrupt | set *)
 (*   log     the kinds on disk, in order, parsed from log.jsonl; snapshot  *)
 (*           and child lines are outside this spec and left out            *)
@@ -31,6 +32,7 @@ Act(e) ==
     CASE e.event = "Create" -> Create
       [] e.event = "Write"  -> Write(e.kind)
       [] e.event = "Close"  -> Close
+      [] e.event = "EndOpenTurn" -> EndOpenTurn
       [] e.event = "Crash"  -> Crash
       [] e.event = "Reopen" -> Reopen
 
