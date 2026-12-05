@@ -1144,14 +1144,16 @@ test "fuzz compact zstd decoder against std.compress.zstd without crashing" {
     });
 }
 
+const fuzz_input_max: usize = 64 * 1024;
+
 test "every saved input of the zstd_decompress fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").zstd_decompress);
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").zstd_decompress, fuzz_input_max);
 }
 
 fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
     const fuzz_win: usize = 64 * 1024;
     const Scratch = struct {
-        threadlocal var input_buf: [64 * 1024]u8 = undefined;
+        threadlocal var input_buf: [fuzz_input_max]u8 = undefined;
         threadlocal var compact_buf: [fuzz_win + 3 * block_size_max]u8 = undefined;
         threadlocal var std_buf: [fuzz_win + std.compress.zstd.block_size_max]u8 = undefined;
         threadlocal var out_c_buf: [512 * 1024]u8 = undefined;
@@ -1191,10 +1193,10 @@ fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
         if (res_c) |_| {
             // Compact decoder accepts valid RFC 8878 frames with dict_id_flag != 0
             // and Dictionary_ID == 0, which Zig 0.17 std.compress.zstd rejects.
-            if (dec_s.err) |se| switch (se) {
+            switch (dec_s.err orelse return error.ReadFailed) {
                 error.WindowOversize, error.OutputBufferUndersize, error.DictionaryIdFlagUnsupported => {},
                 else => return error.MalformedFrameHeader,
-            };
+            }
         } else |_| {}
     }
 }
