@@ -488,11 +488,12 @@ pub fn finishUnrunCall(reads: Reads, how: turn_messages.UnrunCall, call: ToolCal
 }
 
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
-pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
+pub fn keepCommittedDiff(lifecycle_id: types.ToolLifecycleId, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
+    const call_id = lifecycle_id.call_id;
     const self = active() orelse return;
     const updates = self.updates orelse return;
-    // The change's counts, which the call's end row shows.
-    current_note = .{ .kind = .terminal, .id = .{ .turn_id = 0, .call_id = call_id } };
+    // The change, which the TUI shows as the edit's diff block, and its counts for the edit's row.
+    current_note = .{ .kind = .diff, .id = lifecycle_id };
     defer current_note = null;
     _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text }, display_path);
 }

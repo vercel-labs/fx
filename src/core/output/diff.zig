@@ -1175,7 +1175,7 @@ pub fn formatFileChangeFullDiff(
     };
 }
 
-fn formatFileChangeReviewLines(
+pub fn formatFileChangeReviewLines(
     alloc: Allocator,
     lines: []const ReviewLine,
     styles: FormatStyles,

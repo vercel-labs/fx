@@ -17,6 +17,7 @@ const text_utils = @import("../../libfx/lib.zig").text_utils;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const agent_tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
+const diff = @import("../output/diff.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -36,7 +37,20 @@ pub const Note = struct {
     /// the call has it, which the message masks.
     opened_target: ?[]const u8 = null,
 
-    pub const Kind = enum { provisional, started, terminal, preview, output, output_complete, mcp_progress, web_progress };
+    pub const Kind = enum { provisional, started, terminal, preview, output, output_complete, mcp_progress, web_progress, diff };
+};
+
+/// An edit's file change as its message says it: the rows of its preview and
+/// of its review, which the TUI formats as its diff block and its Ctrl+O view.
+/// Lent for the call.
+pub const FileChangeView = struct {
+    path: []const u8,
+    display_path: ?[]const u8,
+    additions: usize,
+    deletions: usize,
+    truncated: bool,
+    preview: []const diff.PreviewLine,
+    review: []const diff.ReviewLine,
 };
 
 /// Where the reader draws, and what words its rows.
@@ -50,6 +64,8 @@ pub const Draw = struct {
     /// A web fetch's or search's progress, which the TUI words as its row.
     web_fetch_progress: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, progress: types.WebFetchProgress) anyerror!void,
     web_search_progress: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, progress: types.WebSearchProgress) anyerror!void,
+    /// An edit's file change, which the TUI shows as its diff block.
+    diff_block: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, change: FileChangeView) anyerror!void,
     words: agent_tool_presentation.RowWords,
     registry: tool_dispatch.Registry,
 };
@@ -71,6 +87,8 @@ const Card = struct {
     /// An outcome whose result text goes on in later updates, and the text so far.
     pending_outcome: ?[]u8 = null,
     result_text: std.ArrayList(u8) = .empty,
+    /// A file change whose review rows go on in later updates: its first part, then each later part's rows, as JSON.
+    diff_parts: std.ArrayList([]u8) = .empty,
 
     fn deinit(self: *Card, alloc: Allocator) void {
         alloc.free(self.tool_name);
@@ -78,6 +96,8 @@ const Card = struct {
             if (@field(self, field)) |value| alloc.free(value);
         }
         self.result_text.deinit(alloc);
+        for (self.diff_parts.items) |part| alloc.free(part);
+        self.diff_parts.deinit(alloc);
     }
 };
 
@@ -144,7 +164,10 @@ pub const Reader = struct {
             .terminal => if (meta) |facts| {
                 if (facts.get("outcome")) |value| return self.outcome(alloc, arena, draw, note, call_id, objectOf(value) orelse return error.InvalidMessage, facts);
                 if (facts.get("resultTextPart")) |part| return self.outcomePart(alloc, arena, draw, note, call_id, stringOf(part) orelse return error.InvalidMessage, facts);
-                if (facts.get("diff")) |value| return self.diffStats(call_id, objectOf(value) orelse return error.InvalidMessage);
+            },
+            .diff => if (meta) |facts| {
+                if (facts.get("diff")) |value| return self.fileChange(alloc, arena, draw, note, call_id, value, facts);
+                if (facts.get("reviewRows")) |rows| return self.fileChange(alloc, arena, draw, note, call_id, rows, facts);
             },
             .output => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (stringOf(output.get("stream"))) |stream_name| {
                 const stream = std.meta.stringToEnum(command_output_content.Stream, stream_name) orelse return error.InvalidMessage;
@@ -302,12 +325,62 @@ pub const Reader = struct {
         try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = row } });
     }
 
-    fn diffStats(self: *Reader, call_id: []const u8, diff: ObjectMap) !void {
+    /// One part of an edit's file change: the first part's `diff`, or a later
+    /// part's `reviewRows`. With its last part, the change is drawn as the
+    /// edit's diff block, and its counts are kept for the edit's row.
+    fn fileChange(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, part: Value, facts: ObjectMap) !void {
         const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
-        card.diff_stats = .{
-            .additions = std.math.cast(usize, intOf(diff.get("additions")) orelse 0) orelse return error.InvalidMessage,
-            .deletions = std.math.cast(usize, intOf(diff.get("deletions")) orelse 0) orelse return error.InvalidMessage,
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try std.json.Stringify.value(part, .{}, &out.writer);
+        const owned = try out.toOwnedSlice();
+        card.diff_parts.append(alloc, owned) catch |err| {
+            alloc.free(owned);
+            return err;
         };
+        if (boolOf(facts.get("reviewContinues"))) return;
+        defer {
+            for (card.diff_parts.items) |kept| alloc.free(kept);
+            card.diff_parts.clearRetainingCapacity();
+        }
+        const first = objectOf(try std.json.parseFromSliceLeaky(Value, arena, card.diff_parts.items[0], .{})) orelse return error.InvalidMessage;
+        var review: std.ArrayList(diff.ReviewLine) = .empty;
+        for (card.diff_parts.items, 0..) |kept, index| {
+            const parsed = try std.json.parseFromSliceLeaky(Value, arena, kept, .{});
+            const rows = if (index == 0) first.get("review") orelse return error.InvalidMessage else parsed;
+            for (try arrayOf(rows)) |row| {
+                const fields = objectOf(row) orelse return error.InvalidMessage;
+                try review.append(arena, .{
+                    .op = try rowOp(fields),
+                    .old_line = try lineOf(fields.get("oldLine")),
+                    .new_line = try lineOf(fields.get("newLine")),
+                    .text = stringOf(fields.get("text")) orelse return error.InvalidMessage,
+                    .elision_count = std.math.cast(usize, intOf(fields.get("count")) orelse 0) orelse return error.InvalidMessage,
+                });
+            }
+        }
+        var preview: std.ArrayList(diff.PreviewLine) = .empty;
+        for (try arrayOf(first.get("preview") orelse return error.InvalidMessage)) |row| {
+            const fields = objectOf(row) orelse return error.InvalidMessage;
+            try preview.append(arena, .{
+                .op = try rowOp(fields),
+                .old_line = try lineOf(fields.get("oldLine")),
+                .new_line = try lineOf(fields.get("newLine")),
+                .text = stringOf(fields.get("text")) orelse return error.InvalidMessage,
+            });
+        }
+        const additions = std.math.cast(usize, intOf(first.get("additions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        const deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        card.diff_stats = .{ .additions = additions, .deletions = deletions };
+        try draw.diff_block(draw.ctx, note.id, .{
+            .path = stringOf(first.get("path")) orelse return error.InvalidMessage,
+            .display_path = stringOf(first.get("displayPath")),
+            .additions = additions,
+            .deletions = deletions,
+            .truncated = boolOf(first.get("truncated")),
+            .preview = preview.items,
+            .review = review.items,
+        });
     }
 
     /// The first part of a call's outcome; when its result text goes on, the
@@ -554,6 +627,27 @@ fn decodeBase64(arena: Allocator, encoded: []const u8) ![]const u8 {
     return out;
 }
 
+fn arrayOf(value: ?Value) ![]const Value {
+    return switch (value orelse return error.InvalidMessage) {
+        .array => |array| array.items,
+        else => error.InvalidMessage,
+    };
+}
+
+fn rowOp(fields: ObjectMap) !diff.PreviewOp {
+    const name = stringOf(fields.get("op")) orelse return error.InvalidMessage;
+    if (std.mem.eql(u8, name, "context")) return .context;
+    if (std.mem.eql(u8, name, "add")) return .addition;
+    if (std.mem.eql(u8, name, "remove")) return .deletion;
+    if (std.mem.eql(u8, name, "elision")) return .elision;
+    return error.InvalidMessage;
+}
+
+fn lineOf(value: ?Value) !?u32 {
+    const number = intOf(value) orelse return null;
+    return std.math.cast(u32, number) orelse error.InvalidMessage;
+}
+
 fn objectOf(value: ?Value) ?ObjectMap {
     return switch (value orelse return null) {
         .object => |object| object,
@@ -605,6 +699,7 @@ const Recorder = struct {
             .mcp_progress = mcpProgress,
             .web_fetch_progress = webFetchProgress,
             .web_search_progress = webSearchProgress,
+            .diff_block = diffBlock,
             .words = .{ .ctx = self, .describe_active = describeActive, .describe_completed = describeCompleted, .describe_denied = describeDenied },
             .registry = .{ .tools = test_tools[0..] },
         };
@@ -635,6 +730,12 @@ const Recorder = struct {
 
     fn outputComplete(ctx: *anyopaque, id: types.ToolLifecycleId) anyerror!void {
         try of(ctx).add("output_complete {s}", .{id.call_id});
+    }
+
+    fn diffBlock(ctx: *anyopaque, id: types.ToolLifecycleId, change: FileChangeView) anyerror!void {
+        const self = of(ctx);
+        try self.add("diff {s} {s} shown={?s} +{d}/-{d} preview={d} review={d}", .{ id.call_id, change.path, change.display_path, change.additions, change.deletions, change.preview.len, change.review.len });
+        for (change.review) |line| try self.add("  {s} {?d} {?d} {s} {d}", .{ @tagName(line.op), line.old_line, line.new_line, line.text, line.elision_count });
     }
 
     fn mcpProgress(ctx: *anyopaque, id: types.ToolLifecycleId, text: []const u8) anyerror!void {
@@ -845,4 +946,30 @@ test "an MCP tool's and a web call's progress draw through the TUI's own rows" {
     try std.testing.expectEqualStrings("mcp_progress mcp halfway there", recorder.lines.items[0]);
     try std.testing.expectEqualStrings("fetch_progress fetch converting https://example.com/docs", recorder.lines.items[1]);
     try std.testing.expectEqualStrings("search_progress search results zig 0.17 4", recorder.lines.items[2]);
+}
+
+test "an edit's file change, in parts, draws its diff block once its last part comes, and the edit's row gets its counts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "edit" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = "{\"path\":\"main.ts\"}" }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"edit","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"activity":"edit"}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .diff, .id = id }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"edit","_meta":{"sh.fx/toolCall":{"diff":{"path":"/w/main.ts","displayPath":"main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"remove","oldLine":1,"text":"a"},{"op":"add","newLine":1,"text":"b"}],"review":[{"op":"elision","count":8,"text":""}]},"reviewContinues":true}}}
+    ));
+    // The card and its start row; the change waits for its last part.
+    try std.testing.expectEqual(@as(usize, 2), recorder.lines.items.len);
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .diff, .id = id }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"edit","_meta":{"sh.fx/toolCall":{"reviewRows":[{"op":"remove","oldLine":9,"text":"a"},{"op":"add","newLine":9,"text":"b"}]}}}
+    ));
+    try std.testing.expectEqual(@as(usize, 6), recorder.lines.items.len);
+    try std.testing.expectEqualStrings("diff edit /w/main.ts shown=main.ts +1/-1 preview=2 review=3", recorder.lines.items[2]);
+    try std.testing.expectEqualStrings("  elision null null  8", recorder.lines.items[3]);
+    try std.testing.expectEqualStrings("  deletion 9 null a 0", recorder.lines.items[4]);
+    try std.testing.expectEqualStrings("  addition null 9 b 0", recorder.lines.items[5]);
 }

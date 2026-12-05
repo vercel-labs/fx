@@ -1321,11 +1321,11 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) if (handoff.full_view) |view| {
-                tui_messages.keepCommittedDiff(view.lifecycle_id.call_id, handoff.tracker.raw_path, handoff.display_source_path, handoff.tracker.previous_content, view.after_content);
-                tui_messages.testSourceDiff(view.lifecycle_id.call_id, "engine");
+                tui_messages.keepCommittedDiff(view.lifecycle_id, handoff.tracker.raw_path, handoff.display_source_path, handoff.tracker.previous_content, view.after_content);
             };
             return .{
-                .diff = publishCommittedDiff(app, agent, handoff),
+                // The main agent's diff block is drawn from its turn's messages (`tui_tool_reader.zig`).
+                .diff = if (messageReads(agent) != null and handoff.full_view != null) .published else publishCommittedDiff(app, agent, handoff),
                 .tracker = publishCommittedTracker(app, agent, handoff),
             };
         }
@@ -1572,6 +1572,7 @@ pub fn Bindings(comptime App: type) type {
                     .mcp_progress = messageCardMcpProgress,
                     .web_fetch_progress = messageCardWebFetchProgress,
                     .web_search_progress = messageCardWebSearchProgress,
+                    .diff_block = messageCardDiff,
                     .words = .{
                         .ctx = agent,
                         .describe_active = agentDescribeToolAction,
@@ -1619,6 +1620,45 @@ pub fn Bindings(comptime App: type) type {
             const event: types.ToolLifecycleEvent = .{ .progress = .{ .id = id, .text = label } };
             tui_messages.testSource(event, "messages");
             try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
+        }
+
+        /// An edit's file change, formatted as the TUI's diff block with the TUI's own
+        /// styles: its preview, and the review rows Ctrl+O shows.
+        fn messageCardDiff(context: *anyopaque, id: types.ToolLifecycleId, change: @import("tui_tool_reader.zig").FileChangeView) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            const c_alloc = std.heap.c_allocator;
+            const styles: diff_mod.FormatStyles = .{
+                .added_fg = ui_render.diff_added_style,
+                .removed_fg = ui_render.diff_removed_style,
+                .context_fg = ui_render.dim_style,
+                .added_marker_fg = ui_render.diff_added_marker_style,
+                .removed_marker_fg = ui_render.diff_removed_marker_style,
+                .reset = ui_render.reset_style,
+            };
+            const path = change.display_path orelse change.path;
+            // A change with no added or removed line shows one notice row, as the host's preview does.
+            const notice = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "no content changes" }};
+            const lines = if (change.additions == 0 and change.deletions == 0) notice[0..] else change.preview;
+            const preview = try diff_mod.formatFileChangePreview(c_alloc, .{
+                .path = path,
+                .path_basename_start = if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0,
+                .lines = lines,
+                .additions = change.additions,
+                .deletions = change.deletions,
+                .truncated = change.truncated,
+            }, styles);
+            errdefer c_alloc.free(preview);
+            const content = try diff_mod.formatFileChangeReviewLines(c_alloc, change.review, styles);
+            errdefer c_alloc.free(content);
+            const call_id = try c_alloc.dupe(u8, id.call_id);
+            errdefer c_alloc.free(call_id);
+            tui_messages.testSourceDiff(id.call_id, "messages");
+            try app_worker_runtime.Runtime(App).pushDiffBlock(appOf(agent), agent, .{
+                .preview = preview,
+                .additions = std.math.cast(u32, change.additions) orelse return error.DiffStatOverflow,
+                .deletions = std.math.cast(u32, change.deletions) orelse return error.DiffStatOverflow,
+                .full = .{ .content = content, .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = call_id } },
+            });
         }
 
         fn messageCardWebFetchProgress(context: *anyopaque, id: types.ToolLifecycleId, progress: types.WebFetchProgress) anyerror!void {
