@@ -10368,6 +10368,7 @@ describe("fx login team picker on a hung-up terminal", () => {
 
 describe("fx login Token Pass status", () => {
   function startCliLoginIssuer(team: { id: string; slug: string; name: string }, options: { teamsStatus?: number } = {}) {
+    const revoked: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -10405,11 +10406,17 @@ describe("fx login Token Pass status", () => {
           if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
           return Response.json({ teams: [team] });
         }
+        if (url.pathname === "/oauth/revoke") {
+          revoked.push(new URLSearchParams(await request.text()).get("token") ?? "");
+          return new Response(null, { status: 200 });
+        }
         return new Response("not found", { status: 404 });
       },
     });
     return {
       issuerUrl: `http://127.0.0.1:${server.port}`,
+      /** The token of each revocation, in arrival order. */
+      revoked,
       stop() {
         server.stop(true);
       },
@@ -10547,6 +10554,36 @@ describe("fx login Token Pass status", () => {
       expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("cli-refresh-token");
     } finally {
       gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a second fx login stopped before its save revokes the login the first one kept", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-stopped-twice-")));
+    const issuer = startCliLoginIssuer({ id: "team_x", slug: "x-team", name: "X Team" }, { teamsStatus: 500 });
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+    };
+    try {
+      const first = await runFx(["login"], { env });
+      expect(first.code).toBe(1);
+      expect(issuer.revoked).toEqual([]);
+      const kept = join(home, ".fx", "auth-revocations.json");
+      expect(readFileSync(kept, "utf8")).toContain("cli-refresh-token");
+
+      // Stopped logins in a row would otherwise fill the record and drop the oldest unrevoked.
+      const second = await runFx(["login"], { env });
+      expect(second.code).toBe(1);
+      expect(second.stderr).toContain("Vercel teams could not be loaded");
+      // An fx login revocation sends the refresh token, then the access token.
+      expect(issuer.revoked).toEqual(["cli-refresh-token", "cli-login-token"]);
+    } finally {
       issuer.stop();
       rmSync(home, { recursive: true, force: true });
     }
