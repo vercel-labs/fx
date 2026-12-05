@@ -819,6 +819,20 @@ describe("TmuxSession environments", () => {
       returnRegexQuote: "function isQuote() { return /'/; } await TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
       objectAssignFreshTarget: `const base = fxChildEnv({ HOME: home });\nconst env = Object.assign({ FX_SOUND: "0" }, base);\nawait TmuxSession.create({ env });`,
       templateCommentBrace: "const s = `${/* } */ x}`;\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      secondDeclaratorInit: `let base = 1, env = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      secondDeclaratorLater: `let other = 1, env;\nenv = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      secondDeclaratorTyped: `const base: Record<string, string> = {}, env: Record<string, string | undefined> = fxChildEnv();\nawait TmuxSession.create({ env });`,
+      nullishAssign: `let env: Record<string, string | undefined> | undefined;\nenv ??= fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      orAssign: `let env: Record<string, string | undefined> | undefined;\nenv ||= fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      andAssign: `let env: Record<string, string | undefined> = { HOME: home };\nenv &&= fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      awaitRegex: "async function tick() { return await /`/; }\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      arrowRegex: "const hasTick = (s: string) => /`/.test(s);\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      ifRegex: "if (ok) /'/.test(s); await TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      whileRegex: "while (more()) /`/.test(next());\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      forRegex: "for (const s of list) /`/.test(s);\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      // A `/` after a call's `)` is a division. Read as a regex, it would
+      // run to the comment's `/` and hide the call.
+      divisionAfterCall: "const r = size(a) / 2; await TmuxSession.create({ env: fxChildEnv({ HOME: home }) }); // /",
       copiedInFixture: [
         `function fixture() {`,
         `  const env: Record<string, string> = {};`,
@@ -850,6 +864,7 @@ describe("TmuxSession environments", () => {
       // line's `=` belongs to `other`.
       asiLetFalsePositive: `let env\nconst other = fxChildEnv({ HOME: home })\nenv = { HOME: home }\nawait TmuxSession.create({ env })`,
       dollarNameOwn: `const $env = { HOME: home };\nconst env = fxChildEnv();\nawait TmuxSession.create({ env: $env });`,
+      secondDeclaratorOwn: `let env = { HOME: home }, other = fxChildEnv();\nawait TmuxSession.create({ env });`,
     };
     const scan = (cases: Record<string, string>) =>
       Object.fromEntries(Object.entries(cases).map(([name, source]) => [name, wholeEnvTmuxLines(source)]));
@@ -861,11 +876,14 @@ describe("TmuxSession environments", () => {
       uninitLetThenAssign: [3], uninitLetSimple: [3],
       returnRegexBacktick: [2], returnRegexQuote: [1],
       objectAssignFreshTarget: [3], templateCommentBrace: [2],
+      secondDeclaratorInit: [2], secondDeclaratorLater: [3], secondDeclaratorTyped: [2],
+      nullishAssign: [3], orAssign: [3], andAssign: [3],
+      awaitRegex: [2], arrowRegex: [2], ifRegex: [1], whileRegex: [2], forRegex: [2], divisionAfterCall: [1],
       copiedInFixture: [7],
     });
     expect(scan(own)).toEqual({
       literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [], aliasOfOther: [],
-      asiLetFalsePositive: [], dollarNameOwn: [],
+      asiLetFalsePositive: [], dollarNameOwn: [], secondDeclaratorOwn: [],
     });
   });
 
