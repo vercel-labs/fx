@@ -16,6 +16,7 @@ const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const terminal_identity = @import("../../core/terminal/identity.zig");
 const terminal_action_executor = @import("../../core/terminal/action_executor.zig");
@@ -392,7 +393,7 @@ fn decode_input(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    var input = std.json.parseFromValueLeaky(Input, arena, raw, .{}) catch |err| switch (err) {
+    var input = json_decode.parseFromValueLeaky(Input, arena, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -585,7 +586,7 @@ fn requestCorrectionFor(
                     }
                 }
             }
-            if (std.json.parseFromValueLeaky(field_type, arena, value, .{})) |_| {
+            if (json_decode.parseFromValueLeaky(field_type, arena, value, .{})) |_| {
                 if (comptime T == ShellInput) {
                     var shell: std.json.ObjectMap = .empty;
                     inline for (@typeInfo(ShellInput).@"struct".field_names) |member_name| {
@@ -603,7 +604,7 @@ fn requestCorrectionFor(
             try canonical.put(arena, field_name, value);
         }
     }
-    var candidate = std.json.parseFromValueLeaky(Input, arena, .{ .object = canonical }, .{}) catch |err| switch (err) {
+    var candidate = json_decode.parseFromValueLeaky(Input, arena, .{ .object = canonical }, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return correction_json(alloc, problems.items, null),
     };

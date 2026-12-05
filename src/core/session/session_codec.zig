@@ -3207,7 +3207,7 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
     const object = try requireObject(value);
     _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
     _ = try requireString(object, "parts_json");
-    const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
+    const parsed = json_decode.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
     };
