@@ -1106,6 +1106,30 @@ test "a libfx input that comes after the turn stopped runs in the next turn" {
     try std.testing.expectEqualStrings("late", drained.texts[1]);
 }
 
+test "a late libfx input held for the next turn can be withdrawn before that turn" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+
+    try runtime.holdLateInput(alloc, "withdraw me", "in_5");
+    try runtime.holdLateInput(alloc, "keep me", "in_6");
+    // Held inputs do not count in queued_bytes until a turn joins them.
+    try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+    try std.testing.expect(runtime.hasInput("in_5"));
+    try std.testing.expect(runtime.withdraw(alloc, "in_5"));
+    try std.testing.expect(!runtime.hasInput("in_5"));
+    try std.testing.expect(!runtime.withdraw(alloc, "in_5"));
+    try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+
+    runtime.open(alloc);
+    try std.testing.expectEqual(@as(usize, "keep me".len), runtime.queued_bytes);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
+    try std.testing.expectEqualStrings("keep me", drained.texts[0]);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
+}
+
 test "steering a web host keeps interrupts the reply under the same rule" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
