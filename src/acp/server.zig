@@ -7905,10 +7905,21 @@ pub fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+///
+/// In the same hold it ends each joiner that is still in its walk, as a slow-client cut
+/// does: a client that reads slowly could keep that walk, and the use it holds, going for
+/// as long as it likes, and the close waits for the use. The walk's next write fails, so the
+/// join unlists itself and lets go (sessions.zig test "a close ends a joiner that is still in
+/// its walk, and waits no longer than the cut bound"). No join is listed after this hold.
 fn markCloseDecided(session: *ActiveSessionState) void {
     var audience = lockAudience(session);
     defer audience.unlock();
     session.close_decided = true;
+    for (session.members.items) |member| {
+        if (member.pending == null) continue;
+        debug_trace.logf("acp", "event=follower_dropped session={s} connection={d} reason=session_closing", .{ session.session_id, connection.clientNumber(member.connection_id) });
+        member.writer.cut("session_closing");
+    }
 }
 
 /// Whether the session's close was decided, so a join is refused. Takes `audience_mutex`.

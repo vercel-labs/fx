@@ -62,6 +62,14 @@ pub const Writer = struct {
         return box.offer(try box.alloc.dupe(u8, frame));
     }
 
+    /// Ends a queued writer's stream as a cut frame does, from any thread: each later write
+    /// fails, a write that waits for room wakes and fails, and the drain ends the connection.
+    /// A writer with no queue writes to its client at once, and is left as it is.
+    pub fn cut(self: *Writer, reason: []const u8) void {
+        const box = self.outbox orelse return;
+        box.cut(reason);
+    }
+
     /// What the queue held when it refused a frame, once it has.
     pub fn refusal(self: *Writer) ?Outbox.Refusal {
         const box = self.outbox orelse return null;
@@ -270,6 +278,13 @@ pub const Outbox = struct {
         };
         self.bytes += frame.len;
         self.changed.broadcast(io);
+    }
+
+    /// Breaks the stream, as a cut frame does (`Writer.cut`).
+    pub fn cut(self: *Outbox, reason: []const u8) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (!self.broken) self.breakLocked(reason);
     }
 
     /// Marks the stream broken and frees the frames not sent, tracing what they held (R3.8).
