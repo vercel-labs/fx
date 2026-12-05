@@ -724,6 +724,20 @@ pub fn subagentResultFacts(alloc: Allocator, output: []const u8) Allocator.Error
     return facts;
 }
 
+/// A `subagent` call's result's `error_code`, as the result writes it, or null
+/// when it writes none. The code lives in `alloc`.
+pub fn subagentErrorCode(alloc: Allocator, output: []const u8) Allocator.Error!?[]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    if (result != .object) return null;
+    const code = tool_args.optionalStringArg(result.object, "error_code") orelse return null;
+    return try alloc.dupe(u8, code);
+}
+
 /// Only structured child terminal failures change the failure label.
 pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";
@@ -1260,8 +1274,11 @@ pub const mcp_running_label = "Running MCP";
 pub const mcp_ran_label = "Ran MCP";
 
 /// A tool row's status line: a bold label, then the value in tool text.
+/// The label is fx's own words. The value comes from outside fx, such as a
+/// path, a query, or a tool name, so its control bytes are written as
+/// visible escapes; text already escaped stays the same.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
-    return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
+    return alloc.print("● {s}\x1b[0m {s}{f}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, text_utils.terminalSafe(value) });
 }
 
 /// The label of the row a call made through `fx mcp call` ends with.

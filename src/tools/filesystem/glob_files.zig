@@ -10,6 +10,7 @@ const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
 const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
 const tool_files = @import("../../core/workspace/tool_files.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -206,12 +207,12 @@ fn formatMatches(
     defer out.deinit();
 
     if (matches.len == 0) {
-        out.writer.print("[glob] no matches for {s}\n", .{pattern}) catch return error.OutOfMemory;
+        out.writer.print("[glob] no matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
         try completeness.writeNotes(&out.writer);
         return try out.toOwnedSlice();
     }
 
-    out.writer.print("[glob] {d} matches for {s}\n", .{ matches.len, pattern }) catch return error.OutOfMemory;
+    out.writer.print("[glob] {d} matches for {f}\n", .{ matches.len, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
     for (matches) |match| {
         out.writer.print(" - {s}\n", .{match}) catch return error.OutOfMemory;
     }
@@ -792,6 +793,29 @@ test "glob_files formats zero, one, and multiple results" {
     try std.testing.expect(std.mem.startsWith(u8, multiple.body, "[glob] 2 matches for *.txt\n"));
     try std.testing.expect(std.mem.find(u8, multiple.body, " - one.txt\n") != null);
     try std.testing.expect(std.mem.find(u8, multiple.body, " - two.txt\n") != null);
+}
+
+// The pattern is the model's own text echoed back, so it shows control bytes
+// as visible escapes, as grep_files does. A matched path is data, as file
+// content in a read_file result is, and stays as the file system names it.
+test "glob_files escapes control bytes in the pattern it echoes and keeps match paths raw" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var none = try dispatchGlobFiles(alloc, workspace, "zz\x1b]2;T\x07\x1b[31m\x1b]52;c;QQ==\x07*", null);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(.success, none.status);
+    try std.testing.expectEqualStrings("[glob] no matches for zz\\x1b]2;T\\x07\\x1b[31m\\x1b]52;c;QQ==\\x07*\n", none.body);
+
+    const odd_path = try writeTempFile(alloc, &tmp, "odd\x1b[31m.txt", "x\n");
+    defer alloc.free(odd_path);
+    var one = try dispatchGlobFiles(alloc, workspace, "odd\x1b[31m.txt", null);
+    defer one.deinit(alloc);
+    try std.testing.expectEqual(.success, one.status);
+    try std.testing.expectEqualStrings("[glob] 1 matches for odd\\x1b[31m.txt\n - odd\x1b[31m.txt\n", one.body);
 }
 
 test "glob_files truncates output to active max list entries" {

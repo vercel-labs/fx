@@ -1628,12 +1628,13 @@ pub fn publishSubagentCompletionPreview(
     advertised_dynamic_tool_names: []const []const u8,
 ) !bool {
     if (!std.mem.eql(u8, call.name, "subagent")) return false;
+    const subagent = try subagentOutcomeFacts(arena, call, result);
     const line = try subagentPreviewRow(.ofHooks(hooks), arena, .{
         .call = call,
         .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
         .kind = if (result.status == .success) .completed else .failed,
         .facts = .{
-            .subagent = try subagentOutcomeFacts(arena, call, result),
+            .subagent = subagent,
             .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         },
         .result_text = result.model_output,
@@ -1641,6 +1642,11 @@ pub fn publishSubagentCompletionPreview(
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .text = line,
+        .subagent_preview = .{
+            .kind = if (result.status == .success) .completed else .failed,
+            .error_code = try tooling_presentation.subagentErrorCode(arena, result.model_output),
+            .subagent = subagent,
+        },
     } } } });
     return true;
 }
@@ -4375,6 +4381,38 @@ test "subagent completion preview updates progress without publishing a terminal
             try std.testing.expectEqualStrings("● reviewer still running · inspect auth", progress.text);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+// A front end words a subagent call's preview row from what its result says,
+// as core does: the result's kind, its error code as the result writes it,
+// and what it says of the subagent, with the subagent's status.
+test "a subagent call's preview carries what its result says for front ends" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const call = ToolCall{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}" };
+    const status: types.SubagentStatus = .{ .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 };
+    const cases = [_]struct { result: ToolExecutionResult, kind: types.ToolOutcomeKind, error_code: ?[]const u8 = null, ok: ?bool, delivery: ?types.SteeringDelivery = null, status: bool = false }{
+        .{ .result = .{ .model_output = "{\"ok\":true,\"delivery\":\"queued\"}" }, .kind = .completed, .ok = true, .delivery = .queued },
+        .{ .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\"}" }, .kind = .failed, .error_code = "child_busy", .ok = false },
+        .{ .result = .{ .model_output = "{\"ok\":true,\"result\":\"done\",\"error_code\":null}", .subagent_completion = status }, .kind = .completed, .ok = true, .status = true },
+    };
+    for (cases) |case| {
+        const before = capture.events.items.len;
+        try std.testing.expectEqual(true, try publishSubagentCompletionPreview(&hooks, arena, 3, call, case.result, &.{}));
+        const preview = capture.events.items[before].progress.subagent_preview orelse return error.TestExpectedPreview;
+        try std.testing.expectEqual(case.kind, preview.kind);
+        try std.testing.expectEqualStrings(case.error_code orelse "", preview.error_code orelse "");
+        try std.testing.expectEqual(case.error_code == null, preview.error_code == null);
+        const subagent = preview.subagent orelse return error.TestExpectedSubagentFacts;
+        try std.testing.expectEqual(case.ok, subagent.ok);
+        try std.testing.expectEqual(case.delivery, subagent.delivery);
+        try std.testing.expectEqual(case.status, subagent.status != null);
     }
 }
 

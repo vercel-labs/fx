@@ -266,7 +266,21 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 else => debug_trace.logf("acp", "dropped tool call outcome for ACP: call_id={s}: {s}", .{ terminal.id.call_id, @errorName(err) }),
             };
         },
-        .progress, .turn_finished => {},
+        .progress => |progress| {
+            const preview = progress.subagent_preview orelse return;
+            var arena_state = std.heap.ArenaAllocator.init(updates.alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            updates.sendToolPreview(progress.id.call_id, .{
+                .kind = @tagName(preview.kind),
+                .error_code = preview.error_code,
+                .subagent = try toolSubagent(arena, preview.subagent),
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => debug_trace.logf("acp", "dropped a subagent call's preview for ACP: call_id={s}: {s}", .{ progress.id.call_id, @errorName(err) }),
+            };
+        },
+        .turn_finished => {},
     }
 }
 
@@ -356,19 +370,26 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
         } else null,
         .search = if (facts.web_search) |search| .{ .searches = search.searches, .duration_ms = search.duration_ms } else null,
         .mcp_tool_available = facts.mcp_tool_available,
-        .subagent = if (facts.subagent) |subagent| .{
-            .ok = subagent.ok,
-            .roster = subagent.roster,
-            .delivery = if (subagent.delivery) |delivery| try camelName(arena, @tagName(delivery)) else null,
-            .pending = subagent.pending,
-            .status = if (subagent.status) |status| .{
-                .title = status.session_title,
-                .model = status.model,
-                // The effort's name is held in the value itself, so it is copied out of this frame.
-                .effort = try arena.dupe(u8, status.effort.label()),
-                .input_tokens = status.input_tokens,
-                .context_window = status.context_window,
-            } else null,
+        .subagent = try toolSubagent(arena, facts.subagent),
+    };
+}
+
+/// What a `subagent` call's result says, with each name in camelCase. Its
+/// strings live in `arena` or are `facts`'.
+fn toolSubagent(arena: Allocator, facts: ?types.SubagentOutcomeFacts) Allocator.Error!?acp_types.ToolSubagent {
+    const subagent = facts orelse return null;
+    return .{
+        .ok = subagent.ok,
+        .roster = subagent.roster,
+        .delivery = if (subagent.delivery) |delivery| try camelName(arena, @tagName(delivery)) else null,
+        .pending = subagent.pending,
+        .status = if (subagent.status) |status| .{
+            .title = status.session_title,
+            .model = status.model,
+            // The effort's name is held in the value itself, so it is copied out of this frame.
+            .effort = try arena.dupe(u8, status.effort.label()),
+            .input_tokens = status.input_tokens,
+            .context_window = status.context_window,
         } else null,
     };
 }
@@ -391,6 +412,19 @@ test "sh-fx.md and its schema name every kind, reason and cause of a tool card's
             if (std.mem.find(u8, spec, try arena.print("`{s}`", .{name})) == null) return error.TestUnexpectedResult;
             if (std.mem.find(u8, schema, name) == null) return error.TestUnexpectedResult;
         }
+    }
+}
+
+// A client words a subagent call's failed row from the result's error code,
+// as fx's terminal does (`subagentFailureLabel`), so the spec and its schema
+// name each code that changes the row.
+test "sh-fx.md and its schema name each subagent error code that changes a row" {
+    const spec = @embedFile("../spec/sh-fx.md");
+    const schema = @embedFile("../spec/sh-fx.schema.json");
+    for ([_][]const u8{ "child_busy", "feedback_capacity", "operation_conflict", "override_after_create", "child_cancelled", "child_interrupted", "child_lost" }) |code| {
+        var quoted: [64]u8 = undefined;
+        if (std.mem.find(u8, spec, try std.mem.print(&quoted, "`{s}`", .{code})) == null) return error.TestUnexpectedResult;
+        if (std.mem.find(u8, schema, code) == null) return error.TestUnexpectedResult;
     }
 }
 
