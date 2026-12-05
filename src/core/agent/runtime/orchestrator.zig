@@ -5593,6 +5593,10 @@ const CompactionSource = struct {
     arena: Allocator,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
+    /// The reply text the step holds, such as a resumed turn's earlier text
+    /// or the text a cut-off attempt wrote, which a crash during the
+    /// compaction must not lose.
+    assistant_source: []const u8,
     route_model: []const u8,
     requested_fast_mode: bool,
     fast_mode: bool,
@@ -5613,7 +5617,7 @@ const CompactionSource = struct {
         try effect.set(deps.ctx, .{
             .turn_id = job.turn_id,
             .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-            .assistant_source = @constCast(""),
+            .assistant_source = @constCast(self.assistant_source),
             .execution = try self.finalization.persistedExecution(self.arena, execution),
             .cause = .compaction_prepared,
             .action = if (self.tool_evidence == .confirmed) .continuing_after_tool else .retrying_request,
@@ -11061,6 +11065,7 @@ fn processQueuedPromptLoop(
                         .arena = arena,
                         .job = job,
                         .current_turn_messages = within_turn_suffix.items,
+                        .assistant_source = stream_ctx.interruption_source_or(""),
                         .route_model = gateway_model,
                         .requested_fast_mode = selected_fast_mode,
                         .fast_mode = attempt_fast_mode,
@@ -16687,6 +16692,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         .arena = arena_state.allocator(),
         .job = job,
         .current_turn_messages = &.{},
+        .assistant_source = "",
         .route_model = "gateway/model",
         .requested_fast_mode = false,
         .fast_mode = false,
