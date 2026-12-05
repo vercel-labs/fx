@@ -827,32 +827,40 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
 def _function_entry_count(llvm: Llvm, ctx, fn, prof_kind: int) -> int | None:
     """Returns `fn`'s PGO `function_entry_count` from `!prof` metadata, `None`
     when no `!prof` metadata is attached, or `-1` (fail closed) when `!prof`
-    metadata is present without a valid `function_entry_count` integer."""
+    metadata is duplicated, malformed, or uses a non-u64 count."""
     count = C.c_size_t()
     entries = llvm.GlobalCopyAllMetadata(fn, C.byref(count))
     if not entries:
         return None
     saw_prof = False
+    found: int | None = None
     try:
         for i in range(count.value):
             if llvm.MDEntryKind(entries, i) == prof_kind:
+                if saw_prof:
+                    return -1
                 saw_prof = True
                 md_val = llvm.MDAsValue(ctx, llvm.MDEntryMD(entries, i))
                 nops = llvm.MDNumOperands(md_val)
-                if nops >= 2:
-                    ops = (P * nops)()
-                    llvm.MDOperands(md_val, ops)
-                    slen = C.c_uint()
-                    tag_ptr = llvm.GetMDString(ops[0], C.byref(slen))
-                    if (
-                        tag_ptr
-                        and C.string_at(tag_ptr, slen.value) == b"function_entry_count"
-                        and llvm.IsAConstantInt(ops[1])
-                    ):
-                        return int(llvm.ConstZExt(ops[1]))
+                if nops < 2:
+                    return -1
+                ops = (P * nops)()
+                llvm.MDOperands(md_val, ops)
+                if not ops[0] or not ops[1]:
+                    return -1
+                slen = C.c_uint()
+                tag_ptr = llvm.GetMDString(ops[0], C.byref(slen))
+                if (
+                    not tag_ptr
+                    or C.string_at(tag_ptr, slen.value) != b"function_entry_count"
+                    or not llvm.IsAConstantInt(ops[1])
+                    or llvm.IntWidth(llvm.TypeOf(ops[1])) > 64
+                ):
+                    return -1
+                found = int(llvm.ConstZExt(ops[1]))
     finally:
         llvm.DisposeValueMetadataEntries(entries)
-    return -1 if saw_prof else None
+    return found if saw_prof else None
 
 
 def _is_strictly_cold_for_overlay(llvm: Llvm, ctx, fn, minsize: int, prof_kind: int) -> bool:
