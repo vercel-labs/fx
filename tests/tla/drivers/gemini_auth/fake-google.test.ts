@@ -10,15 +10,16 @@ import { startFakeGoogleWorld } from "./fake-google";
 test("the fake Google server's stop ends a token reply onTokenRequest still holds", async () => {
   const reached = Promise.withResolvers<void>();
   const home = mkdtempSync(join(tmpdir(), "fx-held-fake-google-"));
-  const world = startFakeGoogleWorld({
-    home,
-    onTokenRequest: async () => {
-      reached.resolve();
-      return await new Promise<never>(() => {});
-    },
-  });
+  let world: ReturnType<typeof startFakeGoogleWorld> | undefined;
   let stopped = false;
   try {
+    world = startFakeGoogleWorld({
+      home,
+      onTokenRequest: async () => {
+        reached.resolve();
+        return await new Promise<never>(() => {});
+      },
+    });
     const call = fetch(`${world.baseUrl}/held/token`, { method: "POST", body: "grant_type=refresh_token&refresh_token=held" }).then(
       (response) => ({ status: response.status }),
       (error: Error) => ({ error: error.name }),
@@ -32,7 +33,7 @@ test("the fake Google server's stop ends a token reply onTokenRequest still hold
     expect(outcome).not.toHaveProperty("status");
     expect(outcome).toHaveProperty("error");
   } finally {
-    if (!stopped) world.stop();
+    if (!stopped) world?.stop();
     rmSync(home, { recursive: true, force: true });
   }
 });

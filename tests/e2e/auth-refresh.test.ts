@@ -2262,3 +2262,14 @@ test("the shared-login issuer's stop ends a token reply its beforeAnswer hook st
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("the shared-login world's stop ends an fx login model reply its hold still holds on the gateway", async () => {
+  const held = holdForever();
+  const home = mkdtempSync(join(tmpdir(), "fx-held-shared-login-gateway-"));
+  try {
+    const world = startSharedLoginWorld({ home, hold: held.hook });
+    await expectStopEndsHeldReply(world, world.gateway.chatUrl, held.reached);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
