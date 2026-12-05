@@ -1207,17 +1207,17 @@ fn formatFileChangeReviewLines(
     return out.toOwnedSlice(alloc);
 }
 
-/// Holds the longest elision text, a 20-digit count and its label.
 /// The most bytes of review rows fx keeps for one file change, for resume
 /// and for a front end that lists `sh.fx/toolPresentation`. The rows grow with
 /// the change, not the file: 4 MiB keeps every row of any write the former
 /// 4 MiB file limit allowed.
 pub const max_review_bytes: usize = 4 * 1024 * 1024;
 
-/// The most bytes a file change's update may take on the wire. JSON escaping
-/// can make a row of control bytes six times longer than `max_review_bytes`
-/// counts it, and fx's own reader drops a frame over 8 MiB, so rows past this
-/// budget are left out at a row boundary.
+/// The most bytes one update of a file change may take on the wire. JSON
+/// escaping can make a row of control bytes six times longer than
+/// `max_review_bytes` counts it, and fx's own reader drops a frame over 8 MiB,
+/// so rows past this budget go on in a later update, and a row that no update
+/// can hold is left out with every row after it.
 pub const max_review_wire_bytes: usize = 6 * 1024 * 1024;
 
 /// One row of a file change's review as facts: an elision keeps how many
@@ -1320,6 +1320,7 @@ pub fn captureReviewFacts(
     return .{ .rows = try capture.rows.toOwnedSlice(alloc), .omitted_rows = omitted_rows };
 }
 
+/// Holds the longest elision text, a 20-digit count and its label.
 const ElisionText = [64]u8;
 
 fn reviewElisionText(buffer: *ElisionText, count: usize) []const u8 {

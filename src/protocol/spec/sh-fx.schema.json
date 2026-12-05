@@ -259,7 +259,7 @@
         "truncated": { "description": "fx cut the preview to its limits.", "type": "boolean" },
         "preview": { "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
         "review": {
-          "description": "With `full` in the request, and on a tool card's diff: the changed lines with 5 lines of context, as fx's full transcript shows. Up to 4 MiB of rows per file, each row counted as its text and one byte more, and no more than a 6 MiB message holds.",
+          "description": "With `full` in the request, and on a tool card's diff: the changed lines with 5 lines of context, as fx's full transcript shows. Up to 4 MiB of rows per file, each row counted as its text and one byte more. A turn diff's answer holds no more than a 6 MiB message holds; a tool card's diff sends the rest in reviewRows.",
           "type": "array",
           "items": { "$ref": "#/$defs/DiffLine" }
         },
@@ -432,7 +432,9 @@
           },
           "required": ["stream"]
         },
-        "diff": { "description": "An edit's file change, on a tool_call_update of its own after the completed update.", "$ref": "#/$defs/FileChange" },
+        "diff": { "description": "An edit's file change, on a tool_call_update of its own after the completed update. Its review rows that one 6 MiB message cannot hold follow in reviewRows.", "$ref": "#/$defs/FileChange" },
+        "reviewRows": { "description": "The next review rows of the file change in diff, on a tool_call_update of its own. A client appends them, in order, to the rows it has.", "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
+        "reviewContinues": { "description": "Beside diff or reviewRows: more review rows follow in a later tool_call_update with reviewRows. Always true when present.", "const": true },
         "progress": {
           "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",
           "type": "object",
