@@ -1955,12 +1955,13 @@ const StartTargetCase = struct {
     name: []const u8,
     arguments: []const u8,
     display_target: ?[]const u8 = null,
+    resolved_display_target: ?[]const u8 = null,
     malformed: bool = false,
 };
 
 fn startTargets(capture: *ProvisionalStatusTestCapture, arena: Allocator, case: StartTargetCase) !struct { target: ?[]const u8, local_target: ?[]const u8 } {
     const hooks = capture.hooks();
-    var call = ToolCall{ .id = "call", .name = case.name, .arguments_json = case.arguments };
+    var call = ToolCall{ .id = "call", .name = case.name, .arguments_json = case.arguments, .resolved_display_target = case.resolved_display_target };
     if (case.malformed) call.argument_integrity = .malformed_json;
     const before = capture.events.items.len;
     try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, case.display_target, &.{}));
@@ -1996,6 +1997,8 @@ test "the leader's start target equals the card's target for a call with no secr
     defer capture.deinit();
     const tail: [200]u8 = @splat('x');
     const cases = [_]StartTargetCase{
+        // A saved output a later call reads names the call that made it.
+        .{ .name = "read_file", .arguments = "{\"path\":\"a.md\"}", .resolved_display_target = "zig build test output" },
         .{ .name = "read_file", .arguments = "{\"path\":\"notes.md\"}" },
         .{ .name = "glob_files", .arguments = "{\"pattern\":\"*\\u001b[31m.md\"}" },
         .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"printf '\\u001b[31m' && echo " ++ tail ++ "\"}" },
