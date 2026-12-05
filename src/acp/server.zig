@@ -6327,6 +6327,64 @@ test "ACP initialize gives a client id only to a client that lists sh.fx/session
     try std.testing.expectEqual(@as(?u64, connection.clientNumber(id)), answerClientId(.initMany(&.{.session_clients}), id));
 }
 
+test "ACP initialize answers fixed bytes with a leader and without one" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        alloc: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    const OneSession = struct {
+        fn copyIds(_: ?*anyopaque, ids_alloc: Allocator) error{OutOfMemory}![][]u8 {
+            const ids = try ids_alloc.alloc([]u8, 1);
+            ids[0] = try ids_alloc.dupe(u8, "s1");
+            return ids;
+        }
+    };
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+
+    var without: Capture = .{ .alloc = alloc };
+    defer without.buf.deinit(alloc);
+    var plain = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&without, Capture.write),
+    };
+    defer plain.deinit();
+    try writeInitializeAnswer(&plain, alloc, .{ .integer = 1 });
+    const golden_without =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[]}}
+        \\
+    ;
+    const expected_without = try std.mem.replaceOwned(u8, alloc, golden_without, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected_without);
+    try std.testing.expectEqualStrings(expected_without, without.buf.items);
+
+    var with: Capture = .{ .alloc = alloc };
+    defer with.buf.deinit(alloc);
+    var led = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&with, Capture.write),
+        .leader_info = .{ .pid = 4242, .sessions = .{ .context = null, .copy_ids = OneSession.copyIds } },
+    };
+    defer led.deinit();
+    try writeInitializeAnswer(&led, alloc, .{ .integer = 1 });
+    const golden_with =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
+        \\
+    ;
+    const expected_with = try std.mem.replaceOwned(u8, alloc, golden_with, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected_with);
+    try std.testing.expectEqualStrings(expected_with, with.buf.items);
+}
+
 test "ACP initialize keeps the clientInfo the client sent, and keeps nothing when it sent none" {
     const alloc = std.testing.allocator;
     var sent = try parseInitializeRequest(
