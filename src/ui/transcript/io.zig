@@ -5,6 +5,7 @@
 // titles, crash recovery, and noninteractive output stay with their domain
 // owners.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
@@ -39,11 +40,78 @@ pub fn disableShadowVt(shell: anytype) void {
     }
 }
 
-/// Writes `bytes` to the terminal. A write that fails because the terminal
-/// hung up reports `error.TerminalHungUp` (`terminal_hangup.terminalGone`), so the
-/// frame commit can close fx as a hang-up; every other failure reports its own
-/// error.
+/// Bytes the terminal must get before any other byte fx writes to it: the
+/// rest of a cut frame's cleanup that a busy terminal did not take
+/// (`terminal_diff` recoverPartialFrame). New bytes replace old ones, because
+/// a cleanup makes an earlier one moot.
+pub const OwedBytes = struct {
+    /// The rest of a cut character and one cleanup fit.
+    pub const capacity = 48;
+
+    buf: [capacity]u8 = undefined,
+    len: usize = 0,
+    /// The last write stopped because the terminal would block.
+    would_block: bool = false,
+
+    /// False when `bytes` do not fit; the bytes owed before stay.
+    pub fn replace(self: *OwedBytes, bytes: []const u8) bool {
+        if (bytes.len > capacity) return false;
+        @memcpy(self.buf[0..bytes.len], bytes);
+        self.len = bytes.len;
+        return true;
+    }
+
+    fn pending(self: *const OwedBytes) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn consume(self: *OwedBytes, written: usize) void {
+        std.mem.copyForwards(u8, self.buf[0 .. self.len - written], self.buf[written..self.len]);
+        self.len -= written;
+    }
+};
+
+/// Writes `bytes` to the terminal, after the bytes it still owes
+/// (`OwedBytes`). When those cannot all go out, none of `bytes` does. A write
+/// that fails because the terminal hung up reports `error.TerminalHungUp`
+/// (`terminal_hangup.terminalGone`), so the frame commit can close fx as a
+/// hang-up; every other failure reports its own error.
 pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
+    const result = writeOwedThenBytes(shell, metrics, bytes);
+    if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
+        shell.terminal_owed.would_block = switch (result) {
+            .complete => false,
+            .partial => |partial| partial.err == error.WouldBlock,
+        };
+    }
+    return result;
+}
+
+/// True unless the last write stopped because the terminal would block and
+/// a poll that does not wait shows it still would. A terminal that hung up
+/// counts as ready, so the next write ends fx as a hang-up does.
+pub fn terminalTakesBytes(shell: anytype) bool {
+    if (!shell.terminal_owed.would_block) return true;
+    if (comptime builtin.target.os.tag == .wasi) return true;
+    var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return true;
+    if (ready == 0) return false;
+    shell.terminal_owed.would_block = false;
+    return true;
+}
+
+fn writeOwedThenBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
+    if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
+        while (shell.terminal_owed.len > 0) {
+            const owed = shell.terminal_owed.pending();
+            const written = shell.stdout_file.writeStreaming(io_mod.getIo(), &.{}, &.{owed}, 1) catch |err|
+                return recordPartialFrame(metrics, bytes[0..0], writeError(shell, err));
+            if (written == 0) return recordPartialFrame(metrics, bytes[0..0], error.NoProgress);
+            record_tape.recordStdout(owed[0..written]);
+            metrics.ansi_bytes += written;
+            shell.terminal_owed.consume(written);
+        }
+    }
     var accepted_bytes: usize = 0;
     while (accepted_bytes < bytes.len) {
         const written = shell.stdout_file.writeStreaming(
@@ -51,15 +119,21 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
             &.{},
             &.{bytes[accepted_bytes..]},
             1,
-        ) catch |err| return recordPartialFrame(
-            metrics,
-            bytes[0..accepted_bytes],
-            if (terminal_hangup.terminalGone(shell.stdout_file.handle, err)) error.TerminalHungUp else err,
-        );
+        ) catch |err| return recordPartialFrame(metrics, bytes[0..accepted_bytes], writeError(shell, err));
         if (written == 0) return recordPartialFrame(metrics, bytes[0..accepted_bytes], error.NoProgress);
         accepted_bytes += written;
     }
     return recordCompleteFrame(metrics, bytes);
+}
+
+fn writeError(shell: anytype, err: anyerror) anyerror {
+    return if (terminal_hangup.terminalGone(shell.stdout_file.handle, err)) error.TerminalHungUp else err;
+}
+
+/// Keeps `bytes` as owed to the terminal (`OwedBytes`), for a frame sink's
+/// `owe_bytes`.
+pub fn oweFrameBytes(shell: anytype, bytes: []const u8) bool {
+    return shell.terminal_owed.replace(bytes);
 }
 
 fn recordPartialFrame(metrics: *Metrics, accepted: []const u8, err: anyerror) terminal_diff.FrameSinkWriteResult {
@@ -77,8 +151,12 @@ fn recordCompleteFrame(metrics: *Metrics, bytes: []const u8) terminal_diff.Frame
     return .complete;
 }
 
-pub fn frameSinkFrom(ctx: *anyopaque, write_frame: *const fn (*anyopaque, *Metrics, []const u8) terminal_diff.FrameSinkWriteResult) terminal_diff.FrameSink {
-    return .{ .ctx = ctx, .write_frame = write_frame };
+pub fn frameSinkFrom(
+    ctx: *anyopaque,
+    write_frame: *const fn (*anyopaque, *Metrics, []const u8) terminal_diff.FrameSinkWriteResult,
+    owe_bytes: *const fn (*anyopaque, []const u8) bool,
+) terminal_diff.FrameSink {
+    return .{ .ctx = ctx, .write_frame = write_frame, .owe_bytes = owe_bytes };
 }
 
 test "writeFrameBytes writes the frame without feeding shadow" {
@@ -154,6 +232,85 @@ test "writeFrameBytes reports a terminal that hung up as a hang-up" {
             try std.testing.expectEqual(error.TerminalHungUp, partial.err);
         },
     }
+}
+
+test "bytes the terminal still owes go out before the next write" {
+    const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "owed.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    var shell = FakeShell{ .stdout_file = file };
+    var metrics: Metrics = .{};
+    try std.testing.expect(oweFrameBytes(&shell, "\x18\x1b[0m"));
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "abc") == .complete);
+    var bytes: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 8), try file.readPositionalAll(io_mod.getIo(), &bytes, 0));
+    try std.testing.expectEqualStrings("\x18\x1b[0mabc", &bytes);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 8), metrics.ansi_bytes);
+}
+
+test "a frame waits while a busy terminal has not taken the bytes it owes" {
+    const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
+
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer reader.close(io_mod.getIo());
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(io_mod.getIo());
+
+    // Fill the pipe until the terminal would block.
+    var fill: [4096]u8 = @splat('f');
+    while (true) {
+        _ = writer.writeStreaming(io_mod.getIo(), &.{}, &.{&fill}, 1) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+    }
+    var shell = FakeShell{ .stdout_file = writer };
+    var metrics: Metrics = .{};
+    try std.testing.expect(oweFrameBytes(&shell, "OWED"));
+    switch (writeFrameBytes(&shell, &metrics, "frame")) {
+        .complete => return error.TestUnexpectedResult,
+        .partial => |partial| {
+            try std.testing.expectEqual(@as(usize, 0), partial.accepted_bytes);
+            try std.testing.expectEqual(error.WouldBlock, partial.err);
+        },
+    }
+    try std.testing.expectEqualStrings("OWED", shell.terminal_owed.pending());
+    // No frame is built while the terminal still would block.
+    try std.testing.expect(shell.terminal_owed.would_block);
+    try std.testing.expect(!terminalTakesBytes(&shell));
+
+    // The terminal reads everything; the owed bytes go out, then the frame.
+    var drain: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.readStreaming(io_mod.getIo(), &.{&drain}) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+        if (n == 0) break;
+    }
+    try std.testing.expect(terminalTakesBytes(&shell));
+    try std.testing.expect(!shell.terminal_owed.would_block);
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "frame") == .complete);
+    var got: [9]u8 = undefined;
+    const n = try reader.readStreaming(io_mod.getIo(), &.{&got});
+    try std.testing.expectEqualStrings("OWEDframe", got[0..n]);
+}
+
+test "a terminal that went away while busy counts as ready, so its write ends fx" {
+    const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
+
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(io_mod.getIo());
+    var shell = FakeShell{ .stdout_file = writer, .terminal_owed = .{ .would_block = true } };
+    (std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = true } }).close(io_mod.getIo());
+    try std.testing.expect(terminalTakesBytes(&shell));
 }
 
 test "writeFrameBytes keeps the error of a write that fails another way" {
