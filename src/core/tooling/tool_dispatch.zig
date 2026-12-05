@@ -9,6 +9,7 @@ const core_permissions = @import("../permissions/permissions.zig");
 const core_types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_environment = @import("../execution/command_environment.zig");
+const child_env = @import("../child_env/child_env.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
@@ -311,6 +312,9 @@ pub const DispatchContext = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     terminal_owner_session_id: ?[]const u8 = null,
+    /// What the programs that a call starts get (`child_env`). Borrowed
+    /// for the call.
+    program_identity: child_env.Identity = .{},
     terminal_transport_role: terminal_contracts.TransportRole = .interactive,
     lifecycle_allocator: Allocator = std.heap.c_allocator,
     /// Thread-safe allocator whose frees return memory, for work that must not

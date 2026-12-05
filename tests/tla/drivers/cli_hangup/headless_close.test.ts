@@ -24,6 +24,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { endPending, untilStopped } from "../../../e2e/fixtures/held-replies";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 
@@ -299,11 +300,13 @@ for (const hooked of [false, true]) {
     let answerFirst = () => {};
     const firstAnswered = new Promise<void>((resolve) => (answerFirst = resolve));
     let turnRequests = 0;
+    // The replies still out; the stop below ends them, so a held reply never stays parked.
+    const pending = new Set<() => void>();
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       idleTimeout: 0,
-      async fetch(req) {
+      fetch: (req) => untilStopped(pending, (async () => {
         const body = req.method === "POST" ? await req.text() : "";
         const kind = body.includes("\"permission_decision\"")
           ? "review"
@@ -327,7 +330,7 @@ for (const hooked of [false, true]) {
         }
         if (req.method === "POST") return helpers.fakeGatewayFinalText("UNRELATED");
         return new Response("not found", { status: 404 });
-      },
+      })(), "server stopped"),
     });
     const baseUrl = `http://127.0.0.1:${server.port}`;
     try {
@@ -372,6 +375,7 @@ for (const hooked of [false, true]) {
       expect(existsSync(target)).toBe(true);
     } finally {
       server.stop(true);
+      endPending(pending);
       rmSync(root, { recursive: true, force: true });
     }
   }, TIMEOUT * 3);

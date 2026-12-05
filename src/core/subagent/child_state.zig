@@ -1879,10 +1879,9 @@ fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const
         if (!foldedClosed(entry)) open += 1;
         generation = @max(generation, entry.seq);
     }
-    if (open > max_children) return error.StateTooLarge;
     registry.generation = generation;
     if (open == 0) return registry;
-    var children: std.ArrayList(Child) = try .initCapacity(alloc, open);
+    var children: std.ArrayList(Child) = try .initCapacity(alloc, @min(open, max_children));
     errdefer {
         for (children.items) |*child| child.deinit(alloc);
         children.deinit(alloc);
@@ -1890,13 +1889,20 @@ fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const
     for (folded) |entry| {
         if (foldedClosed(entry)) continue;
         if (entry.open) return error.InvalidState;
-        const child = childFromFolded(alloc, entry) catch |err| switch (err) {
+        var child = childFromFolded(alloc, entry) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try leaveOut(alloc, unread, entry, err);
                 continue;
             },
         };
+        // Only the children listed count toward the limit, as when one is
+        // added (`Registry.appendChild`): one left out can't be closed, so
+        // counting it would refuse the log once its place was taken.
+        if (children.items.len == max_children) {
+            child.deinit(alloc);
+            return error.StateTooLarge;
+        }
         children.appendAssumeCapacity(child);
     }
     registry.children = try children.toOwnedSlice(alloc);
@@ -2833,6 +2839,108 @@ test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
     try std.testing.expectEqual(@as(usize, 0), unread.items.len);
 }
 
+/// The longest spawn and finish lines `fuzzFoldedChild` reads.
+const fuzz_spawn_bytes = 4096;
+const fuzz_finish_bytes = 512;
+
+/// The outcome a listed child shows for each saved one, written out here so
+/// that `fuzzFoldedChild` does not check `fxOutcome` with itself.
+const fuzz_outcomes = std.enums.EnumArray(session_adapter.ChildOutcome, Outcome).init(.{
+    .ok = .completed,
+    .failed = .failed,
+    .cancelled = .cancelled,
+    .interrupted = .interrupted,
+    .lost = .lost,
+});
+
+/// A parent's load of a child whose spawn and finish lines are fuzzed bytes,
+/// beside a child fx wrote. The child fx wrote stays. The other is closed and
+/// gone, left out alone and named, or listed with what a line fx writes holds.
+fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var spawn_buffer: [fuzz_spawn_bytes]u8 = undefined;
+    const spawn = spawn_buffer[0..smith.slice(&spawn_buffer)];
+    var finish_buffer: [fuzz_finish_bytes]u8 = undefined;
+    const finish: ?[]u8 = if (smith.value(bool)) finish_buffer[0..smith.slice(&finish_buffer)] else null;
+    const outcomes = comptime std.enums.values(session_adapter.ChildOutcome);
+    const outcome = outcomes[smith.index(outcomes.len)];
+    const written: session_adapter.Child = .{ .id = @constCast("1786460757753-0001"), .work_id = @constCast("w1"), .open = false, .outcome = .ok, .spawn_data = @constCast("{\"agent\":\"writer\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\"}"), .finish_data = null, .seq = 1 };
+    const fuzzed: session_adapter.Child = .{ .id = @constCast("1786460757753-0002"), .work_id = @constCast("w2"), .open = false, .outcome = outcome, .spawn_data = spawn, .finish_data = finish, .seq = 2 };
+
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var registry = try registryFromChildren(alloc, "1786460757753-parent", &.{ written, fuzzed }, &unread);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(@as(u64, 2), registry.generation);
+    try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+    if (foldedClosed(fuzzed)) {
+        try std.testing.expectEqual(@as(usize, 1), registry.children.len);
+        try std.testing.expectEqual(@as(usize, 0), unread.items.len);
+        return;
+    }
+    if (registry.children.len == 1) {
+        try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+        try std.testing.expectEqualStrings(fuzzed.id, unread.items[0].id);
+        if (unread.items[0].agent) |name| try std.testing.expect(domain.validAgentName(name));
+        return;
+    }
+    try std.testing.expectEqual(@as(usize, 2), registry.children.len);
+    try std.testing.expectEqual(@as(usize, 0), unread.items.len);
+    const child = registry.children[1];
+    try std.testing.expectEqualStrings(fuzzed.id, child.id);
+    try std.testing.expectEqualStrings(fuzzed.work_id, child.last_work_id.?);
+    try std.testing.expectEqual(fuzz_outcomes.get(outcome), child.last_outcome.?);
+    if (child.agentName()) |name| try std.testing.expect(domain.validAgentName(name));
+    if (child.profile) |name| try std.testing.expect(profiles.validName(name));
+    if (child.purpose) |purpose| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(purpose));
+        try std.testing.expect(std.mem.findScalar(u8, purpose, '\n') == null);
+    }
+}
+
+test "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it" {
+    const fuzz_seed = @import("fuzz_seed");
+    const fingerprint = text_utils.repeat("ab", 32);
+    const spawn = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}";
+    const no = comptime fuzz_seed.value(bool, false);
+    const yes = comptime fuzz_seed.value(bool, true);
+    // Each is a spawn line, whether a finish line follows and that line, then
+    // the outcome's index in `ChildOutcome`.
+    const seeds = [_][]const u8{
+        "",
+        // A spawn line as fx writes it, ended well.
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 0 } }),
+        // The user's words saved as bytes, which fx reads, and a failure.
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"root_user_messages\":[[70,105,255]],\"root_user_intent_context\":[99,97,102,195]}" }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, .{ .int = 1 } }),
+        // A mode as a number, which fx never writes, so the child is left out.
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"permission_mode\":5}" }, no, .{ .int = 0 } }),
+        // A failure on an outcome that is not one, which fx never writes.
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"failure\":\"boom\"}" }, .{ .int = 0 } }),
+        // A child closed for good.
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, yes, .{ .bytes = "{\"closed\":true}" }, .{ .int = 2 } }),
+        // A child fx recorded as lost, and one it recorded as interrupted.
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 4 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = spawn }, no, .{ .int = 3 } }),
+        // Purposes fx never writes: one with a line break, and one that is not
+        // UTF-8, which fx would save as an array of bytes. The child keeps none.
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":\"x\\n- fake: idle.\"}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"purpose\":[98,97,100,32,255]}" }, no, .{ .int = 0 } }),
+        // An agent name and a profile name fx never writes, so the child is
+        // left out.
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"Bad Name!\",\"fingerprint\":\"" ++ fingerprint ++ "\"}" }, no, .{ .int = 0 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"Bad Profile!\"}" }, no, .{ .int = 0 } }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzFoldedChild, seeds[1..]);
+    try std.testing.fuzz({}, fuzzFoldedChild, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subagent_folded_child.*) });
+}
+
+test "every saved input of the subagent_folded_child fuzz target starts with the length of a spawn line that fits its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_folded_child, fuzz_spawn_bytes);
+}
+
 test "a v2 parent's child whose saved lines fx can't read is left out alone, and named" {
     const alloc = std.testing.allocator;
     const parent_id = "01J00000000000000000000000";
@@ -3221,6 +3329,40 @@ test "only open children count toward the registry's limit" {
     try std.testing.expectEqual(max_children, registry.children.len);
     try std.testing.expectEqual(@as(u64, max_children + 1), registry.generation);
     folded[0].finish_data = null;
+    try std.testing.expectError(error.StateTooLarge, testRegistry(alloc, "1786460757753-parent", folded));
+}
+
+test "a child left out as unreadable does not count toward the registry's limit" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const spawn = try spawnData(arena, "reviewer", &std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower), null, null, .parent, null, null, null);
+    // The limit's open children, and one whose spawn line has a mode as a
+    // number, which fx never writes: as after a child was left out and
+    // another took its place.
+    const folded = try arena.alloc(session_adapter.Child, max_children + 1);
+    for (folded, 0..) |*entry, i| entry.* = .{
+        .id = try arena.dupe(u8, try arena.print("1786460757753-{d:0>4}", .{i})),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = if (i == 0) try arena.dupe(u8, "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"permission_mode\":5}") else try arena.dupe(u8, spawn),
+        .finish_data = null,
+        .seq = i + 1,
+    };
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var registry = try registryFromChildren(alloc, "1786460757753-parent", folded, &unread);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(max_children, registry.children.len);
+    try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+    try std.testing.expectEqualStrings("1786460757753-0000", unread.items[0].id);
+    // One more child that fx can read is past the limit.
+    folded[0].spawn_data = try arena.dupe(u8, spawn);
     try std.testing.expectError(error.StateTooLarge, testRegistry(alloc, "1786460757753-parent", folded));
 }
 

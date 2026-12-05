@@ -12,9 +12,11 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports
 
@@ -366,6 +368,96 @@ class ImportPathTests(unittest.TestCase):
             self.assertEqual("src/core/agents/state.zig", zig_imports.real_path(root, "src/alias.zig"))
             self.assertEqual("src/plain.zig", zig_imports.real_path(root, "src/plain.zig"))
             self.assertIsNone(zig_imports.real_path(root, "../outside.zig"))
+
+
+class ToolTests(unittest.TestCase):
+    """How scripts/zig_facts.py builds and runs its tool."""
+
+    def test_a_relative_cache_folder_is_read_from_where_the_check_runs_and_the_build_writes_nothing_in_the_repository(self) -> None:
+        # The deep review of #4260: with ZIG_GLOBAL_CACHE_DIR=rel-cache, the
+        # build ran in the repository, so Zig wrote its cache there, and the
+        # tool's path stayed relative to the folder the check ran from.
+        with tempfile.TemporaryDirectory() as folder:
+            top = pathlib.Path(folder).resolve()
+            repository = top / "repository"
+            (repository / "scripts").mkdir(parents=True)
+            for name in ("__init__.py", "zig_imports.py", "zig_facts.py", "zig_facts.zig"):
+                shutil.copy(ROOT / "scripts" / name, repository / "scripts" / name)
+            run = top / "run"
+            run.mkdir()
+            # A zig that asks the real one for its settings, and for a build
+            # notes where it runs and what it is told, then writes a stand-in
+            # tool: a real build from nothing would take most of a minute.
+            tools = top / "bin"
+            tools.mkdir()
+            build_log = top / "build.log"
+            (tools / "zig").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = env ]; then PATH="$REAL_PATH" exec "$REAL_ZIG" env; fi\n'
+                'printf \'%s\\n\' "$PWD" "$@" > "$BUILD_LOG"\n'
+                'for argument in "$@"; do case "$argument" in -femit-bin=*) out="${argument#-femit-bin=}";; esac; done\n'
+                "printf '#!/bin/sh\\n' > \"$out\" && chmod +x \"$out\"\n"
+            )
+            (tools / "zig").chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                "REAL_ZIG": str(shutil.which("zig")),
+                # The real zig runs with the PATH it came from: a zig that is a
+                # wrapper finds the real one on PATH, and would find this one.
+                "REAL_PATH": os.environ["PATH"],
+                "BUILD_LOG": str(build_log),
+                "ZIG_GLOBAL_CACHE_DIR": "rel-cache",
+                "PYTHONPATH": str(repository),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            program = "from scripts import zig_facts\nprint(zig_facts.tool())\n"
+            result = subprocess.run([sys.executable, "-B", "-c", program], cwd=run, env=env, capture_output=True, timeout=120)
+            self.assertEqual(0, result.returncode, result.stderr)
+            tool = pathlib.Path(result.stdout.decode().strip())
+            cache = run / "rel-cache"
+            self.assertTrue(tool.is_absolute(), tool)
+            self.assertTrue(tool.resolve().is_relative_to(cache), tool)
+            self.assertTrue(tool.is_file(), tool)
+            folder, *arguments = build_log.read_text().splitlines()
+            # The build runs in its own scratch folder beside the tool, and is
+            # told the cache folder, so no folder it runs in can change it.
+            self.assertTrue(pathlib.Path(folder).resolve().is_relative_to(tool.resolve().parent), folder)
+            told = [str(pathlib.Path(arguments[i + 1]).resolve()) for i, argument in enumerate(arguments[:-1]) if argument == "--global-cache-dir"]
+            self.assertEqual([str(cache)], told)
+            self.assertEqual(["scripts"], sorted(path.name for path in repository.iterdir()))
+            self.assertEqual(["rel-cache"], sorted(path.name for path in run.iterdir()))
+
+    def test_a_path_that_is_not_a_regular_file_is_an_error_and_is_never_read(self) -> None:
+        # The deep review of #4260: the tool read a named pipe, and waited on
+        # it forever.
+        zig_facts.tool()
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            os.mkfifo(root / "pipe.zig")
+            (root / "folder.zig").mkdir()
+            (root / "file.zig").write_text('const a = @import("a.zig");\n')
+            program = (
+                "import sys\nfrom pathlib import Path\nfrom scripts import zig_facts\n"
+                "found = zig_facts.read(Path(sys.argv[1]), ['pipe.zig', 'folder.zig', 'file.zig'])\n"
+                "print(found['pipe.zig'].error)\nprint(found['folder.zig'].error)\nprint(found['file.zig'].imports)\n"
+            )
+            result = subprocess.run([sys.executable, "-B", "-c", program, str(root)], cwd=ROOT, capture_output=True, timeout=60)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["is not a regular file", "is not a regular file", "((1, 'a.zig'),)"], result.stdout.decode().splitlines())
+
+    def test_a_run_of_the_tool_that_does_not_end_fails_with_the_reason(self) -> None:
+        # The deep review of #4260: the run had no time limit, unlike the
+        # runs of Zig.
+        with tempfile.TemporaryDirectory() as folder:
+            sleeper = pathlib.Path(folder) / "zig_facts"
+            sleeper.write_text("#!/bin/sh\nexec sleep 5\n")
+            sleeper.chmod(0o755)
+            with mock.patch.object(zig_facts, "_tool", sleeper), mock.patch.object(zig_facts, "READ_SECONDS", 1):
+                start = time.perf_counter()
+                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"):
+                    zig_facts.read_text("const a = 1;\n")
+                self.assertLess(time.perf_counter() - start, 4.0)
 
 
 if __name__ == "__main__":

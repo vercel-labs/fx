@@ -17,12 +17,18 @@
 (*      from the setting, the CLI, or the account default, and the project *)
 (*      from the setting or fx-sandbox. No team, a team that is not found, *)
 (*      a set project that is missing, or a failed REST call refuses.      *)
-(*      Nothing is written in any of these.                                *)
+(*      Nothing is written in any of these. A setup GET that fails for a   *)
+(*      temporary reason (no answer, 408, 429, or a 5xx) is sent again     *)
+(*      once; a sign-in failure (401 or 403) is never sent again. The      *)
+(*      discovery GET stands for every setup GET: the user check and the   *)
+(*      team and project lookups share one plan                           *)
+(*      (src/core/runner/vercel/setup_retry.zig).                          *)
 (*   3. The consent record of the repository, for this destination. A      *)
 (*      record for another destination does not count.                     *)
 (* When 1 and 2 hold and the record is missing, fx asks the copy question, *)
 (* once per repository and destination. A yes makes fx-sandbox if it is   *)
-(* missing, writes the remote slot and the consent record, then runs. A    *)
+(* missing, writes the remote slot and the consent record, then runs. The  *)
+(* create POST is never sent again, because it may have made the project. A *)
 (* no, a dismissal, or no answer (timeout) sets the decline mark and       *)
 (* writes nothing. A failed create or write refuses. A cancel stops a      *)
 (* call at once, except that a write which has started completes; the call *)
@@ -49,6 +55,8 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Calls,             \* the shell calls of one turn
     SubCalls,          \* the calls a sub-agent makes: no prompt channel (E10)
+    GetFailureCalls,   \* the calls whose setup GET may fail for a temporary or
+                       \* sign-in reason; a subset keeps the state space small
     Repos,             \* the repositories the calls run in
     Requests,          \* the `runner` requests a call may carry
     RuleChoices,       \* the rules a call may match; "none" means no rule
@@ -83,7 +91,10 @@ Terminal == {"ran", "refused", "hung_up"}
 \* The one setup in flight: its discovery, its copy question, its create or
 \* lookup step, and its write.
 SetupPhases == {"discover", "ask", "create", "writing"}
-BadKinds == {"launch_unready", "launch_without_consent", "create_before_yes",
+\* How often fx sends one setup GET again (setup_retry.zig `max_sends` less the first send).
+SetupGetResends == 1
+GetAnswers == {"none", "temporary", "rejected"}
+BadKinds == {"resend_after_rejected", "launch_unready", "launch_without_consent", "create_before_yes",
              "consent_without_yes", "prompt_after_decline",
              "prompt_after_cancel", "prompt_without_channel",
              "write_after_cancel", "prompt_after_hangup",
@@ -120,14 +131,19 @@ VARIABLES
     consented,      \* calls that answered yes in this attempt
     userDeclined,   \* the user declined, dismissed or did not answer a copy
                     \* question: what the user did, not what fx recorded
-    priorDeclined   \* the decline mark was set in an earlier turn: history for
+    priorDeclined,  \* the decline mark was set in an earlier turn: history for
                     \* the witness, never read by the design
+    getRetries,     \* call -> how often fx sent its setup GET again, in this attempt
+    getAnswer,      \* call -> "none" while its setup GET is in flight, else the
+                    \* failure it got: "temporary" or "rejected" (401 or 403)
+    createSends     \* call -> how often fx sent the create POST, in this attempt
 
 inputs == <<req, rule, floor, repo, surface, configValid, destOk>>
 vars == <<req, rule, floor, repo, surface, login, loginChanged, configured,
           configValid, destOk, sandboxExists, rec, st, attempts, prompts,
           declined, turn, accepts, writes, ran, bad, canceled,
-          stopAfterWrite, consented, userDeclined, priorDeclined>>
+          stopAfterWrite, consented, userDeclined, priorDeclined,
+          getRetries, getAnswer, createSends>>
 
 DesignDecide(c) ==
     IF floor[c] = "isolated" THEN "isolated"
@@ -224,6 +240,9 @@ Init ==
     /\ consented = {}
     /\ userDeclined = FALSE
     /\ priorDeclined = FALSE
+    /\ getRetries = [c \in Calls |-> 0]
+    /\ getAnswer = [c \in Calls |-> "none"]
+    /\ createSends = [c \in Calls |-> 0]
 
 \* An invalid config refuses every run before deciding: a rule or floor in
 \* the broken file could have applied.
@@ -234,7 +253,8 @@ Admit(c) ==
        ELSE SetSt(c, "check")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 RunLocal(c) ==
     /\ st[c] = "local"
@@ -242,7 +262,8 @@ RunLocal(c) ==
     /\ ran' = [ran EXCEPT ![c] = "local"]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* Login first, then readiness, then the prompt channel, then the decline mark,
 \* then one setup at a time. A setup starts with its discovery.
@@ -272,13 +293,15 @@ Check(c) ==
                 /\ UNCHANGED <<prompts, bad, priorDeclined>>
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, declined, turn, accepts, writes, ran, canceled,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The REST steps before a question listed the teams and projects. A destination
 \* that does not resolve refuses before any question. Otherwise fx opens the
 \* copy question.
 DiscoverDone(c) ==
     /\ st[c] = "discover"
+    /\ getAnswer[c] = "none"
     /\ IF ~destOk
        THEN /\ SetSt(c, "refused")
             /\ UNCHANGED <<prompts, bad, sandboxExists, priorDeclined>>
@@ -293,16 +316,64 @@ DiscoverDone(c) ==
                                  THEN CreateBad(c) ELSE {})
     /\ UNCHANGED <<inputs, login, loginChanged, configured, rec,
                    attempts, declined, turn, accepts, writes, ran, canceled,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
-\* A REST step before the question fails. Nothing is written, and there is no
-\* decline mark.
+\* A REST step before the question fails for a reason a second send cannot
+\* change, such as a 404 or a reply fx cannot read. Nothing is written, and
+\* there is no decline mark.
 DiscoverFail(c) ==
     /\ st[c] = "discover"
+    /\ getAnswer[c] = "none"
     /\ SetSt(c, "refused")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
+
+\* The setup GET in flight fails for a temporary reason (no answer, 408, 429,
+\* or a 5xx), or with a sign-in failure (401 or 403).
+DiscoverFailed(c) ==
+    /\ c \in GetFailureCalls
+    /\ st[c] = "discover"
+    /\ getAnswer[c] = "none"
+    /\ \E answer \in {"temporary", "rejected"} :
+           getAnswer' = [getAnswer EXCEPT ![c] = answer]
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   st, attempts, prompts, declined, turn, accepts, writes, ran,
+                   bad, canceled, stopAfterWrite, consented, userDeclined,
+                   priorDeclined, getRetries, createSends>>
+
+\* fx sends the same GET again only after a temporary failure, and only once.
+\* The planted defects resend_rejected and unbounded_get_retry each drop one
+\* of those rules.
+MayResend(c) ==
+    /\ getAnswer[c] = "temporary" \/ Bug = "resend_rejected"
+    /\ getRetries[c] < SetupGetResends \/ Bug = "unbounded_get_retry"
+
+DiscoverResend(c) ==
+    /\ st[c] = "discover"
+    /\ getAnswer[c] # "none"
+    /\ MayResend(c)
+    /\ getRetries' = [getRetries EXCEPT ![c] = @ + 1]
+    /\ getAnswer' = [getAnswer EXCEPT ![c] = "none"]
+    /\ bad' = bad \cup (IF getAnswer[c] = "rejected"
+                        THEN {"resend_after_rejected"} ELSE {})
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   st, attempts, prompts, declined, turn, accepts, writes, ran,
+                   canceled, stopAfterWrite, consented, userDeclined,
+                   priorDeclined, createSends>>
+
+\* fx keeps the failure: a sign-in failure, a second failure, or a budget that
+\* ran out. Nothing is written, and there is no decline mark.
+DiscoverGiveUp(c) ==
+    /\ st[c] = "discover"
+    /\ getAnswer[c] # "none"
+    /\ SetSt(c, "refused")
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   attempts, prompts, declined, turn, accepts, writes, ran, bad,
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The user says yes. The yes is the consent. The create step follows if
 \* fx-sandbox is missing, then the write.
@@ -313,9 +384,13 @@ ProjectAccept(c) ==
     /\ accepts' = accepts + 1
     /\ consented' = consented \cup {c}
     /\ SetSt(c, IF sandboxExists THEN "writing" ELSE "create")
+    \* The create step sends its POST once, as it starts.
+    /\ createSends' = IF sandboxExists THEN createSends
+                      ELSE [createSends EXCEPT ![c] = @ + 1]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, declined, turn, writes, ran, bad, canceled,
-                   stopAfterWrite, userDeclined, priorDeclined>>
+                   stopAfterWrite, userDeclined, priorDeclined,
+                   getRetries, getAnswer>>
 
 \* The user says no, dismisses the question, or does not answer it in time.
 \* Nothing is written. The decline mark is set. The planted defect
@@ -336,7 +411,8 @@ FormDecline(c) ==
     /\ SetSt(c, "refused")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists,
                    attempts, turn, accepts, writes, ran, canceled,
-                   stopAfterWrite, consented, priorDeclined>>
+                   stopAfterWrite, consented, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 Answer(c) == ProjectAccept(c) \/ FormDecline(c)
 
@@ -349,15 +425,23 @@ CreateDone(c) ==
     /\ SetSt(c, "writing")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, rec, attempts,
                    prompts, declined, turn, accepts, writes, ran, canceled,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
-\* The create fails (the project cannot be made). Nothing is written.
+\* The create fails (the project cannot be made, or no answer came), and
+\* nothing is written. fx never sends the POST again: it may have made the
+\* project. The planted defect resend_create sends it again instead.
 CreateFail(c) ==
     /\ st[c] = "create"
-    /\ SetSt(c, "refused")
+    /\ IF Bug = "resend_create"
+       THEN /\ createSends' = [createSends EXCEPT ![c] = @ + 1]
+            /\ UNCHANGED st
+       ELSE /\ SetSt(c, "refused")
+            /\ UNCHANGED createSends
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer>>
 
 \* The write is one atomic step. It sets the remote slot for the login that
 \* confirmed it, and the consent record of the repository. Setup never creates
@@ -376,7 +460,8 @@ WriteDone(c) ==
     /\ SetSt(c, IF c \in stopAfterWrite THEN "refused" ELSE "launch")
     /\ UNCHANGED <<inputs, loginChanged, sandboxExists, attempts, prompts,
                    declined, turn, accepts, ran, canceled, stopAfterWrite,
-                   consented, userDeclined, priorDeclined>>
+                   consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The write fails before it changes the remote slot or the record.
 WriteFail(c) ==
@@ -384,7 +469,8 @@ WriteFail(c) ==
     /\ SetSt(c, "refused")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* A waiting call checks again once no setup is in flight.
 Wake(c) ==
@@ -394,7 +480,8 @@ Wake(c) ==
     /\ SetSt(c, IF Bug = "stale_wake" THEN "launch" ELSE "check")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The runner reads the login again and refuses when it changed. A started
 \* runner may also fail to start the sandbox: the command did not run, and it
@@ -415,7 +502,8 @@ Launch(c) ==
                                ELSE ran
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, canceled,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The user cancels the turn or the tool call (not the question) while the call
 \* waits in discovery, waits for a setup, has its question open, or is in the
@@ -428,7 +516,8 @@ Cancel(c) ==
     /\ IF CancelIgnored(c) THEN UNCHANGED st ELSE SetSt(c, "refused")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, declined, turn, accepts, writes, ran, bad,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* A cancel that arrives while the write runs. The write is not interrupted.
 CancelDuringWrite(c) ==
@@ -436,7 +525,8 @@ CancelDuringWrite(c) ==
     /\ stopAfterWrite' = stopAfterWrite \cup {c}
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    st, attempts, prompts, declined, turn, accepts, writes, ran,
-                   bad, canceled, consented, userDeclined, priorDeclined>>
+                   bad, canceled, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The terminal hangs up while the copy question of this call is open. The call
 \* ends hung_up, as a cancel at that point would end it: nothing is written, no
@@ -450,7 +540,8 @@ HangUp(c) ==
     /\ SetSt(c, "hung_up")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, declined, turn, accepts, writes, ran, bad, canceled,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* After a hang-up the turn is over. Every call that has not ended ends hung_up:
 \* it does not run, and nothing is written.
@@ -460,7 +551,8 @@ HangUpStop(c) ==
     /\ SetSt(c, "hung_up")
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
-                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The user logs in again, or out, once, at any time.
 ChangeLogin ==
@@ -469,7 +561,8 @@ ChangeLogin ==
     /\ loginChanged' = TRUE
     /\ UNCHANGED <<inputs, configured, sandboxExists, rec, st, attempts, prompts,
                    declined, turn, accepts, writes, ran, bad, canceled,
-                   stopAfterWrite, consented, userDeclined, priorDeclined>>
+                   stopAfterWrite, consented, userDeclined, priorDeclined,
+                   getRetries, getAnswer, createSends>>
 
 \* The model repeats a refused call. It is a new attempt, so the setup history
 \* of the old attempt does not carry over.
@@ -482,6 +575,9 @@ Retry(c) ==
     /\ canceled' = canceled \ {c}
     /\ stopAfterWrite' = stopAfterWrite \ {c}
     /\ consented' = consented \ {c}
+    /\ getRetries' = [getRetries EXCEPT ![c] = 0]
+    /\ getAnswer' = [getAnswer EXCEPT ![c] = "none"]
+    /\ createSends' = [createSends EXCEPT ![c] = 0]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    prompts, declined, turn, accepts, writes, ran, bad,
                    userDeclined, priorDeclined>>
@@ -501,12 +597,16 @@ NewTurn ==
     /\ declined' = FALSE
     /\ userDeclined' = FALSE
     /\ priorDeclined' = (priorDeclined \/ declined)
+    /\ getRetries' = [c \in Calls |-> 0]
+    /\ getAnswer' = [c \in Calls |-> "none"]
+    /\ createSends' = [c \in Calls |-> 0]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
                    attempts, prompts, accepts, writes, bad>>
 
 \* The steps fx takes on its own.
 SystemStep(c) == Admit(c) \/ RunLocal(c) \/ Check(c) \/ Wake(c) \/ Launch(c)
              \/ DiscoverDone(c) \/ DiscoverFail(c)
+             \/ DiscoverFailed(c) \/ DiscoverResend(c) \/ DiscoverGiveUp(c)
              \/ CreateDone(c) \/ CreateFail(c)
              \/ WriteDone(c) \/ WriteFail(c)
 
@@ -566,6 +666,9 @@ TypeOK ==
     /\ consented \subseteq Calls
     /\ userDeclined \in BOOLEAN
     /\ priorDeclined \in BOOLEAN
+    /\ getRetries \in [Calls -> Nat]
+    /\ getAnswer \in [Calls -> GetAnswers]
+    /\ createSends \in [Calls -> Nat]
 
 \* Nothing in an isolated folder runs anywhere but isolated.
 IsolatedFloor ==
@@ -620,6 +723,16 @@ NoWriteAfterHangUp == "write_after_hangup" \notin bad
 NoMarkAfterHangUp == "mark_after_hangup" \notin bad
 NoLaunchAfterHangUp == "launch_after_hangup" \notin bad
 
+\* A setup GET is sent again at most once
+\* (src/core/runner/vercel/setup_retry.zig `max_sends`).
+SetupGetCapped == \A c \in Calls : getRetries[c] <= SetupGetResends
+
+\* A setup GET that got a sign-in failure is never sent again.
+NoResendAfterSignInFailure == "resend_after_rejected" \notin bad
+
+\* The create POST goes out at most once in an attempt (R3.3).
+NoSetupPostResent == \A c \in Calls : createSends[c] <= 1
+
 \* Every call ends: it runs or is refused.
 EventuallyEnds == <>[](\A c \in Calls : st[c] \in Terminal)
 
@@ -636,6 +749,9 @@ NoConsentReuse == \A c \in Calls : ran[c] = "remote" => c \in consented
 
 \* A question opens in a later turn after a decline in an earlier turn.
 NoQuestionAfterEarlierDecline == ~(priorDeclined /\ \E c \in Calls : st[c] = "ask")
+
+\* A call whose setup GET was sent again still runs remote.
+NoRunAfterGetResend == \A c \in Calls : getRetries[c] > 0 => ran[c] # "remote"
 
 \* A call ends hung_up after the terminal hangs up at its question.
 NoHangUpOutcome == \A c \in Calls : st[c] # "hung_up"

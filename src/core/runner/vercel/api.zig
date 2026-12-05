@@ -9,6 +9,8 @@ const std = @import("std");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
+const setup_retry = @import("setup_retry.zig");
+const io_mod = @import("../../shared/io.zig");
 const json_decode = @import("../../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -38,6 +40,8 @@ pub const Link = struct {
     token: credentials.Token,
     cancel_flag: *std.atomic.Value(bool),
     trace: credentials.Trace,
+    /// The deadline of one send. Tests shorten it.
+    request_deadline_ms: i64 = transport.request_deadline_ms,
 };
 
 pub const User = struct {
@@ -278,6 +282,7 @@ fn segmentRefused(comptime T: type, step: []const u8, err: PathError) Allocator.
     };
 }
 
+/// Sends one setup request. `setup_retry.plan` decides whether a failed send goes out again.
 fn fetch(
     arena: Allocator,
     link: Link,
@@ -286,13 +291,54 @@ fn fetch(
     path: []const u8,
     body: ?[]const u8,
 ) Allocator.Error!Fetched {
-    const response = transport.request(arena, link.cancel_flag, link.base, link.token, link.trace, .{
-        .step = step,
-        .method = method,
-        .path = path,
-        .body = body,
-        .max_bytes = setup_reply_bytes,
-    }) catch |err| return requestFailure(step, err);
+    const call: transport.Call = .{ .step = step, .method = method, .path = path, .body = body, .max_bytes = setup_reply_bytes };
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var deadline_ms = link.request_deadline_ms;
+    var sends: u8 = 1;
+    while (true) : (sends += 1) {
+        const sent = transport.requestWithin(arena, link.cancel_flag, link.base, link.token, link.trace, call, deadline_ms);
+        const next = setup_retry.plan(.{
+            .method = method,
+            .result = sendResult(sent),
+            .sends = sends,
+            .elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms,
+            .request_deadline_ms = link.request_deadline_ms,
+        });
+        switch (next) {
+            .done => return fetchedOf(step, sent),
+            .send_again => |again| {
+                traceSendAgain(link.trace, step, sends + 1);
+                if (!waitUnlessCanceled(link.cancel_flag, again.wait_ms)) return .canceled;
+                deadline_ms = again.deadline_ms;
+            },
+        }
+    }
+}
+
+/// The slice a wait sleeps before it checks the cancel flag again.
+const wait_slice_ms: i64 = 20;
+
+/// Waits `wait_ms`. Returns false as soon as the call is canceled (R2.4).
+fn waitUnlessCanceled(cancel_flag: *std.atomic.Value(bool), wait_ms: i64) bool {
+    const end_ms = io_mod.awakeMilliTimestamp() + wait_ms;
+    while (!cancel_flag.load(.seq_cst)) {
+        const left_ms = end_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return true;
+        io_mod.sleep(@intCast(@min(left_ms, wait_slice_ms) * std.time.ns_per_ms));
+    }
+    return false;
+}
+
+/// One trace line per extra send: the step and the send's number only (R4.8).
+fn traceSendAgain(trace: credentials.Trace, step: []const u8, send_number: u8) void {
+    var buffer: [256]u8 = undefined;
+    const text = std.mem.print(&buffer, "vercel request: step {s}, send {d}", .{ step, send_number }) catch return;
+    trace.write(text);
+}
+
+/// The outcome of a send fx keeps. The arena owns the reply body.
+fn fetchedOf(step: []const u8, sent: transport.RequestError!transport.Response) Allocator.Error!Fetched {
+    const response = sent catch |err| return requestFailure(step, err);
     if (response.status >= 200 and response.status <= 299) return .{ .body = response.body };
     return switch (response.status) {
         401, 403 => .rejected,
@@ -300,6 +346,15 @@ fn fetch(
         409 => .conflict,
         else => failed(step, .{ .status = response.status }),
     };
+}
+
+/// What one send ended with, as `setup_retry` reads it.
+fn sendResult(sent: transport.RequestError!transport.Response) setup_retry.Result {
+    const response = sent catch |err| return switch (err) {
+        error.Timeout, error.TransportFailed => .no_answer,
+        error.OutOfMemory, error.Cancelled, error.BodyTooLarge, error.InvalidPath => .stopped,
+    };
+    return .{ .status = response.status };
 }
 
 fn requestFailure(step: []const u8, err: transport.RequestError) Allocator.Error!Fetched {
@@ -849,6 +904,160 @@ test "a 500 is a failed step with its status, and describe names the step" {
     try expectFailed(User, outcome, "user", .{ .status = 500 });
     var text_buffer: [128]u8 = undefined;
     try std.testing.expectEqualStrings("user: HTTP 500", describe(&text_buffer, outcome.failed));
+}
+
+/// A send deadline short enough that a held reply times out quickly in a test.
+const test_deadline_ms: i64 = 300;
+const user_reply: test_server.Reply = .{ .body = "{\"user\":{\"id\":\"user_fake_1\"}}" };
+const status_503: test_server.Reply = .{ .status = "503 Service Unavailable", .body = "{}" };
+
+fn shortDeadlineLink(origin_buffer: []u8, server: *test_server.Server, cancel: *std.atomic.Value(bool), capture: *credentials.CaptureTrace) !Link {
+    try server.listen();
+    try server.start();
+    var link = linkTo(try originFor(origin_buffer, server.port()), cancel, capture.trace());
+    link.request_deadline_ms = test_deadline_ms;
+    return link;
+}
+
+test "a user check that times out once is sent again, and its second answer is the result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ .{ .mode = .hold }, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    const user = try expectOk(User, try getUser(arena_state.allocator(), link));
+    server.close();
+    try std.testing.expectEqualStrings("user_fake_1", user.id);
+    try std.testing.expectEqual(@as(usize, 2), server.servedCount());
+    try std.testing.expectEqualStrings("GET /v2/user HTTP/1.1", server.line(1));
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, failed Timeout") != null);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, send 2") != null);
+}
+
+test "a team or project lookup answered 503 once is sent again" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{
+        status_503,
+        .{ .body = "{\"id\":\"team_1\",\"slug\":\"acme\",\"name\":\"Acme\"}" },
+        status_503,
+        .{ .body = "{\"id\":\"prj_1\",\"name\":\"fx-sandbox\"}" },
+    } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    const team = try expectOk(Team, try getTeamBySlug(arena_state.allocator(), link, "acme"));
+    const project = try expectOk(Project, try getProjectByName(arena_state.allocator(), link, team.id, sandbox_project_name));
+    server.close();
+    try std.testing.expectEqualStrings("team_1", team.id);
+    try std.testing.expectEqualStrings("prj_1", project.id);
+    try std.testing.expectEqual(@as(usize, 4), server.servedCount());
+}
+
+test "a GET that fails for a temporary reason twice is sent twice, not more, and keeps the last failure" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{status_503} };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try expectFailed(User, try getUser(arena_state.allocator(), link), "user", .{ .status = 503 });
+    server.close();
+    try std.testing.expectEqual(@as(usize, 2), server.servedCount());
+}
+
+test "a POST that fails for a temporary reason is never sent again (R3.3)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ status_503, .{ .body = "{\"id\":\"prj_new\",\"name\":\"fx-sandbox\"}" } } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try expectFailed(Project, try createProject(arena_state.allocator(), link, "team_1"), "create project", .{ .status = 503 });
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "a POST that times out is never sent again (R3.3)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ .{ .mode = .hold }, .{ .body = "{\"id\":\"prj_new\",\"name\":\"fx-sandbox\"}" } } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try expectFailed(Project, try createProject(arena_state.allocator(), link, "team_1"), "create project", .timeout);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "a sign-in failure is never sent again, even when the next answer would pass" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ .{ .status = "401 Unauthorized", .body = "{}" }, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    try std.testing.expect((try getUser(arena_state.allocator(), link)) == .rejected);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+/// Sets the cancel flag when the first 503 is traced, so the cancel comes after the failed send
+/// and before the wait for the next one.
+const CancelOn503 = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn line(context: ?*anyopaque, text: []const u8) void {
+        const self: *CancelOn503 = @ptrCast(@alignCast(context.?));
+        if (std.mem.endsWith(u8, text, "status 503")) self.cancel.store(true, .seq_cst);
+    }
+
+    fn trace(self: *CancelOn503) credentials.Trace {
+        return .{ .context = self, .line = line };
+    }
+};
+
+test "a cancel after a temporary failure ends the call canceled, and nothing more is sent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ status_503, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel };
+    link.trace = cancel_on_503.trace();
+    const started_ms = io_mod.awakeMilliTimestamp();
+    try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
+    // The cancel ends the wait at once, not after the whole pause (R2.4).
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < setup_retry.retry_wait_ms);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "only a lost connection or a timeout counts as no answer" {
+    try std.testing.expectEqual(setup_retry.Result.no_answer, sendResult(error.Timeout));
+    try std.testing.expectEqual(setup_retry.Result.no_answer, sendResult(error.TransportFailed));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.Cancelled));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.BodyTooLarge));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.InvalidPath));
+    try std.testing.expectEqual(setup_retry.Result.stopped, sendResult(error.OutOfMemory));
+    const answered: transport.Response = .{ .status = 503, .body = &.{} };
+    try std.testing.expectEqual(setup_retry.Result{ .status = 503 }, sendResult(answered));
 }
 
 test "getUser with a cancel already set sends nothing" {

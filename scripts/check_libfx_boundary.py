@@ -85,8 +85,10 @@ def imports_of(repo: Path, source: str, facts: zig_facts.Facts) -> list[tuple[in
             continue
         except OSError as error:
             raise CheckError(f"{source}:{line} imports {name}, which cannot be read: {error.strerror or error}") from None
-        if stat.S_ISREG(info.st_mode):
-            found.append((line, target))
+        # Zig's parser reads only a regular file, as Zig does.
+        if not stat.S_ISREG(info.st_mode):
+            raise CheckError(f"{source}:{line} imports {name}, which is not a regular file")
+        found.append((line, target))
     return found
 
 

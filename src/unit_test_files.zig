@@ -430,6 +430,7 @@ test {
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/journal.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
+    _ = @import("core/runner/vercel/setup_retry.zig");
     _ = @import("core/runner/vercel/stream.zig");
     _ = @import("core/runner/vercel/sync.zig");
     _ = @import("core/runner/vercel/transport.zig");
