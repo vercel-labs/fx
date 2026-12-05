@@ -12,7 +12,7 @@ pub const cache = @import("cache.zig");
 pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

@@ -4,7 +4,7 @@
 //! cancel flag and a deadline, and its response body is bounded.
 
 const std = @import("std");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");

@@ -1,6 +1,6 @@
 const std = @import("std");
 const build_checkpoint = @import("build_checkpoint.zig");
-const command_output_content = @import("../../core/tooling/tooling.zig").command_output_content;
+const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const transcript_blocks = @import("transcript_blocks.zig");
 
 const Allocator = std.mem.Allocator;

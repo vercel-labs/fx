@@ -5,14 +5,14 @@
 //! always uses the table. The table also gives the thinking levels and names
 //! of the models fx knows.
 const std = @import("std");
-const collections = @import("../core/shared/collections.zig");
+const collections = @import("shared").collections;
 const credentials = @import("../core/auth/credentials.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
-const io_mod = @import("../core/shared/io.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
+const io_mod = @import("shared").io;
+const json_decode = @import("shared").json_decode;
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const gateway_client = @import("client.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini = @import("google_gemini.zig");
@@ -632,7 +632,7 @@ test "model catalog fetch returns the fixed list without a transport" {
     try std.testing.expectEqualStrings(hydrogen_id, catalog.items[0].id);
 }
 
-const testing_listener = @import("../core/shared/testing_listener.zig");
+const testing_listener = @import("shared").testing_listener;
 const raw_answer_testing = @import("raw_answer_testing.zig");
 
 /// A trimmed copy of a real `GET /v1beta/models` answer: text chat models,

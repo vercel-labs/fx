@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const browser_callback = @import("browser_callback.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
-const url_authority = @import("../shared/url_authority.zig");
+const url_authority = @import("shared").url_authority;
 
 const Allocator = std.mem.Allocator;
 

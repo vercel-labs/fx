@@ -1,7 +1,7 @@
 //! Pure workspace capture policy. No filesystem, process or session I/O.
 const std = @import("std");
-const sort_utils = @import("../shared/sort_utils.zig");
-const repo_path = @import("../shared/repo_path.zig");
+const sort_utils = @import("shared").sort_utils;
+const repo_path = @import("shared").repo_path;
 
 const Allocator = std.mem.Allocator;
 
@@ -560,7 +560,7 @@ fn selectionAllocationCase(alloc: Allocator) !void {
 }
 
 test "capture selection releases allocations at every failure point" {
-    const allocator = @import("../shared/testing_allocator.zig").no_resize;
+    const allocator = @import("shared").testing_allocator.no_resize;
     try std.testing.checkAllAllocationFailures(allocator, selectionAllocationCase, .{});
 }
 

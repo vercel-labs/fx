@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

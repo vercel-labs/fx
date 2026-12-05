@@ -5,9 +5,9 @@ const std = @import("std");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const debug_trace = @import("shared").debug_trace;
 
 const max_file_bytes = 1024 * 1024;
 

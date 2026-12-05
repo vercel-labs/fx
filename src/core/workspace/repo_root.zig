@@ -9,7 +9,7 @@
 //! or oversized file, or a file without `gitdir:`, ends the walk with no
 //! repository instead of looking further up.
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 /// A `.git` file larger than this is not a gitdir file.
 pub const max_metadata_bytes: usize = 4096;

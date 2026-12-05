@@ -33,9 +33,9 @@ const mcp_runtime = @import("../mcp_host/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
 const doctor_check = @import("../output/doctor_check.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
@@ -1276,7 +1276,7 @@ fn runServerChildCheck(alloc: Allocator, probe: *ProcessProbe) !void {
 }
 
 test "a server check that runs out of memory at any allocation leaks nothing, whatever the child said" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkEveryServerChildCheck, .{});
 }
 
@@ -1314,7 +1314,7 @@ fn runCatalogChecks(alloc: Allocator, probe: *const CatalogProbe, provider: mode
 }
 
 test "the provider and model checks that run out of memory at any allocation leak nothing, whatever the outcome" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkEveryCatalogOutcome, .{});
 }
 
@@ -1337,7 +1337,7 @@ fn checkEveryGhOutcome(alloc: Allocator) !void {
 }
 
 test "the gh check that runs out of memory at any allocation leaks nothing, however gh ended" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkEveryGhOutcome, .{});
 }
 

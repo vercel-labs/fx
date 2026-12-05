@@ -5,7 +5,7 @@
 //! nothing is cut off; when the lines do not all fit, ↑↓ scrolls them.
 
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const info_panel = @import("../../core/input/info_panel.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");

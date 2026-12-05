@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const model_provider = @import("model_provider.zig");
 const image_route = @import("../images/image_route.zig");
 

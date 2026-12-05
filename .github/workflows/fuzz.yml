@@ -14,6 +14,7 @@ on:
     paths:
       - .github/workflows/fuzz.yml
       - scripts/fuzz_nightly.py
+      - src/core/shared/shared.zig
       - src/fuzz_targets.zig
       - tests/fuzz/**
   workflow_dispatch:

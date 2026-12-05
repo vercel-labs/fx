@@ -3,8 +3,8 @@
 //! holds. fx acp starts it today, and any other process that opens sessions in
 //! the store can start it the same way.
 const std = @import("std");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
+const debug_trace = @import("shared").debug_trace;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
 const leader_mod = @import("leader.zig");
 const takeover_mod = @import("takeover.zig");
 

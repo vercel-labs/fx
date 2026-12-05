@@ -1,5 +1,5 @@
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const frame_layout = @import("frame_layout.zig");
 const frame_scroll_plan = @import("frame_scroll_plan.zig");
 

@@ -10,7 +10,7 @@ const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
 const text_scalar = @import("text_scalar.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 
 const Allocator = std.mem.Allocator;
 

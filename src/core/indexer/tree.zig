@@ -7,7 +7,7 @@
 //! refresh model (`tests/tla/indexer/Refresh.tla`) requires.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

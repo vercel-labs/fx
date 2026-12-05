@@ -1,20 +1,21 @@
 const std = @import("std");
-const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
-const diff_mod = @import("../core/output/diff.zig");
-const types = @import("../core/shared/types.zig");
-const io_mod = @import("../core/shared/io.zig");
+const assistant_presentation = @import("../host/agent/assistant_presentation.zig");
+const diff_mod = @import("shared").diff;
+const types = @import("shared").types;
+const io_mod = @import("shared").io;
 const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
-const shared_theme = @import("../core/shared/theme.zig");
+const shared_theme = @import("shared").theme;
+const theme_loading = @import("../host/theme/theme_loading.zig");
 const shell_runtime = @import("shell_runtime.zig");
-const test_pty = @import("../core/shared/test_pty.zig");
+const test_pty = @import("shared").test_pty;
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
-const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -159,7 +160,7 @@ pub const Runtime = struct {
         self.freed = true;
     }
 
-    pub fn semanticSink(self: *Runtime) @import("../core/agent/agent_runtime.zig").SemanticPresentationSink {
+    pub fn semanticSink(self: *Runtime) @import("../libfx/agent/agent.zig").agent_runtime.SemanticPresentationSink {
         return .{
             .ctx = self,
             .table = pushTable,
@@ -634,7 +635,7 @@ fn probeTerminal(
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
-            var theme_source: shared_theme.PinnedSource = .{};
+            var theme_source: theme_loading.PinnedSource = .{};
             defer theme_source.deinit(std.heap.c_allocator);
             const custom = theme_source.resolveNamed(std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
             if (custom) |resolved| {

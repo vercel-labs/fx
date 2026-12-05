@@ -1,14 +1,14 @@
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const pathing = @import("../../core/workspace/pathing.zig");
 const read_tracker = @import("../../core/workspace/read_tracker.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const image_data = @import("../../core/images/image_data.zig");
 const png_downscale = @import("../../core/images/png_downscale.zig");
-const core_types = @import("../../core/shared/types.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
+const core_types = @import("shared").types;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 
 const Allocator = std.mem.Allocator;
 

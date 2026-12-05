@@ -10,11 +10,11 @@
 
 const std = @import("std");
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
-const types = @import("../../core/shared/types.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const testing_listener = @import("../../core/shared/testing_listener.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const net_proxy = @import("../../core/shared/net_proxy.zig");
+const types = @import("shared").types;
+const io_mod = @import("shared").io;
+const testing_listener = @import("shared").testing_listener;
+const debug_trace = @import("shared").debug_trace;
+const net_proxy = @import("shared").net_proxy;
 const gateway_client = @import("../../gateway/client.zig");
 
 const Allocator = std.mem.Allocator;

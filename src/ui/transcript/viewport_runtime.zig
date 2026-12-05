@@ -10,8 +10,8 @@
 // This module owns viewport anchoring and footer-gap coordination helpers.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const types = @import("../../core/shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const render_engine = @import("../render_engine.zig");
 
 const Allocator = std.mem.Allocator;

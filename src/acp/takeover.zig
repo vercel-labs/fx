@@ -7,10 +7,10 @@ const posix = std.posix;
 const builtin = @import("builtin");
 const transport = @import("transport.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
-const net_connect = @import("../core/shared/net_connect.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const json_decode = @import("shared").json_decode;
+const net_connect = @import("shared").net_connect;
 const leader_mod = @import("leader.zig");
 
 const testing = std.testing;

@@ -5,8 +5,8 @@
 //! so the network record alone does not show it as a problem. Callers pass
 //! model slugs, tool names, and counts only, never arguments or text.
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 pub const ring_capacity = 16;
 const max_model_bytes = 96;

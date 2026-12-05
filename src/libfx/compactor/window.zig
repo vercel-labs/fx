@@ -6,14 +6,14 @@
 
 const std = @import("std");
 const settings = @import("settings.zig");
-const history_range = @import("../../core/shared/history_range.zig");
-const token_estimate = @import("../../core/shared/token_estimate.zig");
+const history_range = @import("shared").history_range;
+const token_estimate = @import("shared").token_estimate;
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const model_provider = @import("../../core/config/model_provider.zig");
 const trace = @import("trace.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const types = @import("../../core/shared/types.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;

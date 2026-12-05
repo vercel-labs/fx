@@ -5,8 +5,8 @@
 //! the hint starts returns it (`tests/tla/acp/AcpSessionState.tla` ListFresh).
 
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const connection = @import("../../protocol/libfx/connection.zig");
 const frame_writer = @import("../../protocol/libfx/writer.zig");
 const sh_fx = @import("../../protocol/fx/sh_fx.zig");
