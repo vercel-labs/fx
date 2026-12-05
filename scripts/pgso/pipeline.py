@@ -20,7 +20,7 @@ from scripts.pgso.model import (
     size_gate,
 )
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
-from scripts.pgso.toolchain import DEFAULT_TARGET, Toolchain
+from scripts.pgso.toolchain import DEFAULT_TARGET, IR_MERGE_SIMILAR_SCRIPT, Toolchain
 
 
 # Zig 0.17 emits array bitcasts as per-element loops that the optimizer later
@@ -410,6 +410,22 @@ def ir_size_argv(
     )
 
 
+def merge_similar_cold_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_merge_similar", IR_MERGE_SIMILAR_SCRIPT)
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        str(source),
+        str(output),
+    )
+
+
 def instrumentation_argv(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -760,6 +776,21 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         _require_nonempty_file(memops, "cold-memops bitcode")
         compacted.unlink()
         cleanup_input = memops
+    if paths.selector in ("fx", "unit_tests"):
+        merged_similar = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".merged-similar"
+        )
+        run_checked(
+            merge_similar_cold_argv(toolchain, cleanup_input, merged_similar),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "merge-similar-cold.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
+        cleanup_input.unlink()
+        cleanup_input = merged_similar
     run_checked(
         (
             str(toolchain.opt),

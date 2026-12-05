@@ -17,6 +17,7 @@ REQUIRED_ZIG_VERSION = "0.17.1"
 REQUIRED_LLVM_VERSION = "22.1.8"
 DEFAULT_TARGET = "aarch64-macos"
 IR_SIZE_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_size.py")
+IR_MERGE_SIMILAR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_merge_similar.py")
 
 
 def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
@@ -94,6 +95,7 @@ class Toolchain:
     llvm_version: str
     target: str
     host_arch: str
+    ir_merge_similar: pathlib.Path = IR_MERGE_SIMILAR_SCRIPT
 
     @classmethod
     def discover(
@@ -152,6 +154,8 @@ class Toolchain:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
         if not IR_SIZE_SCRIPT.is_file():
             raise PgsoError(f"missing IR size passes: {IR_SIZE_SCRIPT}")
+        if not IR_MERGE_SIMILAR_SCRIPT.is_file():
+            raise PgsoError(f"missing IR merge-similar pass: {IR_MERGE_SIMILAR_SCRIPT}")
 
         tools, profile_runtime = host.discover_tools(zig_path, llvm_tools["clang"])
 
@@ -175,4 +179,5 @@ class Toolchain:
             llvm_version=llvm_version,
             target=target,
             host_arch=host_arch,
+            ir_merge_similar=IR_MERGE_SIMILAR_SCRIPT,
         )

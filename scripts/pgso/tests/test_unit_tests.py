@@ -332,6 +332,15 @@ sys.stderr.write(
 )
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
+        ir_merge_similar = self.write_executable(
+            "ir_merge_similar.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("merge-similar-cold " + " ".join(args) + "\\n")
+pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdemerged")
+print(json.dumps({{"pass": "merge-similar-cold"}}))""",
+        )
         libllvm = self.root / "libLLVM.so"
         libllvm.write_bytes(b"libllvm")
         toolchain = types.SimpleNamespace(
@@ -341,6 +350,7 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
             llvm_link=llvm_link,
             llvm_nm=llvm_nm,
             ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
             libllvm=libllvm,
             tools=linux.Tools(ld_lld=ld_lld, readelf=self.root / "llvm-readelf"),
             platform=linux.ARM64,
@@ -353,8 +363,10 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
+        self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         lines = actions.read_text().splitlines()
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,
