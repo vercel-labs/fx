@@ -15754,3 +15754,43 @@ test "FXC-2422: leftovers dropped trace counts only the leftovers dropped, and i
         try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped") == null);
     }
 }
+
+test "the host, the decoder and the provider name no code outside Refusal unless it carries its own text" {
+    // A code written as a string at a call site skips `sentence`. These carry
+    // a sentence or a report of their own, so they stay where they are built.
+    const own_text = [_][]const u8{
+        "feedback_capacity",
+        "close_not_saved",
+        "start_failed",
+        "profile_unavailable",
+        "ambiguous_model",
+        "unknown_model",
+        "child_result_unavailable",
+        "child_failed",
+        "child_cancelled",
+        "child_interrupted",
+        "child_lost",
+        "approval_not_answered",
+    };
+    const needle = "error_code" ++ " = \"";
+    var found: usize = 0;
+    var bare: std.ArrayList(u8) = .empty;
+    defer bare.deinit(std.testing.allocator);
+    for ([_][]const u8{ @embedFile("tool_host.zig"), @embedFile("../../tools/agent/subagent.zig"), @embedFile("../tools/tool_runtime.zig") }) |source| {
+        var rest: []const u8 = source;
+        while (std.mem.find(u8, rest, needle)) |at| {
+            const start = at + needle.len;
+            const end = std.mem.findScalarPos(u8, rest, start, '"') orelse return error.TestUnexpectedResult;
+            const named = rest[start..end];
+            const allowed = for (own_text) |known| {
+                if (std.mem.eql(u8, known, named)) break true;
+            } else false;
+            if (!allowed) try bare.print(std.testing.allocator, "the code {s} is a string at a call site; make it a Refusal\n", .{named});
+            found += 1;
+            rest = rest[end..];
+        }
+    }
+    try std.testing.expectEqualStrings("", bare.items);
+    // The scan reads the files, so a renamed field would otherwise pass it.
+    try std.testing.expect(found > 0);
+}
