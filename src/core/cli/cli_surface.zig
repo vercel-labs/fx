@@ -1348,8 +1348,9 @@ fn validateCliTeamCredential(
     });
     return switch (fetched) {
         .failure => |failure| failed: {
-            // The same line as the team list's own check, so a trace shows
-            // why `fx teams` kept or refused the team.
+            // The same line as the TUI team pick's check
+            // (`app_auth_runtime.zig` `validateTeamCatalog`), so a trace shows
+            // why `fx teams` kept or refused the picked team.
             debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
             // The pick's request is the team's last try: only a lasting answer
             // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
