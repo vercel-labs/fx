@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const domain = @import("domain.zig");
 const durable_model = @import("../shared/durable_model.zig");
@@ -538,7 +539,7 @@ pub fn encodeResultAlloc(alloc: Allocator, result: Result) Allocator.Error![]u8 
 }
 
 fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Error!void {
-    try writer.print("{{\"ok\":{s},\"result\":", .{
+    try fmt_rt.print(writer, "{{\"ok\":{s},\"result\":", .{
         if (result.ok) "true" else "false",
     });
     try writeOptionalString(writer, result.result);
@@ -548,7 +549,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
         if (result.error_code) |code| code[0..@min(code.len, max_error_code_bytes)] else null,
     );
     if (result.pending) try writer.writeAll(",\"pending\":true");
-    if (result.delivery) |delivery| try writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
+    if (result.delivery) |delivery| try fmt_rt.print(writer, ",\"delivery\":\"{s}\"", .{@tagName(delivery)});
     if (result.subagents) |names| if (names.len > 0) {
         try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {

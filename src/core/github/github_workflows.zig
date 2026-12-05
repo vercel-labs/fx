@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const git_context = @import("git_context.zig");
 const types = @import("../shared/types.zig");
 
@@ -55,7 +56,8 @@ fn buildDraftPrompt(
     };
     const ctx_prefix: []const u8 = if (context.len > 0) " Additional context: " else "";
     const ctx_suffix: []const u8 = if (context.len > 0) "." else "";
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "Draft a GitHub {s}. Reply in the same natural language as the current session.{s}{s}{s} Use this prepared git snapshot first and avoid shell commands unless they are truly necessary:\n\n{s}\n\nIf you need more context, {s}. Return only: a plain-text title line without Markdown, a blank line, then a GitHub-flavored Markdown body with sections {s}. Do not create the {s} with gh or publish anything unless I explicitly ask you to.",
         .{ opener, ctx_prefix, context, ctx_suffix, snapshot_text, inspect, sections, target },
     );

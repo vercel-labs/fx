@@ -13,10 +13,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
+import { FX_BIN, REPO_ROOT, fxPaneEnvArgs } from "../../evals/eval-helpers";
 import { endPending, untilStopped } from "../fixtures/held-replies";
 import {
-  DEFAULT_UNSET_ENV_KEYS,
   fakeGatewayTitleDefault,
   fxChildEnv,
   isVolatileTokenStatusRow,
@@ -2095,10 +2094,12 @@ async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
 /// tmux server's environment, so `env` first drops every name TmuxSession
 /// drops, then sets `assignments`, which therefore keep their values.
 export function renderLabPaneCommand(shell: string, assignments: Record<string, string>): string {
+  // The pane takes its environment from the tmux server, which can run
+  // already with the developer's values, so the command itself carries what
+  // every test's fx gets (`fxPaneEnvArgs`), FX_SOUND=0 among it.
   return [
     "env",
-    ...DEFAULT_UNSET_ENV_KEYS.flatMap((key) => ["-u", key]),
-    ...Object.entries(assignments).map(([key, value]) => `${key}=${shellQuote(value)}`),
+    ...fxPaneEnvArgs(assignments),
     shellQuote(shell),
     // The fixture owns ZDOTDIR, so runner-global startup files must not run.
     "-d",

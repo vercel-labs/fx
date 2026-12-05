@@ -539,19 +539,22 @@ fn parsedIsUnknown(parsed: ParsedCommand) bool {
 }
 
 test "parse covers every registered slash command token and alias" {
-    for (testSlashRegistry().commands) |spec| {
-        try std.testing.expect(!parsedIsUnknown(parse(testSlashRegistry(), spec.command)));
-        for (spec.aliases) |alias| {
-            try std.testing.expect(!parsedIsUnknown(parse(testSlashRegistry(), alias)));
+    const registry = testSlashRegistry();
+    for (registry.commands) |spec| {
+        try std.testing.expect(!parsedIsUnknown(parse(registry, registry.commandText(spec))));
+        var aliases: command_specs.PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+        while (aliases.next()) |alias| {
+            try std.testing.expect(!parsedIsUnknown(parse(registry, alias)));
         }
     }
 }
 
 test "parse payload acceptance follows slash spec metadata" {
+    const registry = testSlashRegistry();
     var buf: [128]u8 = undefined;
-    for (testSlashRegistry().commands) |spec| {
-        const command_with_payload = try std.mem.print(&buf, "{s} sample", .{spec.command});
-        const parsed = parse(testSlashRegistry(), command_with_payload);
+    for (registry.commands) |spec| {
+        const command_with_payload = try std.mem.print(&buf, "{s} sample", .{registry.commandText(spec)});
+        const parsed = parse(registry, command_with_payload);
         if (spec.accepts_payload) {
             try std.testing.expect(!parsedIsUnknown(parsed));
         } else {

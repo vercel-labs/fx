@@ -10,6 +10,7 @@
 //! resolve outside its own folder or repository.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -362,7 +363,7 @@ pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8)
     if (own.len == 0) return base;
     return switch (profile.prompt_mode) {
         .replace => own,
-        .append => try arena.print("{s}\n\n{s}", .{ base, own }),
+        .append => try fmt_rt.allocPrint(arena, "{s}\n\n{s}", .{ base, own }),
     };
 }
 
@@ -381,7 +382,7 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     if (roots.project) |dir| if (try readProfile(arena, dir, owned, .project, roots.fileRoot(.project, dir), failure)) |profile| return profile;
     if (builtin(name)) |profile| return profile;
     const names = try listNames(arena, roots);
-    failure.* = try arena.print("no profile named '{s}'. Profiles: {s}", .{ name, names });
+    failure.* = try fmt_rt.allocPrint(arena, "no profile named '{s}'. Profiles: {s}", .{ name, names });
     return error.ProfileNotFound;
 }
 
@@ -1103,7 +1104,7 @@ fn readFailure(arena: Allocator, err: anyerror, max_bytes: usize, source: Source
             "it links outside the mod, and a mod's profile may read only its own files"
         else
             "it links outside the repository, and a repository's profile may read only its own files",
-        else => try arena.print("the file couldn't be read ({s})", .{@errorName(err)}),
+        else => try fmt_rt.allocPrint(arena, "the file couldn't be read ({s})", .{@errorName(err)}),
     };
 }
 

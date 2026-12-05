@@ -106,7 +106,7 @@ Key rules:
 
 * Every request fx sends opens through `net_proxy.open` in `src/core/shared/net_proxy.zig`: each model request of every agent and provider, the safety reviewer's, and the requests around them. web_fetch resolves and connects on its own in `src/tools/web/http_fetch.zig`, so that it can pin the addresses it checked. Once a close saved the turns, both hold every request until the closer ends fx, as the hooks host holds every hook (`tests/tla/recovery/HeadlessClose.tla` `NoStepAfterClose`). `scripts/check-request-door-boundary.sh` enforces in CI, with calls read by Zig's own parser, that no other production code opens a request or a connection with `std.http.Client`, opens a raw socket or calls `connect(2)`, or looks up a host name. It reads each call's name and arguments, not their types, so a review still checks a call it cannot tell apart, such as `client.request(method, target, .{})`.
 
-* Every line of a session's log is written by `Session.writeHeld` in `src/core/session/session_adapter.zig`. Once the close began to mark the sessions (`close_latch.beginMarks`, `Session.markClosing`), it refuses every end of a turn that did not complete, but the closer's own, until fx exits, so the turn stays open for the next launch (`tests/tla/recovery/HeadlessClose.tla` `CloseResumes`). An end that took the session's lock before the mark stands. `scripts/check-session-log-writer-boundary.sh` enforces in CI that no other production code appends to a session's log through a value named `handle`; a review still checks an append through another name.
+* Every line of a session's log is written by `Session.writeHeld` in `src/core/session/session_adapter.zig`, in batches that `Session.admit` let through: it decides each write once, before any line or blob of it lands. Once the close began to mark the sessions (`close_latch.beginMarks`, `Session.markClosing`), `admit` refuses every end of a turn that did not complete, but the closer's own, until fx exits, so the turn stays open for the next launch (`tests/tla/recovery/HeadlessClose.tla` `CloseResumes`). An end that took the session's lock before the mark stands. `scripts/check-session-log-writer-boundary.sh` enforces in CI that no other production code appends to a session's log through a value named `handle`; a review still checks an append through another name.
 
 * `src/acp/` owns the ACP (Agent Client Protocol) JSON-RPC 2.0 server.
 
@@ -278,6 +278,8 @@ fx does not use declarations that Zig 0.17 deprecates or removed. They can still
 * Run the narrowest relevant tests while developing. The complete `zig build test` suite runs in ReleaseSafe in **CI** after the feature branch is pushed, and it must pass before the draft PR is marked ready.
 
 * In test blocks, use `std.testing.io` for the `Io` parameter. `io_mod.getIo()` automatically returns `std.testing.io` in test builds.
+
+* A test waits on the event the code emits, never on a sleep (R7.3). CI's `python3 -m scripts.check_test_sleeps` holds the sleeps in Zig test code, in tests and in the helpers that only tests use, to the counts in `scripts/test_sleep_baseline.json`. When you remove a sleep, or move a test file, run it with `--write`.
 
 * A new `std.testing.fuzz` test needs an entry in `tests/fuzz/targets.json` and its saved inputs passed as its corpus, as **Fuzz a parser** in `CONTRIBUTING.md` describes. The nightly Fuzz workflow fuzzes every entry.
 

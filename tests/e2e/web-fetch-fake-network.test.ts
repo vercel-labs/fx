@@ -474,6 +474,39 @@ describe("web_fetch Gateway fixture", () => {
   );
 
   test(
+    "fx ask --json judges a whitespace-padded web_fetch URL by its domain deny rule and finishes the turn",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "deny" });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: " https://example.com/x " }),
+        outerText("padded fetch denial handled"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the padded URL."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        const json = parseFxJson(result);
+        expect(json.output).toContain("padded fetch denial handled");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1].body).toContain("fetch_outer_1");
+        expect(gateway.requests[1].body).toContain("policy_denied");
+        expect(gateway.requests[1].body).not.toContain("The tool arguments are not valid");
+        expectNoFetchProgress(result.stderr);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "auto parallel invalid web_fetch does not suppress a valid read_file sibling",
     async () => {
       const root = createIsolatedRoot();

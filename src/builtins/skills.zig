@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const process_group = @import("../core/shared/process_group.zig");
 const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
@@ -276,17 +277,22 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     defer alloc.free(git_url);
 
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stderr = .pipe,
         .stdout = .pipe,
-    });
+    }, .{});
+    var child = spawned.child;
 
     var child_needs_cleanup = true;
     errdefer if (child_needs_cleanup) child.kill(io_mod.getIo());
+    errdefer process_group.release(spawned.slot);
 
     try drainCloneOutput(alloc, &child);
     const term = try child.wait(io_mod.getIo());
+    // Reaped, so its id is free: the listing ends before the install copies
+    // the files.
+    process_group.release(spawned.slot);
     child_needs_cleanup = false;
 
     switch (term) {
