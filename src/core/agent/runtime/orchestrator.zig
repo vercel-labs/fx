@@ -3669,7 +3669,7 @@ fn settleFailedContextGate(
             settlement_arena,
             turn_id,
             call,
-            "Failed",
+            .failed,
             advertised_dynamic_tool_names,
         ) catch |settlement_error| {
             debug_trace.logf(
@@ -4291,7 +4291,7 @@ fn finishPendingParallelCancelled(
             call,
             started,
             null,
-            "Cancelled",
+            .cancelled,
             advertised_dynamic_tool_names,
         );
     }
@@ -4402,7 +4402,7 @@ fn finishPendingCancelledCalls(
             call,
             false,
             null,
-            "Cancelled",
+            .cancelled,
             advertised_dynamic_tool_names,
         );
     }
@@ -14401,7 +14401,7 @@ fn processQueuedPromptLoop(
                     execution_call,
                     status_started,
                     tool_display_target,
-                    "Cancelled",
+                    .cancelled,
                     advertised_dynamic_tool_names,
                 );
                 try finishPendingCancelledCalls(
@@ -14498,7 +14498,7 @@ fn processQueuedPromptLoop(
                         execution_call,
                         status_started,
                         tool_display_target,
-                        "Cancelled",
+                        .cancelled,
                         advertised_dynamic_tool_names,
                     );
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
@@ -14810,7 +14810,7 @@ fn processQueuedPromptLoop(
                     execution_call,
                     status_started,
                     tool_display_target,
-                    "Cancelled",
+                    .cancelled,
                     advertised_dynamic_tool_names,
                 );
                 try finishPendingCancelledCalls(

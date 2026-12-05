@@ -358,7 +358,7 @@ pub const ProvisionalToolStatuses = struct {
                 call,
                 true,
                 null,
-                "Failed",
+                .failed,
                 advertised_dynamic_tool_names,
             );
         }
@@ -373,7 +373,7 @@ pub const ProvisionalToolStatuses = struct {
         arena: Allocator,
         turn_id: u64,
         call: ToolCall,
-        label: []const u8,
+        end: UnrunEnd,
         advertised_dynamic_tool_names: []const []const u8,
     ) !bool {
         return self.finishDeniedCall(
@@ -384,7 +384,7 @@ pub const ProvisionalToolStatuses = struct {
             call,
             false,
             null,
-            label,
+            end,
             advertised_dynamic_tool_names,
         );
     }
@@ -449,10 +449,10 @@ pub const ProvisionalToolStatuses = struct {
         call: ToolCall,
         authoritative_started: bool,
         display_target: ?[]const u8,
-        label: []const u8,
+        end: UnrunEnd,
         advertised_dynamic_tool_names: []const []const u8,
     ) !bool {
-        return self.finishDeniedCallFor(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, label, null, null, advertised_dynamic_tool_names);
+        return self.finishDeniedCallFor(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, end.label(), null, null, advertised_dynamic_tool_names);
     }
 
     /// Ends a call that a permission check denied for `reason`, as
@@ -1390,6 +1390,22 @@ pub fn finishPermissionDeniedToolStatus(
     );
 }
 
+/// How core ends a call that no permission check denied and no check
+/// stopped: cancelled, or failed. A denial always carries its reason
+/// (`finishPermissionDeniedToolStatus`, `finishPermissionDeniedCall`,
+/// `settleNotExecutedCall`), so no other way ends a call as denied.
+pub const UnrunEnd = enum {
+    cancelled,
+    failed,
+
+    fn label(self: UnrunEnd) []const u8 {
+        return switch (self) {
+            .cancelled => "Cancelled",
+            .failed => "Failed",
+        };
+    }
+};
+
 pub fn finishDeniedToolStatus(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1397,7 +1413,7 @@ pub fn finishDeniedToolStatus(
     call: ToolCall,
     status_started: bool,
     display_target: ?[]const u8,
-    label: []const u8,
+    end: UnrunEnd,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     return finishDeniedToolStatusInternal(
@@ -1407,7 +1423,7 @@ pub fn finishDeniedToolStatus(
         call,
         status_started,
         display_target,
-        label,
+        end.label(),
         null,
         null,
         advertised_dynamic_tool_names,
@@ -2176,8 +2192,9 @@ test "a call's start carries its target and its end the facts of how it ended" {
 
     try finishPermissionDeniedToolStatus(&hooks, arena, 5, read, true, null, .auto_denied, &.{});
     try std.testing.expectEqual(@as(?types.ToolOutcomeReason, .auto_denied), capture.events.items[8].terminal.facts.reason);
-    // A label alone names no reason: a caller that knows one passes it.
-    try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied", &.{});
+    // A cancelled or failed end is no denial, and names no reason.
+    try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, .failed, &.{});
+    try std.testing.expectEqual(types.ToolOutcomeKind.failed, capture.events.items[9].terminal.outcome.kind);
     try std.testing.expect(capture.events.items[9].terminal.facts.reason == null);
 }
 
@@ -3766,22 +3783,22 @@ test "admitted provisional settlement consumes visible identity exactly once" {
         .name = "read_file",
         .arguments_json = "{}",
     };
-    try std.testing.expect(try statuses.settleAdmittedCall(
+    try std.testing.expect(try statuses.settleNotExecutedCall(
         &hooks,
         alloc,
         arena,
         7,
         call,
-        "Not executed",
+        .target_changed,
         &.{},
     ));
-    try std.testing.expect(!try statuses.settleAdmittedCall(
+    try std.testing.expect(!try statuses.settleNotExecutedCall(
         &hooks,
         alloc,
         arena,
         7,
         call,
-        "Not executed",
+        .target_changed,
         &.{},
     ));
     try std.testing.expectEqual(@as(usize, 0), statuses.tracked.items.len);
@@ -3794,6 +3811,64 @@ test "admitted provisional settlement consumes visible identity exactly once" {
         },
         else => return error.TestExpectedEqual,
     }
+}
+
+// Every way core ends a call it did not run, or cut short, says why when it
+// ends it as denied: a permission check's reason, or the reason
+// `not_executed` with its cause. A cancelled or failed end is no denial.
+test "core ends a call as denied only with its reason" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(alloc);
+    const tracked = struct {
+        fn call(arena_alloc: Allocator, list: *std.ArrayList([]const u8), list_alloc: Allocator, owner: *ProvisionalToolStatuses, owner_alloc: Allocator) !ToolCall {
+            const id = try arena_alloc.print("tracked_{d}", .{list.items.len});
+            try list.append(list_alloc, id);
+            _ = try owner.record(owner_alloc, id);
+            return .{ .id = id, .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+        }
+    };
+
+    for (std.enums.values(UnrunEnd)) |end| {
+        try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, end, &.{});
+        _ = try statuses.finishDeniedCall(&hooks, alloc, arena, 5, try tracked.call(arena, &ids, alloc, &statuses, alloc), false, null, end, &.{});
+        _ = try statuses.settleAdmittedCall(&hooks, alloc, arena, 5, try tracked.call(arena, &ids, alloc, &statuses, alloc), end, &.{});
+    }
+    for (std.enums.values(types.ToolPermissionDenialReason)) |reason| {
+        try finishPermissionDeniedToolStatus(&hooks, arena, 5, read, true, null, reason, &.{});
+        _ = try statuses.finishPermissionDeniedCall(&hooks, alloc, arena, 5, try tracked.call(arena, &ids, alloc, &statuses, alloc), false, null, reason, &.{});
+    }
+    for (std.enums.values(types.NotExecutedCause)) |cause| {
+        _ = try statuses.settleNotExecutedCall(&hooks, alloc, arena, 5, try tracked.call(arena, &ids, alloc, &statuses, alloc), cause, &.{});
+    }
+
+    const ends = std.enums.values(UnrunEnd).len * 3 + std.enums.values(types.ToolPermissionDenialReason).len * 2 + std.enums.values(types.NotExecutedCause).len;
+    var terminals: usize = 0;
+    var denials: usize = 0;
+    for (capture.events.items) |event| switch (event) {
+        .terminal => |terminal| {
+            terminals += 1;
+            if (terminal.outcome.kind == .denied) {
+                denials += 1;
+                const reason = terminal.facts.reason orelse return error.TestDenialWithoutReason;
+                try std.testing.expectEqual(reason == .not_executed, terminal.facts.not_executed_cause != null);
+            } else {
+                try std.testing.expect(terminal.facts.reason == null);
+            }
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(ends, terminals);
+    try std.testing.expectEqual(ends - std.enums.values(UnrunEnd).len * 3, denials);
 }
 
 test "malformed final settlement retains diagnostics and consumes identity once" {
@@ -3896,7 +3971,7 @@ test "failed admitted settlement keeps identity when terminal publication fails"
     const call = testToolCall("read_1", "read_file");
     try std.testing.expectError(
         error.TestTerminalPublicationFailure,
-        statuses.settleAdmittedCall(&hooks, alloc, arena, 1, call, "Failed", &.{}),
+        statuses.settleAdmittedCall(&hooks, alloc, arena, 1, call, .failed, &.{}),
     );
     try std.testing.expect(statuses.has("read_1"));
 }
@@ -4092,7 +4167,7 @@ test "a dynamic tool's start and end carry whether it was there when core descri
     try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
     try finishDeferredToolStatus(&hooks, arena, 5, call, &advertised);
     try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
-    try finishDeniedToolStatus(&hooks, arena, 5, call, true, null, "Denied", &advertised);
+    try finishPermissionDeniedToolStatus(&hooks, arena, 5, call, true, null, .user_denied, &advertised);
     try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
     try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &advertised);
     try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
