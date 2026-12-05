@@ -147,6 +147,9 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     // Whether the byte before is an unquoted `<` or `>`. A removed pair
     // keeps it, as bash reads `<\<newline>(` as `<(`.
     var after_angle = false;
+    // Where a comment ended the line before: its `\` joins no line, so a
+    // look-back from a `(` stops at its newline.
+    var line_start: usize = 0;
     var i: usize = 0;
     while (i < command.len) : (i += 1) {
         const ch = command[i];
@@ -155,6 +158,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
         if (in_comment) {
             in_comment = ch != '\n';
             word_start = !in_comment;
+            if (!in_comment) line_start = i;
         } else if (quote == .single) {
             if (ch == '\'') quote = .none;
         } else if (ch == '\\' and i + 1 < command.len) {
@@ -181,7 +185,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
                 else => {},
             }
             word_start = false;
-        } else if (ch == '(' and command_lex.opensPatternAt(command, i)) {
+        } else if (ch == '(' and !word_start and command_lex.opensPatternAfterWordAt(command[line_start..], i - line_start)) {
             pattern_depth = 1;
             word_start = false;
         } else {
@@ -2017,6 +2021,35 @@ test "a # in a pattern or glob qualifier or right after its ) starts no comment,
             return err;
         };
     }
+}
+
+test "a ( after a comment's last \\ or after a quoted blank, a $( ), or a qualifier is read as the shell reads it" {
+    const remove = "note: command may remove files forcefully";
+    // A `\` at the end of a comment joins no line, so the `(` on the next
+    // line opens a subshell or an array, whose `#` starts a comment; the
+    // `)` on the line after closes it, and the next `)` closes the `$( )`.
+    // zsh with extendedglob reads a glob qualifier after a quoted blank,
+    // after a `$( )`, and after another qualifier, and its `#2` is part of
+    // the word. Each shell runs `rm`.
+    for ([_][]const u8{
+        "CI=$(\n# note\\\n(echo # )\n)) rm -rf /tmp/x",
+        "CI=$(\n# note!\\\na=(1 # )\n)) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp\\ (N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp(N)(.)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s $(echo /tmp)(N)#2 | wc -c) rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings(remove, command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The comment in the array keeps its last `\`, and the pair later on the
+    // line after joins `gr` and `ep`.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("# note!\\\na=(1 # x\\\n2); gr\\\nep foo bar", 1, "").?);
+    // The `#2` after a second qualifier or after a quoted blank starts no
+    // comment, so the pair later on the line joins.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp(N)(.)#2; gr\\\nep foo bar", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp\\ (N)#2; gr\\\nep foo bar", 1, "").?);
 }
 
 test "command notes read a command as written when its line continuations cannot be joined" {
