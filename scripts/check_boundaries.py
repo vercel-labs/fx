@@ -122,14 +122,22 @@ def opens_socket(call: zig_facts.Call) -> bool:
     std.http.Client's request, which takes a method and a URI (a literal
     method, or any method with the URI next), its fetch, which opens
     through it, its connect on a client (host, port, protocol) and its
-    connectTcp forms; a raw connect(2) through posix, system, or std.c; and
-    a DNS lookup of fx's own. A local socket, such as an IpAddress.connect
-    to fx's own listener or a Unix socket to a local helper, sends nothing
-    off the machine and is not one."""
+    connectTcp forms, each also called on the type (`std.http.Client.request(
+    client, ...)`); HostName's connect and lookup, on the type or as methods,
+    called on a value with `io` first; a raw connect(2) through posix, system, or std.c;
+    and a DNS lookup of fx's own. A local socket, such as an
+    IpAddress.connect to fx's own listener or a Unix socket to a local
+    helper, sends nothing off the machine and is not one. The check reads
+    names, not types, so a call it cannot tell from its callee and
+    arguments, such as `client.request(method, target, .{})`, passes it."""
     parts = call.callee.split(".")
     name = parts[-1]
     args = call.args
     if name in ("connectTcp", "connectTcpOptions"):
+        return True
+    if name in ("request", "fetch", "connect") and "Client" in parts[:-1]:
+        return True
+    if name in ("connect", "lookup") and ("HostName" in parts[:-1] or (len(parts) > 1 and len(args) == 3 and args[0] == "io")):
         return True
     if name == "connect" and len(parts) > 1 and len(args) == 3 and (args[2] in (".plain", ".tls") or "rotocol" in args[2]):
         return True
@@ -145,8 +153,10 @@ def opens_socket(call: zig_facts.Call) -> bool:
 
 
 def appends_session_log(call: zig_facts.Call) -> bool:
-    """Whether `call` appends lines to a session's log through its handle."""
-    return call.callee.endswith((".handle.append", ".handle.appendAt"))
+    """Whether `call` appends lines to a session's log through a value
+    named `handle`, a session's field or a plain name. The check reads names,
+    not types, so the same call through another name passes it."""
+    return call.callee.split(".")[-2:] in (["handle", "append"], ["handle", "appendAt"])
 
 
 @dataclass(frozen=True)

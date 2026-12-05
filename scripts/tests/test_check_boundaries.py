@@ -707,6 +707,12 @@ class ScanTests(unittest.TestCase):
             "    var stream = try address.connect(io, .{ .mode = .stream });\n"
             "    _ = .{ req, fresh, open, direct, other, stream };\n"
             "}\n"
+            "fn more(client: *Client, host_name: HostName, host: HostName, io: Io) !void {\n"
+            "    var typed = try std.http.Client.request(client, .GET, uri, .{});\n"
+            "    const named = try host_name.connect(io, 443, .{ .mode = .stream });\n"
+            "    try host.lookup(io, &queue, .{ .family = null });\n"
+            "    _ = .{ typed, named };\n"
+            "}\n"
             'test "x" {\n'
             "    _ = try client.connectTcp(host, port, .plain);\n"
             "}\n"
@@ -722,12 +728,16 @@ class ScanTests(unittest.TestCase):
             b"src/gateway/send.zig:11:     const open = try client.connectTcpOptions(",
             b"src/gateway/send.zig:12:     const direct = try client.connect(host, port, .tls);",
             b"src/gateway/send.zig:13:     var other = try client.request( // a note",
+            # Called on the type, and HostName's methods, which take io first.
+            b"src/gateway/send.zig:22:     var typed = try std.http.Client.request(client, .GET, uri, .{});",
+            b"src/gateway/send.zig:23:     const named = try host_name.connect(io, 443, .{ .mode = .stream });",
+            b"src/gateway/send.zig:24:     try host.lookup(io, &queue, .{ .family = null });",
         ):
             self.assertIn(line, result.stderr)
         # A local socket to fx's own listener, and a call in a test, open no
         # request.
         self.assertNotIn(b"send.zig:18:", result.stderr)
-        self.assertNotIn(b"send.zig:22:", result.stderr)
+        self.assertNotIn(b"send.zig:28:", result.stderr)
 
     def test_only_session_write_held_appends_to_a_session_log(self) -> None:
         text = (
@@ -742,6 +752,9 @@ class ScanTests(unittest.TestCase):
             "        );\n"
             "    }\n"
             "};\n"
+            "fn importLines(handle: *sm.Session, events: []const Event) !u64 {\n"
+            "    return handle.append(events);\n"
+            "}\n"
             'test "x" {\n'
             "    _ = try s.handle.append(&.{});\n"
             "}\n"
@@ -751,8 +764,10 @@ class ScanTests(unittest.TestCase):
         result = repo.check("session-log-writer")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/session_adapter.zig:6:         return self.handle.appendAt(", result.stderr)
+        # A handle in a plain name, such as a parameter, too.
+        self.assertIn(b"src/core/session/session_adapter.zig:13:     return handle.append(events);", result.stderr)
         self.assertNotIn(b"session_adapter.zig:3:", result.stderr)
-        self.assertNotIn(b"session_adapter.zig:13:", result.stderr)
+        self.assertNotIn(b"session_adapter.zig:16:", result.stderr)
         self.assertNotIn(b"api.zig", result.stderr)
 
 

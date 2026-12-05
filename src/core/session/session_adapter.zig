@@ -2207,6 +2207,11 @@ pub const Session = struct {
     /// with `host.write_lock` held, which every write of the session holds,
     /// and never cleared.
     closing: bool = false,
+    /// A completed turn's commit runs (`commitTurnLocked`): the end it
+    /// writes for the open turn it closes first, a supersede, is part of
+    /// saving the completed turn, which a close never holds back. Set and
+    /// read only with `mutex` held, which every write that ends a turn holds.
+    commit_completes: bool = false,
     /// Links this session into `open_registry` while its turn is open.
     /// Guarded by `open_registry_mutex`.
     open_node: std.DoublyLinkedList.Node = .{},
@@ -2515,12 +2520,15 @@ pub const Session = struct {
     /// later. Both are read here, under the write lock that the close's mark
     /// takes, so no end checks them before that lock or leaves them out: an
     /// end that read neither came before the mark, is a real end, and
-    /// stands. A completed turn still commits. The refused
+    /// stands. A completed turn still commits, with the supersede its commit
+    /// writes first for an open turn that is not the completed one's
+    /// (`commit_completes`): it is saved as it is, and no turn of the user's
+    /// is lost (`tests/tla/recovery/HeadlessClose.tla` Finish). The refused
     /// writer goes on, and each step it takes next holds at its own door: a
     /// request at `net_proxy.open`, a hook in the hooks host, a tool at its
     /// start, and its host's exit at `closer.claimExit`.
     fn writeHeld(self: *Session, events: []const sm.Event) WriteError!u64 {
-        if ((self.closing or close_latch.marksBegan()) and endsTurnUnfinished(events) and !close_latch.runsClose()) {
+        if (endsTurnUnfinished(events) and !self.commit_completes and (self.closing or close_latch.marksBegan()) and !close_latch.runsClose()) {
             debug_trace.logf("app", "event=close_hold step=turn_end session={s}", .{self.id()});
             return error.TurnEndHeld;
         }
@@ -2834,6 +2842,8 @@ pub const Session = struct {
         const cut_pieces = if (view.cut) try self.turnPieces(a, turn) else whole_pieces;
         var all = if (view.keepsCut()) cut_pieces else whole_pieces;
         const end = all.events[all.events.len - 1];
+        self.commit_completes = end == .turn_completed;
+        defer self.commit_completes = false;
         if (self.othersOpenTurn(owner)) try self.supersedeOpenTurn("other_turn");
         var skip = try self.continuedSkip(all.events);
         const piece_count = all.events.len - 1;
@@ -3469,7 +3479,9 @@ pub const Session = struct {
             // marker for the next turn.
             self.dropOpenTurnLocked("failed_continuation") catch |err| {
                 debug_trace.logf("session", "event=sessions_v2_failed_continuation_left_open session={s} err={s}", .{ self.id(), @errorName(err) });
-                self.turn_stale = true;
+                // A drop the close refused leaves a turn that is not stale:
+                // the close marks it, and the next launch continues it.
+                if (err != error.TurnEndHeld) self.turn_stale = true;
             };
         }
         self.trim = if (start.keep_tool_steps != 0 or start.keep_steering != 0)
@@ -14919,6 +14931,74 @@ test "a turn end that the close overtakes before it takes the session's lock is 
         try testing.expect(s.turn_open);
         try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
     }
+}
+
+test "a completed turn whose stream is not the open turn's still commits after the close's marks" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 1) }, .{});
+    // As `closer.saveAndStop` runs: the save, then the marks.
+    close_latch.close();
+    close_latch.beginMarks();
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    // `tests/tla/recovery/HeadlessClose.tla` Finish: the completed turn is
+    // saved as it is, with the supersede of the open turn its commit writes
+    // first, so the turn of the user's is not lost.
+    try s.commitTurn(assistantTurn("different prompt", "done"), types.ConversationLanguage.default());
+    try testing.expect(!s.turn_open);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
+    var restored = try s.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const last = restored.history[restored.history.len - 1];
+    try testing.expect(last == .assistant);
+    try testing.expectEqualStrings("different prompt", last.assistant.user.text);
+}
+
+test "a resumed continuation that fails after the close began its marks, before its session's mark, stays open and is marked" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 0) }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer c.close();
+    var restored = try c.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
+    try c.beginTurn();
+    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    const marks_before = try countItems(t.store.manager, id, closing_type);
+    // As `closer.saveAndStop` runs, with the failure between the begin of
+    // the marks and this session's mark: the refused drop leaves a turn
+    // that is not stale, so the close marks it and the next launch does not
+    // count a death.
+    close_latch.close();
+    close_latch.beginMarks();
+    c.endFailedContinuation();
+    try testing.expect(c.turn_open);
+    try testing.expect(!c.turn_stale);
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+    try testing.expectEqual(marks_before + 1, try countItems(t.store.manager, id, closing_type));
 }
 
 test "a session the close's marks skip still refuses an unfinished end: one busy past the close's wait, and one whose turn starts later" {
