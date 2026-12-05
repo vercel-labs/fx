@@ -338,6 +338,9 @@ pub const TurnUpdates = struct {
             try w.writeAll(",\"displayPath\":");
             try writeJsonStr(shown, w);
         }
+        // No text before means the file did not exist: fx's terminal words a new empty file's
+        // change as "empty file" and an unchanged file's as "no content changes".
+        if (old_text == null) try w.writeAll(",\"created\":true");
         try w.print(",\"additions\":{d},\"deletions\":{d},\"truncated\":{s},\"preview\":[", .{ preview.additions, preview.deletions, if (preview.truncated) "true" else "false" });
         var wrote = false;
         for (preview.lines) |line| {

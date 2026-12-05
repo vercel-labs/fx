@@ -264,6 +264,7 @@
           "items": { "$ref": "#/$defs/DiffLine" }
         },
         "displayPath": { "description": "On a tool card's diff: the path fx's terminal shows for the file, as the call named it, or as fx resolved it for a file outside the project. It can hold control bytes, so a client makes it safe before it shows it.", "type": "string", "minLength": 1 },
+        "created": { "description": "On a tool card's diff: the file did not exist before the change. Absent means it existed. Always true when present.", "const": true },
         "reviewTruncated": { "description": "fx left out review rows at its limits. Always true when present.", "const": true },
         "reviewOmittedRows": { "description": "How many review rows fx left out.", "type": "integer", "minimum": 1 }
       },
