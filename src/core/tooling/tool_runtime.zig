@@ -182,9 +182,10 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing inherited by subagent turns. Never
-    /// applied to tool-internal provider requests (vision, web search), which
-    /// keep gateway-default routing.
+    /// Borrowed gateway provider routing. Subagent turns inherit it; the
+    /// safety review and the tools' own gateway requests (vision, web search)
+    /// send what `GatewayRouting.apply` gives a side request, which is the
+    /// list only when `provider_strict` is set.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -388,8 +389,14 @@ pub const Context = struct {
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
+    }
+
+    /// The session's AI Gateway routing, for the requests this context makes.
+    pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
+        return .on(self.provider, self.provider_order, self.provider_strict);
     }
 };
 
@@ -2492,6 +2499,7 @@ fn executeVisionRequest(
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
+        .gateway_routing = state.runtime.gatewayRouting(),
         // A Token Pass session of a team with Token Pass reads images with a
         // Token Pass model. A custom connection reads images with its own
         // vision_model.

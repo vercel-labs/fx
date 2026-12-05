@@ -102,9 +102,8 @@ pub const Config = struct {
     pub fn requestProviderOptions(self: *const Config, resolved: model_capabilities.ResolvedProviderOptions) model_capabilities.ResolvedProviderOptions {
         var options = resolved;
         options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
-        options.provider_order = self.provider_order;
-        options.provider_strict = self.provider_strict;
-        return options;
+        const routing: model_capabilities.GatewayRouting = .{ .order = self.provider_order, .strict = self.provider_strict };
+        return routing.apply(options, .agent);
     }
 };
 
