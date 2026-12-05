@@ -134,13 +134,15 @@ def _named_tests_in(text: str) -> list[str]:
 # check_cli_shape, and the fuzz registry test read src/ line by line, so their
 # lines are Zig's only while no file holds one. Zig itself rejects the others
 # that str.splitlines() breaks at, a vertical tab, a form feed, and \x1c to
-# \x1e, anywhere, and a carriage return in a comment or a string; `zig fmt
-# --check` refuses one between tokens.
+# \x1e, anywhere, and a carriage return in a comment or a string.
 _NOT_ZIG_LINE_BREAKS = {
     "\u0085".encode(): "a next line character (U+0085)",
     "\u2028".encode(): "a line separator (U+2028)",
     "\u2029".encode(): "a paragraph separator (U+2029)",
 }
+# Zig also takes a carriage return between tokens as white space, where this
+# script's reader would take the next line for the same line.
+_LONE_CARRIAGE_RETURN = re.compile(rb"\r(?!\n)")
 _LINE_FEED = b"\n"
 
 
@@ -148,15 +150,25 @@ def _line_breaks(shown: str, data: bytes) -> list[str]:
     """Names each place in the file `shown`, whose bytes are `data`, that
     holds a character Python takes as a line break and Zig does not, by its
     line as Zig counts lines."""
-    # Each is beyond ASCII, so most files need no search at all.
-    if data.isascii():
-        return []
-    places = sorted((at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in data for at in _offsets(data, needle))
-    return [
-        f"{shown}:{data.count(_LINE_FEED, 0, at) + 1}: holds {name}, which Python takes as a line break and Zig does not, "
-        "so the checks that read src/ line by line would misnumber the lines after it; remove it"
-        for at, name in places
-    ]
+    places = []
+    # The three characters are beyond ASCII, so most files need no search
+    # for them; a carriage return needs one fast search in each file.
+    if not data.isascii():
+        places += [(at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in data for at in _offsets(data, needle)]
+    if b"\r" in data:
+        places += [(match.start(), "a carriage return that no line feed follows") for match in _LONE_CARRIAGE_RETURN.finditer(data)]
+    found = []
+    line, counted = 1, 0
+    # Each line is counted from the place before, so many places in one file
+    # cost one pass over it.
+    for at, name in sorted(places):
+        line += data.count(_LINE_FEED, counted, at)
+        counted = at
+        found.append(
+            f"{shown}:{line}: holds {name}, which Python takes as a line break and Zig does not, "
+            "so the checks that read src/ line by line would misnumber the lines after it; remove it"
+        )
+    return found
 
 
 def _offsets(data: bytes, needle: bytes) -> list[int]:
@@ -169,6 +181,19 @@ def _offsets(data: bytes, needle: bytes) -> list[int]:
     return places
 
 
+def _file_tests(path: pathlib.Path, shown: str, line_breaks: list[str] | None) -> list[str]:
+    """The named tests of the file `path`, read once; with `line_breaks`, it
+    also adds the file's places that Python and Zig count as lines unlike.
+    Its own function, so neither the bytes nor the text outlive the file."""
+    data = path.read_bytes()
+    if line_breaks is not None:
+        line_breaks += _line_breaks(shown, data)
+    text = data.decode("utf-8", "replace")
+    # Only the text is held while it is searched, as read_text() held it.
+    del data
+    return _named_tests_in(text)
+
+
 def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) -> dict[str, list[str]]:
     """Maps each file with named tests in fx's own test binary, as its path
     from src/ without `.zig`, to its test descriptions. With `line_breaks`, it
@@ -178,18 +203,12 @@ def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) ->
     names = {}
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
-        outside = namespace in OUTSIDE_FX_TESTS
-        if outside and line_breaks is None:
+        shown = f"src/{path.relative_to(src).as_posix()}"
+        if namespace in OUTSIDE_FX_TESTS:
+            if line_breaks is not None:
+                line_breaks += _line_breaks(shown, path.read_bytes())
             continue
-        data = path.read_bytes()
-        if line_breaks is not None:
-            line_breaks += _line_breaks(f"src/{path.relative_to(src).as_posix()}", data)
-        if outside:
-            continue
-        text = data.decode("utf-8", "replace")
-        # Only the text is held while it is searched, as read_text() held it.
-        del data
-        found = _named_tests_in(text)
+        found = _file_tests(path, shown, line_breaks)
         if found:
             names[namespace] = found
     return names

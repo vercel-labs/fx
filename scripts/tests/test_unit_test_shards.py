@@ -573,6 +573,7 @@ class UnitTestShardTests(unittest.TestCase):
             "\u0085": "a next line character (U+0085)",
             "\u2028": "a line separator (U+2028)",
             "\u2029": "a paragraph separator (U+2029)",
+            "\r": "a carriage return that no line feed follows",
         }
         for odd, name in names.items():
             with self.subTest(odd=repr(odd)), tempfile.TemporaryDirectory() as tmp:
@@ -586,10 +587,36 @@ class UnitTestShardTests(unittest.TestCase):
                 tail = "which Python takes as a line break and Zig does not, so the checks that read src/ line by line would misnumber the lines after it; remove it"
                 self.assertEqual([f"src/core/a.zig:2: holds {name}, {tail}", f"src/core/a.zig:4: holds {name}, {tail}"], found)
 
+    def test_a_carriage_return_between_tokens_is_refused_where_zig_reads_white_space(self) -> None:
+        # The test review of #4337: Zig reads a lone carriage return between
+        # tokens as white space, so this file holds a test that a reader of
+        # lines starts in the middle of its line.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_bytes(b'const a = 1;\rtest "x" {}\n')
+            found: list[str] = []
+            shards.test_names(src, found)
+        self.assertEqual(1, len(found), found)
+        self.assertTrue(found[0].startswith("src/a.zig:1: holds a carriage return that no line feed follows, "), found[0])
+
+    def test_many_places_in_one_file_are_named_in_one_pass(self) -> None:
+        # The test review of #4337: each line was counted from the start of
+        # the file, so 160,000 places in one file took 31 s.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "a.zig").write_bytes(("// a\u2028b\n" * 100_000).encode())
+            found: list[str] = []
+            start = time.perf_counter()
+            shards.test_names(src, found)
+            elapsed = time.perf_counter() - start
+        self.assertEqual(100_000, len(found))
+        self.assertTrue(found[-1].startswith("src/a.zig:100000: holds a line separator (U+2028), "), found[-1])
+        self.assertLess(elapsed, 5.0, f"took {elapsed:.2f} s")
+
     def test_zig_itself_refuses_the_other_characters_python_takes_as_a_line_break(self) -> None:
         # So `check` leaves them to Zig: a vertical tab, a form feed, and
         # \x1c to \x1e anywhere, and a carriage return in a comment or a
-        # string, fail the build; `zig fmt --check` refuses one between tokens.
+        # string, fail the build.
         with tempfile.TemporaryDirectory() as tmp:
             source = pathlib.Path(tmp) / "a.zig"
             for odd in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"):
@@ -597,8 +624,10 @@ class UnitTestShardTests(unittest.TestCase):
                     with self.subTest(odd=repr(odd), text=text):
                         source.write_bytes(text.encode())
                         self.assertNotEqual(0, subprocess.run(["zig", "ast-check", str(source)], capture_output=True).returncode)
-            source.write_bytes(b"const x =\r1;\n")
-            self.assertNotEqual(0, subprocess.run(["zig", "fmt", "--check", str(source)], capture_output=True).returncode)
+            for odd in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+                with self.subTest(odd=repr(odd), between_tokens=True):
+                    source.write_bytes(f"const x ={odd}1;\n".encode())
+                    self.assertNotEqual(0, subprocess.run(["zig", "ast-check", str(source)], capture_output=True).returncode)
 
     def test_check_fails_on_a_byte_python_takes_as_a_line_break(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

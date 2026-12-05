@@ -182,13 +182,24 @@ class CheckCliShapeTests(unittest.TestCase):
     def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
         # Python's \s also takes a form feed, a vertical tab, and a no-break
         # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
+        # Each pattern that reads white space: the flag first or second, the
+        # flag through a named constant either way, and the constant itself.
+        def found(space: str) -> list[object]:
+            return [
+                check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8, arg,{space}"--x")', {}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}x_flag{space}, arg)', {"x_flag": "--x"}),
+                check_cli_shape.compared_flags(f'std.mem.eql(u8, arg,{space}x_flag)', {"x_flag": "--x"}),
+                [m.group(1, 2) for m in check_cli_shape.FLAG_CONSTANT.finditer(f'const{space}x_flag{space}={space}"--x";')],
+            ]
+
         for space in ("\t", "\r\n    ", " "):
             with self.subTest(space=repr(space)):
-                self.assertEqual(["--x"], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
+                self.assertEqual([["--x"], ["--x"], ["--x"], ["--x"], [("x_flag", "--x")]], found(space))
                 self.assertIsNotNone(check_cli_shape.TEST_START.match(f'{space.strip(" ")}test "x" {{'))
         for space in ("\x0c", "\x0b", "\u00a0"):
             with self.subTest(space=repr(space)):
-                self.assertEqual([], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
+                self.assertEqual([[], [], [], [], []], found(space))
                 self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
 
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
