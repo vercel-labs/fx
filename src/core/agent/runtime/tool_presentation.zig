@@ -1336,7 +1336,7 @@ pub noinline fn startToolVisibleLifecycle(
         .target = target,
         .local_target = local_target,
         .local_arguments_json = call.arguments_json,
-        .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
@@ -1422,7 +1422,7 @@ fn finishDeferredToolStatus(
             .kind = .deferred,
             .summary = line,
         },
-        .facts = .{ .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+        .facts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
     } } } });
 }
 
@@ -1470,7 +1470,7 @@ fn finishDeniedToolStatusInternal(
                     .denied,
                 .summary = denied_line,
             },
-            .facts = .{ .reason = reason, .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+            .facts = .{ .reason = reason, .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1525,7 +1525,7 @@ pub fn finishCancelledToolStatus(
         },
         .facts = .{
             .reason = if (stopped_waiting) .stopped_waiting else null,
-            .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+            .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         },
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
@@ -1634,7 +1634,7 @@ pub fn finishExecutedToolStatus(
     var facts: types.ToolOutcomeFacts = .{
         .web_fetch = result.web_fetch_completion,
         .web_search = result.web_search_completion,
-        .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     };
     if (command_decision != null) {
         commandFacts(&facts, result_memory.command_process_presentation);
@@ -4028,22 +4028,22 @@ test "a dynamic tool's start and end carry whether it was there when core descri
 
     Availability.there = true;
     try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &advertised));
-    try std.testing.expect(capture.events.items[0].authoritative_started.mcp_available);
+    try std.testing.expect(capture.events.items[0].authoritative_started.mcp_tool_available);
     // Gone by the end.
     Availability.there = false;
     try finishExecutedToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = out }, out, .{}, null, &advertised);
-    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
 
     // Each other end that words its row with the host's hooks asks too.
     Availability.there = true;
     try finishExecutedToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = out }, out, .{}, null, &advertised);
-    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
     try finishDeferredToolStatus(&hooks, arena, 5, call, &advertised);
-    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
     try finishDeniedToolStatus(&hooks, arena, 5, call, true, null, "Denied", &advertised);
-    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
     try finishCancelledToolStatus(&hooks, arena, 5, call, true, null, .{ .model_output = "" }, &advertised);
-    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expect(capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
 
     // A name the tool registry knows is no dynamic tool, and core does not ask.
     Availability.asks = 0;
@@ -4051,9 +4051,9 @@ test "a dynamic tool's start and end carry whether it was there when core descri
     const read_advertised = [_][]const u8{"read_file"};
     const before = capture.events.items.len;
     try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, read, null, &read_advertised));
-    try std.testing.expect(!capture.events.items[before].authoritative_started.mcp_available);
+    try std.testing.expect(!capture.events.items[before].authoritative_started.mcp_tool_available);
     try finishExecutedToolStatus(&hooks, arena, 5, read, true, null, .{ .model_output = "a" }, "a", .{}, null, &read_advertised);
-    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_available);
+    try std.testing.expect(!capture.events.items[capture.events.items.len - 1].terminal.facts.mcp_tool_available);
     try std.testing.expectEqual(@as(usize, 0), Availability.asks);
 }
 

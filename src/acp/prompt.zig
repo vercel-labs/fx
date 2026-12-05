@@ -10079,12 +10079,12 @@ test "three clients of a session get the same bytes for dynamic tool calls, and 
             .activity_kind = .mcp,
             .arguments_json = "{}",
             .target = "mcp_lookup",
-            .mcp_available = true,
+            .mcp_tool_available = true,
         } } } });
         try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
             .id = .{ .turn_id = 7, .call_id = call.id },
             .outcome = .{ .kind = .completed, .summary = "Ran MCP mcp_lookup" },
-            .facts = .{ .mcp_available = call.at_end },
+            .facts = .{ .mcp_tool_available = call.at_end },
         } } } });
     }
 
