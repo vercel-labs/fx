@@ -335,7 +335,13 @@ pub fn runLogin(
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
-    defer runtime.deinit(alloc);
+    defer {
+        // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
+        // `fx login`, `fx logout`, or TUI start, which revokes them.
+        _ = runtime.cancel(alloc);
+        runtime.keepDiscarded(alloc, .codex);
+        runtime.deinit(alloc);
+    }
     if (!try startSignIn(&runtime, alloc, transport)) return error.ChatGptLoginBusy;
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse

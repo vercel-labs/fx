@@ -339,6 +339,38 @@ describe("fx hook", () => {
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
   });
 
+  test("renaming or removing a disabled hook's id makes its file changed, so the hook does not come back by the rename", async () => {
+    const root = createRoot();
+    const hooksFile = join(root.workspace, ".fx", "hooks.json");
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+    expect((await hook(root, ["hook", "disable", "guard"])).code).toBe(0);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard", "disabled"));
+
+    // Only the id changes: the disabled entry no longer names the hook, so the file's approval must not hold.
+    const renamed = structuredClone(GUARD_HOOKS);
+    renamed.hooks.PreToolUse[0].hooks[0].id = "guard2";
+    writeFileSync(hooksFile, JSON.stringify(renamed));
+    const list = await hook(root, ["hook", "list", "--json"]);
+    expect(list.code).toBe(0);
+    expect(JSON.parse(list.stdout).hooks).toEqual([expect.objectContaining({ id: "guard2", status: "changed" })]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard2", "changed"));
+
+    // With no id at all, the hook takes its default id, and the file still reads as changed.
+    const unnamed = structuredClone(GUARD_HOOKS) as { hooks: { PreToolUse: Array<{ hooks: Array<Record<string, unknown>> }> } };
+    delete unnamed.hooks.PreToolUse[0].hooks[0].id;
+    writeFileSync(hooksFile, JSON.stringify(unnamed));
+    expect(JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout).hooks).toEqual([
+      expect.objectContaining({ status: "changed" }),
+    ]);
+
+    // The person trusts the folder again, and the listing names the hook by its new id.
+    writeFileSync(hooksFile, JSON.stringify(renamed));
+    const trusted = await hook(root, ["hook", "trust", "--json"]);
+    expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(["guard2"]);
+    expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("guard2", "runs"));
+  });
+
   test("disable stops the hook, and enable lets it run again", async () => {
     const root = createRoot();
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);

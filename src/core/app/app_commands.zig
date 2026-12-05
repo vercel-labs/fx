@@ -1251,7 +1251,9 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             if (comptime !@hasField(App, "mcp")) return;
-            if (comptime !@hasField(App, "folder_trust")) return app_mcp_runtime.trustFolder(app);
+            // Every app with MCP has the /trust state; /trust grants trust only through it, after its check that the
+            // person, not fx's own agent, asks.
+            if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
             try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
             app.shell.render_requests.request(.footer);

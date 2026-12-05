@@ -388,6 +388,9 @@ pub const Context = struct {
     home: []const u8,
     workspace_root: []const u8,
     hosts: Hosts,
+    /// Whether fx's own agent runs the verb (`AI_AGENT=fx`, read by the caller). It may not approve a project server:
+    /// trust comes only from the person.
+    agent_is_fx: bool,
     /// Ends a `show` still connecting, such as when fx quits.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// How a `login` that signs in and every `logout` send the sign-outs that
@@ -487,6 +490,13 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
             return 2;
         },
     };
+    // Trust comes only from the person, so fx's own agent cannot approve a project server, by name or with --all.
+    // This is the one check for `fx mcp approve`, `/mcp approve`, and the /mcp menu's Approve, and it comes before any
+    // file is read. Rejecting a server only takes trust away, so the agent may.
+    if (c.agent_is_fx and command == .approve) {
+        try c.err.print("{s} approve needs a person, so it does not run inside fx's own agent.\n", .{c.surface.prog()});
+        return 1;
+    }
     // Every verb but help and call reads or writes under `~/.fx`; call talks
     // to the running fx over its socket. The shell passes an empty home when
     // `io_mod.homeDir` has none, and a path built from it would land under
@@ -1763,11 +1773,48 @@ test "every verb that uses ~/.fx needs an absolute home" {
             .home = home,
             .workspace_root = "/Users/example/project",
             .hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed },
+            .agent_is_fx = false,
         };
         try testing.expectEqual(@as(u8, 1), run(c, &.{ "add", "probe", "http://127.0.0.1:9/mcp" }));
         try testing.expectEqualStrings("/mcp: HOME is not set to an absolute path\n", err.written());
         try testing.expectEqual(@as(u8, 0), run(c, &.{"help"}));
         try testing.expect(out.written().len > 0);
+    }
+}
+
+test "fx's own agent cannot approve a project server on either surface, before any file is read" {
+    const NoHosts = struct {
+        fn get(_: *anyopaque, _: ?runtime_mod.Notify) anyerror!?*Host {
+            return error.TestUnexpectedResult;
+        }
+        fn release(_: *anyopaque, _: *Host) void {}
+        fn changed(_: *anyopaque) void {}
+    };
+    var unused: u8 = 0;
+    for ([_]Surface{ .cli, .shell }) |surface| {
+        for ([_][]const []const u8{ &.{ "approve", "docs" }, &.{ "approve", "--all" } }) |args| {
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            var err: Writer.Allocating = .init(testing.allocator);
+            defer err.deinit();
+            // No home and hosts that fail the test if asked: the refusal must come before either is used.
+            const c: Context = .{
+                .gpa = testing.allocator,
+                .out = &out.writer,
+                .err = &err.writer,
+                .surface = surface,
+                .home = "",
+                .workspace_root = "/Users/example/project",
+                .hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed },
+                .agent_is_fx = true,
+            };
+            try testing.expectEqual(@as(u8, 1), run(c, args));
+            const want = if (surface == .cli) "fx mcp" else "/mcp";
+            const expected = try testing.allocator.print("{s} approve needs a person, so it does not run inside fx's own agent.\n", .{want});
+            defer testing.allocator.free(expected);
+            try testing.expectEqualStrings(expected, err.written());
+            try testing.expectEqualStrings("", out.written());
+        }
     }
 }
 

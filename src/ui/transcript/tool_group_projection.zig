@@ -9341,8 +9341,7 @@ const ShortTextScan = struct {
                             // the words before it end at the comment's newline.
                             const line = self.wordsSinceLineStart();
                             const open = (self.index - 1) -| self.line_start;
-                            const before = command_lex.endBeforeContinuations(line, open);
-                            const pattern = !word_start and !command_lex.opensArrayAt(line, before) and qualifiesWordAt(line, before, open + 1);
+                            const pattern = !word_start and command_lex.opensPatternAt(line, open);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
                         '"' => try parts.append(self.scratch, .double),
@@ -9477,7 +9476,7 @@ const ShortTextScan = struct {
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
     /// A line continuation may come before or after the `(`.
     fn qualifiesWord(self: *const ShortTextScan) bool {
-        return qualifiesWordAt(self.command, self.joinedAt(), self.index + 1);
+        return command_lex.qualifiesWordAt(self.command, self.joinedAt(), self.index + 1);
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
@@ -9492,26 +9491,6 @@ const ShortTextScan = struct {
     /// `(`: it never reads into the comment or here-document line before.
     fn wordsSinceLineStart(self: *const ShortTextScan) []const u8 {
         return self.command[@min(self.line_start, self.command.len)..];
-    }
-
-    /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
-    /// a ksh pattern does, and is no function's empty `()`, which may hold
-    /// blanks and line continuations, as in `f( )`. After a ksh pattern's
-    /// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
-    /// `( )` and `()` as a pattern too. The words before the `(` end at
-    /// `before`, and `after` is the byte after it.
-    fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
-        if (before == 0) return false;
-        if (std.mem.findScalar(u8, command_lex.word_delimiters, command[before - 1]) != null) return false;
-        if (command_lex.followsPatternOperator(command, before)) return true;
-        var next = after;
-        while (true) {
-            var at = command_lex.skipLineContinuations(command, next);
-            while (at < command.len and (command[at] == ' ' or command[at] == '\t')) at += 1;
-            if (at == next) break;
-            next = at;
-        }
-        return next < command.len and command[next] != ')';
     }
 };
 
@@ -17400,6 +17379,25 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
         // starts a comment, in arithmetic's `$( )` and outside it.
         "echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la",
         "echo $(f( )# don't\n{ echo 2; }; f)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a name after a quoted blank or with a digit first opens no array, so its ( is a glob qualifier" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // zsh with extendedglob reads `x\ a=` and `1a=` as no assignment, so the
+    // `(#qN)` after each is a glob qualifier, its `#` starts no comment, and
+    // `ls` runs.
+    for ([_][]const u8{
+        "echo x\\ a=(#qN); ls -la",
+        "echo 1a=(#qN); ls -la",
+        "echo x\\;a=(#qN); ls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
             std.debug.print("command: {s}\n", .{command});
