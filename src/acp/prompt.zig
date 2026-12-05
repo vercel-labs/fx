@@ -7465,7 +7465,7 @@ const NewSessionForCatalogTest = struct {
     fn run(self: *NewSessionForCatalogTest) void {
         defer self.done.store(true, .seq_cst);
         const alloc = std.testing.allocator;
-        const params = std.fmt.allocPrint(alloc, "{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{self.cwd}) catch {
+        const params = alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{self.cwd}) catch {
             self.failed.store(true, .seq_cst);
             return;
         };
@@ -7485,7 +7485,7 @@ const SwitchProviderForCatalogTest = struct {
     fn run(self: *SwitchProviderForCatalogTest) void {
         defer self.done.store(true, .seq_cst);
         const alloc = std.testing.allocator;
-        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"local\"}}", .{self.session_id}) catch {
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"local\"}}", .{self.session_id}) catch {
             self.failed.store(true, .seq_cst);
             return;
         };
@@ -7544,7 +7544,7 @@ const SameProviderForCatalogTest = struct {
     fn run(self: *SameProviderForCatalogTest) void {
         defer self.done.store(true, .seq_cst);
         const alloc = std.testing.allocator;
-        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ self.session_id, self.value }) catch {
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ self.session_id, self.value }) catch {
             self.failed.store(true, .seq_cst);
             return;
         };
@@ -7628,7 +7628,7 @@ const ConfigForCatalogTest = struct {
     fn run(self: *ConfigForCatalogTest) void {
         defer self.done.store(true, .seq_cst);
         const alloc = std.testing.allocator;
-        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"{s}\",\"value\":\"{s}\"}}", .{ self.session_id, self.config_id, self.value }) catch {
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"{s}\",\"value\":\"{s}\"}}", .{ self.session_id, self.config_id, self.value }) catch {
             self.failed.store(true, .seq_cst);
             return;
         };
@@ -7768,7 +7768,7 @@ test "a config change joins a cold catalog load in flight and lists its models" 
     joinCatalogThreadWithin(config_thread, &config.done, 5_000);
     if (answered_during_load) return error.ConfigChangeDidNotJoinColdLoad;
     if (config.failed.load(.seq_cst)) return error.ConfigChangeFailed;
-    if (std.mem.indexOf(u8, reply.buf.items, "openai/gpt-5.5") == null) return error.ConfigReplyMissingModels;
+    if (std.mem.find(u8, reply.buf.items, "openai/gpt-5.5") == null) return error.ConfigReplyMissingModels;
 }
 
 test "an unrelated request answers while initialize waits for the first catalog load" {
@@ -7935,7 +7935,7 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     const installed = fixture.host.capability_resolver.catalogEntries() orelse return error.StaleLoadOverwroteSwitchedCatalog;
     if (!std.mem.eql(u8, installed[0].id, "openai/fresh")) return error.StaleLoadOverwroteSwitchedCatalog;
     // The switch's own answer lists the new provider's models, not the gated load's.
-    if (std.mem.indexOf(u8, reply.buf.items, "openai/fresh") == null) {
+    if (std.mem.find(u8, reply.buf.items, "openai/fresh") == null) {
         std.debug.print("switch reply: {s}\n", .{reply.buf.items});
         return error.SwitchAnswerMissingNewModels;
     }
@@ -8026,7 +8026,7 @@ const FollowForCatalogTest = struct {
     fn run(self: *FollowForCatalogTest) void {
         defer self.done.store(true, .seq_cst);
         const alloc = std.testing.allocator;
-        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ self.session_id, self.cwd }) catch {
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ self.session_id, self.cwd }) catch {
             self.failed.store(true, .seq_cst);
             return;
         };
