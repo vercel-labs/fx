@@ -723,6 +723,8 @@ function startFakeChatGptOAuth(
     modelsResponse?: () => Promise<Response | void>;
     revokeStatus?: number;
     revokeDelayMs?: number;
+    /** Holds each revocation's answer until the test settles it. */
+    revokeHold?: Promise<void>;
   } = {},
 ) {
   const accessToken = chatgptAccessToken();
@@ -762,6 +764,7 @@ function startFakeChatGptOAuth(
       });
       if (url.pathname === "/oauth/revoke") {
         if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
+        if (options.revokeHold) await options.revokeHold;
         // OpenAI answers a revocation with an empty 200, also for a token it no longer knows.
         return new Response(null, { status: options.revokeStatus ?? 200 });
       }
@@ -1026,16 +1029,18 @@ function startFakeGrokOAuth(options: {
   };
 }
 
+/** Runs `args`, `fx login grok` by default, and approves its sign-in page as a browser would, or pastes `authorizationCode`. */
 async function runGrokLoginWithBrowser(
   env: Record<string, string | undefined>,
   authorizationCode?: string,
+  args = ["login", "grok"],
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "grok"], {
+  const proc = nodeSpawn(FX_BIN, args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [authorizationCode ? "pipe" : "ignore", "pipe", "pipe"],
@@ -1157,15 +1162,17 @@ async function completeDisplayedSubscriptionLogin(
   expect(response.status).toBe(expectedStatus);
 }
 
+/** Runs `args`, `fx login codex` by default, and approves its sign-in page as a browser would. */
 async function runCodexLoginWithBrowser(
   env: Record<string, string | undefined>,
+  args = ["login", "codex"],
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "codex"], {
+  const proc = nodeSpawn(FX_BIN, args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
@@ -1838,12 +1845,17 @@ async function waitForRemoval(path: string): Promise<void> {
 }
 
 /** Writes a record of kept sign-outs, as `pending_revocation.zig` keeps it. */
-function writeKeptSignOuts(testHome: string, file: string, entries: Array<Record<string, string | number>>): string {
+function writeKeptSignOuts(
+  testHome: string,
+  file: string,
+  entries: Array<Record<string, string | number>>,
+  extra: Record<string, number> = {},
+): string {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
   const path = join(fxDir, file);
-  writeFileSync(path, JSON.stringify({ version: 1, entries }) + "\n", { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({ version: 1, entries, ...extra }) + "\n", { mode: 0o600 });
   chmodSync(path, 0o600);
   return path;
 }
@@ -1926,6 +1938,101 @@ tmuxTest("the TUI revokes kept sign-outs on a worker when it starts", async () =
   });
   await waitForRemoval(pending);
   expect(await session.capturePane()).not.toContain("could not be confirmed");
+  expect(await session.capturePane()).not.toContain("dropped before fx could revoke");
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("the TUI says at start that a kept sign-out record it could not read was dropped", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-unreadable-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  chatgptOauth = startFakeChatGptOAuth();
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, []);
+  writeFileSync(pending, "{invalid-json");
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, {
+    ...chatgptOauth.env, FX_MODEL: undefined,
+  });
+  await session.waitForComposer(TIMEOUT);
+  // The pane wraps the warning, so wait for its first words.
+  await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
+  const pane = (await session.capturePane()).replace(/\s+/g, " ");
+  expect(pane).toContain("1 earlier sign-out was dropped before fx could revoke it; it may stay active until it expires.");
+  expect(pane.split("dropped before fx could revoke").length - 1).toBe(1);
+  await waitForRemoval(pending);
+  expect(chatgptOauth.revocations()).toHaveLength(0);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("a TUI that quits during the start retry leaves a record it did not reach for the next start to report", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-quit-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  // The Codex revocation holds the start retry until the quit, so the retry never reaches Grok.
+  let releaseRevoke!: () => void;
+  const options: { revokeHold?: Promise<void> } = {
+    revokeHold: new Promise<void>((resolve) => { releaseRevoke = resolve; }),
+  };
+  chatgptOauth = startFakeChatGptOAuth(options);
+  writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const grokPending = join(home, ".fx", "grok-revocations.json");
+  writeFileSync(grokPending, "{invalid-json", { mode: 0o600 });
+  const env = { ...chatgptOauth.env, FX_MODEL: undefined };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await waitForCodexRevocations(1);
+  await session.sendText("/quit");
+  await session.waitForSessionEnd(TIMEOUT);
+  // The retry did not reach Grok, so its record is still there to report.
+  expect(existsSync(grokPending)).toBe(true);
+
+  options.revokeHold = undefined;
+  releaseRevoke();
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
+  await waitForRemoval(grokPending);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("a TUI that quits during the start retry puts back the counts it took, and the next start tells their sum once", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-restore-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  // The Codex revocation holds the start retry, after it took the record's count of 2, until the quit.
+  let releaseRevoke!: () => void;
+  const options: { revokeHold?: Promise<void> } = {
+    revokeHold: new Promise<void>((resolve) => { releaseRevoke = resolve; }),
+  };
+  chatgptOauth = startFakeChatGptOAuth(options);
+  const codexPending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ], { dropped: 2 });
+  const grokPending = join(home, ".fx", "grok-revocations.json");
+  writeFileSync(grokPending, "{invalid-json", { mode: 0o600 });
+  const env = { ...chatgptOauth.env, FX_MODEL: undefined };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await waitForCodexRevocations(1);
+  await session.sendText("/quit");
+  await session.waitForSessionEnd(TIMEOUT);
+  // The quit came before the TUI told the count, so `stop` put it back.
+  expect(JSON.parse(readFileSync(codexPending, "utf8")).dropped).toBe(2);
+  expect(existsSync(grokPending)).toBe(true);
+
+  options.revokeHold = undefined;
+  releaseRevoke();
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  // Codex's 2 and Grok's unreadable record, told together once.
+  await session.waitForText("3 earlier sign-outs were dropped", TIMEOUT);
+  await waitForRemoval(grokPending);
+  const pane = (await session.capturePane()).replace(/\s+/g, " ");
+  expect(pane.split("dropped before fx could revoke").length - 1).toBe(1);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
@@ -3141,6 +3248,13 @@ tmuxTest(
     expect(notice).toContain("The current credential is unchanged.");
     expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
     expect(existsSync(authPath)).toBe(false);
+    // Vercel granted the login before its team list failed: fx revokes it quietly.
+    await waitForRevocations(oauth, 2);
+    expect(completedRevocations(oauth)).toEqual([
+      { tokenTypeHint: "refresh_token", validForm: true },
+      { tokenTypeHint: "access_token", validForm: true },
+    ]);
+    await waitForRemoval(join(home, ".fx", "auth-revocations.json"));
     expect(await session.captureFullScrollback()).not.toContain("Signed in to Vercel.");
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -7932,6 +8046,72 @@ test("fx login codex revokes the Codex sign-outs that earlier logouts kept", asy
   expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
 });
 
+test("fx provider codex sends the Codex sign-outs that earlier logouts kept before it signs in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-provider-retry-"));
+  gateway = startFakeGateway([]);
+  chatgptOauth = startFakeChatGptOAuth();
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const selected = await runCodexLoginWithBrowser({
+    HOME: home,
+    AI_GATEWAY_API_KEY: ENV_TOKEN,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_NO_OPEN_BROWSER: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    ...chatgptOauth.env,
+  }, ["provider", "codex"]);
+  expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+  expect(selected.stderr).toBe("");
+  expect(chatgptOauth.revocations().map((revocation) => revocation.form.token)).toEqual(["earlier-codex-refresh"]);
+  // The revocation went before the sign-in page was opened.
+  const paths = chatgptOauth.requests.map((request) => request.path);
+  expect(paths).toContain("/oauth/authorize");
+  expect(paths.indexOf("/oauth/revoke")).toBeLessThan(paths.indexOf("/oauth/authorize"));
+  expect(existsSync(pending)).toBe(false);
+  expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+});
+
+test("fx provider grok sends the Grok sign-outs that earlier logouts kept before it signs in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-grok-provider-retry-"));
+  gateway = startFakeGateway([]);
+  const grok = startFakeGrokOAuth();
+  try {
+    const pending = writeKeptSignOuts(home, "grok-revocations.json", [
+      // The fake xAI confirms only the refresh tokens it issued; the new login gets "grok-refresh".
+      { saved_at_ms: Date.now() - 60_000, refresh_token: "grok-refresh-next" },
+    ]);
+    const selected = await runGrokLoginWithBrowser({
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      ...grok.env,
+    }, undefined, ["provider", "grok"]);
+    expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+    expect(selected.stderr).toBe("");
+    const revoked = grok.requests.filter((request) => request.path === "/oauth2/revoke");
+    expect(revoked.map((request) => new URLSearchParams(request.body ?? "").get("token"))).toEqual(["grok-refresh-next"]);
+    // The revocation went before the sign-in page was opened.
+    const paths = grok.requests.map((request) => request.path);
+    expect(paths).toContain("/oauth2/authorize");
+    expect(paths.indexOf("/oauth2/revoke")).toBeLessThan(paths.indexOf("/oauth2/authorize"));
+    expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+    expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+  } finally {
+    grok.stop();
+  }
+});
+
 test("a kept sign-out older than 30 days is dropped without a request", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-kept-expired-"));
   const codex = startFakeChatGptOAuth();
@@ -7949,6 +8129,33 @@ test("a kept sign-out older than 30 days is dropped without a request", async ()
     expect(result.stderr).toBe("");
     expect(codex.requests).toHaveLength(0);
     expect(existsSync(pending)).toBe(false);
+  } finally {
+    codex.stop();
+  }
+});
+
+test("a kept Codex record fx cannot read is reported once, at the next logout", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-kept-unreadable-"));
+  const codex = startFakeChatGptOAuth();
+  try {
+    const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, []);
+    writeFileSync(pending, "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refr");
+    const env = codexLogoutEnv(home, codex.env.FX_TEST_CHATGPT_REVOKE_URL);
+    const first = await runFx(["logout", "codex"], { env, timeoutMs: TIMEOUT });
+    expect(first.code, first.stderr).toBe(0);
+    expect(first.stdout).toContain("No Codex login session found.");
+    // The record held at least one sign-out that fx can no longer revoke.
+    expect(first.stderr).toBe(
+      "fx: 1 earlier Codex sign-out was dropped before fx could revoke it; it may stay active until it expires.\n",
+    );
+    expect(codex.requests).toHaveLength(0);
+    expect(existsSync(pending)).toBe(false);
+
+    // Said once: the next logout has nothing dropped to report.
+    const second = await runFx(["logout", "codex"], { env, timeoutMs: TIMEOUT });
+    expect(second.code, second.stderr).toBe(0);
+    expect(second.stdout).toContain("No Codex login session found.");
+    expect(second.stderr).toBe("");
   } finally {
     codex.stop();
   }

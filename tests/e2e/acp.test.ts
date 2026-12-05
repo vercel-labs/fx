@@ -14835,6 +14835,67 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP reports a safety review's retry with the attempt its message names, after a malformed answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-auto-review-retry-attempt-");
+      try {
+        const target = join(root.external, "retried.txt");
+        writeFileSync(target, "before");
+        const reviewerBusy = () => new Response(
+          JSON.stringify({ error: { message: "reviewer busy" } }),
+          { status: 503, headers: { "content-type": "application/json", "retry-after": "1" } },
+        );
+        // A text answer is asked again once outside the retry plan, so the
+        // decision's own send count runs one ahead of the plan's tries.
+        const gateway = startFakeGateway([
+          fileToolCall("write_review_retried", target, "FX_ACP_REVIEW_RETRIED"),
+          finalText("ACP review retried"),
+        ], {
+          classifierResponses: [
+            () => finalText("Looks safe."),
+            reviewerBusy,
+            () => fakeGatewayPermissionDecision("clear", "retried_clear"),
+          ],
+        });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await startAutoSession(client);
+          const result = await runPrompt(
+            client,
+            `Use only the write_file tool to overwrite ${target}.`,
+            TIMEOUT,
+          );
+          expect(JSON.stringify(result)).toContain("ACP review retried");
+          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_REVIEW_RETRIED");
+          expect(gateway.classifierRequests).toHaveLength(3);
+          const reports = result.messages
+            .map((message: any) => message.params?.update?._meta?.fx?.modelResponseRecovery)
+            .filter((report: any) => report?.message?.startsWith("Waiting for safety review"));
+          expect(reports.map((report: any) => report.state)).toEqual(["waiting", "retrying"]);
+          // A wait for try N comes after N - 1 sends; try N on the wire is
+          // send N, as a model request reports it.
+          for (const report of reports) {
+            const named = Number(/\(try (\d+)\)/.exec(report.message)?.[1]);
+            expect(report.attempt, JSON.stringify(reports)).toBe(report.state === "waiting" ? named - 1 : named);
+          }
+          expect(reports[0]).toMatchObject({ state: "waiting", attempt: 1, message: "Waiting for safety review · retrying in 1s (try 2)" });
+          expect(reports[1]).toMatchObject({ state: "retrying", attempt: 2, message: "Waiting for safety review · retrying (try 2)" });
+          expect(client.stderr).toBe("");
+        } finally {
+          gateway.stop();
+        }
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP automatic ask returns to the agent before requesting permission",
     async () => {
       const acceptedRoot = createIsolatedRoot("fx-acp-auto-file-accepted-");
@@ -18480,6 +18541,49 @@ describe("acp: model-independent", () => {
             ),
           );
         expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal after a redirection whose target name=( ) holds a pattern gets its note, and a > in a pattern hides no option",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-target-pattern-note-");
+      // zsh reads `> a=(a|b)` as it reads `>a=(a|b)`, a file name pattern, so each of the first four runs `rm`.
+      // bash with extglob passes `-@(a>n)` on as one word, as it passes `-@(a|n)`, so the last two read alike.
+      const commands = [
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "su -c 'CI=1 > a=(a|b) rm -rf /tmp/x'",
+        "su -c 'git clean -f -@(a>n)'",
+        "su -c 'git clean -f -@(a|n)'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`target_pattern_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual([true, true, true, true, false, false]);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

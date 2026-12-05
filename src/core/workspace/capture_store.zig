@@ -64,6 +64,7 @@
 //! taken as it is; its worktree key includes the work tree, so two folders
 //! that point at it never share a capture index or a ref.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
@@ -390,8 +391,8 @@ const Run = struct {
     /// removed; a newer one is reported.
     fn clearStaleLocks(self: *Run) Allocator.Error!?Outcome {
         const locks = [_][]const u8{
-            try self.arena.print("{s}.lock", .{self.store.index_file}),
-            try self.arena.print("{s}/{s}.lock", .{ self.store.git_dir, self.ref }),
+            try fmt_rt.allocPrint(self.arena, "{s}.lock", .{self.store.index_file}),
+            try fmt_rt.allocPrint(self.arena, "{s}/{s}.lock", .{ self.store.git_dir, self.ref }),
         };
         for (locks) |path| if (try self.clearStaleLock(path)) |done| return done;
         return null;
@@ -816,7 +817,7 @@ const Run = struct {
             .failed => |failure| return self.gitFail(failure),
         };
         const parent: ?[]const u8 = if (parent_out.len == 0) null else parent_out;
-        const message = try arena.print("fx capture {s} {s}\n", .{ self.request.session_id, @tagName(self.request.phase) });
+        const message = try fmt_rt.allocPrint(arena, "fx capture {s} {s}\n", .{ self.request.session_id, @tagName(self.request.phase) });
         const commit_oid = switch (try storeOutput(arena, self.store_ready, self.store, .{ .commit_tree = .{ .tree = tree, .parent = parent, .message = message, .unix_seconds = self.request.unix_seconds } }, self.limits())) {
             .ok => |stdout| std.mem.trimEnd(u8, stdout, "\n"),
             .failed => |failure| return self.gitFail(failure),
@@ -908,7 +909,7 @@ fn worktreeIdentity(arena: Allocator, repo: Repository) Allocator.Error![]const 
     const own_dot_git = std.mem.eql(u8, std.Io.Dir.path.basename(repo.git_dir), ".git") and
         std.mem.eql(u8, std.Io.Dir.path.dirname(repo.git_dir) orelse "", repo.work_tree);
     if (own_dot_git) return repo.git_dir;
-    return arena.print("{s}\x00{s}", .{ repo.git_dir, repo.work_tree });
+    return fmt_rt.allocPrint(arena, "{s}\x00{s}", .{ repo.git_dir, repo.work_tree });
 }
 
 /// The contents of `path` when it is a regular file of at most `max_bytes`,
@@ -1002,7 +1003,7 @@ fn resolvedPath(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 
 /// `worktree`. Both parts are hashes, so any id fx accepts fits git's ref
 /// rules and `safe_git`'s two-segment ref check.
 fn sessionRefName(arena: Allocator, session_id: []const u8, worktree: []const u8) Allocator.Error![]const u8 {
-    return arena.print("refs/fx/sessions/{s}/{s}", .{ try sessionKey(arena, session_id), try pathKey(arena, worktree) });
+    return fmt_rt.allocPrint(arena, "refs/fx/sessions/{s}/{s}", .{ try sessionKey(arena, session_id), try pathKey(arena, worktree) });
 }
 
 /// The ref segment that names `session_id`: the first 16 bytes of its
@@ -1193,7 +1194,7 @@ fn copyObjects(
         }
         // A loose object in the store is one it wrote itself. One that
         // cannot be checked is copied.
-        const loose_path = try arena.print("{s}/objects/{s}/{s}", .{ store.git_dir, line[0..2], line[2..] });
+        const loose_path = try fmt_rt.allocPrint(arena, "{s}/objects/{s}/{s}", .{ store.git_dir, line[0..2], line[2..] });
         if (isPresent(io, loose_path) catch |err| switch (err) {
             error.Canceled => {
                 io.recancel();
@@ -1269,7 +1270,7 @@ const OwnPacks = struct {
                 continue;
             }
             if (!std.mem.startsWith(u8, entry.name, "pack-") or !std.mem.endsWith(u8, entry.name, ".idx")) continue;
-            const pack_name = try arena.print("{s}.pack", .{entry.name[0 .. entry.name.len - ".idx".len]});
+            const pack_name = try fmt_rt.allocPrint(arena, "{s}.pack", .{entry.name[0 .. entry.name.len - ".idx".len]});
             if (PackIndex.open(io, dir, entry.name, pack_name, format)) |index| {
                 try indexes.append(arena, index);
             } else |err| switch (err) {
@@ -1541,7 +1542,7 @@ pub fn encodeRecord(alloc: Allocator, phase: Phase, outcome: Outcome) EncodeErro
         try sample.append(arena, if (utf8)
             .{ .path = entry.path, .reason = entry.reason }
         else
-            .{ .path_hex = try arena.print("{x}", .{entry.path}), .reason = entry.reason });
+            .{ .path_hex = try fmt_rt.allocPrint(arena, "{x}", .{entry.path}), .reason = entry.reason });
     }
     const record: RecordJson = .{
         .phase = phase,
@@ -1799,7 +1800,7 @@ fn ensureStore(
         error.Canceled => .cancelled,
     };
     defer init_lock.close(io);
-    const alternates_line = try arena.print("{s}\n", .{try std.Io.Dir.path.join(arena, &.{ common_dir, "objects" })});
+    const alternates_line = try fmt_rt.allocPrint(arena, "{s}\n", .{try std.Io.Dir.path.join(arena, &.{ common_dir, "objects" })});
     // Only a HEAD the system reports missing means no store: a check that
     // fails otherwise, such as on a permission error or a cancel, must never
     // set a complete store aside to be deleted.
@@ -1886,7 +1887,7 @@ fn copyPreservingTime(arena: Allocator, io: std.Io, from: []const u8, to: []cons
     defer source.close(io);
     const stat = try source.stat(io);
     const bytes = try io_mod.readFileToEnd(arena, &source, max_index_bytes);
-    const temporary = try arena.print("{s}.tmp", .{to});
+    const temporary = try fmt_rt.allocPrint(arena, "{s}.tmp", .{to});
     {
         var copy = try std.Io.Dir.createFileAbsolute(io, temporary, .{});
         defer copy.close(io);
@@ -2146,7 +2147,7 @@ fn worktreeDir(arena: Allocator, store_dir: []const u8, worktree: []const u8) Al
 fn pathKey(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(path, &digest, .{});
-    return arena.print("{x}", .{digest[0..16]});
+    return fmt_rt.allocPrint(arena, "{x}", .{digest[0..16]});
 }
 
 pub const CopyRequest = struct {
@@ -2204,7 +2205,7 @@ pub fn copySessionRefs(arena: Allocator, request: CopyRequest) CopyError!CopyRes
             return result;
         },
     };
-    const from_prefix = try arena.print("refs/fx/sessions/{s}/", .{try sessionKey(arena, request.from_session_id)});
+    const from_prefix = try fmt_rt.allocPrint(arena, "refs/fx/sessions/{s}/", .{try sessionKey(arena, request.from_session_id)});
     const to_key = try sessionKey(arena, request.to_session_id);
     for (stores) |store_dir| {
         if (!try copyStoreRefs(arena, io, ready, store_dir, from_prefix, to_key, request.deadline, &result)) result.failed_stores += 1;
@@ -2246,7 +2247,7 @@ fn copyStoreRefs(
         }
     }
     for (sources.items) |source| {
-        const target = try arena.print("refs/fx/sessions/{s}/{s}", .{ to_key, source.worktree });
+        const target = try fmt_rt.allocPrint(arena, "refs/fx/sessions/{s}/{s}", .{ to_key, source.worktree });
         if (existing.get(target)) |oid| {
             if (std.mem.eql(u8, oid, source.oid)) result.existing += 1 else result.conflicting += 1;
             continue;

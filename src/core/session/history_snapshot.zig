@@ -27,6 +27,7 @@
 //!   create it.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const session_event = @import("session_event.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -276,7 +277,7 @@ pub fn openAndVerify(
     var keep_file = false;
     defer if (!keep_file) file.close(io_mod.getIo());
 
-    var frames: std.ArrayList(FrameMeta) = .empty;
+    var frames: collections.List(FrameMeta) = .empty;
     defer frames.deinit(alloc); // no-op after a successful toOwnedSlice
 
     var header: [header_len_min]u8 = undefined;

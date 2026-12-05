@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const command_output_content = @import("../tooling/command_output_content.zig");
@@ -33,7 +34,8 @@ pub fn appendModelHandleNotice(
     handle: []const u8,
 ) ![]u8 {
     if (handle.len > max_public_handle_bytes) return error.InvalidReplayHandle;
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}{s}{s}{s}",
         .{ model_output, model_handle_prefix, handle, model_handle_suffix },
     );
@@ -168,7 +170,7 @@ pub const EphemeralStore = struct {
         if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
             return error.EphemeralReplayUnavailable;
         }
-        const handle = try alloc.print("{s}.bin", .{stem});
+        const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
         errdefer alloc.free(handle);
         var writer_file = try createUnlinkedFile(alloc, self.temp_dir, stem);
         errdefer writer_file.close(io_mod.getIo());
@@ -218,7 +220,7 @@ fn createUnlinkedFile(alloc: Allocator, temp_dir: []const u8, stem: []const u8) 
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.EphemeralReplayUnavailable;
     }
-    const temp_name = try alloc.print(".{s}.tmp", .{stem});
+    const temp_name = try fmt_rt.allocPrint(alloc, ".{s}.tmp", .{stem});
     defer alloc.free(temp_name);
     const temp_path = try std.Io.Dir.path.join(alloc, &.{ temp_dir, temp_name });
     defer alloc.free(temp_path);
@@ -883,7 +885,8 @@ fn randomReplayStem(alloc: Allocator) ![]u8 {
     var random: [16]u8 = undefined;
     try std.Io.randomSecure(io_mod.getIo(), &random);
     const random_hex = std.fmt.bytesToHex(random, .lower);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "fx-command-replay-{s}",
         .{&random_hex},
     );
@@ -897,7 +900,7 @@ fn createSpoolWithStem(
     return switch (backing) {
         .ephemeral => |store| store.createSpoolWithStem(alloc, stem),
         .blobs => blk: {
-            const handle = try alloc.print("{s}.bin", .{stem});
+            const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
             errdefer alloc.free(handle);
             break :blk .{
                 .file = .{ .ephemeral = try createUnlinkedFile(alloc, blob_spool_dir, stem) },
@@ -906,7 +909,7 @@ fn createSpoolWithStem(
             };
         },
         .saved => |capability| blk: {
-            const handle = try alloc.print("{s}.bin", .{stem});
+            const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
             errdefer alloc.free(handle);
             const file = capability.createExclusiveFile(
                 alloc,
@@ -1220,7 +1223,8 @@ fn projectedOutput(
     );
     defer encoded.deinit(alloc);
     const stream_name = @tagName(stream);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "[{s}]\n{s}\n[/{s}]\n",
         .{ stream_name, encoded.bytes, stream_name },
     );
@@ -1354,7 +1358,8 @@ fn readAgentPage(
 
     const response_start = page_start orelse @min(requested_start, projected_offset);
     const response_end = try std.math.add(usize, response_start, page.items.len);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "<command_output handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}</command_output>",
         .{ handle, response_start + 1, response_end, projected_offset, page.items },
     );

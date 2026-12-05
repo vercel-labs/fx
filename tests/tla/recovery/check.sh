@@ -111,10 +111,14 @@
 #
 # HeadlessClose.tla models how `fx ask` and `fx acp` end on a signal, or
 # on the end of the client's input, in the middle of a turn, with the
-# closer's three steps: the handler's take, the save, then the exit, and
-# the host's claim on its own exit.
+# closer's steps: the handler's take, the save, the mark of each open
+# session under its lock, the stop of every process fx started, then the
+# exit, and the host's claim on its own exit.
 # headless-close-ask.cfg and headless-close-acp.cfg are the design and must
-# pass. headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
+# pass. headless-close-acp-early-end.cfg is a witness: under the design a
+# turn end can come between the close's save and its mark, and it stands
+# (EarlyEndStands), so it must break NoEarlyEnd.
+# headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
 # SIGTERM (CloseResumes) and dies on SIGHUP with its send's record
 # (NoFalseCrash); `fx acp` cancels on the end of its input (CloseResumes)
 # and saves no record, so the crash guard never counts its deaths
@@ -140,11 +144,21 @@
 #                       hold                                               NoStepAfterClose
 #   late-end-skips-hold  a cancel after the save ends the turn the close
 #                       left open                                          CloseResumes
+#   check-then-lock     a turn end reads the closer's flag before it takes
+#                       the session's lock, so it lands after the mark     NoStepAfterClose
+#   failed-end-skips-check  the drop of a failed resumed continuation
+#                       ignores the closer's flag                          CloseResumes
 #   exit-checks-latch-only  the host's exit looks only at the save's
 #                       latch, so a run that ends between the handler and
 #                       the save ends fx itself                            OneEnd
 #   eof-skips-claim     fx acp's end of input closes without the claim,
 #                       so during a signal's close it ends fx with status 0 OneEnd
+#   close-skips-stop    the close's stop reaches only the listed helper
+#                       groups, so a running shell command outlives it     ToolsStopped
+#   stopped-tool-saves  a command the close stopped returns, and its
+#                       cancelled result is saved                          StoppedToolUnsaved
+#   chain-skips-hold    only a step's first hook holds, so the next hook
+#                       of a chain starts after the save                   NoStepAfterClose
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -242,6 +256,7 @@ ChildResume childresume-mutation-start-in-open BindReachesLoop
 ChildResume childresume-simulate simulate -simulate num=20000 -depth 40 -seed 1
 HeadlessClose headless-close-ask -
 HeadlessClose headless-close-acp -
+HeadlessClose headless-close-acp-early-end NoEarlyEnd
 HeadlessClose headless-close-ask-current-term CloseResumes
 HeadlessClose headless-close-ask-current-hup NoFalseCrash
 HeadlessClose headless-close-acp-current-eof CloseResumes
@@ -260,6 +275,11 @@ HeadlessClose headless-close-mutation-review-skips-hold NoStepAfterClose
 HeadlessClose headless-close-mutation-hook-skips-hold NoStepAfterClose
 HeadlessClose headless-close-mutation-tool-send-skips-hold NoStepAfterClose
 HeadlessClose headless-close-mutation-late-end-skips-hold CloseResumes
+HeadlessClose headless-close-mutation-check-then-lock NoStepAfterClose
+HeadlessClose headless-close-mutation-failed-end-skips-check CloseResumes
 HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
 HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
+HeadlessClose headless-close-mutation-close-skips-stop ToolsStopped
+HeadlessClose headless-close-mutation-stopped-tool-saves StoppedToolUnsaved
+HeadlessClose headless-close-mutation-chain-skips-hold NoStepAfterClose
 EOF

@@ -3,8 +3,9 @@
 Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
-variables, std.mem.eql calls, and the file with its comments and strings
-blanked (see that file for the exact facts). The first use builds the tool
+variables, std.mem.eql calls, the calls that start a process, and, when
+asked, every call and the file with its comments and strings blanked (see
+that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
 source and the Zig version, so every checkout shares the build; later uses
 run that binary.
@@ -26,7 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts import zig_text
+from scripts import child_process, zig_text
 from scripts.zig_imports import string_value
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -49,6 +50,32 @@ class EqlCall:
 
 
 @dataclass(frozen=True)
+class Call:
+    """One call: the line of its first token, the innermost function it is
+    in ("" outside one), and its callee and each argument as their tokens
+    joined, without spaces or comments, each cut to its first 256 bytes."""
+
+    line: int
+    function: str
+    callee: str
+    args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StartCall:
+    """One call that starts a process: its line, whether it is in a top-level
+    test, the innermost function it is in (None at container level), whether
+    an argument names something in std.testing, and the std path it calls,
+    such as ("std", "process", "spawn")."""
+
+    line: int
+    in_test: bool
+    function: str | None
+    testing: bool
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Facts:
     """What Zig reads in one file. `error` is set when Zig cannot parse it or
     rejects an @import path in it, and the other facts are then empty."""
@@ -65,6 +92,8 @@ class Facts:
     # starts at.
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
+    starts: tuple[StartCall, ...] = ()
+    calls: tuple[Call, ...] | None = None
     code: str | None = None
 
 
@@ -93,7 +122,7 @@ READ_SECONDS = 300
 def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
     """`command` run to its end, or FactsError when it takes more than `seconds`."""
     try:
-        return subprocess.run(command, capture_output=True, timeout=seconds, **options)
+        return child_process.run(command, timeout_s=seconds, **options)
     except subprocess.TimeoutExpired:
         raise FactsError(f"{' '.join(command[:2])} did not finish in {seconds} s") from None
 
@@ -158,9 +187,10 @@ def tool() -> Path:
     return binary
 
 
-def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Facts]:
+def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = False) -> dict[str, Facts]:
     """The facts of each file of `paths`, relative to `root` or absolute,
-    read in one run of the tool; with `code`, each file's code view too."""
+    read in one run of the tool; with `code`, each file's code view too, and
+    with `calls`, its calls."""
     names = list(dict.fromkeys(paths))
     if not names:
         return {}
@@ -169,9 +199,9 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
         listing = Path(scratch) / "paths"
         output = Path(scratch) / "facts"
         listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in names))
-        command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else [])
+        command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else []) + (["--calls"] if calls else [])
         try:
-            result = subprocess.run(command, capture_output=True, timeout=READ_SECONDS)
+            result = child_process.run(command, timeout_s=READ_SECONDS)
         except subprocess.TimeoutExpired:
             raise FactsError(f"{SOURCE.name} did not finish in {READ_SECONDS} s") from None
         if result.returncode != 0:
@@ -195,6 +225,16 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
                 for number, in_test, values in entry["eql"]
             ),
+            starts=tuple(
+                StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
+                for number, in_test, function, testing, parts in entry["starts"]
+            ),
+            calls=tuple(
+                Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
+                for number, function, callee, args in entry["calls"]
+            )
+            if "calls" in entry
+            else None,
             code=text(entry["code"]) if "code" in entry else None,
         )
     if set(found) != set(names):
@@ -202,9 +242,9 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
     return found
 
 
-def read_text(source: str | bytes, code: bool = False) -> Facts:
+def read_text(source: str | bytes, code: bool = False, calls: bool = False) -> Facts:
     """The facts of Zig source given as text or bytes, as one file."""
     data = source if isinstance(source, bytes) else source.encode("utf-8", "surrogateescape")
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / "source.zig").write_bytes(data)
-        return read(Path(scratch), ["source.zig"], code)["source.zig"]
+        return read(Path(scratch), ["source.zig"], code, calls)["source.zig"]

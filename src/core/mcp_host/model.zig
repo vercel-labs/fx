@@ -5,6 +5,7 @@
 //! are fx's own MCP code.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const runtime_mod = @import("runtime.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -300,7 +301,7 @@ pub const Catalog = struct {
 
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
-        var candidates: std.ArrayList(tool_search.Candidate) = .empty;
+        var candidates: collections.List(tool_search.Candidate) = .empty;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists, 0..) |s, l, i| {
@@ -325,14 +326,15 @@ pub const Catalog = struct {
     /// `page` saying why each searched server whose list failed, needs a
     /// login, or is held was skipped.
     fn withUnavailableLocked(c: *Catalog, alloc: Allocator, page: []u8) ![]u8 {
-        var reasons: std.ArrayList([]const u8) = .empty;
+        var reasons: collections.List([]const u8) = .empty;
         defer {
             for (reasons.items) |reason| alloc.free(reason);
             reasons.deinit(alloc);
         }
         for (c.servers, c.lists) |s, l| {
-            try reasons.ensureUnusedCapacity(alloc, 1);
-            reasons.appendAssumeCapacity(try c.unavailableText(alloc, s, l) orelse continue);
+            const reason = try c.unavailableText(alloc, s, l) orelse continue;
+            errdefer alloc.free(reason);
+            try reasons.append(alloc, reason);
         }
         if (reasons.items.len == 0) return page;
         return tool_search.withUnavailable(alloc, page, reasons.items);
@@ -433,7 +435,7 @@ pub const Catalog = struct {
     /// Every loaded tool is named: what a deny rule hides is decided by the
     /// mode of the agent that uses the list (`permissions.mcpRules`), not here.
     pub fn snapshotToolNames(c: *Catalog, alloc: Allocator) ![][]u8 {
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |n| alloc.free(n);
             names.deinit(alloc);
@@ -463,8 +465,8 @@ pub const Catalog = struct {
         owner_id: []const u8,
         parent_id: []const u8,
     ) !access_policy.View {
-        var servers: std.ArrayList(access_policy.ServerIdentity) = .empty;
-        var tools: std.ArrayList(access_policy.ToolIdentity) = .empty;
+        var servers: collections.List(access_policy.ServerIdentity) = .empty;
+        var tools: collections.List(access_policy.ToolIdentity) = .empty;
         errdefer {
             for (servers.items) |*s| s.deinit(alloc);
             servers.deinit(alloc);
@@ -484,16 +486,16 @@ pub const Catalog = struct {
                 .waiting_for_approval, .rejected, .disabled, .unsupported, .missing_env, .invalid_env => continue,
                 else => {},
             }
-            try servers.ensureUnusedCapacity(alloc, 1);
-            servers.appendAssumeCapacity(.{
-                .name = try alloc.dupe(u8, s.name),
-            });
+            const server_name = try alloc.dupe(u8, s.name);
+            errdefer alloc.free(server_name);
+            try servers.append(alloc, .{ .name = server_name });
             if (l.state != .loaded) continue;
             for (l.tools) |tool| {
-                try tools.ensureUnusedCapacity(alloc, 1);
                 const name = try alloc.dupe(u8, tool.prefixed_name);
                 errdefer alloc.free(name);
-                tools.appendAssumeCapacity(.{ .name = name, .server_name = try alloc.dupe(u8, s.name) });
+                const owner_server = try alloc.dupe(u8, s.name);
+                errdefer alloc.free(owner_server);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
@@ -523,7 +525,7 @@ pub const Catalog = struct {
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
         const statuses = try c.runtime.statuses(scratch.allocator());
-        var out: std.ArrayList([]const u8) = .empty;
+        var out: collections.List([]const u8) = .empty;
         errdefer {
             for (out.items) |name| alloc.free(name);
             out.deinit(alloc);
@@ -536,8 +538,9 @@ pub const Catalog = struct {
                 .waiting_for_approval, .rejected => continue,
                 else => {},
             }
-            try out.ensureUnusedCapacity(alloc, 1);
-            out.appendAssumeCapacity(try alloc.dupe(u8, s.name));
+            const name = try alloc.dupe(u8, s.name);
+            errdefer alloc.free(name);
+            try out.append(alloc, name);
         }
         return out.toOwnedSlice(alloc);
     }
@@ -757,7 +760,7 @@ pub const Catalog = struct {
 
     /// The tools of one listed server as fx names them, in `a`.
     fn build(c: *Catalog, a: Allocator, server_name: []const u8, listed: []const runtime_mod.Tool) Allocator.Error![]McpTool {
-        var out: std.ArrayList(McpTool) = .empty;
+        var out: collections.List(McpTool) = .empty;
         for (listed) |item| {
             const parsed = switch (try dropped_tools.read(a, item.raw)) {
                 .tool => |tool| tool,
