@@ -35,12 +35,15 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts import zig_facts, zig_text
+from scripts import child_process, zig_facts, zig_text
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
 UNIT_TEST_LIST = "src/unit_test_files.zig"
+# How long `git ls-files` may take. A git that hangs, such as on a lock or a
+# file system that does not answer, fails the check instead.
+GIT_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -433,11 +436,14 @@ class Tree:
         not ignored, by its exact name."""
         if pathspecs in self.listed:
             return self.listed[pathspecs]
-        result = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
-            cwd=self.root,
-            capture_output=True,
-        )
+        try:
+            result = child_process.run(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
+                timeout_s=GIT_SECONDS,
+                cwd=self.root,
+            )
+        except subprocess.TimeoutExpired:
+            raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
