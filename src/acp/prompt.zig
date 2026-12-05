@@ -3800,7 +3800,7 @@ fn publishCommittedFileHandoff(
         .path = handoff.tracker.raw_path,
         .old_text = handoff.tracker.previous_content,
         .new_text = view.after_content,
-    }, null)) return .{ .diff = .skipped, .tracker = .skipped };
+    }, handoff.display_source_path)) return .{ .diff = .skipped, .tracker = .skipped };
     return .{ .diff = .published, .tracker = .skipped };
 }
 

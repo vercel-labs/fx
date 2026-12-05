@@ -86,9 +86,6 @@ pub const CommittedDiff = struct {
     path: []u8,
     old_text: ?[]u8,
     new_text: []u8,
-    /// Whether ACP's own `diff` content can carry the texts (`acp_types.toolDiffFits`). Texts that
-    /// cannot are kept only for the file change a member that lists `sh.fx/toolPresentation` gets.
-    content_fits: bool = true,
 
     pub fn view(self: CommittedDiff) acp_types.ToolDiff {
         return .{ .path = self.path, .old_text = self.old_text, .new_text = self.new_text };
@@ -279,8 +276,8 @@ pub const TurnUpdates = struct {
     }
 
     /// Sends an edit's file change, as facts, to each member that lists `sh.fx/toolPresentation`:
-    /// its counts, its preview as fx's terminal shows it, and its review rows as Ctrl+O shows
-    /// them, within `diff.max_review_bytes` of rows. Rows that would make one update pass
+    /// its path, the path fx's terminal shows for it when the host names one, its counts, its
+    /// preview as fx's terminal shows it, and its review rows as Ctrl+O shows them, within `diff.max_review_bytes` of rows. Rows that would make one update pass
     /// `diff.max_review_wire_bytes` go on in later updates of their own, in `reviewRows`, and each
     /// part but the last says `reviewContinues`, so no frame passes the reader's limit. Only a row
     /// whose own update would pass that budget is left out, with every row after it; the first
@@ -288,7 +285,7 @@ pub const TurnUpdates = struct {
     /// out. Each part is a message of its own, so a member that joins between two parts gets the
     /// earlier ones from the turn's copy and the later ones live. A call without a card sends
     /// nothing. Display only: a change fx cannot read is traced and dropped.
-    pub fn sendFileChange(self: *TurnUpdates, tool_call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) !void {
+    pub fn sendFileChange(self: *TurnUpdates, tool_call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) !void {
         if (!self.hasPresentedCard(tool_call_id)) return;
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
@@ -312,6 +309,10 @@ pub const TurnUpdates = struct {
         try writeToolCallMetaStart(w, tool_call_id);
         try w.writeAll("\"diff\":{\"path\":");
         try writeJsonStr(path, w);
+        if (display_path) |shown| {
+            try w.writeAll(",\"displayPath\":");
+            try writeJsonStr(shown, w);
+        }
         try w.print(",\"additions\":{d},\"deletions\":{d},\"truncated\":{s},\"preview\":[", .{ preview.additions, preview.deletions, if (preview.truncated) "true" else "false" });
         var wrote = false;
         for (preview.lines) |line| {
@@ -379,13 +380,12 @@ pub const TurnUpdates = struct {
         return null;
     }
     /// Keeps a committed edit's diff until the call's completed update.
-    pub fn keepCommittedDiff(self: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff, content_fits: bool) !void {
+    pub fn keepCommittedDiff(self: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) !void {
         const owned: CommittedDiff = .{
             .call_id = try self.alloc.dupe(u8, call_id),
             .path = try self.alloc.dupe(u8, diff.path),
             .old_text = if (diff.old_text) |text| try self.alloc.dupe(u8, text) else null,
             .new_text = try self.alloc.dupe(u8, diff.new_text),
-            .content_fits = content_fits,
         };
         errdefer owned.deinit(self.alloc);
         try self.committed_diffs.append(self.alloc, owned);

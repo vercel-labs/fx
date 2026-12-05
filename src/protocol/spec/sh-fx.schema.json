@@ -263,6 +263,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/DiffLine" }
         },
+        "displayPath": { "description": "On a tool card's diff: the path fx's terminal shows for the file, as the call named it, or as fx resolved it for a file outside the project. It can hold control bytes, so a client makes it safe before it shows it.", "type": "string", "minLength": 1 },
         "reviewTruncated": { "description": "fx left out review rows at its limits. Always true when present.", "const": true },
         "reviewOmittedRows": { "description": "How many review rows fx left out.", "type": "integer", "minimum": 1 }
       },
@@ -432,7 +433,7 @@
             "complete": { "description": "The call returned, and its output ended where fx's terminal ends the call's output block. A command that still runs can send more output after it. Always true when present.", "const": true }
           }
         },
-        "diff": { "description": "An edit's file change, on a tool_call_update of its own after the completed update. Its review rows that one 6 MiB message cannot hold follow in reviewRows.", "$ref": "#/$defs/FileChange" },
+        "diff": { "description": "An edit's file change, on a tool_call_update of its own when the edit commits its file, before the completed update. Its review rows that one 6 MiB message cannot hold follow in reviewRows.", "$ref": "#/$defs/FileChange" },
         "reviewRows": { "description": "The next review rows of the file change in diff, on a tool_call_update of its own. A client appends them, in order, to the rows it has.", "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
         "reviewContinues": { "description": "Beside diff or reviewRows: more review rows follow in a later tool_call_update with reviewRows. Always true when present.", "const": true },
         "progress": {

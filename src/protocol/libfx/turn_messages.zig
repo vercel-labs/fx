@@ -581,21 +581,23 @@ pub fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.Too
     return null;
 }
 
-/// Keeps a committed file's diff for its call's completed update, which the
-/// turn sends right after (`publishDeferredCompletion`). Whether it kept one.
-/// `display_path` is the path fx's terminal shows for the file, as the call
-/// named it.
+/// A committed file's change, where fx's terminal draws it: a member that lists
+/// `sh.fx/toolPresentation` gets the file change now, as facts, with
+/// `display_path`, the path fx's terminal shows for the file, and the diff is
+/// kept for the call's completed update, which the turn sends right after
+/// (`publishDeferredCompletion`). Whether it kept a diff, which it does only
+/// when ACP's own `diff` content can carry its texts. The file change is
+/// display only, so a failed send is traced and the turn goes on.
 pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff, display_path: ?[]const u8) bool {
-    _ = display_path;
-    const fits = fittingDiff(call_id, diff) != null;
-    // A member that lists `sh.fx/toolPresentation` gets the file change even when ACP's own
-    // `diff` content cannot carry its texts.
-    if (!fits and !updates.anyTakesPresentation()) return false;
-    updates.keepCommittedDiff(call_id, diff, fits) catch |err| {
+    updates.sendFileChange(call_id, diff.path, display_path, diff.old_text, diff.new_text) catch |err| {
+        debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ call_id, @errorName(err) });
+    };
+    const fitting = fittingDiff(call_id, diff) orelse return false;
+    updates.keepCommittedDiff(call_id, fitting) catch |err| {
         debug_trace.logf("acp", "tool call diff left out call_id={s} err={s}", .{ call_id, @errorName(err) });
         return false;
     };
-    return fits;
+    return true;
 }
 
 /// A file edit's completed update, with the diff `keepCommittedDiff` kept.
@@ -604,7 +606,7 @@ pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtim
     defer if (diff) |value| value.deinit(updates.alloc);
     updates.sendToolCallCompletedWithDiff(
         completion.transport_id,
-        if (diff) |value| if (value.content_fits) value.view() else null else null,
+        if (diff) |value| value.view() else null,
         completion.content_text,
         completion.command_result_json,
     ) catch |err| {
@@ -614,9 +616,6 @@ pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtim
             .{ completion.transport_id, @errorName(err) },
         );
         return .failed;
-    };
-    if (diff) |value| updates.sendFileChange(completion.transport_id, value.path, value.old_text, value.new_text) catch |err| {
-        debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ completion.transport_id, @errorName(err) });
     };
     return .published;
 }
