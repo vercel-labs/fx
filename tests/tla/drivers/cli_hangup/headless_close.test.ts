@@ -283,7 +283,7 @@ for (const hooked of [false, true]) {
         join(workspace, ".fx", "hooks.json"),
         JSON.stringify({ hooks: { PreModelRequest: hook("PreModelRequest"), PostModelRequest: hook("PostModelRequest"), PreToolUse: hook("PreToolUse") } }),
       );
-      execFileSync(binary, ["hook", "trust", "--all"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
+      execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
     }
     const held = join(root, "closer-held");
     const release = join(root, "closer-release");
