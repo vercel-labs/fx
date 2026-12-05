@@ -472,6 +472,7 @@ pub const Decompress = struct {
 
     const vtable: Reader.VTable = .{
         .stream = streamImpl,
+        .readVec = readVecImpl,
         .rebase = rebaseImpl,
     };
 
@@ -503,7 +504,7 @@ pub const Decompress = struct {
                 .end = 0,
             },
             .verify_checksum = options.verify_checksum,
-            .window_len = @min(options.window_len, win_buf_len - block_size_max),
+            .window_len = options.window_len,
             .block_scratch = buffer[win_buf_len .. win_buf_len + block_size_max],
             .lit_scratch = buffer[win_buf_len + block_size_max .. buffer.len],
         };
@@ -597,8 +598,11 @@ pub const Decompress = struct {
             if (single_segment) {
                 window_size = fcs orelse return error.WindowSizeUnknown;
             }
+            if (window_size > self.window_len) {
+                return error.WindowOversize;
+            }
             const max_allowed = self.reader.buffer.len - block_size_max;
-            if (window_size > self.window_len or window_size > max_allowed) {
+            if (window_size > max_allowed) {
                 return error.OutputBufferUndersize;
             }
 
@@ -1012,6 +1016,18 @@ pub const Decompress = struct {
         return written;
     }
 
+    fn readVecImpl(r: *Reader, data: [][]u8) Reader.Error!usize {
+        _ = data;
+        const self: *Decompress = @fieldParentPtr("reader", r);
+        if (self.err != null) return error.ReadFailed;
+        const produced = self.decodeNextBlock() catch |e| {
+            self.err = e;
+            return error.ReadFailed;
+        };
+        if (produced == 0) return error.EndOfStream;
+        return 0;
+    }
+
     fn rebaseImpl(r: *Reader, capacity: usize) Reader.RebaseError!void {
         const self: *Decompress = @fieldParentPtr("reader", r);
         if (capacity > r.buffer.len) return error.EndOfStream;
@@ -1085,6 +1101,34 @@ test "decodes RFC 8878 raw, RLE, skippable, checksum, and multi-block FSE vector
     var bad_cksum = hello_zst.*;
     bad_cksum[bad_cksum.len - 1] ^= 0xFF;
     try testing.expectError(error.ChecksumFailure, decodeCompact(alloc, &bad_cksum));
+
+    // Pull-based std.Io.Reader methods must work without aliasing @memcpy.
+    {
+        const buf = try alloc.alloc(u8, recommended_buffer_len);
+        defer alloc.free(buf);
+        var in_r: Reader = .fixed(hello_zst);
+        var dec = Decompress.init(&in_r, buf, .{});
+        try testing.expectEqualStrings("he", try dec.reader.peek(2));
+        try testing.expectEqual(@as(u8, 'h'), try dec.reader.takeByte());
+        var rest: [8]u8 = undefined;
+        const n = try dec.reader.readSliceShort(&rest);
+        try testing.expectEqualStrings("ello", rest[0..n]);
+    }
+
+    // Frames declaring a window larger than options.window_len return WindowOversize
+    // (not OutputBufferUndersize), even when the caller supplies a large buffer.
+    {
+        // Magic + FHD(0x00: not single-segment, no FCS) + Window_Descriptor(0x70: 16 MiB) + empty last raw block.
+        const win16m = "\x28\xb5\x2f\xfd\x00\x70\x01\x00\x00";
+        const buf = try alloc.alloc(u8, recommended_buffer_len);
+        defer alloc.free(buf);
+        var in_r: Reader = .fixed(win16m);
+        var dec = Decompress.init(&in_r, buf, .{});
+        var out: Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try testing.expectError(error.ReadFailed, dec.reader.streamRemaining(&out.writer));
+        try testing.expectEqual(@as(?Error, error.WindowOversize), dec.err);
+    }
 }
 
 test "fuzz compact zstd decoder against std.compress.zstd without crashing" {
