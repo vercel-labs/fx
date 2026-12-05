@@ -11718,7 +11718,6 @@ fn processQueuedPromptLoop(
                         .gateway_with_direct_credential = job.provider == .gateway and
                             job.credential_source != .host_managed and active_api_key.len > 0,
                         .model = gateway_model,
-                        .root_turn = config.origin == .root,
                         .prompt_caching = request_data.provider_options.prompt_caching,
                         .reasoning = request_data.provider_options.reasoning != null,
                         .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,

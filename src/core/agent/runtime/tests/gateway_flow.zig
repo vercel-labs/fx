@@ -221,13 +221,14 @@ test "processQueuedPrompt projects lifecycle session identity to the provider" {
     );
 }
 
-/// Runs one fake Claude turn with a cache warmer attached. The caller
-/// destroys the warmer.
+/// Runs one fake Claude turn with a cache warmer attached, as a subagent of
+/// `parent_session_id` when it is set. The caller destroys the warmer.
 fn runWarmedTurn(
     gateway: *FakeGateway,
     hooks: *FakeAgentRuntimeDeps,
     config: runtime_config.Config,
     job: worker_runtime.QueuedPrompt,
+    parent_session_id: ?[]const u8,
 ) !*cache_warmer.Warmer {
     const warmer = try cache_warmer.Warmer.create();
     errdefer warmer.destroy();
@@ -238,6 +239,10 @@ fn runWarmedTurn(
         config.workspace_root,
     );
     lifecycle.scope.session_id = "session-warm";
+    if (parent_session_id) |parent| {
+        lifecycle.scope.kind = .subagent;
+        lifecycle.parent_session_id = parent;
+    }
     try test_support.runFakePromptWithLifecycle(gateway, hooks, config, job, lifecycle);
     return warmer;
 }
@@ -250,7 +255,7 @@ test "a completed Claude request arms cache warming with exactly its body" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job());
+    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job(), null);
     defer warmer.destroy();
 
     try std.testing.expect(warmer.state.armed);
@@ -288,28 +293,48 @@ test "the next request disarms cache warming and saves the usage of its pings" {
     try std.testing.expectEqual(@as(?types.Usage, null), warmer.takeUsage());
 }
 
-test "requests from other models and from subagents are not kept warm" {
+test "requests from other models are not kept warm" {
     const alloc = std.testing.allocator;
-    inline for (.{ "openai/gpt-6.1-sol", "subagent" }) |case| {
-        const completions = [_]FakeCompletion{.{ .content = "ok" }};
-        var gateway = FakeGateway.init(alloc, &completions);
-        defer gateway.deinit();
-        var hooks = FakeAgentRuntimeDeps.init(alloc);
-        defer hooks.deinit();
-        var fixture = PromptFixture{};
-        var config = fixture.config();
-        var job = fixture.job();
-        if (comptime std.mem.eql(u8, case, "subagent")) {
-            config.origin = .subagent;
-        } else {
-            job.model = @constCast(case);
-        }
-        const warmer = try runWarmedTurn(&gateway, &hooks, config, job);
-        defer warmer.destroy();
-        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-        try std.testing.expect(!warmer.state.armed);
-        try std.testing.expect(warmer.task == null);
-    }
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("openai/gpt-6.1-sol");
+    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), job, null);
+    defer warmer.destroy();
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expect(warmer.task == null);
+}
+
+// A subagent the parent sends work to often waits minutes for its next
+// message; re-writing its cache then costs as much as the parent's. Its own
+// session's warmer keeps it warm, and the pings name the subagent and its
+// parent.
+test "a subagent's request is kept warm by its own session's warmer" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.origin = .subagent;
+    const warmer = try runWarmedTurn(&gateway, &hooks, config, fixture.job(), "session-parent");
+    defer warmer.destroy();
+
+    try std.testing.expect(warmer.state.armed);
+    const armed = warmer.armed.?;
+    const expected = (try cache_warmer.pingBody(alloc, gateway.request_bodies.items[0])).?;
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, armed.ping_body);
+    try std.testing.expectEqualStrings("session-warm", armed.session_id.?);
+    try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, armed.trace_kind);
+    try std.testing.expectEqualStrings("session-parent", armed.parent_session_id.?);
 }
 
 test "terminal assistant completion continues with steering admitted during the response" {
