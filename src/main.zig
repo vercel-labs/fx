@@ -12071,10 +12071,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    for (0..5000) |_| {
-        if (parent_host.quiet()) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    try parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     const child_id = blk: {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12157,11 +12154,7 @@ const AnsweringReviewer = struct {
     }
 
     fn waitQuiet(parent_host: *subagent_tool_host.Runtime) !void {
-        for (0..5000) |_| {
-            if (parent_host.quiet()) return;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
-        return error.Timeout;
+        return parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     }
 
     fn id(arena: Allocator, parent_host: *subagent_tool_host.Runtime) ![]const u8 {
