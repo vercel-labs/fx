@@ -1262,7 +1262,7 @@ pub const SessionChildCapability = struct {
             };
         };
 
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |name| alloc.free(name);
             names.deinit(alloc);
