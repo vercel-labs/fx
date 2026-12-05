@@ -239,7 +239,8 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
-        const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes else null;
+        // A target is a fact for every client, so its secrets are masked, as the card's arguments are.
+        const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), try text_utils.maskSecrets(scratch.allocator(), value), 240)).bytes else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -1289,10 +1290,15 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
+    // A target is a fact for every client, so it is named from the masked arguments, as the
+    // card's `rawInput` is, and a display target has its secrets masked too.
+    var masked_call = call;
+    masked_call.arguments_json = redacted_arguments;
+    if (call.resolved_display_target) |value| masked_call.resolved_display_target = try text_utils.maskSecrets(arena, value);
     const target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
         .tool_registry = hooks.tool_registry,
-        .call = call,
-        .display_target = display_target,
+        .call = masked_call,
+        .display_target = if (display_target) |value| try text_utils.maskSecrets(arena, value) else null,
         .command_placement = call.command_placement,
     }) else null;
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
