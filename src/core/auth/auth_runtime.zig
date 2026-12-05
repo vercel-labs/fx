@@ -1332,7 +1332,7 @@ pub const RemoteRevocation = union(enum) {
     }
 };
 
-const RemoteRevocationOutcome = struct {
+pub const RemoteRevocationOutcome = struct {
     source: credentials.Source,
     failed: bool,
     /// The failed revocation's tokens are kept, and fx revokes them later.
@@ -4228,7 +4228,11 @@ pub const Runtime = struct {
             debug_trace.logf("auth", "cancelled sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
         };
-        const kept = pending_revocation.keep(alloc, target.keptSource(), target.keptTokens());
+        // Only a revocation that starts now holds the kept tokens with a lease.
+        const kept = switch (when) {
+            .now => pending_revocation.keep(alloc, target.keptSource(), target.keptTokens()),
+            .keep_only => pending_revocation.keepUnleased(alloc, target.keptSource(), target.keptTokens()),
+        };
         debug_trace.logf("auth", "cancelled sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
         switch (when) {
             // Releases `target` itself when the worker cannot start.
@@ -7100,6 +7104,30 @@ test "manual code visibility preserves a draft across Tab toggles and clears it 
     try std.testing.expectEqual(@as(usize, 0), runtime.pickerView().sign_in_code_mask_count);
 }
 
+test "a dropped sign-in becomes the revocation its sign-in source needs" {
+    const alloc = std.testing.allocator;
+    var discarded = try login_flow.DiscardedSignIn.copy(alloc, "access", "refresh", "https://vercel.test", "client");
+    defer discarded.deinit(alloc);
+    for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription, .google_subscription }) |source| {
+        var target = (try RemoteRevocation.ofDiscardedSignIn(source, discarded)).?;
+        defer target.deinit();
+        try std.testing.expectEqual(source, target.source());
+        try std.testing.expectEqualStrings("refresh", target.refreshToken());
+        try std.testing.expectEqualStrings("refresh", target.keptTokens().refresh_token);
+    }
+    var fx_login = (try RemoteRevocation.ofDiscardedSignIn(.fx_login, discarded)).?;
+    defer fx_login.deinit();
+    const kept = fx_login.keptTokens();
+    try std.testing.expectEqualStrings("access", kept.access_token);
+    try std.testing.expectEqualStrings("https://vercel.test", kept.issuer);
+    try std.testing.expectEqualStrings("client", kept.client_id);
+    // A source fx cannot revoke, and tokens without a refresh token, give none.
+    try std.testing.expect((try RemoteRevocation.ofDiscardedSignIn(.ai_gateway_api_key, discarded)) == null);
+    var without_refresh = try login_flow.DiscardedSignIn.copy(alloc, "access", null, "https://vercel.test", "client");
+    defer without_refresh.deinit(alloc);
+    try std.testing.expect((try RemoteRevocation.ofDiscardedSignIn(.fx_login, without_refresh)) == null);
+}
+
 test "fx exit during a sign-in keeps its granted tokens, and the next start revokes them" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7128,18 +7156,8 @@ test "fx exit during a sign-in keeps its granted tokens, and the next start revo
     }
     try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"granted-refresh"});
 
-    // The next start is another process, so the exited fx's lease no longer
-    // holds the sign-out back.
-    var fx_dir = try tmp.dir.openDir(io_mod.getIo(), ".fx", .{});
-    defer fx_dir.close(io_mod.getIo());
-    const record = try fx_dir.readFileAlloc(io_mod.getIo(), "auth-revocations.json", alloc, .limited(64 * 1024));
-    defer alloc.free(record);
-    const lease_start = std.mem.find(u8, record, ",\"sender_pid\"") orelse return error.TestExpectedLease;
-    const lease_end = lease_start + (std.mem.findScalar(u8, record[lease_start..], '}') orelse return error.TestExpectedLease);
-    const unleased = try std.mem.concat(alloc, u8, &.{ record[0..lease_start], record[lease_end..] });
-    defer alloc.free(unleased);
-    try fx_dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth-revocations.json", .data = unleased });
-
+    // Nothing sends it now, so no lease holds it back: a retry, as the next
+    // start runs, sends it at once.
     const Issuer = struct {
         revoked: std.ArrayList([]u8) = .empty,
         fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
