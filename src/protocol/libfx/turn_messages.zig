@@ -253,6 +253,9 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 },
                 .unavailable => {},
             };
+            if (terminal.result) |text| if (text.len > 0) {
+                outcome.result_text = text;
+            };
             updates.sendToolOutcome(terminal.id.call_id, outcome, terminal.resolved_path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => debug_trace.logf("acp", "dropped tool call outcome for ACP: call_id={s}: {s}", .{ terminal.id.call_id, @errorName(err) }),

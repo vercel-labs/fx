@@ -751,6 +751,9 @@ When the call ends, a `tool_call_update` of its own carries `outcome`, how the c
 | `fetch` | What a web fetch got: `url`, `bytes`, `httpStatus`, `durationMs`, `cacheHit`, and `artifact` (`stored` or `unavailable`) |
 | `search` | How many searches a web search ran (`searches`) and for how long (`durationMs`) |
 | `outputFile`, `outputFramedBytes` | For a `shell` call, the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as `sh.fx/commandResult`'s `outputFile`, and the saved file's size in bytes. It is a name, not a path: a client opens the output through that host, for example with `read_tool_result`, and a reader checks that the file has that size |
+| `resultText` | The call's result as fx's terminal keeps it for the card's row and its full view, which `content.text` cuts at 200 bytes. It can hold control bytes, so a client makes it safe before it shows it. Left out when that result is empty, as for an edit, whose card shows its `diff` |
+
+A result text that one message of 6 MiB cannot hold goes in parts, as a file change's review does: the outcome holds the first part in `resultText`, each later `tool_call_update` of its own holds the next part in `resultTextPart`, and each part but the last has `resultTextContinues` set. fx cuts the text between characters. A client joins the parts in order.
 
 fx sends no presentation when it replays a saved session with `session/load`.
 

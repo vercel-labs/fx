@@ -26,7 +26,8 @@ const fx_messages = @import("fx_messages.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const CommandOutputText = @import("command_output_text.zig").CommandOutputText;
 const diff_mod = @import("../../libfx/lib.zig").agent_runtime.file_change;
-const writeJsonStr = @import("../jsonrpc.zig").writeJsonStr;
+const jsonrpc = @import("../jsonrpc.zig");
+const writeJsonStr = jsonrpc.writeJsonStr;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -298,8 +299,7 @@ pub const TurnUpdates = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ tool_call_id, @errorName(err) }),
         };
-        // Room for a part's end, its session envelope and the JSON-RPC frame around it.
-        const room = diff_mod.max_review_wire_bytes -| (4096 + tool_call_id.len + self.session_id.len);
+        const room = self.partRoom(tool_call_id);
         const sent_rows = try sentReviewRows(review.rows, try laterReviewPartStartBytes(tool_call_id), room);
         const omitted = review.omitted_rows + (review.rows.len - sent_rows);
 
@@ -801,13 +801,42 @@ pub const TurnUpdates = struct {
     }
 
     /// Gives a published card how its call ended, as facts, and the path fx resolved for it,
-    /// for each member that lists `sh.fx/toolPresentation`. A call without a card sends nothing.
+    /// for each member that lists `sh.fx/toolPresentation`. A result text that would make the
+    /// update pass `diff.max_review_wire_bytes` goes on in later updates of their own, in
+    /// `resultTextPart`, cut between characters, and each part but the last says
+    /// `resultTextContinues`, as a file change's review does. A call without a card sends nothing.
     pub fn sendToolOutcome(self: *TurnUpdates, tool_call_id: []const u8, outcome: acp_types.ToolOutcome, path: ?[]const u8) !void {
         if (!self.hasPresentedCard(tool_call_id)) return;
+        const room = self.partRoom(tool_call_id);
+        const text = outcome.result_text orelse "";
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();
-        try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, outcome, path);
-        try self.deliverPresented(update.writer.buffered());
+        var first = outcome;
+        first.result_text = null;
+        try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, first, path, true);
+        const first_text = jsonPrefixWithin(text, room -| (update.written().len + result_text_key_bytes));
+        update.clearRetainingCapacity();
+        first.result_text = outcome.result_text;
+        if (first_text < text.len) first.result_text = text[0..first_text];
+        try acp_types.writeToolOutcomeUpdate(&update.writer, tool_call_id, first, path, first_text < text.len);
+        try self.deliverPresented(update.written());
+        var rest = text[first_text..];
+        while (rest.len > 0) {
+            update.clearRetainingCapacity();
+            try writeResultTextPart(&update.writer, tool_call_id, "", true);
+            const part = jsonPrefixWithin(rest, room -| update.written().len);
+            if (part == 0) return debug_trace.logf("acp", "dropped a result text's end for ACP: call_id={s} bytes={d}", .{ tool_call_id, rest.len });
+            update.clearRetainingCapacity();
+            try writeResultTextPart(&update.writer, tool_call_id, rest[0..part], part < rest.len);
+            try self.deliverPresented(update.written());
+            rest = rest[part..];
+        }
+    }
+
+    /// The bytes one part of a card's update may give its rows or its text: the wire budget less
+    /// the room for the part's end, its session envelope and the JSON-RPC frame around it.
+    fn partRoom(self: *const TurnUpdates, tool_call_id: []const u8) usize {
+        return diff_mod.max_review_wire_bytes -| (4096 + tool_call_id.len + self.session_id.len);
     }
 
     pub fn finalUpdateSent(self: *TurnUpdates, tool_call_id: []const u8) bool {
@@ -1112,6 +1141,31 @@ pub const TurnUpdates = struct {
         return result;
     }
 };
+
+/// The bytes `"resultText":""` adds to an outcome, beside its text.
+const result_text_key_bytes = ",\"resultText\":\"\"".len;
+
+/// A later part of a card's result text: `part`, and `resultTextContinues` when more follows.
+fn writeResultTextPart(w: *std.Io.Writer, tool_call_id: []const u8, part: []const u8, continues: bool) !void {
+    try writeToolCallMetaStart(w, tool_call_id);
+    try w.writeAll("\"resultTextPart\":");
+    try writeJsonStr(part, w);
+    if (continues) try w.writeAll(",\"resultTextContinues\":true");
+    try w.writeAll("}}}");
+}
+
+/// The length of the longest prefix of `text` that ends between two characters and that JSON
+/// writes in at most `budget` bytes, inside its quotes.
+fn jsonPrefixWithin(text: []const u8, budget: usize) usize {
+    var used: usize = 0;
+    var char_start: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte & 0xC0 != 0x80) char_start = index;
+        used += jsonrpc.jsonStrByteLen(byte);
+        if (used > budget) return char_start;
+    }
+    return text.len;
+}
 
 /// Writes the start of a `tool_call_update` for `tool_call_id` up to its `sh.fx/toolCall` fields.
 fn writeToolCallMetaStart(w: *std.Io.Writer, tool_call_id: []const u8) !void {

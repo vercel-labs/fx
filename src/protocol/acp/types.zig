@@ -427,6 +427,9 @@ pub const ToolOutcome = struct {
     /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
     output_file: ?[]const u8 = null,
     output_framed_bytes: ?usize = null,
+    /// The call's result as fx's terminal keeps it for its row and Ctrl+O, or its first part
+    /// when the rest follows in updates of their own. Null when that result is empty.
+    result_text: ?[]const u8 = null,
 };
 
 /// What a web fetch got.
@@ -449,7 +452,7 @@ pub const ToolSearch = struct {
 /// The update that gives a tool card its outcome, for a client that lists
 /// `sh.fx/toolPresentation`: how the call ended, as facts, and the path fx
 /// resolved for it.
-pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outcome: ToolOutcome, path: ?[]const u8) !void {
+pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outcome: ToolOutcome, path: ?[]const u8, result_text_continues: bool) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
     try writeJsonStr(tool_call_id, w);
     try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":");
@@ -482,11 +485,16 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
         try writeJsonStr(name, w);
     }
     if (outcome.output_framed_bytes) |bytes| try w.print(",\"outputFramedBytes\":{d}", .{bytes});
+    if (outcome.result_text) |text| {
+        try w.writeAll(",\"resultText\":");
+        try writeJsonStr(text, w);
+    }
     try w.writeByte('}');
     if (path) |value| {
         try w.writeAll(",\"path\":");
         try writeJsonStr(value, w);
     }
+    if (result_text_continues) try w.writeAll(",\"resultTextContinues\":true");
     try w.writeAll("}}}");
 }
 

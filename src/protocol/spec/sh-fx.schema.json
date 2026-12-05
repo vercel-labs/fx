@@ -435,6 +435,8 @@
         },
         "diff": { "description": "An edit's file change, on a tool_call_update of its own when the edit commits its file, before the completed update. Its review rows that one 6 MiB message cannot hold follow in reviewRows.", "$ref": "#/$defs/FileChange" },
         "reviewRows": { "description": "The next review rows of the file change in diff, on a tool_call_update of its own. A client appends them, in order, to the rows it has.", "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
+        "resultTextPart": { "description": "The next part of the outcome's resultText, on a tool_call_update of its own. A client appends it to the text it has.", "type": "string" },
+        "resultTextContinues": { "description": "Beside outcome or resultTextPart: more of the result text follows in a later tool_call_update with resultTextPart. Always true when present.", "const": true },
         "reviewContinues": { "description": "Beside diff or reviewRows: more review rows follow in a later tool_call_update with reviewRows. Always true when present.", "const": true },
         "progress": {
           "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",
@@ -487,7 +489,8 @@
               "required": ["searches", "durationMs"]
             },
             "outputFile": { "description": "For a shell call: the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as sh.fx/commandResult's outputFile. A name, not a path.", "type": "string", "minLength": 1 },
-            "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 }
+            "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 },
+            "resultText": { "description": "The call's result as fx's terminal keeps it for the card's row and its full view, or its first part when resultTextContinues is set. Left out when that result is empty.", "type": "string" }
           },
           "required": ["kind"]
         }
