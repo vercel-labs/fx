@@ -1324,6 +1324,7 @@ class NoOutlineTests(LlvmCase):
         self.assertFalse(output.exists())
 
 
+@unittest.skipUnless(AVAILABLE, "pinned LLVM with libLLVM is not installed")
 class OptSizeTests(LlvmCase):
     IR = (
         "define void @startup_cold() { ret void }\n"
