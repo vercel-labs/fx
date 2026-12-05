@@ -724,3 +724,64 @@ test "TUI leader: a saved log replays to a joiner with the same bytes as fx acp'
         try std.testing.expectEqualStrings(acp_capture.bytes.items, tui_capture.bytes.items);
     }
 }
+
+/// Holds a joiner's first replayed update until `open` is set, so a test can act while the join
+/// holds the audience lock.
+const GateCapture = struct {
+    open: std.atomic.Value(bool) = .init(false),
+    reached: std.atomic.Value(bool) = .init(false),
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (std.mem.find(u8, frame, "session/update") == null) return;
+        self.reached.store(true, .release);
+        while (!self.open.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    }
+};
+
+const GatedJoin = struct {
+    served: *Served,
+    gate: *GateCapture,
+    lines: []const u8,
+
+    fn run(self: *GatedJoin) void {
+        var feed: TestFeed = .{ .bytes = self.lines };
+        runConnection(self.served, transport.Reader.initCallback(&feed, TestFeed.read), frame_writer.Writer.initCallback(self.gate, GateCapture.write));
+    }
+};
+
+fn leaveAsAnotherConnection(session: *ServedSession) void {
+    session.leave(connection.newConnectionId());
+}
+
+// A deadlock here hangs the test; the run's `timeout` ends it.
+test "TUI leader: a connection that ends while another joins does not deadlock with the join" {
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try commitDriftLog(arena_state.allocator(), served.v2);
+    const load = try loadLine(alloc, served.v2.id());
+    defer alloc.free(load);
+    // `sh.fx/sessionState` makes the join write the state inside its audience hold.
+    const lines = try std.mem.concat(alloc, u8, &.{ initializeLine("\"sh.fx/sessionState\":{}"), load });
+    defer alloc.free(lines);
+    var gate: GateCapture = .{};
+    var join: GatedJoin = .{ .served = &served.served, .gate = &gate, .lines = lines };
+    const join_thread = try std.Thread.spawn(.{}, GatedJoin.run, .{&join});
+    while (!gate.reached.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    // The join holds the audience lock. Another connection ends, and waits for the audience lock.
+    const leave_thread = try std.Thread.spawn(.{}, leaveAsAnotherConnection, .{served.session});
+    // A leave that holds the served-session lock while it waits shows here as a held lock.
+    var probes: usize = 0;
+    while (probes < 200) : (probes += 1) {
+        if (!served.session.mutex.tryLock()) break;
+        served.session.mutex.unlock(io_mod.getIo());
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    gate.open.store(true, .release);
+    join_thread.join();
+    leave_thread.join();
+}
