@@ -6,6 +6,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const command_runner = @import("command_runner.zig");
+const child_env = @import("../child_env/child_env.zig");
 const contract = @import("managed_execution_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const execution_router = @import("router.zig");
@@ -127,6 +128,9 @@ pub const StartCapturedInput = struct {
     /// When set, `startCaptured` stops waiting before `yield_time_ms` and
     /// returns the command running (`steerYieldDue`). It never stops it.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Where the agent that starts the command runs (`child_env`). Copied
+    /// before `startCaptured` returns.
+    identity: child_env.Identity = .{},
     /// Added to the command's environment. Copied before `startCaptured`
     /// returns.
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
@@ -463,6 +467,7 @@ const Entry = struct {
     forwards_output: bool = false,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
+    identity: child_env.Identity = .{},
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
     output_handle: ?[]const u8 = null,
     output_framed_bytes: usize = 0,
@@ -525,6 +530,7 @@ const Entry = struct {
         const cwd = try owned.dupe(u8, input.cwd);
         const execution_id = try owned.dupe(u8, input.execution_id);
         const environment = try dupeEnvironment(owned, input.environment);
+        const identity = try input.identity.dupe(owned);
         const extra_environment = try owned.alloc(command_runner.EnvironmentVariable, input.extra_environment.len);
         for (input.extra_environment, extra_environment) |source, *target| {
             target.* = .{ .name = try owned.dupe(u8, source.name), .value = try owned.dupe(u8, source.value) };
@@ -581,6 +587,7 @@ const Entry = struct {
             .output_chunk_ctx = input.output_chunk_ctx,
             .on_output_chunk = input.on_output_chunk,
             .forwards_output = input.on_output_chunk != null,
+            .identity = identity,
             .extra_environment = extra_environment,
             .end_notice = input.end_notice,
         };
@@ -679,7 +686,8 @@ const Entry = struct {
             self.environment.eql(input.environment) and
             self.max_output_bytes == input.max_output_bytes and
             self.timeout_ms == input.timeout_ms and
-            optionalStringEql(self.command_artifact_dir, input.command_artifact_dir);
+            optionalStringEql(self.command_artifact_dir, input.command_artifact_dir) and
+            self.identity.eql(input.identity);
     }
 
     fn statusSnapshot(self: *Entry) SnapshotState {
@@ -859,6 +867,7 @@ const Entry = struct {
             .timeout_ms = self.timeout_ms,
             .timeout_started_ms = started_ms,
             .command_artifact_dir = self.command_artifact_dir,
+            .identity = self.identity,
             .extra_environment = self.extra_environment,
             .process_observer_ctx = self,
             .on_process_started = onProcessStarted,

@@ -11183,6 +11183,44 @@ fn testChildRun(
     };
 }
 
+test "a subagent's programs get its names below the chat, the subagent that started it first" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const reviewer = try addTestChildAgent(&app, "reviewer-id");
+    const helper = try addTestChildAgent(&app, "helper-id");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    // Main started reviewer, and reviewer started helper. The hosts are only
+    // compared, never read.
+    var main_host: subagent_tool_host.Runtime = undefined;
+    var reviewer_host: subagent_tool_host.Runtime = undefined;
+    app.main_agent.session_persistence.subagent_host = &main_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+    reviewer.agent.session_persistence.subagent_host = &reviewer_host;
+    defer reviewer.agent.session_persistence.subagent_host = null;
+    reviewer.parent_host = &main_host;
+    helper.parent_host = &reviewer_host;
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+
+    // Without its name, helper's programs name no subagent.
+    reviewer.name = try alloc.dupe(u8, "reviewer");
+    try App.AgentsAppRuntime.installChildRun(&app, helper, try testChildRun(alloc, &resolver, false, null));
+    try std.testing.expect(helper.agent.child_run.?.programIdentity().agent == null);
+
+    helper.name = try alloc.dupe(u8, "helper");
+    try App.AgentsAppRuntime.installChildRun(&app, helper, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, reviewer, try testChildRun(alloc, &resolver, false, null));
+    const helper_identity = helper.agent.child_run.?.programIdentity();
+    try std.testing.expectEqualStrings("reviewer/helper", helper_identity.agent.?);
+    try std.testing.expectEqualStrings("reviewer", reviewer.agent.child_run.?.programIdentity().agent.?);
+    // This main has no session, so neither names a chat; the end-to-end test
+    // in `tests/e2e/tui-host-instances.test.ts` checks the chat's id.
+    try std.testing.expect(app_session_runtime.Runtime(App).activeSessionId(&app.main_agent) == null);
+    try std.testing.expect(helper_identity.session_id == null);
+}
+
 test "a subagent's run ends only once the turn carrying its work id is saved" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
