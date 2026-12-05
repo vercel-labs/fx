@@ -8,6 +8,7 @@
 //! stdin watchdog. Nothing here outlives the process.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const builtin = @import("builtin");
@@ -692,7 +693,7 @@ pub const Runtime = struct {
 
         const pid = std.c.getpid();
         var pid_buffer: [32]u8 = undefined;
-        const pid_text = try std.mem.print(&pid_buffer, "{d}", .{pid});
+        const pid_text = try fmt_rt.bufPrint(&pid_buffer, "{d}", .{pid});
         const token = try self.process_provider.captureToken(alloc, pid_text);
         var instance_bytes: [16]u8 = undefined;
         zio.random(&instance_bytes);

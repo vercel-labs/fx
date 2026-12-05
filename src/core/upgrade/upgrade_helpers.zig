@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
@@ -140,7 +141,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
         .dev => blk: {
             var client = net_proxy.newClient(alloc);
             defer client.deinit();
-            const url = try alloc.print("{s}/dev.json", .{base_url});
+            const url = try fmt_rt.allocPrint(alloc, "{s}/dev.json", .{base_url});
             defer alloc.free(url);
             const manifest = try fetchTextBounded(
                 &client,
@@ -158,7 +159,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferControl) ![]u8 {
     var client = net_proxy.newClient(alloc);
     defer client.deinit();
-    const url = try alloc.print("{s}/latest.txt", .{base_url});
+    const url = try fmt_rt.allocPrint(alloc, "{s}/latest.txt", .{base_url});
     defer alloc.free(url);
 
     const raw = try fetchTextBounded(
