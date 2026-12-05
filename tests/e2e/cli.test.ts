@@ -1804,6 +1804,121 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
+    "fx provider whose terminal closes while its login refresh hangs exits 129 and keeps the provider",
+    () => expectQuietExitWhileLoginRefreshHangs(["provider", "gateway"]),
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage whose terminal closes while its login refresh hangs exits 129 quietly",
+    () => expectQuietExitWhileLoginRefreshHangs(["usage"]),
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage whose terminal closes while the usage report hangs exits 129 and caches nothing",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-pty-report-hangup-")));
+      const held = settleable();
+      const reportAsked = settleable();
+      const paths: string[] = [];
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/v1/report") {
+            // The first usage request waits while the terminal closes.
+            reportAsked.settle();
+            await held.promise;
+            return Response.json({ results: [] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["usage"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: reportAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([reportAsked.promise.then(() => "report"), run.then(() => "exit")]);
+        expect(first).toBe("report");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // The fetch stopped at its first request, and nothing was cached.
+        expect(paths).toEqual(["/v1/report"]);
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx doctor whose terminal closes while its provider check hangs exits 129 with no report",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-doctor-pty-catalog-hangup-")));
+      const held = settleable();
+      const modelsAsked = settleable();
+      const paths: string[] = [];
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/models") {
+            // The provider check waits while the terminal closes.
+            modelsAsked.settle();
+            await held.promise;
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["doctor"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: modelsAsked.promise,
+          // Far past the helper's wait after the close, so only the
+          // hang-up can end doctor's wait in time.
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined, FX_TEST_DOCTOR_DEADLINE_MS: "60000" },
+        });
+        const first = await Promise.race([modelsAsked.promise.then(() => "provider check"), run.then(() => "exit")]);
+        expect(first).toBe("provider check");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        expect(paths).toEqual(["/models"]);
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
     "fx teams whose terminal closes while the team list hangs exits 129 and keeps the old team",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-list-hangup-")));
