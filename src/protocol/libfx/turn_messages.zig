@@ -330,6 +330,7 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
     return .{
         .kind = @tagName(kind),
         .reason = reason,
+        .cause = if (facts.not_executed_cause) |cause| try camelName(arena, @tagName(cause)) else null,
         .exit_code = facts.exit_code,
         .signal = facts.signal,
         .message = facts.message,
@@ -368,13 +369,13 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
 
 // A client words a card from these names, so the spec and its schema list
 // each one a card's outcome can carry.
-test "sh-fx.md and its schema name every kind and reason of a tool card's outcome" {
+test "sh-fx.md and its schema name every kind, reason and cause of a tool card's outcome" {
     const spec = @embedFile("../spec/sh-fx.md");
     const schema = @embedFile("../spec/sh-fx.schema.json");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    inline for (.{ types.ToolOutcomeKind, types.ToolOutcomeReason, types.TerminalFailurePresentation }) |Enum| {
+    inline for (.{ types.ToolOutcomeKind, types.ToolOutcomeReason, types.TerminalFailurePresentation, types.NotExecutedCause }) |Enum| {
         for (std.enums.values(Enum)) |value| {
             // A cancelled shell action is the kind `cancelled`, with no reason.
             if (comptime Enum == types.TerminalFailurePresentation) {

@@ -424,6 +424,8 @@ pub const ToolOutcome = struct {
     kind: []const u8,
     /// A fact beyond the kind, such as `timedOut` or `autoDenied`.
     reason: ?[]const u8 = null,
+    /// Why fx did not run the call, beside the reason `notExecuted`, such as `targetChanged`.
+    cause: ?[]const u8 = null,
     exit_code: ?i64 = null,
     signal: ?u32 = null,
     /// The tool's own text about the end, such as why it failed.
@@ -541,6 +543,10 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
     if (outcome.reason) |reason| {
         try w.writeAll(",\"reason\":");
         try writeJsonStr(reason, w);
+    }
+    if (outcome.cause) |cause| {
+        try w.writeAll(",\"cause\":");
+        try writeJsonStr(cause, w);
     }
     if (outcome.exit_code) |code| try w.print(",\"exitCode\":{d}", .{code});
     if (outcome.signal) |signal| try w.print(",\"signal\":{d}", .{signal});

@@ -32,7 +32,9 @@
 // subagent call that starts lander, whose work never ends by itself, then a status call that
 // concerns every subagent, whose card names lander as its display target, then a call that
 // stops lander, so it owes no report (each subagent call's outcome says what its result
-// says), and a file edit with its committed diff and deferred
+// says), a read of a file that a shell call in the same step makes in a folder whose
+// instructions fx has not read yet, which fx does not run (its outcome says why), and a
+// file edit with its committed diff and deferred
 // completion), command
 // output, MCP progress, web fetch progress, a compaction and the turn's end.
 // The story runs in ask mode, with rules that allow each call but the
@@ -84,6 +86,11 @@ const STREAM_ID = "tui_client_stream_1";
 const SUBAGENT_ID = "tui_client_subagent_1";
 const LANDER_ID = "tui_client_lander_1";
 const STOP_ID = "tui_client_stop_1";
+const MAKE_ID = "tui_client_make_1";
+const READ_MADE_ID = "tui_client_read_made_1";
+// A folder with instructions of its own, and the file a shell call makes in it.
+const SCOPED_DIR = "scoped";
+const MADE = `${SCOPED_DIR}/made.txt`;
 // The MCP fixture's echo tool, in its mode that sends one progress message before its result.
 const MCP_FIXTURE = join(import.meta.dir, "..", "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const MCP_TOOL = "mcp_fixture_echo";
@@ -129,6 +136,13 @@ async function replies(landerWorking: Promise<void>) {
     },
     // Stops lander's work, which then owes no report: a report is no turn hook point's (see above).
     helpers.fakeGatewayToolCall(STOP_ID, "subagent", { action: "stop", agent: "lander" }),
+    // One step: a shell call makes a file in the scoped folder, then a read of it, which fx does
+    // not run, since the folder's instructions apply to it and fx has not read them yet.
+    helpers.fakeGatewaySse([
+      { type: "tool-call", toolCallId: MAKE_ID, toolName: "shell", input: { action: "run", command: "sh mk.sh", yield_time_ms: 30_000 } },
+      { type: "tool-call", toolCallId: READ_MADE_ID, toolName: "read_file", input: { path: MADE } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
     // A read whose arguments stream in first, so its row shows before the call starts.
     helpers.fakeGatewaySse([
       { type: "tool-input-start", id: STREAM_ID, toolName: "read_file" },
@@ -161,6 +175,10 @@ class Folder {
     writeFileSync(join(this.workspace, "note.txt"), "TUI_CLIENT_NOTE\n");
     writeFileSync(join(this.workspace, "main.ts"), MAIN_TS);
     writeFileSync(join(this.workspace, "out.sh"), "printf '\\033[31mred\\033[0m \\377\\n'\nexit 2\n");
+    mkdirSync(join(this.workspace, SCOPED_DIR));
+    writeFileSync(join(this.workspace, SCOPED_DIR, "AGENTS.md"), "Files here are scoped notes.\n");
+    // Makes the file the read then asks for; run as a script, as out.sh is, so no rule asks first.
+    writeFileSync(join(this.workspace, "mk.sh"), `printf made > ${MADE}\n`);
   }
 
   dispose() {
@@ -405,6 +423,14 @@ try {
       failed = true;
       console.log(`${side}: the status call's card names ${JSON.stringify(target)} as its display target, not "lander"`);
     } else console.log(`${side}: the status call's card names "lander" as its display target`);
+    // The read fx did not run: its outcome says it did not run, and why, on both sides.
+    const madeCard = list.find((message) => message.params?.update?.sessionUpdate === "tool_call" && message.params.update.rawInput?.path === MADE);
+    const madeEnd = list.find((message) => message.params?.update?.sessionUpdate === "tool_call_update" && message.params.update.toolCallId === madeCard?.params.update.toolCallId && message.params.update._meta?.["sh.fx/toolCall"]?.outcome);
+    const why = madeEnd?.params.update._meta["sh.fx/toolCall"].outcome;
+    if (why?.kind !== "denied" || why.reason !== "notExecuted" || why.cause !== "scopedInstructionsPending") {
+      failed = true;
+      console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}, not denied, notExecuted, scopedInstructionsPending`);
+    } else console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}`);
   }
   // The shadow changes nothing the TUI shows: no warning for an edit it could not report.
   if (built.screen.includes(UNREPORTED_EDIT)) {
