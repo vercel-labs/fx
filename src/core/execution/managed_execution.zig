@@ -1732,6 +1732,22 @@ pub const Runtime = struct {
         entry.steering_detached_turn_id = turn_id;
     }
 
+    /// Whether a command that steering detached in turn `turn_id` still
+    /// runs with its mark (`markSteeringDetached`), so a later stop of that
+    /// turn's commands has one to stop.
+    pub fn hasSteeringDetached(self: *Runtime, turn_id: u64) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.mutex.lockUncancelable(zio);
+            defer entry.mutex.unlock(zio);
+            if (entry.steering_detached_turn_id == turn_id and !entry.isTerminal()) return true;
+        }
+        return false;
+    }
+
     /// The ids of the commands steering detached in turn `turn_id` that
     /// still run, for an explicit cancel of that turn to stop. Their marks
     /// are cleared, so each id is returned once. Commands the model left in
@@ -3624,6 +3640,9 @@ test "a cancel takes only the running commands steering detached in its turn" {
     // An ended command and an unknown id take no mark.
     runtime.markSteeringDetached("ended", 7);
     runtime.markSteeringDetached("missing", 7);
+    try std.testing.expect(runtime.hasSteeringDetached(7));
+    try std.testing.expect(runtime.hasSteeringDetached(8));
+    try std.testing.expect(!runtime.hasSteeringDetached(9));
 
     const taken = try runtime.takeSteeringDetached(alloc, 7);
     defer {
@@ -3632,6 +3651,8 @@ test "a cancel takes only the running commands steering detached in its turn" {
     }
     try std.testing.expectEqual(@as(usize, 1), taken.len);
     try std.testing.expectEqualStrings("steered-in-7", taken[0]);
+    // A taken mark is gone, so nothing of turn 7 is left to stop.
+    try std.testing.expect(!runtime.hasSteeringDetached(7));
 
     // Each id is taken once, and a turn with no steered command takes none.
     const again = try runtime.takeSteeringDetached(alloc, 7);
