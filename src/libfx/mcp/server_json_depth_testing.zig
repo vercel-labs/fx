@@ -4,8 +4,8 @@
 //! `features/tools.zig`, `elicitation.zig` and `server_json_depth.zig`, and the fuzz target.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 
 /// Which containers a nested text is made of.
 pub const Shape = enum(u8) { objects, arrays, mixed };

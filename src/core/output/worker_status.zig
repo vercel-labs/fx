@@ -1,25 +1,26 @@
 const std = @import("std");
 const activity_runtime = @import("activity_runtime.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 
 /// The warning sign before a waiting or "needs you" status.
 const warning_sign = "⚠ ";
 /// The thinking row's bullet, before a request that is on the wire again.
 const live_bullet = "• ";
-const label_capacity = types.RouteRecoveryStatus.label_max_bytes + @max(warning_sign.len, live_bullet.len);
+const label_capacity = route_recovery_status.RouteRecoveryStatus.label_max_bytes + @max(warning_sign.len, live_bullet.len);
 
 /// The status row for a route recovery status. A recovery-module status shows
 /// its `text`, or its `short` form when the row is narrower than `text`,
 /// behind the sign its tone calls for. The module refreshes its own countdown
 /// once a second, so the row never computes time itself.
 const RouteRecoveryStatus = struct {
-    status: types.RouteRecoveryStatus,
+    status: route_recovery_status.RouteRecoveryStatus,
     label: [label_capacity]u8 = undefined,
     label_len: usize = 0,
     short: [label_capacity]u8 = undefined,
     short_len: usize = 0,
 
-    fn init(status: types.RouteRecoveryStatus) RouteRecoveryStatus {
+    fn init(status: route_recovery_status.RouteRecoveryStatus) RouteRecoveryStatus {
         var result = RouteRecoveryStatus{ .status = status };
         if (status.fromModule()) {
             const sign = switch (status.tone()) {
@@ -88,7 +89,7 @@ pub const State = union(enum) {
         };
     }
 
-    pub fn set_route_recovery(self: *State, status: types.RouteRecoveryStatus) void {
+    pub fn set_route_recovery(self: *State, status: route_recovery_status.RouteRecoveryStatus) void {
         self.* = .{ .route_recovery = RouteRecoveryStatus.init(status) };
     }
 
@@ -153,7 +154,7 @@ fn store_label(buffer: []u8, len: *usize, label: []const u8) void {
     len.* = label.len;
 }
 
-const testText = types.testRecoveryText;
+const testText = route_recovery_status.testRecoveryText;
 
 fn expectLabel(state: *const State, label: []const u8, short: ?[]const u8, tone: activity_runtime.ActivityProjection.Tone) !void {
     switch (state.projection().?) {

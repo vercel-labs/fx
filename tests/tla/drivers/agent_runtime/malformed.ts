@@ -69,8 +69,8 @@ const KINDS: Kind[] = ["tool", "text", "malformed", "malformed_bare", "search_fa
 const MODEL_KINDS = [...KINDS, "unsafe_failed"];
 const LIMITS = [0, 1, 2];
 const MODEL = "google/gemini-4-carbon";
-// What fx sends back (src/core/agent/runtime/orchestrator.zig and
-// src/core/agent/runtime/resend_strategy.zig).
+// What fx sends back (src/libfx/agent/runtime/orchestrator.zig and
+// src/libfx/agent/runtime/resend_strategy.zig).
 const FEEDBACK = "could not be read";
 const FEEDBACK_AGAIN = "could not be read again";
 const SEARCH = "search again if you still need one";

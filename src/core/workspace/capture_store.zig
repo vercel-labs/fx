@@ -65,14 +65,14 @@
 //! that point at it never share a capture index or a ref.
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const testing_fifo = @import("../shared/testing_fifo.zig");
+const io_mod = @import("shared").io;
+const testing_fifo = @import("shared").testing_fifo;
 const safe_git = @import("../shell_command/safe_git.zig");
 const indexer = @import("../indexer/indexer.zig");
 const policy = @import("workspace_capture.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const debug_trace = @import("shared").debug_trace;
+const sort_utils = @import("shared").sort_utils;
+const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 
 const Allocator = std.mem.Allocator;
 
@@ -4634,7 +4634,7 @@ fn encodeRecordCase(alloc: Allocator) !void {
 }
 
 test "capture store: encoding a record releases its memory at every failure point" {
-    try testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, encodeRecordCase, .{});
+    try testing.checkAllAllocationFailures(@import("shared").testing_allocator.no_resize, encodeRecordCase, .{});
 }
 
 test "capture store: a capture over the untracked limit encodes into a record the session takes" {

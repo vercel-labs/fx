@@ -26,13 +26,13 @@ import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-se
 
 const TIMEOUT = 15_000;
 /** What fx says when it cannot connect to the model catalog and withholds
- * earlier images (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
+ * earlier images (`catalogDownNotice` in `src/libfx/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_IMAGE_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so earlier images aren't reaching the model until it loads. Check your network connection or firewall.";
 const CATALOG_CONNECT_IMAGE_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so earlier images aren't reaching the model and fast mode is off until it loads. Check your network connection or firewall.";
 /** The line before the error for an image attached this turn
- * (`catalogUnreachableImageLine` in `src/core/agent/runtime/orchestrator.zig`). */
+ * (`catalogUnreachableImageLine` in `src/libfx/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_ATTACHED_IMAGE_LINE =
   "fx couldn't connect to AI Gateway to load the model catalog, so it couldn't confirm that this model accepts images. Check your network connection or firewall.";
 const GLM_MODEL = "zai/glm-5.2-fast";
@@ -613,7 +613,7 @@ function promptParts(body: string): Array<Record<string, unknown>> {
 }
 
 /** What Vision hands the model after a failed read (`outage_system_notice` in
- * `src/core/agent/runtime/vision_executor.zig`). */
+ * `src/libfx/agent/runtime/vision_executor.zig`). */
 const VISION_OUTAGE_NOTICE =
   "None of the requested images were read by Vision. You may retry Vision, change strategy, or answer without making visual claims.";
 

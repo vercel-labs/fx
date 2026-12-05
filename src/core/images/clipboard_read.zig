@@ -15,9 +15,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("image_attachments.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;

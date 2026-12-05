@@ -24,7 +24,9 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^\.\./\.\./core/(shared/(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)|config/(model_capabilities|model_provider))\.zig$'
+allowed='^\.\./\.\./core/config/(model_capabilities|model_provider)\.zig$'
+# The shared basics, which the compactor takes from the shared module by name.
+shared_allowed='^shared\.(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)$'
 reaching_out=""
 inside_imports="$(zig_imports -- "$folder")"
 while IFS= read -r line; do
@@ -34,6 +36,18 @@ while IFS= read -r line; do
     reaching_out+="$line"$'\n'
   fi
 done < <(saved_imports "$inside_imports" | grep -E '@import\("\.\./[^"]+"\)$' || true)
+inside_files=()
+while IFS= read -r -d '' file; do
+  inside_files+=("$file")
+done < <(git ls-files -z -- "$folder/*.zig")
+if ((${#inside_files[@]} > 0)); then
+  while IFS= read -r line; do
+    member="${line##*:}"
+    if [[ ! "$member" =~ $shared_allowed ]]; then
+      reaching_out+="$line"$'\n'
+    fi
+  done < <(zig_module_members_in shared "${inside_files[@]}")
+fi
 if [[ -n "$reaching_out" ]]; then
   printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" >&2
   exit 1

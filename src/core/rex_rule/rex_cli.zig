@@ -3,8 +3,8 @@
 //! exit path kills that group and reaps the child before the call returns.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const apply = @import("apply.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const records = @import("records.zig");

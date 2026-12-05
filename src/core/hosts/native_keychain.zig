@@ -1,11 +1,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("host.zig");
-const io_mod = @import("../shared/io.zig");
-const select_watch = @import("../shared/select_watch.zig");
+const debug_trace = @import("shared").debug_trace;
+const host = @import("../../libfx/lib.zig").host;
+const io_mod = @import("shared").io;
+const select_watch = @import("shared").select_watch;
 const secret = @import("../auth/secret.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const err_sec_success: i32 = 0;
 const err_sec_item_not_found: i32 = -25300;

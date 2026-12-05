@@ -1,21 +1,21 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
-const host_target = @import("../../core/hosts/target.zig");
+const host_target = @import("shared").target;
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_contract = @import("../../core/execution/command_contract.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const config_runtime = @import("../../core/config/config_runtime.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
-const quiet_notice = @import("../../core/execution/quiet_notice.zig");
+const quiet_notice = @import("shared").quiet_notice;
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
-const mcp_call_capability = @import("../../core/tooling/tooling.zig").mcp_call_capability;
-const io_mod = @import("../../core/shared/io.zig");
-const testing_threads = @import("../../core/shared/testing_threads.zig");
-const self_exe = @import("../../core/shared/self_exe.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
+const mcp_call_capability = @import("../../libfx/tools/tools.zig").mcp_call_capability;
+const io_mod = @import("shared").io;
+const testing_threads = @import("shared").testing_threads;
+const self_exe = @import("shared").self_exe;
+const mem_utils = @import("shared").mem_utils;
 const pathing = @import("../../core/workspace/pathing.zig");
 const terminal_identity = @import("../../core/terminal/identity.zig");
 const terminal_action_executor = @import("../../core/terminal/action_executor.zig");
@@ -24,20 +24,20 @@ const terminal_operation = @import("../../core/terminal/operation.zig");
 const terminal_store = @import("../../core/terminal/store.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 const terminal_contracts = @import("../../core/terminal/contracts.zig");
 const tool_admission = @import("../../host/tools/tool_admission.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
-const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
-const text_utils = @import("../../core/shared/text_utils.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const result_commit = @import("../../core/tooling/tooling.zig").result_commit;
-const result_store = @import("../../core/session/result_store.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const types = @import("../../core/shared/types.zig");
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
+const text_utils = @import("shared").text_utils;
+const model_context_encoding = @import("shared").model_context_encoding;
+const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
+const result_store = @import("../../libfx/session/session.zig").result_store;
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
+const types = @import("shared").types;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const sandbox_runner = @import("../../core/runner/runner.zig");
 
@@ -2845,7 +2845,7 @@ fn publishSnapshotMetadata(
 /// A running result carries metadata only when its wait ended past the quiet
 /// limit after seeing the command under it: the command and its quiet time, for
 /// the note fx relays to a subagent's parent (`noteChildQuiet` in
-/// `src/core/subagent/tool_host.zig`).
+/// `src/host/subagent/tool_host.zig`).
 fn publishQuietCrossing(
     ctx: tool_dispatch.DispatchContext,
     snapshot: managed_execution.Snapshot,
@@ -3114,7 +3114,7 @@ fn hasUsageBannerOutput(output: []const u8) bool {
 /// captured command also says how long it has run (`running_ms`) and printed
 /// nothing (`quiet_ms`), and once that quiet time reaches the limit,
 /// `quiet_notice` asks the model to check it
-/// (`src/core/execution/quiet_notice.zig`).
+/// (`src/core/shared/quiet_notice.zig`).
 fn formatSnapshotRaw(
     alloc: Allocator,
     snapshot: managed_execution.Snapshot,
@@ -5784,7 +5784,7 @@ const TtySteeringCancelTest = struct {
     cancel: ?*std.atomic.Value(bool),
 
     fn init(self: *TtySteeringCancelTest) !void {
-        const host = @import("../../core/hosts/host.zig");
+        const host = @import("../../libfx/lib.zig").host;
         if (comptime !host.terminalSupportForOs(builtin.target.os.tag).isSupported()) {
             return error.SkipZigTest;
         }

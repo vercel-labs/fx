@@ -1437,7 +1437,7 @@ describe("mods change a running fx", () => {
     // Another process holds the pin locks of four mods. A refresh waits up to
     // 2 s for each pin (`src/core/mods/pins.zig` default_lock_deadline_ms), so
     // the prompt's refresh takes about 8 s. The prompt goes after 5 s with the
-    // catalog fx has (`src/core/session/submission_state.zig` skill_refresh_wait_ms),
+    // catalog fx has (`src/libfx/session/submission_state.zig` skill_refresh_wait_ms),
     // and the refresh's catalog reaches a later prompt.
     let replies = 0;
     const f = fixture(body => completion(body.model, `locked reply ${++replies}`));

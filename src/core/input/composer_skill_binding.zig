@@ -1,5 +1,5 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const composer_insertion = @import("composer_insertion.zig");
 const edit_history = @import("edit_history.zig");
 const editor_state = @import("editor_state.zig");

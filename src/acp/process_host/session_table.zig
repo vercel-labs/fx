@@ -7,8 +7,8 @@
 //! of its steps, and never holds it while it takes a session's `audience_mutex`.
 
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const prompt_test_controls = @import("../../protocol/libfx/prompt_test_controls.zig");
 
 const Allocator = std.mem.Allocator;

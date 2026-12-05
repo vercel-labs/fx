@@ -24,16 +24,16 @@
 //! the store, so every compaction and every test runs this same code.
 
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const checkpoint = @import("checkpoint.zig");
 const ledger = @import("ledger.zig");
 const progress = @import("progress.zig");
 const lint = @import("lint.zig");
 const compacted_records = @import("records.zig");
 const trace = @import("trace.zig");
-const token_estimate = @import("../../core/shared/token_estimate.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const token_estimate = @import("shared").token_estimate;
+const text_utils = @import("shared").text_utils;
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

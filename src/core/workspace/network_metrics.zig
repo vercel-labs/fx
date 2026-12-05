@@ -7,9 +7,9 @@
 // report however many calls succeed after it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 pub const max_model_len: usize = 64;
 pub const max_error_len: usize = 48;

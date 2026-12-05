@@ -90,7 +90,7 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const KINDS: Kind[] = ["latin", "nonlatin", "unclear", "tool_latin", "tool_nonlatin"];
 const MODEL = "openai/gpt-5.5";
-// The correction fx adds after it drops a reply (src/core/agent/runtime/orchestrator.zig).
+// The correction fx adds after it drops a reply (src/libfx/agent/runtime/orchestrator.zig).
 const CORRECTION = "The previous candidate used a different language";
 const CONTROL = "<response_language_control>";
 // The notice fx prints when it ends a turn for its language.

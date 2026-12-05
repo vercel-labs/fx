@@ -1,10 +1,10 @@
 const std = @import("std");
 
 const builtin_tools = @import("tools.zig");
-const mode_contract = @import("../core/modes/mode_contract.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
-const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
-const tool_projection = @import("../core/tooling/tooling.zig").tool_projection;
+const mode_contract = @import("../libfx/modes/modes.zig").mode_contract;
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
+const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
+const tool_projection = @import("../libfx/tools/tools.zig").tool_projection;
 
 pub const ModeSpec = mode_contract.ModeSpec;
 pub const ToolPolicy = mode_contract.ToolPolicy;

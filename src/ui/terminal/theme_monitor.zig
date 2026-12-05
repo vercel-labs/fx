@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("clipboard_protocol.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const mode_rearm = @import("mode_rearm.zig");
 const theme_protocol = @import("theme_protocol.zig");
 

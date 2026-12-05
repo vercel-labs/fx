@@ -1,24 +1,24 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const profiles = @import("../profiles/profiles.zig");
-const shared_theme = @import("../shared/theme.zig");
+const theme_loading = @import("../../host/theme/theme_loading.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const agent_steps = @import("../config/agent_steps.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const settings_messages = @import("settings_messages.zig");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mcp_health = @import("../../libfx/lib.zig").mcp_health;
 const config_file = @import("../mcp_host/config_file.zig");
 const project_config = @import("../../libfx/lib.zig").mcp_project_config;
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const configured_provider = @import("../config/configured_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
@@ -817,7 +817,7 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
     }
 
-    const theme_clashes = try shared_theme.findModClashesIn(alloc, user_themes, mods_dir);
+    const theme_clashes = try theme_loading.findModClashesIn(alloc, user_themes, mods_dir);
     defer {
         for (theme_clashes) |*c| c.deinit(alloc);
         alloc.free(theme_clashes);
@@ -1395,7 +1395,7 @@ fn releaseChecks(alloc: Allocator, checks: *std.ArrayList(Check)) void {
 
 /// Every check below is built under an allocator that fails at each allocation in turn, which a leak in any of
 /// them shows as a leak of the test allocator. Each one runs to the end when nothing fails.
-const checks_oom_allocator = @import("../shared/testing_allocator.zig").no_resize;
+const checks_oom_allocator = @import("shared").testing_allocator.no_resize;
 
 /// A message written through a writer that can't grow reports `WriteFailed`; it is the allocation that failed.
 fn outOfMemory(err: anyerror) anyerror {
@@ -1475,7 +1475,7 @@ test "an old yolo check that runs out of memory at any allocation leaks nothing"
 fn checkMissingAuthCommand(alloc: Allocator, registry: *const configured_provider.Registry) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
-    const provider = try model_provider.parse("missing").?.bind(registry.*);
+    const provider = try model_provider.bind(model_provider.parse("missing").?, registry.*);
     try appendAuthCheck(&checks, alloc, .{ .active_source = .configured }, provider, registry);
     try std.testing.expectEqual(CheckStatus.fail, checks.items[0].status);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "providers.missing.auth.command") != null);
@@ -1706,7 +1706,7 @@ test "doctor reports command auth program resolution without running it" {
                 for (checks.items) |*entry| entry.deinit(a);
                 checks.deinit(a);
             }
-            const provider = (try model_provider.parse(id).?.bind(reg.*));
+            const provider = (try model_provider.bind(model_provider.parse(id).?, reg.*));
             try appendAuthCheck(&checks, a, .{ .active_source = .configured }, provider, reg);
             try std.testing.expectEqual(@as(usize, 1), checks.items.len);
             const result = checks.items[0];

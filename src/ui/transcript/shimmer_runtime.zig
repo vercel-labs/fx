@@ -1,8 +1,8 @@
 // Activity rendering is surface-owned.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const display_width = @import("../../core/shared/display_width.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
 const render_request = @import("../render_request.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");

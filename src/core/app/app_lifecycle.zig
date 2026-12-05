@@ -1,26 +1,26 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const model_provider = @import("../config/model_provider.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const process_group = @import("../shared/process_group.zig");
-const request_recovery = @import("../../libfx/lib.zig").request_recovery;
-const profile_paths = @import("../shared/profile_paths.zig");
+const debug_trace = @import("shared").debug_trace;
+const process_group = @import("shared").process_group;
+const close_active_requests = @import("../../libfx/lib.zig").closeActiveRequests;
+const profile_paths = @import("shared").profile_paths;
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const shared_theme = @import("../shared/theme.zig");
+const shared_theme = @import("shared").theme;
 const record_tape = @import("../workspace/record_tape.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const startup_state = @import("../config/startup_state.zig");
 const ui_render = @import("../../ui/render.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
-const test_pty = @import("../shared/test_pty.zig");
+const test_pty = @import("shared").test_pty;
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 const program_status = @import("../../ui/terminal/program_status.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
@@ -105,7 +105,7 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 /// a logout, or a reboot. The handler only wakes `closerMain`, which saves
 /// the model request in flight outside signal context, marked as a clean
 /// close, so the next launch
-/// resumes it without counting a crash (`RequestRecovery.closeActive`,
+/// resumes it without counting a crash (`libfx.closeActiveRequests`,
 /// `tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). It then restores
 /// the terminal and re-raises as the handler did before. Without that
 /// thread, the handler restores and re-raises itself. A terminal that hangs
@@ -131,7 +131,7 @@ fn closerMain() void {
         return;
     }
     const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
-    const saved = request_recovery.RequestRecovery.closeActive();
+    const saved = close_active_requests();
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
     // After the save, so a helper killed here cannot change the saved
     // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
@@ -162,7 +162,7 @@ pub fn closeOnHangup(turn_running: bool) void {
         process_group.stopAll();
         return;
     }
-    const saved = request_recovery.RequestRecovery.closeActive();
+    const saved = close_active_requests();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     process_group.stopAll();
     if (io_mod.getenv("TMUX") != null) {

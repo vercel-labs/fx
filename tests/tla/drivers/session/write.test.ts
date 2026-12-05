@@ -3,7 +3,7 @@
 // compaction, while fx waits for the compaction's notes (the compactor has
 // kept its records by then, so a subagent's finish line takes them), during
 // the compaction's write of main's session, or after it. The session's write
-// control (src/core/session/write_test_controls.zig) holds every write that
+// control (src/libfx/session/write_test_controls.zig) holds every write that
 // took due compactor records, so the driver lets the held writes go one at a
 // time, in the order a walk names, and waits for each one's batch to land
 // before the next. It records what fx did, from fx's own files only: each

@@ -1,8 +1,8 @@
 const std = @import("std");
 const activity_overlay = @import("activity_overlay.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const frame_layout = @import("frame_layout.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const paint_plan = @import("paint_plan.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
