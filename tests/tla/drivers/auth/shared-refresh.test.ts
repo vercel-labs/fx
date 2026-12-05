@@ -216,18 +216,24 @@ async function drive(scenario: Scenario): Promise<Verdict> {
   let hold: Hold | undefined;
   issuerHold = () => Promise.resolve();
   const before = scenario.issuer?.beforeAnswer;
-  const world = startSharedLoginWorld({
-    home,
-    provider: scenario.provider,
-    issuer: {
-      ...scenario.issuer,
-      beforeAnswer: async (index) => {
-        await before?.(index);
-        await issuerHold(index);
+  let world: SharedLoginWorld;
+  try {
+    world = startSharedLoginWorld({
+      home,
+      provider: scenario.provider,
+      issuer: {
+        ...scenario.issuer,
+        beforeAnswer: async (index) => {
+          await before?.(index);
+          await issuerHold(index);
+        },
       },
-    },
-    hold: (label, attempt) => hold?.(label, attempt),
-  });
+      hold: (label, attempt) => hold?.(label, attempt),
+    });
+  } catch (error) {
+    rmSync(home, { recursive: true, force: true });
+    throw error;
+  }
   const labels = Array.from({ length: scenario.procs }, (_, i) => `p${i + 1}`);
   try {
     await scenario.drive(world, (h) => {
