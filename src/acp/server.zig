@@ -7306,20 +7306,22 @@ fn answerClientId(extensions: sh_fx.Set, id: connection.ConnectionId) ?u64 {
 /// so the two always agree. It reads `cfg`, and the client's listed extensions
 /// for the client id, which `handleInitialize` sets before the answer.
 fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
-    return .{
+    return acp_types.answerCapabilities(.{
         .image_prompts = !host_target.is_wasm,
+        .prompt_object = true,
+        .mcp_object = true,
         .mcp_servers = state.host.cfg.allowsAcpMcp(),
-        .extensions = agentExtensions(state.host.cfg.minimalKernel()),
-        .session_delete = host_target.is_wasm,
-        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
-        .session_status = !host_target.is_wasm,
-        .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
-        .client_id = answerClientId(state.extensions, state.connection_id),
-    };
+        .session_object = true,
+        .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
+        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
+        .session_delete = host_target.is_wasm,
+        .session_status = !host_target.is_wasm,
+        .extensions = agentExtensions(state.host.cfg.minimalKernel()),
+    }, null, answerClientId(state.extensions, state.connection_id));
 }
 
 /// The extensions fx lists at `initialize`. `fx acp` steers through

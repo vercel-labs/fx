@@ -429,6 +429,10 @@ pub const LeaderMeta = struct {
 
 pub const AgentCapabilities = struct {
     image_prompts: bool,
+    /// Writes `promptCapabilities`, and `mcpCapabilities` and `sessionCapabilities` below.
+    prompt_object: bool = true,
+    mcp_object: bool = true,
+    session_object: bool = true,
     /// Accepts client `mcpServers` on session setup.
     mcp_servers: bool = true,
     /// The extensions fx lists in `agentCapabilities._meta`.
@@ -451,24 +455,68 @@ pub const AgentCapabilities = struct {
     client_id: ?u64 = null,
 };
 
+/// What a host serves over `initialize`. `answerCapabilities` turns it into the values an answer
+/// writes, so a host names only what it serves: an unserved capability is left out, and its ACP
+/// default (no image, no MCP server, no session list) applies.
+pub const Served = struct {
+    image_prompts: bool = false,
+    /// The `promptCapabilities` object is written. A host that serves no prompt leaves it out.
+    prompt_object: bool = false,
+    /// The `mcpCapabilities` object is written.
+    mcp_object: bool = false,
+    mcp_servers: bool = false,
+    mcp_sse: bool = false,
+    mcp_over_acp: bool = false,
+    /// The `sessionCapabilities` object is written (list, resume, and close with it).
+    session_object: bool = false,
+    system_prompt: bool = false,
+    session_delete: bool = false,
+    session_status: bool = false,
+    extensions: sh_fx.Set = .empty,
+};
+
+/// The capability values a host with `served` answers `initialize` with. The leader entry and the
+/// caller's client id are per connection, so the caller gives them.
+pub fn answerCapabilities(served: Served, leader: ?LeaderMeta, client_id: ?u64) AgentCapabilities {
+    return .{
+        .image_prompts = served.image_prompts,
+        .prompt_object = served.prompt_object,
+        .mcp_object = served.mcp_object,
+        .mcp_servers = served.mcp_servers,
+        .mcp_sse = served.mcp_sse,
+        .mcp_over_acp = served.mcp_over_acp,
+        .session_object = served.session_object,
+        .system_prompt = served.system_prompt,
+        .session_delete = served.session_delete,
+        .session_status = served.session_status,
+        .extensions = served.extensions,
+        .leader = leader,
+        .client_id = client_id,
+    };
+}
+
 /// The answer to `initialize`. `agent_version` is fx's version, sent in `agentInfo`.
 pub fn writeInitializeResponse(w: *std.Io.Writer, agent_version: []const u8, capabilities: AgentCapabilities) !void {
-    const mcp_servers = if (capabilities.mcp_servers) "true" else "false";
     try w.writeAll("{\"protocolVersion\":");
     try w.print("{d}", .{protocol_version});
-    try w.writeAll(",\"agentCapabilities\":{");
-    try w.writeAll("\"loadSession\":true,");
-    try w.print("\"promptCapabilities\":{{\"image\":{s},\"audio\":false,\"embeddedContext\":true}},", .{if (capabilities.image_prompts) "true" else "false"});
-    try w.print("\"mcpCapabilities\":{{\"http\":{s},\"sse\":{s},\"acp\":{s}}},", .{
-        mcp_servers,
-        if (capabilities.mcp_servers and capabilities.mcp_sse) "true" else "false",
-        if (capabilities.mcp_over_acp) "true" else "false",
-    });
-    try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
-    if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
-    if (capabilities.session_delete) try w.writeAll(",\"delete\":{}");
-    if (capabilities.session_status) try w.writeAll(",\"status\":{}");
-    try w.writeByte('}');
+    try w.writeAll(",\"agentCapabilities\":{\"loadSession\":true");
+    if (capabilities.prompt_object) {
+        try w.print(",\"promptCapabilities\":{{\"image\":{s},\"audio\":false,\"embeddedContext\":true}}", .{if (capabilities.image_prompts) "true" else "false"});
+    }
+    if (capabilities.mcp_object) {
+        try w.print(",\"mcpCapabilities\":{{\"http\":{s},\"sse\":{s},\"acp\":{s}}}", .{
+            if (capabilities.mcp_servers) "true" else "false",
+            if (capabilities.mcp_servers and capabilities.mcp_sse) "true" else "false",
+            if (capabilities.mcp_over_acp) "true" else "false",
+        });
+    }
+    if (capabilities.session_object) {
+        try w.writeAll(",\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
+        if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
+        if (capabilities.session_delete) try w.writeAll(",\"delete\":{}");
+        if (capabilities.session_status) try w.writeAll(",\"status\":{}");
+        try w.writeByte('}');
+    }
     try writeExtensionList(w, capabilities.extensions);
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(agent_version, w);
