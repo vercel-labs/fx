@@ -271,7 +271,8 @@ Heavy comparisons use at least 50 measured samples for each artifact and alterna
 The heavy benchmarks are trained once by the candidate coordinator, not rebuilt
 by measurement jobs. For each benchmark, the coordinator selects only functions
 inside the workload's owned source families that remain speed-shaped in the
-benchmark's profile-use IR. Counts enter the production profile only when the
+benchmark's profile-use IR, or that were hot above the benchmark's cold cutoff
+and inlined away by `-O2`. Counts enter the production profile only when the
 production and benchmark records have the same LLVM function hash and counter
 layout. Counts are normalized against the production profile's cold cutoff so a
 synthetic benchmark cannot dominate ordinary product behavior. The final
