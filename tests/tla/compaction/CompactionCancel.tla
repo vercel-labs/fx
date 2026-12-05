@@ -12,16 +12,45 @@
 (* retry status before the compaction, as when it failed once and was then *)
 (* refused for its size.                                                   *)
 (*                                                                         *)
+(* With SaveFaults, the summary's save can also fail with an I/O fault     *)
+(* (`session_adapter.writeMayHaveLanded`): some or all of its line may be  *)
+(* in the log, and the session refuses every later write (D29, D40).       *)
+(*                                                                         *)
 (* What must hold:                                                         *)
 (*   PromptKept            the turn's prompt is in the session log however *)
 (*                         the turn ends, and after a crash                *)
 (*   FinishedKept          notes the model wrote whole are never thrown    *)
-(*                         away: the summary they make is saved            *)
-(*   CancelEndsInterrupted a cancelled turn ends as interrupted            *)
+(*                         away: the summary they make is saved, unless    *)
+(*                         its save failed                                 *)
+(*   CancelEndsInterrupted a cancelled turn ends as interrupted, unless    *)
+(*                         the save failed first                           *)
 (*   NothingSentAfterCancel no request is built or sent for a cancel that *)
 (*                         came before the build began, on any provider    *)
 (*   RecoveryNeverFailsOnCancel a cancelled turn never reports its        *)
-(*                         request as failed                               *)
+(*                         request as failed, unless the save failed       *)
+(*   FaultSaysReopen       a turn whose save failed tells the person to    *)
+(*                         reopen the session: only a reopen reads what    *)
+(*                         the log holds, and a retry in this process      *)
+(*                         cannot save                                     *)
+(*   NoWriteAfterFault     a turn with nothing else to save gets no other  *)
+(*                         write: none can land, and its failure would     *)
+(*                         hide the first. A turn that holds work of its   *)
+(*                         own, such as a context note, still saves it as  *)
+(*                         failed (`finishExecutionOnlyFailureIfNeeded`);  *)
+(*                         that write fails with the fault's cause (D40),  *)
+(*                         which the TUI's save notice names               *)
+(*                                                                         *)
+(* FaultHandling selects what fx does after the fault. "uncertain" is the  *)
+(* design: the save reports `SessionPersistenceUncertain`, which the turn  *)
+(* treats as a session write failure (`sessionWriteFailure`), and the      *)
+(* compaction row says to reopen. "today" is fx before it: the raw fault   *)
+(* reads as a plain failure, so the row says to try /compact again and the *)
+(* turn tries to save itself as failed (`persistFailedTurnOnce`). The rest *)
+(* are planted bugs: "label_only" says to reopen but still writes,         *)
+(* "quiet_retry" writes nothing but says to try again, and "first_only"    *)
+(* says to reopen after the fault but to try again after another           *)
+(* compaction in the same process, as fx did before the record store       *)
+(* asked whether the session still takes writes (`BlobHost.putRecord`).    *)
 (*                                                                         *)
 (* Code: the save as the turn starts (`persistPromptAtStart` in           *)
 (* src/core/agent/runtime/orchestrator.zig), the follow-up                 *)
@@ -47,9 +76,14 @@ CONSTANTS
     KeepsFinished,
     \* Each attempt of the request looks at the cancel before it builds the
     \* request, so a cancel seen there builds and sends nothing.
-    ChecksEachAttempt
+    ChecksEachAttempt,
+    \* The summary's save can fail with an I/O fault.
+    SaveFaults,
+    \* What fx does after that fault; see the header.
+    FaultHandling
 
-ASSUME {SavesAtStart, KeepsFinished, ChecksEachAttempt} \subseteq BOOLEAN
+ASSUME {SavesAtStart, KeepsFinished, ChecksEachAttempt, SaveFaults} \subseteq BOOLEAN
+ASSUME FaultHandling \in {"uncertain", "today", "label_only", "quiet_retry", "first_only"}
 
 \* "gateway": the build returns a cancel it sees. "other": the build does
 \* not look at the cancel.
@@ -66,10 +100,16 @@ VARIABLES
     logSummary,  \* the summary is in the session log
     ending,      \* how the log ends the turn: "open", "interrupted", "failed", "done"
     provider,    \* the provider the turn's requests go to
-    recovery     \* the request's retry status: "none" shown, "shown", or
+    recovery,    \* the request's retry status: "none" shown, "shown", or
                  \* how it ended: "cancelled", "failed", "recovered"
+    faulted,     \* the summary's save failed with an I/O fault
+    told,        \* what fx told the person after it: "none", "reopen", "retry"
+    wroteAfterFault, \* fx tried another write for the turn after it
+    work,        \* the turn holds steps or notes of its own to save
+    again        \* another compaction ran in the same process after the fault
 
-vars == <<phase, cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery>>
+faultVars == <<faulted, told, wroteAfterFault, work, again>>
+vars == <<phase, cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery, faulted, told, wroteAfterFault, work, again>>
 
 TypeOK ==
     /\ phase \in Phases
@@ -81,6 +121,11 @@ TypeOK ==
     /\ ending \in {"open", "interrupted", "failed", "done"}
     /\ provider \in Providers
     /\ recovery \in {"none", "shown", "cancelled", "failed", "recovered"}
+    /\ faulted \in BOOLEAN
+    /\ told \in {"none", "reopen", "retry"}
+    /\ wroteAfterFault \in BOOLEAN
+    /\ work \in BOOLEAN
+    /\ again \in BOOLEAN
 
 \* The first notes request is out. The turn was saved first, or not.
 Init ==
@@ -93,6 +138,11 @@ Init ==
     /\ ending = "open"
     /\ provider \in Providers
     /\ recovery \in {"none", "shown"}
+    /\ faulted = FALSE
+    /\ told = "none"
+    /\ wroteAfterFault = FALSE
+    /\ work \in BOOLEAN
+    /\ again = FALSE
 
 \* A shown status ends as `kind`; with none shown there is nothing to end.
 Settle(kind) == IF recovery = "shown" THEN kind ELSE recovery
@@ -164,6 +214,34 @@ Commit ==
             /\ UNCHANGED <<logPrompt, ending, recovery>>
     /\ UNCHANGED <<cancelled, cancelledAt, notes, provider>>
 
+\* The summary's save fails with an I/O fault, which ends the turn
+\* (`compactWithProgress`, then the error branch of `processQueuedPrompt`):
+\* the log may hold all, part, or none of its line, and it ends the turn as
+\* it was, since no later write can land. A finished summary is saved even
+\* after a cancel, so the fault can come then too.
+SaveFault ==
+    /\ SaveFaults
+    /\ phase = "summary"
+    /\ ~(cancelled /\ ~KeepsFinished)
+    /\ faulted' = TRUE
+    /\ logSummary' \in BOOLEAN
+    /\ phase' = "ended"
+    /\ recovery' = Settle("failed")
+    /\ told' = IF FaultHandling \in {"uncertain", "label_only", "first_only"} THEN "reopen" ELSE "retry"
+    /\ wroteAfterFault' = (work \/ FaultHandling \in {"today", "label_only"})
+    /\ UNCHANGED <<cancelled, cancelledAt, notes, logPrompt, ending, provider, work, again>>
+
+\* Another compaction in the same process after the fault, a second
+\* /compact or the next turn's own: the session refuses its record and
+\* summary writes (D40), so it saves nothing and says what the first said.
+CompactAgain ==
+    /\ phase = "ended"
+    /\ faulted
+    /\ ~again
+    /\ again' = TRUE
+    /\ told' = IF FaultHandling = "first_only" THEN "retry" ELSE told
+    /\ UNCHANGED <<phase, cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery, faulted, wroteAfterFault, work>>
+
 \* The summary is installed, and the request's next attempt begins.
 Install ==
     /\ phase = "installed"
@@ -217,21 +295,28 @@ Crash ==
     /\ UNCHANGED <<cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery>>
 
 Next ==
-    \/ Cancel \/ NotesBack \/ NotesBackCancelled \/ NotesCancelled
-    \/ FollowUpEnds \/ FollowUpCancelled \/ Commit \/ Install
-    \/ AttemptCancelled \/ Build \/ BuildCancelled \/ Send \/ Reply \/ Crash
+    \/ /\ \/ Cancel \/ NotesBack \/ NotesBackCancelled \/ NotesCancelled
+          \/ FollowUpEnds \/ FollowUpCancelled \/ Commit \/ Install
+          \/ AttemptCancelled \/ Build \/ BuildCancelled \/ Send \/ Reply \/ Crash
+       /\ UNCHANGED faultVars
+    \/ SaveFault
+    \/ CompactAgain
 
 Spec == Init /\ [][Next]_vars
 
 PromptKept == phase \in {"ended", "crashed"} => logPrompt
 
-FinishedKept == phase = "ended" /\ notes = "whole" => logSummary
+FinishedKept == phase = "ended" /\ notes = "whole" /\ ~faulted => logSummary
 
-CancelEndsInterrupted == phase = "ended" /\ cancelled => ending = "interrupted"
+CancelEndsInterrupted == phase = "ended" /\ cancelled /\ ~faulted => ending = "interrupted"
 
 \* A cancel that comes while the request is built is the stream's to end.
 NothingSentAfterCancel == phase \in {"build", "sent"} /\ cancelled => cancelledAt = "build"
 
-RecoveryNeverFailsOnCancel == phase = "ended" /\ cancelled => recovery # "failed"
+RecoveryNeverFailsOnCancel == phase = "ended" /\ cancelled /\ ~faulted => recovery # "failed"
+
+FaultSaysReopen == phase = "ended" /\ faulted => told = "reopen"
+
+NoWriteAfterFault == wroteAfterFault => work
 
 =============================================================================

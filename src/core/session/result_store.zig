@@ -807,6 +807,7 @@ fn compactorStoreError(operation: []const u8, name: []const u8, err: anyerror) c
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.FileNotFound => error.FileNotFound,
+        error.SessionPersistenceUncertain => error.SessionPersistenceUncertain,
         else => {
             compactor.traceLog(true, "record store {s} failed name={s} err={s}", .{ operation, name, @errorName(err) });
             return error.StoreFailed;
