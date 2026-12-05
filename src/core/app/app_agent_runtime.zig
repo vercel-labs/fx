@@ -3393,6 +3393,24 @@ fn expectOnlyOwnStyling(row: []const u8) !void {
     }
 }
 
+/// `row` without fx's own `ESC [ … m` styling, which the command highlighter
+/// also puts between the words of a value. The caller owns the result.
+fn withoutOwnStyling(arena: Allocator, row: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < row.len) {
+        if (row[index] == 0x1b and index + 1 < row.len and row[index + 1] == '[') {
+            var end = index + 2;
+            while (end < row.len and row[end] != 'm') end += 1;
+            index = end + 1;
+            continue;
+        }
+        try out.append(arena, row[index]);
+        index += 1;
+    }
+    return out.items;
+}
+
 // Every value a TUI row names comes from outside fx: the model's arguments,
 // a resolved target, a tool name an MCP server or the model chose. Once core
 // draws these rows, a raw escape in one would reach the terminal (R4.6), so
@@ -3446,7 +3464,10 @@ test "the TUI's tool rows escape every value from outside fx in every state" {
                 std.debug.print("case {s}: row {f}\n", .{ case.call.id, std.json.fmt(row, .{}) });
                 return err;
             };
-            if (case.shows_value) try std.testing.expect(std.mem.find(u8, row, "\\x1b]2;T\\x07") != null);
+            if (case.shows_value and std.mem.find(u8, try withoutOwnStyling(arena, row), "\\x1b]2;T\\x07") == null) {
+                std.debug.print("case {s}: value missing in row {f}\n", .{ case.call.id, std.json.fmt(row, .{}) });
+                return error.TestExpectedVisibleValue;
+            }
         }
     }
 }

@@ -1247,8 +1247,11 @@ pub const mcp_running_label = "Running MCP";
 pub const mcp_ran_label = "Ran MCP";
 
 /// A tool row's status line: a bold label, then the value in tool text.
+/// The label is fx's own words. The value comes from outside fx, such as a
+/// path, a query, or a tool name, so its control bytes are written as
+/// visible escapes; text already escaped stays the same.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
-    return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
+    return alloc.print("● {s}\x1b[0m {s}{f}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, text_utils.terminalSafe(value) });
 }
 
 /// The label of the row a call made through `fx mcp call` ends with.

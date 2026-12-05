@@ -52,7 +52,7 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
-    return arena.print("{s}", .{call.name});
+    return arena.print("{f}", .{text_utils.terminalSafe(call.name)});
 }
 
 /// The call an editor is shown for `call`: for a toolbox run, the tool it
@@ -91,8 +91,10 @@ pub fn describeToolCall(
         };
     }
     if (mcp_identity) |identity| {
+        // The MCP server chose this text; a plain one is shown as it is.
+        const shown = identity.title orelse identity.tool;
         return .{
-            .title = identity.title orelse identity.tool,
+            .title = if (text_utils.isTerminalSafe(shown)) shown else try arena.print("{f}", .{text_utils.terminalSafe(shown)}),
             .meta = .{ .mcp = .{ .server = identity.server, .tool = identity.tool } },
         };
     }

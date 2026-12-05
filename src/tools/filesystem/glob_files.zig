@@ -10,6 +10,7 @@ const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
 const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
 const tool_files = @import("../../core/workspace/tool_files.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -206,12 +207,12 @@ fn formatMatches(
     defer out.deinit();
 
     if (matches.len == 0) {
-        out.writer.print("[glob] no matches for {s}\n", .{pattern}) catch return error.OutOfMemory;
+        out.writer.print("[glob] no matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
         try completeness.writeNotes(&out.writer);
         return try out.toOwnedSlice();
     }
 
-    out.writer.print("[glob] {d} matches for {s}\n", .{ matches.len, pattern }) catch return error.OutOfMemory;
+    out.writer.print("[glob] {d} matches for {f}\n", .{ matches.len, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
     for (matches) |match| {
         out.writer.print(" - {s}\n", .{match}) catch return error.OutOfMemory;
     }
