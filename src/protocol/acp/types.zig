@@ -454,6 +454,14 @@ pub const ToolOutcome = struct {
     /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
     output_file: ?[]const u8 = null,
     output_framed_bytes: ?usize = null,
+    /// fx could not save a `shell` call's whole output, so no `output_file` names it.
+    output_unavailable: bool = false,
+    /// The name under which fx saved a large result whole in the session's store.
+    result_file: ?[]const u8 = null,
+    /// The name under which fx saved a denied or cancelled command's output in the session's store.
+    artifact_file: ?[]const u8 = null,
+    /// The saved call a `read_tool_result` call reopened.
+    opened_record: ?ToolOpenedRecord = null,
     /// The call's result as fx's terminal keeps it for its row and Ctrl+O, or its first part
     /// when the rest follows in updates of their own. Null when that result is empty.
     result_text: ?[]const u8 = null,
@@ -483,6 +491,14 @@ pub fn writeToolPreviewUpdate(w: *std.Io.Writer, tool_call_id: []const u8, previ
     try w.writeAll("}}}}");
 }
 
+/// The saved call a `read_tool_result` call reopened: what the call did (`read`, `search`,
+/// `run`, `fetch`, `edit`, `write`, or `mcp`) and the one argument that names it, with its
+/// secrets masked.
+pub const ToolOpenedRecord = struct {
+    kind: []const u8,
+    target: []const u8,
+};
+
 /// What a web fetch got.
 pub const ToolFetch = struct {
     url: []const u8,
@@ -510,6 +526,8 @@ pub const ToolSubagent = struct {
     delivery: ?[]const u8 = null,
     /// The subagent still runs.
     pending: bool = false,
+    /// The call started its subagent.
+    started: bool = false,
     status: ?ToolSubagentStatus = null,
 };
 
@@ -545,6 +563,10 @@ fn writeToolSubagent(w: *std.Io.Writer, subagent: ToolSubagent) !void {
     }
     if (subagent.pending) {
         try w.writeAll(if (comma) ",\"pending\":true" else "\"pending\":true");
+        comma = true;
+    }
+    if (subagent.started) {
+        try w.writeAll(if (comma) ",\"started\":true" else "\"started\":true");
         comma = true;
     }
     if (subagent.status) |status| {
@@ -611,6 +633,20 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
         try writeJsonStr(name, w);
     }
     if (outcome.output_framed_bytes) |bytes| try w.print(",\"outputFramedBytes\":{d}", .{bytes});
+    if (outcome.output_unavailable) try w.writeAll(",\"outputUnavailable\":true");
+    inline for (.{ .{ "result_file", "resultFile" }, .{ "artifact_file", "artifactFile" } }) |field| {
+        if (@field(outcome, field[0])) |name| {
+            try w.writeAll(",\"" ++ field[1] ++ "\":");
+            try writeJsonStr(name, w);
+        }
+    }
+    if (outcome.opened_record) |record| {
+        try w.writeAll(",\"openedRecord\":{\"kind\":");
+        try writeJsonStr(record.kind, w);
+        try w.writeAll(",\"target\":");
+        try writeJsonStr(record.target, w);
+        try w.writeByte('}');
+    }
     if (outcome.result_text) |text| {
         try w.writeAll(",\"resultText\":");
         try writeJsonStr(text, w);

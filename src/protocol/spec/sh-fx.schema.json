@@ -503,6 +503,7 @@
                 "roster": { "description": "The subagents a successful result lists, in order.", "type": "array", "items": { "type": "string" }, "minItems": 1 },
                 "delivery": { "description": "Where a message went: queued, applied, or notApplied. Later values may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
                 "pending": { "description": "The subagent still runs. Always true when present.", "const": true },
+                "started": { "description": "The call started its subagent. Always true when present.", "const": true },
                 "status": {
                   "description": "The subagent's session title, model, effort and context use when its turn ended.",
                   "type": "object",
@@ -519,6 +520,18 @@
             },
             "outputFile": { "description": "For a shell call: the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as sh.fx/commandResult's outputFile. A name, not a path.", "type": "string", "minLength": 1 },
             "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 },
+            "outputUnavailable": { "description": "For a shell call: fx could not save its whole output. Absent when no saved output applies, or when outputFile names it.", "const": true },
+            "resultFile": { "description": "The name under which fx saved a large result whole in the session's store on the host that runs fx. A name with no path separator, never a path.", "type": "string", "minLength": 1, "pattern": "^[^/\\\\:]+$" },
+            "artifactFile": { "description": "For a denied or cancelled command: the name under which fx saved the output it printed in the session's store on the host that runs fx. A name with no path separator, never a path.", "type": "string", "minLength": 1, "pattern": "^[^/\\\\:]+$" },
+            "openedRecord": {
+              "description": "For a read_tool_result call that reopened a saved call: what that call did and the one argument that names it, with its secrets masked.",
+              "type": "object",
+              "properties": {
+                "kind": { "description": "What the saved call did.", "enum": ["read", "search", "run", "fetch", "edit", "write", "mcp"] },
+                "target": { "description": "The one argument that names the saved call, with its secrets masked. It can hold control bytes.", "type": "string" }
+              },
+              "required": ["kind", "target"]
+            },
             "resultText": { "description": "The call's result as fx's terminal keeps it for the card's row and its full view, or its first part when resultTextContinues is set. Left out when that result is empty.", "type": "string" }
           },
           "required": ["kind"]

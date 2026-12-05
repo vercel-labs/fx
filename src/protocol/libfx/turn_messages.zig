@@ -17,6 +17,7 @@ const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const compaction_activity = @import("../../libfx/lib.zig").compaction_activity;
 const execution_memory = @import("../../libfx/lib.zig").execution_memory;
+const text_utils = @import("../../libfx/lib.zig").text_utils;
 const acp_types = @import("../acp/types.zig");
 const fx_messages = @import("fx_messages.zig");
 const turn_updates = @import("turn_updates.zig");
@@ -255,8 +256,19 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                     outcome.output_file = saved.handle;
                     outcome.output_framed_bytes = saved.framed_bytes;
                 },
-                .unavailable => {},
+                .unavailable => outcome.output_unavailable = true,
             };
+            if (terminal.result_memory) |memory| {
+                outcome.result_file = storeName(terminal.id.call_id, "resultFile", memory.output_handle);
+                if (memory.opened_record) |record| outcome.opened_record = .{
+                    .kind = @tagName(record.kind),
+                    .target = try text_utils.maskSecrets(arena_state.allocator(), record.target),
+                };
+                if (memory.subagent_started) {
+                    if (outcome.subagent) |*subagent| subagent.started = true else outcome.subagent = .{ .started = true };
+                }
+            }
+            outcome.artifact_file = storeName(terminal.id.call_id, "artifactFile", terminal.command_artifact_handle);
             if (terminal.result) |text| if (text.len > 0) {
                 outcome.result_text = text;
             };
@@ -282,6 +294,16 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
         },
         .turn_finished => {},
     }
+}
+
+/// A name in the session's store, which a client opens through the host that runs fx, or
+/// null. A name never holds a path separator or a drive, so one that does is left out, and
+/// traced.
+fn storeName(call_id: []const u8, field: []const u8, name: ?[]const u8) ?[]const u8 {
+    const value = name orelse return null;
+    if (value.len > 0 and std.mem.findAny(u8, value, "/\\:") == null) return value;
+    debug_trace.logf("acp", "dropped a store name that is no plain name from a tool call outcome for ACP: call_id={s} field={s}", .{ call_id, field });
+    return null;
 }
 
 fn pushContextNotice(updates: *TurnUpdates, host: Host, text: []const u8, meta: acp_types.FxTextMeta) !void {
