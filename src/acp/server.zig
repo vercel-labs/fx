@@ -420,6 +420,14 @@ pub const ServerState = struct {
     process_ultrafast_override: ?bool = null,
     effort: types.ReasoningEffort = .auto,
     first_call_tool_choice: types.ToolChoice = .auto,
+    /// The profile's gateway provider routing, owned here. Each turn's
+    /// request and tool context read it on a gateway route
+    /// (`prompt.buildAgentConfig`, `AcpContext.toolContextWithSignIn`).
+    provider_order: [][]const u8 = &.{},
+    provider_strict: bool = false,
+    /// The profile's `review_model`, owned here; empty keeps the reviewer's
+    /// default.
+    review_model: []u8 = &.{},
     context_enabled: bool = true,
     session_titles: bool = true,
     cache_warming: bool = true,
@@ -537,6 +545,8 @@ pub const ServerState = struct {
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
+        freeProviderOrder(self.alloc, self.provider_order);
+        if (self.review_model.len > 0) self.alloc.free(self.review_model);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
         self.context_snapshot.deinit(self.alloc);
@@ -562,6 +572,11 @@ pub const ServerState = struct {
         self.configured_providers.deinit(self.alloc);
     }
 };
+
+fn freeProviderOrder(alloc: Allocator, order: []const []const u8) void {
+    for (order) |slug| alloc.free(slug);
+    if (order.len > 0) alloc.free(order);
+}
 
 fn credentialMatchesProvider(
     source: ?types.CredentialSource,
@@ -4166,6 +4181,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
     state.effort = startup.effort;
     state.first_call_tool_choice = startup.first_call_tool_choice;
+    freeProviderOrder(state.alloc, state.provider_order);
+    state.provider_order = startup.takeProviderOrder();
+    state.provider_strict = startup.provider_strict;
+    if (state.review_model.len > 0) state.alloc.free(state.review_model);
+    state.review_model = startup.takeReviewModel();
     state.context_enabled = startup.context_enabled;
     state.session_titles = startup.session_title_generation;
     state.cache_warming = startup.cache_warming;
@@ -6089,9 +6109,13 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     defer home.cleanup();
     const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
     defer alloc.free(home_path);
-    // A rule in the profile's settings, so each try reads permission rules.
+    // A rule, a provider order, and a review model in the profile's settings,
+    // so each try reads all three.
     try home.dir.createDirPath(io, ".fx");
-    try home.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"permission\":{\"bash\":{\"rm -rf *\":\"deny\"}}}" });
+    try home.dir.writeFile(io, .{
+        .sub_path = ".fx/settings.json",
+        .data = "{\"permission\":{\"bash\":{\"rm -rf *\":\"deny\"}},\"provider_order\":[\"azure\"],\"review_model\":\"openai/test-review-model\"}",
+    });
     // A directory beside the workspace, so each try sets workspace access.
     var extra = std.testing.tmpDir(.{});
     defer extra.cleanup();
@@ -6140,6 +6164,8 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     try std.testing.expect(state.configured_model.len > 0);
     try std.testing.expect(state.workspace_access.entries.len > 0);
     try std.testing.expect(state.permission_rules.rules.len > 0);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"azure"}), state.provider_order);
+    try std.testing.expectEqualStrings("openai/test-review-model", state.review_model);
     try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
     try std.testing.expect(state.account_id == null);
     try std.testing.expect(state.gateway_team == null);

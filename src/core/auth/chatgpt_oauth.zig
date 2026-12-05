@@ -335,7 +335,13 @@ pub fn runLogin(
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
-    defer runtime.deinit(alloc);
+    defer {
+        // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
+        // `fx login`, `fx logout`, or TUI start, which revokes them.
+        _ = runtime.cancel(alloc);
+        runtime.keepDiscarded(alloc, .codex);
+        runtime.deinit(alloc);
+    }
     if (!try startSignIn(&runtime, alloc, transport)) return error.ChatGptLoginBusy;
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
@@ -1027,9 +1033,24 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a Codex refresh frees each token once on fuzzed replies" {
-    try std.testing.fuzz({}, fuzzRefreshReply, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").codex_refresh_reply.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const yes = comptime fuzz_seed.value(bool, true);
+    const no = comptime fuzz_seed.value(bool, false);
+    // A reply is its kind (0 raw bytes, else a token reply), whether it rotates the refresh token, how
+    // it gives a lifetime, which account its token names, and whether the token carries an exp claim.
+    const seeds = [_][]const u8{
+        "",
+        // Bytes cut off inside a reply.
+        fuzz_seed.encode(&.{ .{ .int = 0 }, .{ .bytes = "{\"access_token\":" } }),
+        // A rotated refresh token and a lifetime of an hour.
+        fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes, no }),
+        // No rotation and no lifetime: the exp claim stands in for it.
+        fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 0 }, yes, yes, fuzz_seed.value(i64, 4102444800) }),
+        // A rotated token whose lifetime added to now nearly overflows, for another account.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), no, no }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);
+    try std.testing.fuzz({}, fuzzRefreshReply, .{ .corpus = &(seeds ++ @import("fuzz_corpus").codex_refresh_reply.*) });
 }
 
 test "ChatGPT browser authorization URL uses PKCE without device authentication" {

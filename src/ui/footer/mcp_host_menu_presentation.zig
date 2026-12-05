@@ -1284,14 +1284,14 @@ test "too narrow for the label, the waiting address is one link on every row it 
     }
 }
 
-// The address is the server's: no byte of it may end the link, start another
-// sequence, or push a row past the width.
 /// The most bytes of an address `fuzzWaitingAddress` reads. A longer one reads as empty.
 const waiting_address_buffer_bytes = 512;
 /// The widths `fuzzWaitingAddress` draws the menu at.
 const waiting_address_min_width: u16 = 20;
 const waiting_address_max_width: u16 = 140;
 
+// The address is the server's: no byte of it may end the link, start another
+// sequence, or push a row past the width.
 fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     var buffer: [waiting_address_buffer_bytes]u8 = undefined;
     const len = smith.sliceWeightedBytes(&buffer, &.{
@@ -1335,16 +1335,13 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     }
 }
 
-/// A saved input as `fuzzWaitingAddress` reads it: the address as a slice
-/// (`fuzz_seed.slices`), then the width as 8 little-endian bytes.
+/// A saved input as `fuzzWaitingAddress` reads it: the address as a `bytes`
+/// read, then the width as an `int` read (`fuzz_seed.encode`).
 fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
     return comptime encoded: {
         if (url.len > waiting_address_buffer_bytes) @compileError("a seed address is longer than waiting_address_buffer_bytes");
         if (width < waiting_address_min_width or width > waiting_address_max_width) @compileError("a seed width is outside the widths fuzzWaitingAddress draws");
-        var width_bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &width_bytes, width, .little);
-        const input = @import("fuzz_seed").slices(.{url})[0][0 .. 4 + url.len].* ++ width_bytes;
-        break :encoded &input;
+        break :encoded @import("fuzz_seed").encode(&.{ .{ .bytes = url }, .{ .int = width } });
     };
 }
 

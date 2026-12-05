@@ -952,6 +952,21 @@ pub const Session = struct {
         session.synced_seq = synced;
     }
 
+    /// The fault every later write reports, once a write or sync failed the
+    /// session (D40); null while it can still be written.
+    pub fn failedCause(session: *Session) ?storage.IoFault {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        return switch (session.phase) {
+            .failed => session.fault orelse error.Io,
+            // A closed session reports `SessionClosed`, even when its close's
+            // own sync failed, so no fault is left to name.
+            .closed => null,
+            .held, .live => faultFromCode(session.sync_fault.load(.acquire)),
+        };
+    }
+
     /// Fails a live session with `cause`; the first cause is the one kept.
     fn markFailed(session: *Session, cause: storage.IoFault) void {
         switch (session.phase) {
@@ -3407,6 +3422,37 @@ const session_tests = struct {
         try closeAndDestroy(n);
     }
 
+    test "failedCause names the fault of a failed session, and nothing once the session is closed (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, error.NoSpaceLeft), s.failedCause());
+        try closeAndDestroy(s);
+
+        // A live session whose close fails its sync is closed, not failed:
+        // later calls report `SessionClosed`, so no fault is left to name.
+        const c = try newRoot(&t);
+        defer {
+            c.destroy();
+            // The close's own sync failed, so its file closed unsynced.
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try c.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, c.close());
+        try testing.expectError(error.SessionClosed, c.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, null), c.failedCause());
+    }
+
     // ---------------------------------------------------------------------------
     // Blobs, fork, children, delete (plan checkpoint 4)
 
@@ -4585,12 +4631,15 @@ const session_tests = struct {
         try testing.fuzz({}, fuzzChildCopy, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_copy.*) });
     }
 
-    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds" {
-        try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_child_copy);
+    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds, within its buffer" {
+        try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_child_copy, child_copy_buffer_bytes);
     }
 
+    /// The most bytes of a saved child line `fuzzChildCopy` reads. A longer one reads as empty.
+    const child_copy_buffer_bytes = 512;
+
     fn fuzzChildCopy(_: void, smith: *testing.Smith) anyerror!void {
-        var buffer: [512]u8 = undefined;
+        var buffer: [child_copy_buffer_bytes]u8 = undefined;
         const len = smith.slice(&buffer);
         const tail = buffer[0..len];
         var t: TestEnv = undefined;

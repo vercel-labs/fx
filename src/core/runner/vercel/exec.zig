@@ -122,7 +122,8 @@ pub fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
     const object = try reply.objectOf(try reply.parseRoot(arena, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
-        const id = try reply.requiredText(arena, command.get("id"), max_id_bytes);
+        var ignored: reply.Problem = .{};
+        const id = try api.idField(arena, command.get("id"), "command.id", max_id_bytes, &ignored);
         return switch (command.get("exitCode") orelse .null) {
             .integer => |code| .{ .exited = .{ .id = id, .code = code } },
             .null => .{ .started = id },
@@ -381,7 +382,7 @@ fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
 pub fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sinks: Sinks, limits: Limits) Outcome {
     if (ctx.cancel.load(.seq_cst)) return .stopped_unsent;
     const body = encodeBody(ctx.alloc, request) catch return .{ .not_sent = "out of memory" };
-    const path = sandbox.commandPath(ctx, session_id) catch return .{ .not_sent = "out of memory" };
+    const path = sandbox.commandPath(ctx, session_id) catch |err| return .{ .not_sent = api.pathErrorText(err) };
     var shared: Shared = .{
         .stop = ctx.cancel,
         .base = ctx.base,
@@ -532,9 +533,7 @@ fn reattach(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen) O
 }
 
 fn reattachOnce(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen, id: []const u8) Attempt {
-    const escaped = api.escapeComponent(ctx.alloc, id) catch return .failed;
-    const logs_rest = ctx.alloc.print("cmd/{s}/logs", .{escaped}) catch return .failed;
-    const logs_path = sandbox.sessionPath(ctx.alloc, ctx.team_id, shared.session_id, logs_rest, "") catch return .failed;
+    const logs_path = sandbox.commandIdPath(ctx.alloc, ctx.team_id, shared.session_id, id, "logs", "") catch return .failed;
     const logs = stream.open(ctx.alloc, &shared.stream_cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "reattach",
         .method = .GET,
@@ -552,9 +551,7 @@ fn reattachOnce(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *See
 
 /// `GET …/cmd/{id}?wait=true` for the exit code (V8). It reads the answer whole, within a bound.
 fn waitForExit(ctx: *sandbox.Context, shared: *Shared, seen: *Seen, id: []const u8) Attempt {
-    const escaped = api.escapeComponent(ctx.alloc, id) catch return .failed;
-    const rest = ctx.alloc.print("cmd/{s}", .{escaped}) catch return .failed;
-    const path = sandbox.sessionPath(ctx.alloc, ctx.team_id, shared.session_id, rest, "wait=true&") catch return .failed;
+    const path = sandbox.commandIdPath(ctx.alloc, ctx.team_id, shared.session_id, id, "", "wait=true&") catch return .failed;
     const wait = stream.open(ctx.alloc, &shared.stream_cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "wait",
         .method = .GET,
@@ -907,6 +904,77 @@ test "a quiet close after the command id reattaches: logs skip the bytes already
     try testing.expectEqual(@as(usize, 3), server.servedCount());
     try testing.expect(std.mem.find(u8, server.head(1), "GET /v2/sandboxes/sessions/sess_1/cmd/cmd_11/logs?teamId=team_1 HTTP/1.1") != null);
     try testing.expect(std.mem.find(u8, server.head(2), "GET /v2/sandboxes/sessions/sess_1/cmd/cmd_11?wait=true&teamId=team_1 HTTP/1.1") != null);
+}
+
+test "a command line whose id is . or .. is refused, so the id is never put in a path (V6, V8)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectError(error.BadReply, parseLine(arena, "{\"command\":{\"id\":\".\",\"exitCode\":null}}"));
+    try testing.expectError(error.BadReply, parseLine(arena, "{\"command\":{\"id\":\"..\",\"exitCode\":0}}"));
+    try testing.expectEqualStrings("...", (try parseLine(arena, "{\"command\":{\"id\":\"...\",\"exitCode\":null}}")).started);
+}
+
+test "a stream that gives a command id of . or .. ends as result unknown with no id, and sends no reattach or kill (V8, N3)" {
+    for ([_][]const u8{ ".", ".." }) |bad| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+
+        const started = try arena.print("{{\"command\":{{\"id\":\"{s}\",\"exitCode\":null}}}}\n", .{bad});
+        const broken: test_server.Reply = .{ .status = "500 Internal Server Error", .body = "{}" };
+        var server: test_server.Server = .{ .replies = &.{ .{ .mode = .lines_then_close, .body = started }, broken, broken, broken } };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+        var out_stdout: std.Io.Writer.Allocating = .init(arena);
+        var out_stderr: std.Io.Writer.Allocating = .init(arena);
+        const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+
+        const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
+        try testing.expectEqual(@as(?[]const u8, null), outcome.unknown);
+        server.close();
+        try testing.expectEqual(@as(usize, 1), server.servedCount());
+    }
+}
+
+test "a session id of . or .. is not sent: the run says why and makes no request (V6)" {
+    for ([_][]const u8{ ".", ".." }) |bad| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+
+        var server: test_server.Server = .{ .replies = &.{.{ .body = "{\"command\":{\"id\":\"cmd_1\",\"exitCode\":0}}\n" }} };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+        var out_stdout: std.Io.Writer.Allocating = .init(arena);
+        var out_stderr: std.Io.Writer.Allocating = .init(arena);
+        const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+
+        const outcome = run(&ctx, bad, testRequest(&.{}), sinks, test_limits);
+        try testing.expectEqualStrings(api.unsafe_segment_detail, outcome.not_sent);
+        server.close();
+        try testing.expectEqual(@as(usize, 0), server.servedCount());
+    }
 }
 
 test "three failed reattach attempts in a row are lost contact, with the id (N4)" {

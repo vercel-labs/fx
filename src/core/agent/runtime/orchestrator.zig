@@ -1119,7 +1119,9 @@ fn endBeforeFirstStep(
         },
         .crash_loop => {
             // The notice starts on its own line after the text, as steering
-            // that joins after it does.
+            // that joins after it does. ACP drops this line break: a client
+            // without notices gets the notice as its own paragraph of text
+            // (`src/acp/prompt.zig` pushSystemNotice).
             if (earlier_run.text().len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
             try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
             try runtime_interruption.persistFailedTurnOnce(
@@ -6261,7 +6263,7 @@ fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: [
 fn blockedRefoldReason(arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) ![]u8 {
     const shown = text_utils.terminalSafe(model);
     if (stopped_by_changed_hook) {
-        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted it.", .{shown});
+        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.", .{shown});
     }
     return arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
 }
@@ -6272,7 +6274,7 @@ test "a refold a changed PreCompact hook stopped says fx stopped it" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
+        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.",
         try blockedRefoldReason(arena, "example/model-a", true),
     );
     try std.testing.expectEqualStrings(
@@ -7455,6 +7457,22 @@ fn restorePromptAfterTerminalFailure(
 /// launch to resume (Close).
 fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
     return finalization.state == .open and finalization.turn_saved and !request_closed;
+}
+
+/// The error a failed turn reports when the write that ends it fails too.
+/// After `SessionPersistenceUncertain` the session takes no more writes
+/// (D40), so that write can only fail with the fault the session keeps, and
+/// the turn's own error, which says to reopen the session, stays the one the
+/// caller reports (`tests/tla/compaction/CompactionCancel.tla`
+/// `FaultSaysReopen`). Any other error gives way to the failed write, as
+/// before.
+fn errorAfterFailedFinish(deps: *const AgentRuntimeDeps, ctx: TraceContext, err: anyerror, finish_err: anyerror) anyerror {
+    if (err == error.SessionPersistenceUncertain) {
+        debug_trace.eventf("agent", "failed_turn_left_open", ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(finish_err) });
+        return err;
+    }
+    if (deps.compaction_failure) |out| out.* = null;
+    return finish_err;
 }
 
 /// Whether a failed write, or one another fx now owns, is why the turn
@@ -8678,7 +8696,7 @@ fn processQueuedPromptInner(
             runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
             // Before the first step restores a resumed turn's earlier text,
             // only `earlier_run` holds it, so the turn keeps it as a cancel
-            // before that step does (`interruptBeforeFirstStep`).
+            // before that step does (`endBeforeFirstStep`).
             try earlier_run.show(deps, semantic_presentation, turn_id, 0);
             try persistCancelledTurn(deps, finalization, job, earlier_run.text(), .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
@@ -8699,10 +8717,7 @@ fn processQueuedPromptInner(
                 stop_state.retained_candidate,
                 stop_state.latest_partial,
                 &stop_state.terminal_materializing,
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (err == error.CompactionBlockedByHook and
             !stop_state.terminal_materializing and
             finalization.state == .open)
@@ -8717,10 +8732,7 @@ fn processQueuedPromptInner(
                 &finish_trace,
                 &stop_state.terminal_materializing,
                 "error",
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
@@ -8734,10 +8746,7 @@ fn processQueuedPromptInner(
                 &finish_trace,
                 &stop_state.terminal_materializing,
                 "error",
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
             if (!committed and !sessionWriteFailure(err) and
                 endsSavedTurnAsFailed(finalization, finalization.request_closed))
             {
@@ -9389,6 +9398,10 @@ const CompactionProgress = struct {
         const effect = self.deps.compaction_activity;
         switch (step) {
             .chosen => {
+                // The summary request replaces the conversation the warmer
+                // pings, so no ping goes out while it does
+                // (`tests/tla/cache_warming/CacheWarming.tla` NoPingWhileSending).
+                disarmCacheWarming(self.deps);
                 if (self.before_summary) |hook| try hook.run_fn(hook.context);
                 if (self.operation_id == null) if (effect) |activity| {
                     const id = activity.begin(self.deps.ctx, self.origin, self.turn_id);
@@ -9630,6 +9643,7 @@ test "automatic compaction interruption persists transport cancellation and pres
 test "compaction activity transaction settles only after publication and preserves failures" {
     const support = @import("tests/support.zig");
     const session_child_store = @import("../../session/session_child_store.zig");
+    const cache_warmer = @import("cache_warmer.zig");
     const Host = struct {
         fake: support.FakeAgentRuntimeDeps,
         worker: worker_runtime.WorkerRuntime = .{},
@@ -9642,6 +9656,7 @@ test "compaction activity transaction settles only after publication and preserv
         cancel_after_reply: bool = false,
         provider_returned: bool = false,
         acknowledged: bool = false,
+        warmer: ?*cache_warmer.Warmer = null,
 
         fn from(raw: *anyopaque) *@This() {
             const fake: *support.FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
@@ -9675,6 +9690,9 @@ test "compaction activity transaction settles only after publication and preserv
             // The request was announced before it was sent, so the row
             // counts its wait.
             try std.testing.expect(self.worker.compactionActivitySnapshot().operation.?.progress.waiting);
+            // No ping goes out while the summary request does
+            // (`tests/tla/cache_warming/CacheWarming.tla` NoPingWhileSending).
+            if (self.warmer) |warmer| try std.testing.expect(!warmer.state.armed);
             if (self.provider_error) |err| return err;
             try request.admission.admit();
             request.delivery.markPossiblySent();
@@ -9703,6 +9721,15 @@ test "compaction activity transaction settles only after publication and preserv
             7 => host.cancel_after_reply = true,
             else => unreachable,
         }
+        // The last turn's request left the warmer armed, and its pings read
+        // 777 cached tokens that no request has saved yet.
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        warmer.usage = .{ .cache_read_tokens = 777, .output_tokens = 1 };
+        host.warmer = warmer;
+        host.fake.cache_warmer = warmer;
+        host.fake.record_usages = true;
         var deps = host.fake.deps();
         var gateway = support.FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
@@ -9779,6 +9806,14 @@ test "compaction activity transaction settles only after publication and preserv
         if (case < 2 or case == 7) {
             var outcome = (try result).?;
             defer outcome.deinit();
+            // The pings' usage is saved with the session's when the summary
+            // request stops them.
+            try std.testing.expect(!warmer.state.armed);
+            var saved_ping_usage = false;
+            for (host.fake.recorded_usages.items) |usage| {
+                if (usage.cache_read_tokens == 777) saved_ping_usage = true;
+            }
+            try std.testing.expect(saved_ping_usage);
             try std.testing.expect(provenance == null);
             try std.testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, outcome.cut);
             try std.testing.expectEqual(@as(usize, 1), outcome.checkpoint.compaction_count);
@@ -10832,10 +10867,7 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            var provider_opts = try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, config.ultrafast_mode);
-            provider_opts.prompt_caching = config.provider_capabilities.gateway_prompt_caching;
-            provider_opts.provider_order = config.provider_order;
-            provider_opts.provider_strict = config.provider_strict;
+            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, config.ultrafast_mode));
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
             // An effort the model does not list runs at the level it fits to
             // (`model_capabilities.effectiveEffort`), or names none when

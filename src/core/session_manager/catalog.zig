@@ -1002,8 +1002,11 @@ test "the live size is the share of folded lines still the newest of their id" {
     try testing.expectEqual(@as(usize, 0), empty.liveBytes(0));
 }
 
+/// The most bytes of an index record `fuzzRecord` reads. A longer one reads as empty.
+const index_record_buffer_bytes = 512;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [index_record_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1092,8 +1095,8 @@ test "an index record decodes or is refused on fuzzed bytes" {
     try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
 }
 
-test "every saved input of the index_record fuzz target starts with the length of the bytes it holds" {
-    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_index_record);
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_index_record, index_record_buffer_bytes);
 }
 
 const catalog_model_tests = struct {

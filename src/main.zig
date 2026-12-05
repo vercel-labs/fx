@@ -117,6 +117,7 @@ const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
+const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
@@ -171,6 +172,7 @@ const question_prompt = @import("core/agent/question_prompt.zig");
 const wait_card = @import("core/agent/wait_card.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
 const gateway_client = @import("gateway/client.zig");
+const http_pool = @import("core/shared/http_pool.zig");
 const js_host_stream_provider = @import("gateway/js_host_stream_provider.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const url_opener = @import("core/hosts/url_opener.zig");
@@ -186,6 +188,8 @@ const shell_runtime = @import("ui/shell_runtime.zig");
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
+const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
+const ui_title_status = @import("ui/terminal/title_status.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
@@ -606,6 +610,10 @@ const App = struct {
         self.shell.writeProgramStatus(&self.metrics, report);
     }
 
+    pub fn writeTerminalProgress(self: *Self, report: []const u8) void {
+        self.shell.writeTerminalProgress(&self.metrics, report);
+    }
+
     pub fn writeProgramResume(self: *Self, report: []const u8) void {
         self.shell.writeProgramResume(&self.metrics, report);
     }
@@ -660,6 +668,8 @@ const App = struct {
     notifications: builtin_hooks.notifications.State = .{},
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
+    terminal_progress: ui_terminal_progress.Reporter = .{},
+    title_status: ui_title_status.Tracker = .{},
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -738,6 +748,8 @@ const App = struct {
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     mcp: app_mcp_runtime.State = .{},
+    /// What the last `/trust` listed, for `/trust yes` (app_folder_trust_runtime.zig).
+    folder_trust: app_folder_trust_runtime.State = .{},
     /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
     hook_job: app_hook_job_runtime.State = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
@@ -765,10 +777,6 @@ const App = struct {
     fast_mode: bool = false,
     auto_upgrade_enabled: bool = true,
     rex_resume_rule_enabled: bool = true,
-    /// Resolved review-model override for automatic permission review
-    /// (`review_model` setting or FX_REVIEW_MODEL). Owned; empty keeps the
-    /// reviewer's compiled default.
-    review_model: []u8 = &.{},
 
     statusline_context: bool = false,
     statusline_session: bool = false,
@@ -865,6 +873,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
+        app.terminal_progress.enabled = ui_terminal_progress.supported();
         try BootstrapAppRuntime.bootstrap(
             &app,
             &app.main_agent,
@@ -1268,6 +1277,7 @@ const App = struct {
         }
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
+        self.folder_trust.deinit();
         if (comptime !build_options.libfx) command_auth.shutdown();
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1369,6 +1379,7 @@ const App = struct {
         main_agent.diff_entries.deinit(std.heap.c_allocator);
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
+        self.folder_trust.deinit();
         self.mcp.deinit();
         if (comptime !build_options.libfx) {
             self.mods.deinit();
@@ -1393,7 +1404,6 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
-        if (self.review_model.len > 0) self.alloc.free(self.review_model);
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
@@ -1431,7 +1441,12 @@ const App = struct {
 
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
-        // Suspending clears fx's program status records; report them again on resume.
+        // Suspending clears fx's terminal title and status records; report
+        // them again on resume (defer runs LIFO, so sync runs after invalidate).
+        self.terminalTitle().clear();
+        defer SessionAppRuntime.syncTerminalTitle(self, agents.screenAgentOf(self));
+        defer self.title_status.invalidate();
+        defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows);
@@ -2681,15 +2696,7 @@ const App = struct {
         }
         var providers = builtin_providers.native;
         providers.definitions = self.provider_selection.definitions.definitions;
-        if (self.provider_selection.gateway_http_pool) |pool| {
-            // Rebind the gateway stream provider to the process-long pooled
-            // client so chat requests reuse warm keep-alive connections.
-            if (providers.gateway.agent_stream) |stream| {
-                var stamped = stream;
-                stamped.context = pool;
-                providers.gateway.agent_stream = stamped;
-            }
-        }
+        if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
             providers.codex.permission_reviewer = null;
@@ -3825,6 +3832,7 @@ const App = struct {
         if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
+        try app_commands.Handlers(App).collectFolderTrustFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -5408,7 +5416,15 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // Before the signals go back: a server that ends after fx took a close signal, even before the
     // save, waits for the closer to end fx by that signal (`closer.claimExit`).
     defer closer.claimExit();
-    return acp_server.run(alloc, cfg);
+    // `fx acp` lives as long as its client, as the TUI does, so its gateway chat requests share one pool of
+    // keep-alive connections across turns and sessions. The server returns only after its prompts,
+    // subagents, title calls, and cache pings have stopped, so nothing uses the pool once it is freed.
+    const pool = try alloc.create(http_pool.HttpPool);
+    pool.* = http_pool.HttpPool.init(alloc);
+    defer if (pool.deinit() == .destroyed) alloc.destroy(pool);
+    var pooled = cfg;
+    pooled.provider_set.useGatewayHttpPool(pool);
+    return acp_server.run(alloc, pooled);
 }
 
 fn handleSigWinchNative(_: std.posix.SIG) callconv(.c) void {
@@ -6818,7 +6834,45 @@ test "an instance launched while the restart waits refuses another agent's messa
 }
 
 test "a run whose start the restart refuses tells its slot why, not that it failed" {
-    const alloc = std.testing.allocator;
+    const start = try takeTestRunStart(std.testing.allocator, .restart_asked);
+    // The worker refused main's message for the restart. The post says so,
+    // so the slot's run ends with that cause, which its parent's report
+    // names (`subagent_tool_host.startCauseText`). Its turn never began, so
+    // its start stays in flight until the slot saves that end.
+    try std.testing.expectEqual(app_agents_runtime.Post.State.restarting, start.state);
+    try std.testing.expect(!start.taken);
+    try std.testing.expect(!start.fetch_started);
+}
+
+test "a run whose message reaches its child's worker tells its slot that the turn began" {
+    const start = try takeTestRunStart(std.testing.allocator, .no_restart);
+    try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
+    try std.testing.expect(start.taken);
+    try std.testing.expect(!start.fetch_started);
+}
+
+/// Hands main's message for a listed subagent to the main loop, as its slot
+/// thread does, and lets the loop start it. Returns how the post settled,
+/// whether the loop told the slot that the child's worker took the turn
+/// (`TurnContext.hostedTurnTaken`), and whether the message started a model
+/// catalog fetch.
+fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart }) !struct {
+    state: app_agents_runtime.Post.State,
+    taken: bool,
+    fetch_started: bool,
+} {
+    const Slot = struct {
+        taken: bool = false,
+
+        fn begin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn take(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.taken = true;
+        }
+    };
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
@@ -6834,15 +6888,17 @@ test "a run whose start the restart refuses tells its slot why, not that it fail
     const child = try addTestChildAgent(&app, "child-1");
     child.session_attached = true;
     child.view_built = true;
-    App.AgentsAppRuntime.requestYields(&app);
+    if (restart == .restart_asked) App.AgentsAppRuntime.requestYields(&app);
 
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var slot: Slot = .{};
     var turn: subagent_execution.TurnContext = undefined;
     turn.child_id = child.id;
     turn.child_name = "reviewer";
     turn.child_purpose = null;
-    turn.begin_context = null;
-    turn.begin_fn = null;
+    turn.begin_context = &slot;
+    turn.begin_fn = Slot.begin;
+    turn.taken_fn = Slot.take;
     var run = try testChildRun(alloc, &resolver, false, null);
     run.credential = .{ .token = try alloc.dupe(u8, "test-token"), .source = .ai_gateway_api_key };
     var completion: agents.ChildRunCompletion = .{};
@@ -6851,12 +6907,11 @@ test "a run whose start the restart refuses tells its slot why, not that it fail
     defer if (post.run) |*unsent| unsent.deinit(alloc);
     try app.child_handoffs.posts.append(std.heap.c_allocator, &post);
     App.AgentsAppRuntime.takePosts(&app);
-
-    // The worker refused main's message for the restart. The post says so,
-    // so the slot's run ends with that cause, which its parent's report
-    // names (`subagent_tool_host.startCauseText`).
-    try std.testing.expectEqual(app_agents_runtime.Post.State.restarting, post.state.load(.acquire));
-    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    return .{
+        .state = post.state.load(.acquire),
+        .taken = slot.taken,
+        .fetch_started = app.model_cache.fetch_in_flight,
+    };
 }
 
 test "an upgrade refuses for queued work of main, another instance, or a subagent" {
@@ -7418,7 +7473,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
     var view = try mcp.catalog.snapshotAccessView(alloc, "child-1", "main-session");
     view.runtime_generation +%= 1;
     child_run.admission.mcp_view = view;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn run(live_host: *mcp_host.Host, a: *App, agent: *agents.Agent) anyerror!void {
@@ -8427,6 +8482,7 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     turn.child_name = null;
     turn.begin_context = null;
     turn.begin_fn = null;
+    turn.taken_fn = null;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var post: app_agents_runtime.Post = .{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     // A held run stays the post's own.
@@ -8673,6 +8729,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
         turn.child_name = null;
         turn.begin_context = null;
         turn.begin_fn = null;
+        turn.taken_fn = null;
     }
     var posts: [2]app_agents_runtime.Post = undefined;
     var made: usize = 0;
@@ -8736,6 +8793,7 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
             turns[index].child_name = null;
             turns[index].begin_context = null;
             turns[index].begin_fn = null;
+            turns[index].taken_fn = null;
             posts[index] = .{ .turn = &turns[index], .run = try testChildRun(alloc, &resolver, false, null) };
             made += 1;
             cancels[index] = .init(false);
@@ -8809,6 +8867,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     turn.child_purpose = null;
     turn.begin_context = &marker;
     turn.begin_fn = Refused.begin;
+    turn.taken_fn = null;
     var post = app_agents_runtime.Post{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     defer if (post.run) |*unsent| unsent.deinit(alloc);
     {
@@ -11145,7 +11204,7 @@ test "a subagent's run ends only once the turn carrying its work id is saved" {
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
     child_run.completion = &completion;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn saved(work_id: ?[]const u8) types.FinishedPrompt {
@@ -11182,7 +11241,7 @@ test "a subagent turn a cut reply failed tells its parent output_limit, and a pr
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
     child_run.completion = &completion;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
 
     const Check = struct {
         fn run(_: *agents.ChildRunCompletion, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11249,7 +11308,7 @@ test "a turn's end gives a subagent's row and its parent's work one outcome, for
         var child_run = try testChildRun(alloc, &resolver, false, null);
         child_run.work_id = try alloc.dupe(u8, "work-1");
         child_run.completion = &completion;
-        App.AgentsAppRuntime.installChildRun(app, child, child_run);
+        try App.AgentsAppRuntime.installChildRun(app, child, child_run);
         child.last_end = .done;
         const turn_id: u64 = 10 + index;
         child.agent.worker.handed_off_turn_id = if (case.handed_off) turn_id else 0;
@@ -11289,7 +11348,7 @@ test "each agent keeps its own fast mode across switches, and a run leaves the s
     // A run main sends keeps the subagent's fast mode.
     app.main_agent.worker.agent_turn_settings.fast_mode = false;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.fast_mode);
 }
 
@@ -11304,7 +11363,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.subagent_id = 7;
-    App.AgentsAppRuntime.installChildRun(&app, child, child_run);
+    try App.AgentsAppRuntime.installChildRun(&app, child, child_run);
     app.main_agent.permission_mode = .yolo;
 
     const Check = struct {
@@ -11637,7 +11696,7 @@ test "a subagent's turn is stamped with its run's model, permissions, and creden
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
 
     const Snapshot = struct {
         fn run(_: void, a: *App, agent: *agents.Agent) anyerror!void {
@@ -11671,7 +11730,7 @@ test "a report reaches the agent that owns its host as its subagent's message" {
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
     // An image waiting in the composer stays there.
     try child.agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/shot.png"), .media_type = try alloc.dupe(u8, "image/png") });
 
@@ -11697,7 +11756,7 @@ test "a turn another agent's message opened continues as that agent's after a cr
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
 
     const checkpoint = session_codec.unsentTurnCheckpoint(
         .{ .text = @constCast("Message from the parent: publish the release"), .author = .parent },
@@ -11772,7 +11831,7 @@ fn addReportTarget(
         .token = try app.alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
     };
-    App.AgentsAppRuntime.installChildRun(app, child, try testChildRun(app.alloc, resolver, false, credential));
+    try App.AgentsAppRuntime.installChildRun(app, child, try testChildRun(app.alloc, resolver, false, credential));
     child.agent.session_persistence.subagent_host = reporter;
     return child;
 }
@@ -12035,10 +12094,10 @@ test "a subagent's message keeps who started its turn when the turn ends before 
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    for (0..5000) |_| {
-        if (parent_host.quiet()) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
+        std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
+        return err;
+    };
     const child_id = blk: {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12120,12 +12179,11 @@ const AnsweringReviewer = struct {
         return result.body;
     }
 
-    fn waitQuiet(parent_host: *subagent_tool_host.Runtime) !void {
-        for (0..5000) |_| {
-            if (parent_host.quiet()) return;
-            io_mod.sleep(std.time.ns_per_ms);
-        }
-        return error.Timeout;
+    fn waitUntilHostQuiet(parent_host: *subagent_tool_host.Runtime) !void {
+        parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
+            std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
+            return err;
+        };
     }
 
     fn id(arena: Allocator, parent_host: *subagent_tool_host.Runtime) ![]const u8 {
@@ -12148,7 +12206,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitQuiet(parent_host);
+    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
 
     var app = App{ .alloc = alloc };
@@ -12181,7 +12239,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
 
     parent_host.endUserWork(child_id, work_id, .completed, "");
-    try AnsweringReviewer.waitQuiet(parent_host);
+    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
 }
 
@@ -12207,7 +12265,7 @@ test "a message to a persistent subagent not opened in this process is refused w
     });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitQuiet(parent_host);
+    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 
@@ -12217,12 +12275,12 @@ test "a message to a persistent subagent not opened in this process is refused w
     const refused = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
-    try AnsweringReviewer.waitQuiet(parent_host);
+    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
 
     App.AgentsAppRuntime.cancelYields(&app);
     const admitted = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-3");
     try std.testing.expect(std.mem.find(u8, admitted, "child_restarting") == null);
-    try AnsweringReviewer.waitQuiet(parent_host);
+    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
 }
 
 test "the hand-off wait waits for a report that can still join the turn, up to its bound" {
@@ -12407,14 +12465,14 @@ test "installing a subagent's run sets its effort, keeps ultrafast only when mai
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = false;
     app.main_agent.worker.agent_turn_settings.max_tool_result_bytes = 4321;
 
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
     const settings = child.agent.worker.agent_turn_settings;
     try std.testing.expect(settings.effort.eql(types.ReasoningEffort.literal("high")));
     try std.testing.expect(!settings.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 4321), settings.max_tool_result_bytes);
 
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = true;
-    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
+    try App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, true, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.ultrafast_mode);
     try std.testing.expect(app.main_agent.child_run == null);
 }
@@ -12455,6 +12513,45 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
+}
+
+test "a subagent's rebuilt view keeps its prepared history for the screen's width" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    app.shell.layout = .{
+        .rows = 24,
+        .cols = 70,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    };
+
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("EARLIER_TASK") },
+        .assistant = @constCast("EARLIER_ANSWER"),
+    } }};
+    const Body = struct {
+        fn run(turns: []const types.HistoryTurn, a: *App, agent: *agents.Agent) anyerror!void {
+            try App.SessionAppRuntime.rebuildChildView(a, agent, turns);
+        }
+    };
+    try App.AgentsAppRuntime.visit(&app, child, @as([]const types.HistoryTurn, &history), Body.run);
+
+    // The replay was prepared at the screen's width, so the view keeps it
+    // for its first frame instead of preparing the history again.
+    var cached_at_screen_width: usize = 0;
+    for (child.screen.transcript.notebook.compact_transcript_source_cache.entries) |entry| {
+        if (entry) |cached| {
+            if (cached.cols == 70) cached_at_screen_width += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), cached_at_screen_width);
 }
 
 /// Adds a child with one saved turn and main text in the transcript, then builds
@@ -15028,19 +15125,10 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    const hook_engine = @import("hooks/hooks.zig");
     {
-        var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = home });
-        defer parsed.deinit(alloc);
-        var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[0].command, home, home);
-        defer named.deinit(alloc);
-        const digest = try hooks_host.trust.digest(alloc, &parsed.hooks[0], home, named.files);
-        var store = hooks_host.trust.Store{};
-        defer store.deinit(alloc);
-        try store.add(alloc, digest, "wait card gate test hook");
-        const trust_file = try hooks_host.trust.path(alloc, home);
-        defer alloc.free(trust_file);
-        try hooks_host.trust.save(alloc, trust_file, &store);
+        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
+        defer listed.deinit();
+        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
     }
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -15233,20 +15321,9 @@ const HookHeldFixture = struct {
         defer alloc.free(hooks_path);
         try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        const hook_engine = @import("hooks/hooks.zig");
-        var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = self.home });
-        defer parsed.deinit(alloc);
-        var store = hooks_host.trust.Store{};
-        defer store.deinit(alloc);
-        for (0..parsed.hooks.len) |index| {
-            var named = try hooks_host.trust.namedFiles(alloc, parsed.hooks[index].command, self.home, self.home);
-            defer named.deinit(alloc);
-            const digest = try hooks_host.trust.digest(alloc, &parsed.hooks[index], self.home, named.files);
-            try store.add(alloc, digest, "hook-held pick test hook");
-        }
-        const trust_file = try hooks_host.trust.path(alloc, self.home);
-        defer alloc.free(trust_file);
-        try hooks_host.trust.save(alloc, trust_file, &store);
+        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
+        defer listed.deinit();
+        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
     }
 
     /// Submits a pick of `openai/gpt-5-mini` at high effort in the model

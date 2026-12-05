@@ -84,6 +84,7 @@
 #   recheck-skips-unregistered  Ctrl+G's check skips a message for a subagent the app does not list yet  NoMailLostAtExit
 #   copied-ask          a subagent the app lists after Ctrl+G asked begins its turn unasked  NoTurnPassesBoundaryWhileWaiting
 #   exit-skips-start    the restart exits while a subagent's start has not reached its worker  NoStartLostAtExit
+#   begun-at-take       a start counts as begun before its worker took the turn, so a failed one is left at exit  NoStartLostAtExit
 #
 # restart-wait-host-admits.cfg has the host admit a message while the
 # restart waits, and must pass: every worker reads the restart's stop
@@ -132,6 +133,13 @@
 #                       but is still sent                                  NoStepAfterClose
 #   replay-skips-hold   the request a refreshed sign-in sends again skips
 #                       the hold                                           NoStepAfterClose
+#   review-skips-hold   the safety review's request skips the hold         NoStepAfterClose
+#   hook-skips-hold     the hooks before a send and before the tools run
+#                       after the save                                     NoStepAfterClose
+#   tool-send-skips-hold  a running tool's own lookup and connect skip the
+#                       hold                                               NoStepAfterClose
+#   late-end-skips-hold  a cancel after the save ends the turn the close
+#                       left open                                          CloseResumes
 #   exit-checks-latch-only  the host's exit looks only at the save's
 #                       latch, so a run that ends between the handler and
 #                       the save ends fx itself                            OneEnd
@@ -221,6 +229,7 @@ RestartWait restart-wait-mutation-steer-skips-ask NoMailLostAtExit
 RestartWait restart-wait-mutation-recheck-skips-unregistered NoMailLostAtExit
 RestartWait restart-wait-mutation-copied-ask NoTurnPassesBoundaryWhileWaiting
 RestartWait restart-wait-mutation-exit-skips-start NoStartLostAtExit
+RestartWait restart-wait-mutation-begun-at-take NoStartLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
@@ -247,6 +256,10 @@ HeadlessClose headless-close-mutation-no-latch NoStepAfterClose
 HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
 HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
 HeadlessClose headless-close-mutation-replay-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-review-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-hook-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-tool-send-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-late-end-skips-hold CloseResumes
 HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
 HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
 EOF

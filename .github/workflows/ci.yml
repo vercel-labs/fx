@@ -162,6 +162,9 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check child environment boundary
+        run: ./scripts/check-child-env-boundary.sh
+
       - name: Check team readiness boundary
         run: ./scripts/check-team-readiness-boundary.sh
 
@@ -170,6 +173,9 @@ jobs:
 
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
+
+      - name: Check request door boundary
+        run: ./scripts/check-request-door-boundary.sh
 
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
@@ -1512,7 +1518,6 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
       FX_REQUIRE_TMUX: "1"
       SHARD_INDEX: ${{ matrix.shard.index }}
-      SHARD_COUNT: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1619,14 +1624,14 @@ jobs:
           selected=()
           selection_file="$RUNNER_TEMP/fx-e2e-shard-${SHARD_INDEX}.txt"
           bun ci-shards.ts \
-            --shard-count "$SHARD_COUNT" \
+            --shard-count "${{ strategy.job-total }}" \
             --shard-index "$SHARD_INDEX" > "$selection_file"
           while IFS= read -r test_file; do
             selected+=("$test_file")
           done < "$selection_file"
 
           test "${#selected[@]}" -gt 0
-          printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "$SHARD_COUNT" "${#selected[@]}"
+          printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "${{ strategy.job-total }}" "${#selected[@]}"
           printf '  %s\n' "${selected[@]}"
           ./ci-run-files.sh "${selected[@]}"
 
@@ -1734,6 +1739,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
             scripts/check-hooks-boundary.sh
@@ -1743,6 +1749,7 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-request-door-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh

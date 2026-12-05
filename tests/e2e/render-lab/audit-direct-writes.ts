@@ -26,6 +26,8 @@ type Site = {
 type AllowRule = {
   path: string;
   functionName: RegExp;
+  /** The names a rule lists as plain names, such as `(?:a|b)`, or null. */
+  names: string[] | null;
   primitive: RegExp;
   category: Category;
   reason: string;
@@ -85,9 +87,9 @@ const allowlist: AllowRule[] = [
   rule("src/core/slack/install.zig", "writeProgress", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Slack CLI installation authorization prompt on stderr, and its hang-up and closed-reader classification"),
   rule("src/core/slack/install.zig", "failIfTerminalsHungUp", /fixed_descriptor/, "terminal_probe", "Slack install hang-up probe of stdin, stdout, and stderr"),
   rule("src/core/mcp_host/verbs.zig", "(?:waitForLogin|login|signInAfterAdd)", /fixed_descriptor/, "terminal_probe", "fx mcp login and add hang-up probe of stdin and stdout"),
-  rule("src/core/shared/debug_trace.zig", "(?:writeLine|writeNoninteractiveStderr)", /debug_print/, "noninteractive_output", "opt-in tracing"),
+  rule("src/core/shared/debug_trace.zig", "writeLine", /debug_print/, "noninteractive_output", "opt-in tracing"),
   rule("src/main.zig", "(?:writeStdoutFast|writeStderrFast)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write)/, "noninteractive_output", "top-level help and CLI validation output"),
-  rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns|terminalColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
+  rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
   rule("src/core/shell_command/command_effect.zig", "(?:expectDirect|expectNativePrintfEquivalent)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/flight_recorder/lab.zig", ".+", /^stdio_acquisition_write$/, "noninteractive_output", "flight-recorder-lab test program output"),
@@ -104,11 +106,12 @@ const allowlist: AllowRule[] = [
   rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
   rule("src/tools/shell/shell.zig", "traceLineWith", /debug_print/, "tests", "test diagnostics: a test helper that finds a trace line, called only from test blocks"),
-  rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport)", /debug_print/, "tests", "test diagnostics"),
+  rule("src/main.zig", "waitUntilHostQuiet", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
+  rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport|heldRunFailed|reportReleaseBroken|holdForTest)", /debug_print/, "tests", "test diagnostics"),
   rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|checkRefs|expectMetaObjectKeys|printTableFailure|tableValues|requireField|requireStringField|checkBacktickedNames)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/transcript/tool_group_projection.zig", "expectNoRawMcpEscapesForTest", /debug_print/, "tests", "test diagnostics"),
-  rule("src/fuzz_seed.zig", "(?:expectSavedSlices|expectSavedSlicesWithin|expectEqualEscaped)", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front, or one past its buffer, or prints both sides of a mismatch escaped"),
-  rule("src/core/session_manager/testing_corpus.zig", "expectSavedSlices", /debug_print/, "tests", "test diagnostics: names the session manager's saved fuzz input that has no length in front"),
+  rule("src/fuzz_seed.zig", "(?:expectSavedSlices|expectSavedSlicesWithin|expectEqualEscaped|expectSeedsReadWhole)", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front, or one past its buffer, or a seed with bytes left unread, or prints both sides of a mismatch escaped"),
+  rule("src/core/session_manager/testing_corpus.zig", "expectSavedSlicesWithin", /debug_print/, "tests", "test diagnostics: names the session manager's saved fuzz input that has no length in front, or one past its buffer"),
 ];
 
 function rule(
@@ -118,7 +121,8 @@ function rule(
   category: Category,
   reason: string,
 ): AllowRule {
-  return { path, functionName: new RegExp(`^${functionName}$`), primitive, category, reason };
+  const list = /^\(\?:([A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)+)\)$/.exec(functionName);
+  return { path, functionName: new RegExp(`^${functionName}$`), names: list ? list[1]!.split("|") : null, primitive, category, reason };
 }
 
 function listZigFiles(root: string, directory = "src"): string[] {
@@ -246,6 +250,8 @@ function detectPrimitive(
 }
 
 const usedRules = new Set<AllowRule>();
+/** The names of a rule's list that classified a site. */
+const usedNames = new Map<AllowRule, Set<string>>();
 
 function classify(path: string, functionName: string, primitive: string): Pick<Site, "category" | "reason"> {
   const match = allowlist.find((entry) =>
@@ -253,7 +259,14 @@ function classify(path: string, functionName: string, primitive: string): Pick<S
     entry.functionName.test(functionName) &&
     entry.primitive.test(primitive)
   );
-  if (match) usedRules.add(match);
+  if (match) {
+    usedRules.add(match);
+    if (match.names) {
+      const names = usedNames.get(match) ?? new Set<string>();
+      names.add(functionName);
+      usedNames.set(match, names);
+    }
+  }
   return match
     ? { category: match.category, reason: match.reason }
     : { category: "unclassified", reason: "no matching ownership exception" };
@@ -341,17 +354,27 @@ if (failures.length > 0) {
   throw new Error(`direct-write audit found ${failures.length} unclassified site(s)`);
 }
 
-// Every rule must classify a site in this repository. A rule left behind by
-// deleted code would otherwise quietly allow a later write in its place.
-// A fixture tree holds only a few files, so this applies to the repository.
+// Every rule must classify a site in this repository, and so must every name
+// of a rule that lists names. A rule or a name left behind by deleted code
+// would otherwise quietly allow a later write in its place. A fixture tree
+// holds only a few files, so this applies to the repository.
 const repositoryRoot = join(import.meta.dir, "..", "..", "..");
 if (realpathSync(root) === realpathSync(repositoryRoot)) {
   const unused = allowlist.filter((entry) => !usedRules.has(entry));
   for (const entry of unused) {
     console.error(`unused_direct_write_rule ${entry.path} function=${entry.functionName.source}`);
   }
+  const unusedNames = allowlist.flatMap((entry) =>
+    usedRules.has(entry) ? (entry.names ?? []).filter((name) => !usedNames.get(entry)?.has(name)).map((name) => ({ entry, name })) : []
+  );
+  for (const { entry, name } of unusedNames) {
+    console.error(`unused_direct_write_rule_name ${entry.path} function=${name}`);
+  }
   if (unused.length > 0) {
     throw new Error(`direct-write audit found ${unused.length} rule(s) that classify no site`);
+  }
+  if (unusedNames.length > 0) {
+    throw new Error(`direct-write audit found ${unusedNames.length} rule name(s) that classify no site`);
   }
 }
 

@@ -915,8 +915,10 @@ describe("Google provider (Gemini API key)", () => {
     writeFileSync(join(f.workspace, ".fx", "hooks.json"), JSON.stringify({
       hooks: { ConfigChange: [{ hooks: [{ type: "command", id: "hold-change", command: `while [ ! -f '${gate}' ]; do sleep 0.05; done; echo 'change refused' >&2; exit 2`, timeout: 30 }] }] },
     }));
-    const trusted = await runFx(["hook", "trust", "hold-change"], { cwd: f.workspace, env: { HOME: f.home, FX_HOME: f.fxHome, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    // The person trusts the folder, which turns on its one hook.
+    const trusted = await runFx(["hook", "trust", "--json"], { cwd: f.workspace, env: { HOME: f.home, FX_HOME: f.fxHome, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
     expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(["hold-change"]);
     const stderrPath = join(f.root, "model-query-hook-stderr.log");
     const tracePath = join(f.root, "model-query-hook-trace.log");
     writeFileSync(stderrPath, "");

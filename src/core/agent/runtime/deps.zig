@@ -15,7 +15,7 @@ const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
-const request_recovery = @import("request_recovery.zig");
+const close_latch = @import("../../shared/close_latch.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -524,7 +524,7 @@ pub const AgentRuntimeDeps = struct {
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
         // No tool starts once a close has saved the turn
         // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
-        request_recovery.RequestRecovery.holdWhileClosing();
+        close_latch.holdWhileClosing("tool_start");
         // No tool acts before the turn's start capture is saved (D98).
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
         if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);

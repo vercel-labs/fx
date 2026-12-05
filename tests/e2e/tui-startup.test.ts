@@ -29,6 +29,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
@@ -710,14 +711,16 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
       mkdirSync(join(home, ".fx"), { recursive: true });
 
       let requests = 0;
+      // The server never answers; its stop below also ends the replies it holds.
+      const pending = new Set<() => void>();
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
-        async fetch(request) {
+        fetch: (request) => untilStopped(pending, (async () => {
           await request.text();
           requests += 1;
           return await new Promise<Response>(() => {});
-        },
+        })(), "test ended"),
       });
       writeFileSync(
         join(home, ".fx", "mcp.json"),
@@ -757,6 +760,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
           session = null;
         }
         server.stop(true);
+        endPending(pending);
         rmSync(root, { recursive: true, force: true });
       }
     },

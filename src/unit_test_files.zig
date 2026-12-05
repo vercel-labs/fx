@@ -96,6 +96,7 @@ test {
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
+    _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_host_config_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
@@ -160,6 +161,7 @@ test {
     _ = @import("core/auth/sign_in_trace.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
@@ -797,9 +799,11 @@ test {
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");
     _ = @import("ui/terminal/terminal.zig");
+    _ = @import("ui/terminal/terminal_progress.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/theme_protocol.zig");
+    _ = @import("ui/terminal/title_status.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

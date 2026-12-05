@@ -155,6 +155,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         if (std_builtin.is_test) null else {};
 
     fn handle(_: std.posix.SIG) callconv(.c) void {
+        // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
+        // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+        if (closer.closeTaken()) return;
         // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
@@ -2008,18 +2011,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
-    // Bind gateway chat traffic to a per-process connection pool and warm one
-    // connection in the background while the rest of startup continues.
-    if (io_mod.getenv("FX_BENCH") == null and startup.provider == .gateway) {
+    // Bind gateway chat traffic to a per-process connection pool whatever
+    // provider the run starts on, as the terminal does: a resumed session can
+    // still be on AI Gateway. Warm one connection in the background only when
+    // the run starts there.
+    if (io_mod.getenv("FX_BENCH") == null) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
             scope.gateway_pool = pool;
-            if (cfg.provider_set.gateway.agent_stream) |stream| {
-                var stamped = stream;
-                stamped.context = pool;
-                cfg.provider_set.gateway.agent_stream = stamped;
-            }
-            pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            cfg.provider_set.useGatewayHttpPool(pool);
+            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
 
@@ -7917,6 +7918,23 @@ test "a headless ask run that ends after fx took a close signal waits for the cl
     thread.join();
     // The run neither ended fx nor gave the signals back.
     try std.testing.expect(held);
+}
+
+test "a SIGINT after fx took a close signal does not cancel the turn the close leaves open" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.handler(.TERM);
+    var scope = try headless_interrupt.Scope.install(true);
+    _ = std.c.raise(std.posix.SIG.INT);
+    const cancelled = headless_interrupt.cancel_requested.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the restore returns.
+    closer.resetForTest();
+    scope.deinit();
+    // `tests/tla/recovery/HeadlessClose.tla` Signal: once the closer took a
+    // close, a later signal changes nothing, so the turn stays open for the
+    // next launch (CloseResumes).
+    try std.testing.expect(!cancelled);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {

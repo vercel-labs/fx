@@ -33,6 +33,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { stdoutFrames } from "./render-lab/tape";
+import { PtySession } from "./pty-session";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
 
@@ -1948,6 +1949,15 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(message).toEndWith(
         " [1] Yes [2] Yes, and don't ask again for this exact command [3] No",
       );
+
+      // Inside tmux, OSC 0 title updates still reflect live working/blocked/idle
+      // status while OSC 9;4 progress reporting stays suppressed.
+      const titles = [...stdout.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)]
+        .map((match) => Buffer.from(match[1]!, "latin1").toString("utf8"));
+      expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
+      expect(titles.some((title) => title.startsWith("? "))).toBe(true);
+      expect(titles.at(-1)).toBe("");
+      expect(stdout).not.toContain("\x1b]9;4;");
     },
     TIMEOUT,
   );
@@ -4809,6 +4819,242 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "● Read third.txt",
         `  ${ORDER_DONE}`,
       ]);
+    },
+    TIMEOUT * 2,
+  );
+});
+
+describe("terminal status signals on a direct PTY", () => {
+  test(
+    "Ghostty PTY emits OSC 0 title status, OSC 9;4 progress, and OSC 7501 across approval and clears on exit",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const gateway = startFakeGateway([
+        outerCommandCall(),
+        outerText("direct pty signal check handled"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          FX_SOUND: "0",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        pty.write("Run the direct PTY signal check.\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT),
+        ).toBe(true);
+        pty.write("1");
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+
+        const out = pty.output();
+        const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+        expect(titles.length).toBeGreaterThanOrEqual(5);
+        expect(titles[0]).toContain("fx v");
+        expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
+        expect(titles.some((title) => title.startsWith("? "))).toBe(true);
+        expect(titles.some((title) => title.startsWith("fx / "))).toBe(true);
+        expect(titles.at(-1)).toBe("");
+        expect(out).not.toContain("\x07");
+
+        const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+        const transitions = progress.filter((value, index) => index === 0 || progress[index - 1] !== value);
+        expect(transitions).toEqual(["3;0", "4;100", "3;0", "0;0"]);
+        expect(progress.at(-1)).toBe("0;0");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "legacy iTerm2 PTY emits OSC 0 title status without OSC 9;4 sequences",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const gateway = startFakeGateway([
+        outerText("legacy iterm turn finished"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-256color",
+          TERM_PROGRAM: "iTerm.app",
+          TERM_PROGRAM_VERSION: "3.5.0",
+          FX_SOUND: "0",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        pty.write("Finish one turn cleanly.\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+
+        const out = pty.output();
+        const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+        expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
+        expect(titles.at(-1)).toBe("");
+        expect(out).not.toContain("\x1b]9;4;");
+        expect(out).not.toContain("\x07");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "PTY terminals emit OSC 0 title status, and OSC 9;4 only where the terminal shows it as progress",
+    async () => {
+      const cases = [
+        {
+          name: "stable WezTerm",
+          progress: false,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "WezTerm",
+            TERM_PROGRAM_VERSION: "20240203-110809-5046fc22",
+          },
+        },
+        {
+          name: "kitty 0.37.0",
+          progress: false,
+          env: {
+            TERM: "xterm-kitty",
+            TERM_PROGRAM: "kitty",
+            TERM_PROGRAM_VERSION: "0.37.0",
+            KITTY_WINDOW_ID: "1",
+          },
+        },
+        {
+          // kitty passes on the TERM_PROGRAM of the terminal that started it.
+          name: "kitty started from Ghostty",
+          progress: false,
+          env: {
+            TERM: "xterm-kitty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.2.3",
+            KITTY_WINDOW_ID: "1",
+          },
+        },
+        {
+          // Terminals started from iTerm2 keep its LC_TERMINAL variables.
+          name: "VS Code started from iTerm2",
+          progress: true,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "vscode",
+            TERM_PROGRAM_VERSION: "1.106.0",
+            LC_TERMINAL: "iTerm2",
+            LC_TERMINAL_VERSION: "3.6.6",
+          },
+        },
+        {
+          name: "Apple Terminal started from iTerm2",
+          progress: false,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "Apple_Terminal",
+            TERM_PROGRAM_VERSION: "453.1",
+            LC_TERMINAL: "iTerm2",
+            LC_TERMINAL_VERSION: "3.6.6",
+          },
+        },
+        {
+          name: "Warp with an inherited VTE_VERSION",
+          progress: false,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "WarpTerminal",
+            VTE_VERSION: "7900",
+          },
+        },
+      ];
+
+      for (const tc of cases) {
+        const root = createIsolatedRoot("ask");
+        const gateway = startFakeGateway([
+          outerText(`${tc.name} turn finished`),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 120,
+          rows: 36,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            ...tc.env,
+            FX_SOUND: "0",
+            ...fakeGatewayEnv(root, gateway),
+          }),
+        });
+        try {
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          pty.write(`Finish ${tc.name} turn.\r`);
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+
+          const out = pty.output();
+          const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+          expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
+          expect(titles.at(-1)).toBe("");
+          expect(out).not.toContain("\x07");
+          const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+          if (tc.progress) {
+            const transitions = progress.filter((value, index) => index === 0 || progress[index - 1] !== value);
+            expect({ name: tc.name, transitions }).toEqual({ name: tc.name, transitions: ["3;0", "0;0"] });
+          } else {
+            expect({ name: tc.name, progress }).toEqual({ name: tc.name, progress: [] });
+          }
+        } finally {
+          await pty.dispose();
+        }
+      }
     },
     TIMEOUT * 2,
   );

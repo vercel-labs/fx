@@ -4,7 +4,9 @@
 // summary.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { userInfo } from "node:os";
+import { basename, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { logLines, rootSessionIds, savedSessionIds } from "./saved-sessions";
 import {
@@ -180,6 +182,21 @@ const PATTERN_WORDS: StoryStep[] = [
   { at: 2, text: "Both patterns are done." },
 ];
 
+// The shell tool runs the login shell when it is bash or zsh, and otherwise
+// zsh on macOS and bash elsewhere (shell_resolver.zig). The two stories below
+// need bash 4 or later: bash 3.2, the macOS /bin/bash, ends a comment inside
+// `$( )` at its `)`, and zsh has no extglob. So they skip where that shell is
+// not bash 4, such as on the macOS runner.
+const SHELL_TOOL_SHELL = (() => {
+  const login = userInfo().shell ?? "";
+  if (["bash", "zsh"].includes(basename(login))) return login;
+  if (process.platform === "darwin") return "/bin/zsh";
+  return ["/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"].find(existsSync) ?? "";
+})();
+const SHELL_TOOL_RUNS_BASH_4 =
+  basename(SHELL_TOOL_SHELL) === "bash" &&
+  spawnSync(SHELL_TOOL_SHELL, ["-c", "((BASH_VERSINFO[0] >= 4))"]).status === 0;
+
 // Commands whose `(` opens an array's words or a function's empty `( )` in
 // arithmetic's `$( )`, where a `#` that starts a word starts a comment, and an
 // extglob pattern with a `#` in it, which starts none. A line continuation
@@ -191,6 +208,27 @@ const ARRAY_AND_PATTERN_WORDS: StoryStep[] = [
   { at: 3, text: "Case 4 next.", calls: [sh("echo $(( $(a+\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
   { at: 4, text: "Case 5 next.", calls: [sh("a\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")] },
   { at: 5, text: "All five are done." },
+];
+
+// zsh with extendedglob reads `x\ a=` and `1a=` as no assignment, so the
+// `(#qN)` after each is a glob qualifier whose `#` starts no comment, and ls
+// runs after it. bash rejects both lines, so their rows may show a failure.
+const NO_ARRAY_NAMES: StoryStep[] = [
+  { at: 0, calls: [sh("echo x\\ a=(#qN); ls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo 1a=(#qN); ls -la")] },
+  { at: 2, text: "Both names are done." },
+];
+
+// A blank or an operator that a `\` quotes is part of the word, so the `#` of
+// `x\ #y` and `x\;#y` starts no comment, and zsh with extendedglob reads the
+// `(#qN)` after `x\ ` and `x\;` as a glob qualifier. ls runs after each; bash
+// rejects the last two lines, so their rows may show a failure.
+const ESCAPED_DELIMITERS: StoryStep[] = [
+  { at: 0, calls: [sh("echo x\\ #notacomment; ls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo x\\;#notacomment; ls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("echo x\\ (#qN); ls -la")] },
+  { at: 3, text: "Case 4 next.", calls: [sh("echo x\\;(#qN); ls -la")] },
+  { at: 4, text: "All four words are done." },
 ];
 
 // A `(` after a comment that ends in `\`, which opens a subshell in
@@ -443,6 +481,24 @@ async function runStory(
 
 function paneLines(pane: string): string[] {
   return pane.split("\n").map((line) => line.trimEnd());
+}
+
+/**
+ * The steps each tool row names, in pane order: `● Ran <steps> ✓`, or
+ * `● Exited <code> <steps> · <the shell's error>`. Which end a row has is the
+ * login shell's: macOS's /bin/bash 3.2 and zsh refuse some commands that
+ * bash 5 runs.
+ */
+function namedSteps(lines: string[]): string[] {
+  return lines.flatMap((line) => {
+    const row = /^● (?:Ran (.+) ✓|Exited \d+ (.+?)(?: · .*)?)$/.exec(line);
+    return row ? [row[1] ?? row[2]] : [];
+  });
+}
+
+/** The pane lines with a failed row's error, which is the shell's own text, cut off. */
+function withoutShellErrors(lines: string[]): string[] {
+  return lines.map((line) => (/^● Exited \d+ /.test(line) ? line.replace(/ · .*$/, "") : line));
 }
 
 /** A group's header line and every line under it up to the blank line that ends it. */
@@ -1315,9 +1371,10 @@ test.skipIf(!tmuxAvailable())(
       finalText: "Both patterns are done.",
     });
     const expectSteps = (lines: string[]) => {
-      // Each `#` is part of its pattern's word, so it hides no `ls`.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
-      expect(lines.some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
+      // Each `#` is part of its pattern's word, so it hides no `ls`, and
+      // every row names echo, then ls, whether or not this shell runs it.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      expect(withoutShellErrors(lines).some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
@@ -1337,7 +1394,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-test.skipIf(!tmuxAvailable())(
+test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
   "an array's or a function's ( keeps its comment, and a # in a pattern hides no step, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(ARRAY_AND_PATTERN_WORDS, {
@@ -1346,9 +1403,9 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // Each comment ends at its line, and the pattern's `#` starts none, so
-      // every row names echo, then ls.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(5);
-      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+      // every row names echo, then ls, whether or not this shell runs it.
+      expect(namedSteps(lines)).toEqual(Array(5).fill("echo, ls"));
+      expect(withoutShellErrors(lines).some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
@@ -1369,6 +1426,72 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a name after a quoted blank or with a digit first opens no array, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(NO_ARRAY_NAMES, {
+      prompt: "print the words",
+      finalText: "Both names are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `(#qN)` is a glob qualifier, so each row names echo, then ls,
+      // whether or not this shell runs it, and neither shows the command as
+      // written; a shell that refuses the line may quote it in its error.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
+      expect(rows.some((line) => line.includes("#qN"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both names are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a blank or an operator that a \\ quotes starts no comment or subshell after it, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ESCAPED_DELIMITERS, {
+      prompt: "print the words",
+      finalText: "All four words are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` and `(#qN)` is part of its word, so each row names echo,
+      // then ls, whether or not this shell runs it, and none shows the words
+      // after the `#`; a shell that refuses the line may quote it in its error.
+      expect(namedSteps(lines)).toEqual(Array(4).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
+      expect(rows.some((line) => line.includes("#qN") || line.includes("notacomment"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All four words are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
   "a comment's last \\ joins no line, and a pattern of one blank hides no step, also after resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(COMMENT_AND_BLANK_PATTERN_WORDS, {
@@ -1377,9 +1500,9 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // The comment ends at its line, and each pattern's `#` starts none, so
-      // every row names echo, then ls.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(4);
-      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+      // every row names echo, then ls, whether or not this shell runs it.
+      expect(namedSteps(lines)).toEqual(Array(4).fill("echo, ls"));
+      expect(withoutShellErrors(lines).some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
@@ -1442,9 +1565,10 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // Each `#` after a function's `()` starts a comment, so each row names
-      // echo, then ls, and neither shows the command as written.
-      const rows = lines.filter((line) => line.startsWith("● "));
-      expect(rows.filter((line) => line.includes(" echo, ls"))).toHaveLength(2);
+      // echo, then ls, whether or not this shell runs it, and neither shows
+      // the command as written.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
       expect(rows.some((line) => line.includes("don't"))).toBe(false);
     };
     expectSteps(paneLines(pane));
@@ -1474,10 +1598,10 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // The arithmetic's quotes end no quotes around it, and `<\<newline><`
-      // opens the here-document, so its text never shows.
-      expect(lines).toContain("● Ran echo, ls ✓");
-      expect(lines).toContain("● Ran cat, wc ✓");
-      expect(lines.some((line) => line.includes("model's") || line.includes("wc -c"))).toBe(false);
+      // opens the here-document, so its text never shows, and the rows name
+      // their steps whether or not this shell runs them.
+      expect(namedSteps(lines)).toEqual(["echo, ls", "cat, wc"]);
+      expect(withoutShellErrors(lines).some((line) => line.includes("model's") || line.includes("wc -c"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 

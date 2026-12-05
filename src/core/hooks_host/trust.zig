@@ -1,5 +1,7 @@
-//! Which hooks a person trusted, kept in `~/.fx/hooks-trust.json`, and the
-//! digest that names what was trusted: the hook and the files it runs.
+//! The trust file, `~/.fx/hooks-trust.json`: the folders the person trusted, the hook files they approved with a
+//! hash of each file's hooks, and the hooks they disabled for a workspace. `decide` is the one rule that says whether
+//! the hooks of one hook file run (`tests/tla/hooks/FolderTrust.tla` NoRepoHookInUntrustedFolder and
+//! NoHookFromChangedFile).
 
 const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
@@ -7,10 +9,10 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
+/// The most entries each list in the trust file may hold.
 pub const max_entries = 4096;
 /// How many random temp names `save` tries before it gives up.
 const temp_attempts = 32;
@@ -21,104 +23,141 @@ const private_file_mode = 0o600;
 /// is refused, and a profile hook file that has any of them is ignored, because someone else
 /// could change what runs or what is trusted.
 pub const group_or_other_write = 0o022;
-const max_content_bytes = 64 * 1024 * 1024;
-const content_chunk = 64 * 1024;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
-/// A digest as hex text: two characters for each byte.
+/// The SHA-256 of a hook file's hooks (`hooksSha256`).
+pub const Hash = [Sha256.digest_length]u8;
+/// A hash as hex text: two characters for each byte.
 const hex_length = 2 * Sha256.digest_length;
+pub const HashHex = [hex_length]u8;
 
 /// `~/.fx/hooks-trust.json`, or under `$FX_HOME`. The caller owns the result.
 pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
     return profile_paths.rootPath(alloc, home, &.{trust_file_name});
 }
 
-/// Who recorded a trusted hook: the person, or fx's own agent (`AI_AGENT=fx`). A person's trust replaces an agent's.
-pub const Trustee = enum { person, agent };
+/// Who owns a hook file, which decides whether its hooks also need the folder's trust. A file in the workspace is
+/// repo content: anyone who can commit to the repo writes it. The person's own files live in their profile and home.
+pub const Owner = enum { person, repo };
 
-/// One trusted hook. `label` says what it was, for `fx hook list`. `identity` names the hook across edits
-/// (see `identityOf`); an entry from a trust file that predates identities has an empty one. `trustee` says who
-/// trusted it; an entry from a trust file that predates the field was the person's.
-pub const Entry = struct { digest: [hex_length]u8, label: []u8, identity: []u8, trustee: Trustee = .person };
+pub fn ownerOf(layer: hooks.config.Layer) Owner {
+    return switch (layer) {
+        .project, .claude_project => .repo,
+        .profile, .workspace, .claude_user => .person,
+    };
+}
+
+/// Whether the hooks of one hook file run now: approved and unchanged, never approved (or in a folder the person did
+/// not trust), or changed since the person approved them.
+pub const FileState = enum { runs, waits_for_trust, changed };
+
+/// What one approval is for: a hook file, and, for the hooks that the profile file keeps for one workspace, that
+/// workspace. Both strings are borrowed.
+pub const Source = struct { path: []const u8, workspace: ?[]const u8 = null };
+
+/// One approved hook source and the hash of its hooks when the person approved it. Owns its strings.
+pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHex };
 
 /// One hook the person disabled for one workspace. Both strings are owned.
 pub const Disabled = struct { workspace: []u8, id: []u8 };
 
-/// The trusted digests and the hooks the person disabled. Owns its memory; free it with deinit.
+/// An entry an older fx wrote when it trusted one hook by a digest. fx no longer decides by it, and keeps it on save
+/// so that the older fx still finds its own data (R3.5). Owns its strings.
+const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_agent: bool };
+
+/// Everything the trust file holds. Owns its memory; free it with deinit.
 pub const Store = struct {
-    entries: std.ArrayList(Entry) = .empty,
+    /// Real paths of the folders the person trusted.
+    folders: std.ArrayList([]u8) = .empty,
+    approved: std.ArrayList(Approval) = .empty,
     /// One entry per workspace and hook id.
     disabled: std.ArrayList(Disabled) = .empty,
+    legacy: std.ArrayList(LegacyEntry) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
-        for (self.entries.items) |entry| {
-            alloc.free(entry.label);
-            alloc.free(entry.identity);
-        }
-        self.entries.deinit(alloc);
+        for (self.folders.items) |folder| alloc.free(folder);
+        self.folders.deinit(alloc);
+        for (self.approved.items) |approval| freeApproval(alloc, approval);
+        self.approved.deinit(alloc);
         for (self.disabled.items) |item| {
             alloc.free(item.workspace);
             alloc.free(item.id);
         }
         self.disabled.deinit(alloc);
+        for (self.legacy.items) |entry| {
+            alloc.free(entry.label);
+            if (entry.identity) |text| alloc.free(text);
+        }
+        self.legacy.deinit(alloc);
         self.* = undefined;
     }
 
-    pub fn contains(self: *const Store, value: [Sha256.digest_length]u8) bool {
-        const wanted = hex(value);
-        for (self.entries.items) |entry| {
-            if (std.mem.eql(u8, &entry.digest, &wanted)) return true;
+    pub fn isFolderTrusted(self: *const Store, folder: []const u8) bool {
+        for (self.folders.items) |item| {
+            if (std.mem.eql(u8, item, folder)) return true;
         }
         return false;
     }
 
-    /// Adds a digest with a copy of `label`, and no identity. Does nothing when it is there.
-    pub fn add(self: *Store, alloc: std.mem.Allocator, value: [Sha256.digest_length]u8, label: []const u8) std.mem.Allocator.Error!void {
-        return self.addWithIdentity(alloc, value, label, "");
-    }
-
-    /// Adds a digest, as the person's trust, with a copy of `label` and of the hook `identity` (see `identityOf`).
-    /// A digest the store holds keeps its entry, except that the person's trust replaces an agent's mark.
-    pub fn addWithIdentity(self: *Store, alloc: std.mem.Allocator, value: [Sha256.digest_length]u8, label: []const u8, identity: []const u8) std.mem.Allocator.Error!void {
-        _ = try self.trustHook(alloc, value, label, identity, .person);
-    }
-
-    /// Records that `trustee` trusted the hook with this digest. A digest the store already holds keeps its entry,
-    /// except that a person's trust replaces an agent's. Returns whether the store changed.
-    pub fn trustHook(self: *Store, alloc: std.mem.Allocator, value: [Sha256.digest_length]u8, label: []const u8, identity: []const u8, trustee: Trustee) std.mem.Allocator.Error!bool {
-        const wanted = hex(value);
-        for (self.entries.items) |*entry| {
-            if (!std.mem.eql(u8, &entry.digest, &wanted)) continue;
-            if (trustee == .person and entry.trustee == .agent) {
-                entry.trustee = .person;
-                return true;
-            }
-            return false;
-        }
-        const copy = try alloc.dupe(u8, label);
+    /// Records that the person trusted `folder`. Returns whether the store changed.
+    pub fn trustFolder(self: *Store, alloc: std.mem.Allocator, folder: []const u8) std.mem.Allocator.Error!bool {
+        if (self.isFolderTrusted(folder)) return false;
+        const copy = try alloc.dupe(u8, folder);
         errdefer alloc.free(copy);
-        const identity_copy = try alloc.dupe(u8, identity);
-        errdefer alloc.free(identity_copy);
-        try self.entries.append(alloc, .{ .digest = wanted, .label = copy, .identity = identity_copy, .trustee = trustee });
+        try self.folders.append(alloc, copy);
         return true;
     }
 
-    /// Whether the store holds this digest as fx's own agent trusted it.
-    pub fn trustedByAgent(self: *const Store, value: [Sha256.digest_length]u8) bool {
-        const wanted = hex(value);
-        for (self.entries.items) |entry| {
-            if (std.mem.eql(u8, &entry.digest, &wanted)) return entry.trustee == .agent;
+    /// Forgets `folder` and the approvals of `repo_files`, the folder's own hook files. Returns whether the store changed.
+    pub fn untrustFolder(self: *Store, alloc: std.mem.Allocator, folder: []const u8, repo_files: []const []const u8) bool {
+        var changed = false;
+        var index: usize = 0;
+        while (index < self.folders.items.len) {
+            if (std.mem.eql(u8, self.folders.items[index], folder)) {
+                alloc.free(self.folders.orderedRemove(index));
+                changed = true;
+            } else index += 1;
         }
-        return false;
+        for (repo_files) |file_path| {
+            if (self.approvalIndex(.{ .path = file_path })) |found| {
+                freeApproval(alloc, self.approved.orderedRemove(found));
+                changed = true;
+            }
+        }
+        return changed;
     }
 
-    /// Whether the store holds the hook `identity` under a digest other than `value`: the hook changed since it was trusted.
-    pub fn holdsOtherDigest(self: *const Store, identity: []const u8, value: [Sha256.digest_length]u8) bool {
-        const wanted = hex(value);
-        for (self.entries.items) |entry| {
-            if (std.mem.eql(u8, entry.identity, identity) and !std.mem.eql(u8, &entry.digest, &wanted)) return true;
+    /// The hash the person approved for `source`, or null when they never approved it.
+    pub fn approvalOf(self: *const Store, source: Source) ?HashHex {
+        const index = self.approvalIndex(source) orelse return null;
+        return self.approved.items[index].hooks_sha256;
+    }
+
+    /// Records `hooks_sha256` as the approved hash of `source`, in place of an earlier one. Returns whether the store
+    /// changed.
+    pub fn approve(self: *Store, alloc: std.mem.Allocator, source: Source, hooks_sha256: Hash) std.mem.Allocator.Error!bool {
+        const text = hex(hooks_sha256);
+        if (self.approvalIndex(source)) |index| {
+            const entry = &self.approved.items[index];
+            if (std.mem.eql(u8, &entry.hooks_sha256, &text)) return false;
+            entry.hooks_sha256 = text;
+            return true;
         }
-        return false;
+        const path_copy = try alloc.dupe(u8, source.path);
+        errdefer alloc.free(path_copy);
+        const workspace_copy = if (source.workspace) |workspace| try alloc.dupe(u8, workspace) else null;
+        errdefer if (workspace_copy) |copy| alloc.free(copy);
+        try self.approved.append(alloc, .{ .path = path_copy, .workspace = workspace_copy, .hooks_sha256 = text });
+        return true;
+    }
+
+    fn approvalIndex(self: *const Store, source: Source) ?usize {
+        for (self.approved.items, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.path, source.path)) continue;
+            if (!optionalEql(entry.workspace, source.workspace)) continue;
+            return index;
+        }
+        return null;
     }
 
     /// Whether the person disabled hook `id` for `workspace_root`.
@@ -152,14 +191,106 @@ pub const Store = struct {
     }
 };
 
-/// What names a hook across edits in the trust file: its layer, the file it came from, and either its
-/// explicit id or, for a hook with no id of its own, its place in the file. The digest changes with the
-/// command, and a default id comes from the digest, so neither names a hook once it is edited. The caller owns the result.
-pub fn identityOf(alloc: std.mem.Allocator, hook: *const hooks.config.Hook, file_path: []const u8) std.mem.Allocator.Error![]u8 {
-    if (hooks.config.hasDefaultId(hook)) {
-        return alloc.print("{s}\x1f{s}\x1fat:{s}", .{ @tagName(hook.layer), file_path, hook.where });
+fn freeApproval(alloc: std.mem.Allocator, approval: Approval) void {
+    alloc.free(approval.path);
+    if (approval.workspace) |workspace| alloc.free(workspace);
+}
+
+fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return std.mem.eql(u8, left, right);
+}
+
+/// Whether the hooks of one hook source run. A repo file's hooks need the folder's trust, and every file's hooks run
+/// only while the hash the person approved is the hash of its hooks now. It reads nothing but its arguments, so every
+/// check (at load, at each turn's refresh, and right before each hook starts) gives the same answer for the same facts.
+pub fn decide(store: *const Store, owner: Owner, folder_trusted: bool, source: Source, hooks_sha256: Hash) FileState {
+    if (owner == .repo and !folder_trusted) return .waits_for_trust;
+    const approved = store.approvalOf(source) orelse return .waits_for_trust;
+    const now = hex(hooks_sha256);
+    return if (std.mem.eql(u8, &approved, &now)) .runs else .changed;
+}
+
+/// The hash of a hook file's hooks of `layer`: the id and the `hook.hash` of each, in file order. `hook.hash` leaves
+/// the id out, since a hook with no id takes its id from it, so the id goes in here: `fx hook disable` names a hook by
+/// its id, and a renamed hook must not slip past that. Each id is written after its length, so two hooks' ids cannot
+/// run together. An edit elsewhere in the file, such as another setting in `.claude/settings.json`, leaves the hash as
+/// it was, and any added, removed, renamed, or edited hook changes it.
+pub fn hooksSha256(file_hooks: []const hooks.config.Hook, layer: hooks.config.Layer) Hash {
+    var hasher = Sha256.init(.{});
+    for (file_hooks) |*hook| {
+        if (hook.layer != layer) continue;
+        var id_len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id_len, hook.id.len, .little);
+        hasher.update(&id_len);
+        hasher.update(hook.id);
+        hasher.update(&hook.hash);
     }
-    return alloc.print("{s}\x1f{s}\x1fid:{s}", .{ @tagName(hook.layer), file_path, hook.id });
+    var out: Hash = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+/// Why fx does not trust a folder as a whole: trusting the filesystem root, a parent of the home folder, or a folder
+/// inside the profile would trust far more than one project.
+pub const FolderRefusal = enum { filesystem_root, parent_of_home, inside_profile };
+
+/// The refusal for `folder`, or null when the person may trust it. Every path is a real path; a trailing `/` is ignored.
+pub fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]const u8) ?FolderRefusal {
+    const workspace = trimTrailingSlashes(folder);
+    if (std.mem.eql(u8, workspace, "/")) return .filesystem_root;
+    if (home) |home_path| {
+        if (isStrictParent(workspace, trimTrailingSlashes(home_path))) return .parent_of_home;
+    }
+    if (profile_root) |profile| {
+        if (isSameOrInside(trimTrailingSlashes(profile), workspace)) return .inside_profile;
+    }
+    return null;
+}
+
+/// `folderRefusal` with the home folder and the profile resolved to real paths, as the workspace root is.
+pub fn resolvedFolderRefusal(alloc: std.mem.Allocator, folder: []const u8) std.mem.Allocator.Error!?FolderRefusal {
+    const home = if (io_mod.homeDir()) |text| try realpathOrSelf(alloc, text) else null;
+    defer if (home) |text| alloc.free(text);
+    const raw_profile = (try profile_paths.activeRoot(alloc, home)) orelse return folderRefusal(folder, home, null);
+    defer alloc.free(raw_profile);
+    const profile = io_mod.realpathAlloc(alloc, raw_profile) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A profile folder that does not exist yet resolves through its parent, so a symlinked home still matches.
+        else => blk: {
+            const parent = try realpathOrSelf(alloc, profile_paths.rootParent(home orelse ""));
+            defer alloc.free(parent);
+            break :blk try std.Io.Dir.path.join(alloc, &.{ parent, profile_paths.rootName() });
+        },
+    };
+    defer alloc.free(profile);
+    return folderRefusal(folder, home, profile);
+}
+
+fn realpathOrSelf(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
+    return io_mod.realpathAlloc(alloc, text) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => alloc.dupe(u8, text),
+    };
+}
+
+fn trimTrailingSlashes(text: []const u8) []const u8 {
+    if (text.len == 0) return "";
+    const trimmed = std.mem.trimEnd(u8, text, "/");
+    return if (trimmed.len == 0) "/" else trimmed;
+}
+
+fn isSameOrInside(root: []const u8, candidate: []const u8) bool {
+    if (root.len == 0 or candidate.len == 0) return false;
+    if (std.mem.eql(u8, root, "/")) return candidate[0] == '/';
+    if (std.mem.eql(u8, root, candidate)) return true;
+    return candidate.len > root.len and std.mem.startsWith(u8, candidate, root) and candidate[root.len] == '/';
+}
+
+fn isStrictParent(parent: []const u8, child: []const u8) bool {
+    if (std.mem.eql(u8, parent, child)) return false;
+    return isSameOrInside(parent, child);
 }
 
 pub const LoadError = std.mem.Allocator.Error || error{ TrustFileUnsafe, TrustFileNotRegular, TrustFileInvalid, TrustFileUnreadable };
@@ -237,7 +368,11 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
 
     const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch return error.TrustFileUnreadable;
     defer alloc.free(bytes);
+    return parse(alloc, bytes);
+}
 
+/// Reads the bytes of a trust file into a store. Bytes that are not a trust file fx wrote are TrustFileInvalid.
+pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) (std.mem.Allocator.Error || error{TrustFileInvalid})!Store {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TrustFileInvalid,
@@ -245,49 +380,84 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.TrustFileInvalid;
-    const version = parsed.value.object.get("version") orelse return error.TrustFileInvalid;
+    const root = parsed.value.object;
+    const version = root.get("version") orelse return error.TrustFileInvalid;
     if (version != .integer or version.integer != 1) return error.TrustFileInvalid;
-    const trusted = parsed.value.object.get("trusted") orelse return error.TrustFileInvalid;
-    if (trusted != .array) return error.TrustFileInvalid;
-    if (trusted.array.items.len > max_entries) return error.TrustFileInvalid;
 
     var store = Store{};
     errdefer store.deinit(alloc);
-    for (trusted.array.items) |item| {
+    // Each list is optional: a file from before folder trust has no `folders` or `approved`, and one from before
+    // disabled hooks has no `disabled`.
+    if (try listOf(root, "trusted")) |items| for (items) |item| try readLegacyEntry(alloc, &store, item);
+    if (try listOf(root, "folders")) |items| for (items) |item| {
+        if (item != .string or item.string.len == 0) return error.TrustFileInvalid;
+        _ = try store.trustFolder(alloc, item.string);
+    };
+    if (try listOf(root, "approved")) |items| for (items) |item| try readApproval(alloc, &store, item);
+    if (try listOf(root, "disabled")) |items| for (items) |item| {
         if (item != .object) return error.TrustFileInvalid;
-        const digest_value = item.object.get("digest") orelse return error.TrustFileInvalid;
-        if (digest_value != .string) return error.TrustFileInvalid;
-        var digest_bytes: [Sha256.digest_length]u8 = undefined;
-        if (!parseHex(digest_value.string, &digest_bytes)) return error.TrustFileInvalid;
-        const label_value = item.object.get("label") orelse return error.TrustFileInvalid;
-        if (label_value != .string) return error.TrustFileInvalid;
-        // A trust file from before hook identities has none, so its entries match no hook's identity.
-        var identity: []const u8 = "";
-        if (item.object.get("identity")) |identity_value| {
-            if (identity_value != .string) return error.TrustFileInvalid;
-            identity = identity_value.string;
-        }
-        // A trust file from before the field has no `by`, so its entries are the person's.
-        var trustee: Trustee = .person;
-        if (item.object.get("by")) |by_value| {
-            if (by_value != .string or !std.mem.eql(u8, by_value.string, "agent")) return error.TrustFileInvalid;
-            trustee = .agent;
-        }
-        _ = try store.trustHook(alloc, digest_bytes, label_value.string, identity, trustee);
-    }
-    // A file from before disabled hooks has no such list, so it loads with none.
-    if (parsed.value.object.get("disabled")) |disabled_value| {
-        if (disabled_value != .array) return error.TrustFileInvalid;
-        for (disabled_value.array.items) |item| {
-            if (item != .object) return error.TrustFileInvalid;
-            const workspace_value = item.object.get("workspace") orelse return error.TrustFileInvalid;
-            if (workspace_value != .string) return error.TrustFileInvalid;
-            const id_value = item.object.get("id") orelse return error.TrustFileInvalid;
-            if (id_value != .string) return error.TrustFileInvalid;
-            try store.setDisabled(alloc, workspace_value.string, id_value.string, true);
-        }
-    }
+        const workspace = try stringField(item, "workspace");
+        const id = try stringField(item, "id");
+        try store.setDisabled(alloc, workspace, id, true);
+    };
     return store;
+}
+
+/// The items of the list at `key`, or null when the file has none. A list of the wrong shape or past the cap is invalid.
+fn listOf(root: std.json.ObjectMap, key: []const u8) error{TrustFileInvalid}!?[]const std.json.Value {
+    const value = root.get(key) orelse return null;
+    if (value != .array) return error.TrustFileInvalid;
+    if (value.array.items.len > max_entries) return error.TrustFileInvalid;
+    return value.array.items;
+}
+
+fn stringField(item: std.json.Value, key: []const u8) error{TrustFileInvalid}![]const u8 {
+    const value = item.object.get(key) orelse return error.TrustFileInvalid;
+    if (value != .string) return error.TrustFileInvalid;
+    return value.string;
+}
+
+fn hashField(item: std.json.Value, key: []const u8) error{TrustFileInvalid}!HashHex {
+    const text = try stringField(item, key);
+    var bytes: Hash = undefined;
+    if (!parseHex(text, &bytes)) return error.TrustFileInvalid;
+    return hex(bytes);
+}
+
+fn readLegacyEntry(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (std.mem.Allocator.Error || error{TrustFileInvalid})!void {
+    if (item != .object) return error.TrustFileInvalid;
+    const digest = try hashField(item, "digest");
+    const label = try stringField(item, "label");
+    var identity: ?[]const u8 = null;
+    if (item.object.get("identity")) |value| {
+        if (value != .string) return error.TrustFileInvalid;
+        identity = value.string;
+    }
+    var by_agent = false;
+    if (item.object.get("by")) |value| {
+        if (value != .string or !std.mem.eql(u8, value.string, "agent")) return error.TrustFileInvalid;
+        by_agent = true;
+    }
+    const label_copy = try alloc.dupe(u8, label);
+    errdefer alloc.free(label_copy);
+    const identity_copy = if (identity) |text| try alloc.dupe(u8, text) else null;
+    errdefer if (identity_copy) |text| alloc.free(text);
+    try store.legacy.append(alloc, .{ .digest = digest, .label = label_copy, .identity = identity_copy, .by_agent = by_agent });
+}
+
+fn readApproval(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (std.mem.Allocator.Error || error{TrustFileInvalid})!void {
+    if (item != .object) return error.TrustFileInvalid;
+    const file_path = try stringField(item, "path");
+    if (file_path.len == 0) return error.TrustFileInvalid;
+    const text = try hashField(item, "hooks_sha256");
+    var workspace: ?[]const u8 = null;
+    if (item.object.get("workspace")) |value| {
+        if (value != .string) return error.TrustFileInvalid;
+        workspace = value.string;
+    }
+    var bytes: Hash = undefined;
+    _ = parseHex(&text, &bytes);
+    _ = try store.approve(alloc, .{ .path = file_path, .workspace = workspace }, bytes);
 }
 
 /// A held write lock on a trust file or a run log, from `lockWriters`. `release` ends it.
@@ -373,13 +543,7 @@ pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store
         try std.Io.Dir.cwd().createDirPath(io, folder);
     }
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
-    writeStore(&json, store) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    const text = try out.toOwnedSlice();
+    const text = try render(alloc, store);
     defer alloc.free(text);
 
     const temp = try createTemp(alloc, io, file_path);
@@ -400,25 +564,57 @@ pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store
     cleanup = false;
 }
 
+/// The store as the JSON text `save` writes. The caller owns the result.
+pub fn render(alloc: std.mem.Allocator, store: *const Store) std.mem.Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    writeStore(&json, store) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
+}
+
 fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("version");
     try json.write(@as(i64, 1));
+    // An older fx requires this list, so it is always written, with the entries that fx read.
     try json.objectField("trusted");
     try json.beginArray();
-    for (store.entries.items) |entry| {
+    for (store.legacy.items) |entry| {
         try json.beginObject();
         try json.objectField("digest");
         try json.write(&entry.digest);
         try json.objectField("label");
         try json.write(entry.label);
-        try json.objectField("identity");
-        try json.write(entry.identity);
-        // Only an agent's entry says so, so a person's entry is saved exactly as it was before the field existed.
-        if (entry.trustee == .agent) {
+        if (entry.identity) |identity| {
+            try json.objectField("identity");
+            try json.write(identity);
+        }
+        if (entry.by_agent) {
             try json.objectField("by");
             try json.write("agent");
         }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.objectField("folders");
+    try json.beginArray();
+    for (store.folders.items) |folder| try json.write(folder);
+    try json.endArray();
+    try json.objectField("approved");
+    try json.beginArray();
+    for (store.approved.items) |approval| {
+        try json.beginObject();
+        try json.objectField("path");
+        try json.write(approval.path);
+        if (approval.workspace) |workspace| {
+            try json.objectField("workspace");
+            try json.write(workspace);
+        }
+        try json.objectField("hooks_sha256");
+        try json.write(&approval.hooks_sha256);
         try json.endObject();
     }
     try json.endArray();
@@ -436,7 +632,7 @@ fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Erro
     try json.endObject();
 }
 
-fn parseHex(text: []const u8, out: *[Sha256.digest_length]u8) bool {
+fn parseHex(text: []const u8, out: *Hash) bool {
     if (text.len != hex_length) return false;
     var index: usize = 0;
     while (index < Sha256.digest_length) : (index += 1) {
@@ -456,656 +652,16 @@ fn hexDigit(c: u8) ?u8 {
     };
 }
 
-/// The files a hook's command names. Owns its memory.
-pub const Named = struct {
-    /// Resolved, sorted, without duplicates, at most `max_named_files`.
-    files: [][]u8,
-    /// How many more files the command named past the cap; trust does not cover them.
-    dropped: usize,
-
-    pub fn deinit(self: *Named, alloc: std.mem.Allocator) void {
-        for (self.files) |file_path| alloc.free(file_path);
-        if (self.files.len > 0) alloc.free(self.files);
-        self.* = undefined;
-    }
-};
-
-pub const max_named_files = 64;
-
-/// The files a hook's command names, resolved and sorted. The caller owns them.
-/// A word that is only the target of an output redirect (`>`, `>>`, `2>`, `&>`, `>|`, `>&`) is not named: the
-/// command writes that file and does not run it. An input redirect target is named, since `sh < script.sh` runs
-/// the file, and so is the target of `<>`, which opens it to read and write. The file descriptor after `<&` or
-/// `>&`, such as the `1` of `2>&1`, names no file. A path the command writes is left out everywhere in that command, even where it also appears as a
-/// plain word, such as the `[ -s state ]` of a hook that counts its runs, unless the command runs it: it is the
-/// program of a simple command, or the first operand of sh, bash, zsh, dash, ksh, source, or `.`, as bash or dash
-/// reads them, so `sh 12>&1 ./a.sh` and `12>&1 ./a.sh` run both `12` and `./a.sh`, or the input of such a runner,
-/// as in `<./a.sh sh`, `sh -s x <./a.sh`, or `{ sh; } <./a.sh`. A word with no `/` is named
-/// when the hook's working directory, the workspace root, holds it as a regular file, so `sh check.sh` names
-/// `check.sh`.
-pub fn namedFiles(
-    alloc: std.mem.Allocator,
-    command: hooks.config.Command,
-    workspace_root: []const u8,
-    home: ?[]const u8,
-) std.mem.Allocator.Error!Named {
-    var owned: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned.items) |text| alloc.free(text);
-        owned.deinit(alloc);
-    }
-    var words: std.ArrayList([]const u8) = .empty;
-    defer words.deinit(alloc);
-    // Parallel to `words`: what each word is for.
-    var roles: std.ArrayList(WordRole) = .empty;
-    defer roles.deinit(alloc);
-
-    switch (command) {
-        .shell => |text| try splitShellWords(alloc, &words, &roles, &owned, text),
-        .argv => |items| {
-            // An exec-form item is one word as written; it is never split. The first item is the program.
-            for (items, 0..) |item, index| {
-                try words.append(alloc, item);
-                try roles.append(alloc, if (index == 0) .program else .argument);
-            }
-        },
-    }
-
-    // The paths the command writes, and the paths it runs, resolved the way every named word is.
-    var written: std.ArrayList([]u8) = .empty;
-    defer freePaths(alloc, &written);
-    var run: std.ArrayList([]u8) = .empty;
-    defer freePaths(alloc, &run);
-    var runner_operand = false;
-    for (words.items, roles.items) |raw, role| {
-        switch (role) {
-            .output_target => try addResolved(alloc, &written, raw, workspace_root, home),
-            .descriptor => {},
-            // `sh < script.sh`, `<script.sh sh`, and `{ sh; } <script.sh` run their input, so a shell's input is
-            // run. The word after it is still the runner's operand, as `sh < in.txt ./a.sh` runs `./a.sh`.
-            .input_target => {},
-            .runner_input => try addResolved(alloc, &run, raw, workspace_root, home),
-            // dash reads the digits as a word: the program here, and a runner's first operand after one. bash
-            // reads a file descriptor, so the word after them is still the program or the operand.
-            .digits_before_redirect_at_start => try addResolved(alloc, &run, raw, workspace_root, home),
-            .digits_before_redirect => {
-                if (runner_operand) try addResolved(alloc, &run, raw, workspace_root, home);
-            },
-            .program => {
-                runner_operand = isRunner(raw);
-                try addResolved(alloc, &run, raw, workspace_root, home);
-            },
-            .argument => {
-                if (runner_operand and !std.mem.startsWith(u8, raw, "-")) {
-                    runner_operand = false;
-                    try addResolved(alloc, &run, raw, workspace_root, home);
-                }
-            },
-        }
-    }
-
-    var result: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (result.items) |text| alloc.free(text);
-        result.deinit(alloc);
-    }
-    for (words.items, roles.items) |raw, role| {
-        // The command writes this file and runs none of it, so it is not a file the hook runs. A file descriptor
-        // is no file.
-        if (role == .output_target or role == .descriptor) continue;
-        const named = (try resolveWord(alloc, raw, workspace_root, home)) orelse continue;
-        // A bare word names a file only when the workspace holds it as a regular file.
-        const absent = named.bare and !isRegularFile(named.path);
-        // A path the command writes is state, not code, unless the command runs it too.
-        const state = containsPath(written.items, named.path) and !containsPath(run.items, named.path);
-        if (absent or state) {
-            alloc.free(named.path);
-            continue;
-        }
-        try appendOwned(alloc, &result, named.path);
-    }
-
-    sort_utils.sort([]u8, result.items, {}, sort_utils.lessThanOwnedBytes);
-
-    var kept: usize = 0;
-    for (result.items) |item| {
-        if (kept > 0 and std.mem.eql(u8, result.items[kept - 1], item)) {
-            alloc.free(item);
-            continue;
-        }
-        result.items[kept] = item;
-        kept += 1;
-    }
-    result.shrinkRetainingCapacity(kept);
-
-    const kept_files = @min(result.items.len, max_named_files);
-    const dropped = result.items.len - kept_files;
-    while (result.items.len > kept_files) {
-        alloc.free(result.items[result.items.len - 1]);
-        result.shrinkRetainingCapacity(result.items.len - 1);
-    }
-
-    return .{ .files = try result.toOwnedSlice(alloc), .dropped = dropped };
-}
-
-/// Whether `path` is a regular file now. A directory, a missing path, or a file of another kind is not.
-fn isRegularFile(file_path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), file_path, .{}) catch return false;
-    return stat.kind == .file;
-}
-
-fn lessThanPath(_: void, left: []u8, right: []u8) bool {
-    return std.mem.lessThan(u8, left, right);
-}
-
-fn appendOwned(alloc: std.mem.Allocator, list: *std.ArrayList([]u8), text: []u8) std.mem.Allocator.Error!void {
-    list.append(alloc, text) catch |err| {
-        alloc.free(text);
-        return err;
-    };
-}
-
-/// What a word of a shell command is for.
-const WordRole = enum {
-    /// Any other word: an argument, a keyword, or an assignment before a command.
-    argument,
-    /// The target of an output redirect: the command writes it.
-    output_target,
-    /// The target of an input redirect, `<` or `<>`, of a command that runs no shell: the command reads it. It
-    /// takes no program's place, so the `./a.sh` of `<./in.txt ./a.sh` is the program, and no runner's operand,
-    /// so `sh <./in.txt ./a.sh` runs `./a.sh`.
-    input_target,
-    /// The target of an input redirect that a shell may read as its script, so the command runs it: in a simple
-    /// command whose program is a runner, before or after the program, as in `<./a.sh sh` or `sh -s x <./a.sh`,
-    /// and in a command with no program after a runner has run, as the redirect of `{ sh; } <./a.sh` or
-    /// `if x; then sh; fi <./a.sh`, which feeds the compound command around that runner.
-    runner_input,
-    /// The first word of a simple command: the program it runs.
-    program,
-    /// The file descriptor after `<&` or `>&`, such as `0`, `1`, or `-`, or the one digit right before `<` or `>`,
-    /// such as the `2` of `2>&1`. It names no file and is no operand of a runner.
-    descriptor,
-    /// Two or more digits right before `<` or `>` after a command's program, such as the `12` of `sh 12>&1 ./a.sh`.
-    /// bash reads a file descriptor and runs `./a.sh`, but dash reads a word and runs `./12`. The word is named as
-    /// an argument is, and after a runner it is a file the command runs, though the word after it is still the
-    /// runner's operand.
-    digits_before_redirect,
-    /// Two or more digits right before `<` or `>` where a command's program starts, such as the `12` of
-    /// `12>&1 ./a.sh`. bash reads a file descriptor and runs `./a.sh`, but dash reads the program `12`. The word is
-    /// named and is a file the command runs, though the word after it is still the program.
-    digits_before_redirect_at_start,
-};
-
-/// Splits a shell command into words and copies each into `owned`. `roles` gets one role per word.
-/// Quotes group a word, and the quote characters are removed: text inside single quotes is literal up to the next
-/// single quote, and text inside double quotes is literal up to the next unescaped double quote, where `\"` and `\\`
-/// stand for `"` and `\`. Outside quotes a backslash takes the next character as written. White space and operators
-/// inside quotes stay in the word. An unclosed quote takes the rest of the text as one word, so the command names
-/// more files, not fewer. A command separator (a newline, `;`, `(`, `)`, a backquote, `|`, or `&`) ends a simple
-/// command, so the next word that is not a keyword or an assignment is that command's program. The `|` or `&` of
-/// `>|`, `>&`, or `<&` is no separator. Each operator sets what the next word is for, and an empty quoted word, such
-/// as the `""` of `<&""`, is the target of the redirect before it, so a redirect's role never reaches a later word.
-const ShellQuote = enum { none, single, double };
-
-/// What the next word is for, set by the operator before it.
-const NextWord = enum {
-    /// No redirect waits for a target: the word's place in the command gives its role.
-    any,
-    /// An output redirect waits for the file it writes.
-    output_target,
-    /// An input redirect, `<` or `<>`, waits for the file it reads.
-    input_target,
-    /// `<&` waits for a file descriptor, such as `0` or `-`.
-    descriptor,
-    /// `>&` waits for a file descriptor, such as the `1` of `2>&1`, or, in bash, a file it writes.
-    output_or_descriptor,
-};
-
-const SplitState = struct {
-    /// Set by each operator, and back to `.any` when the next word ends, even an empty quoted one.
-    next: NextWord = .any,
-    /// True when the word being read has a quote or a byte after a `\`, so it is a word even when it is empty, and
-    /// its digits name no file descriptor: `\2>out` and `"2">out` write `2` to `out`.
-    quoted: bool = false,
-    /// True until a program is read: the next word that is not a keyword or an assignment is one.
-    command_start: bool = true,
-    /// Where the roles of the current simple command start.
-    command_first: usize = 0,
-    /// True once the current simple command's program is a runner, so its input redirects feed a shell.
-    runs_shell: bool = false,
-    /// True once any simple command so far runs a shell. fx does not read where a compound command ends, so a
-    /// later command with no program, such as the `}` and redirect of `{ sh; } <./a.sh`, may feed that shell.
-    ran_shell: bool = false,
-};
-
-fn splitShellWords(
-    alloc: std.mem.Allocator,
-    words: *std.ArrayList([]const u8),
-    roles: *std.ArrayList(WordRole),
-    owned: *std.ArrayList([]u8),
-    text: []const u8,
-) std.mem.Allocator.Error!void {
-    var current: std.ArrayList(u8) = .empty;
-    defer current.deinit(alloc);
-    var state: SplitState = .{};
-    var previous: u8 = 0;
-    var quote: ShellQuote = .none;
-    var index: usize = 0;
-
-    while (index < text.len) : (index += 1) {
-        const c = text[index];
-        switch (quote) {
-            .single => {
-                if (c == '\'') quote = .none else try current.append(alloc, c);
-                continue;
-            },
-            .double => {
-                if (c == '"') {
-                    quote = .none;
-                } else if (c == '\\' and index + 1 < text.len and text[index + 1] == '\n') {
-                    // A line continuation goes in double quotes too: `"./a\<newline>.sh"` is `./a.sh`.
-                    index += 1;
-                } else if (c == '\\' and index + 1 < text.len and (text[index + 1] == '"' or text[index + 1] == '\\')) {
-                    index += 1;
-                    try current.append(alloc, text[index]);
-                } else {
-                    try current.append(alloc, c);
-                }
-                continue;
-            },
-            .none => {},
-        }
-        switch (c) {
-            '\'' => {
-                quote = .single;
-                state.quoted = true;
-            },
-            '"' => {
-                quote = .double;
-                state.quoted = true;
-            },
-            '\\' => {
-                if (index + 1 < text.len) {
-                    index += 1;
-                    // The shell removes a line continuation before it reads operators, so it joins the text around
-                    // it and is no byte of an operator: `<\<newline>>` is `<>`.
-                    if (text[index] == '\n') continue;
-                    try current.append(alloc, text[index]);
-                    state.quoted = true;
-                }
-            },
-            ' ', '\t' => try finishShellWord(alloc, words, roles, owned, &current, &state),
-            '\n', ';', '(', ')', '`' => {
-                try finishShellWord(alloc, words, roles, owned, &current, &state);
-                endSimpleCommand(roles.items, &state);
-            },
-            '>' => {
-                try finishWordBeforeRedirect(alloc, words, roles, owned, &current, &state);
-                // `<>` opens its word to read and write, and `sh <> ./a.sh` runs it, so the word is read as an
-                // input redirect's is.
-                state.next = if (previous == '<') .input_target else .output_target;
-            },
-            '<' => {
-                try finishWordBeforeRedirect(alloc, words, roles, owned, &current, &state);
-                state.next = .input_target;
-            },
-            // `>|` and `>&` continue an output redirect, and `<&` an input one. Any other `|` or `&` ends the
-            // command, `&>` too: hooks run in `/bin/sh`, and dash reads `cmd &>out x` as `cmd &` and then
-            // `>out x`, which runs `x`.
-            '|', '&' => {
-                if (c == '&' and previous == '<') {
-                    state.next = .descriptor;
-                } else if (c == '&' and previous == '>') {
-                    state.next = .output_or_descriptor;
-                } else if (previous != '>') {
-                    try finishShellWord(alloc, words, roles, owned, &current, &state);
-                    endSimpleCommand(roles.items, &state);
-                }
-            },
-            else => try current.append(alloc, c),
-        }
-        previous = c;
-    }
-    try finishShellWord(alloc, words, roles, owned, &current, &state);
-    endSimpleCommand(roles.items, &state);
-}
-
-/// Ends a simple command at a separator or at the end of the text. A command with no program after a runner has
-/// run, such as the `}` and redirect after `{ sh; }`, redirects the compound command around that runner, so its
-/// input redirects feed a shell.
-fn endSimpleCommand(roles: []WordRole, state: *SplitState) void {
-    if (state.command_start and state.ran_shell) feedShell(roles[state.command_first..]);
-    state.command_first = roles.len;
-    state.runs_shell = false;
-    state.command_start = true;
-    state.next = .any;
-}
-
-/// Gives each input redirect's target in `roles` the role of a shell's input.
-fn feedShell(roles: []WordRole) void {
-    for (roles) |*role| {
-        if (role.* == .input_target) role.* = .runner_input;
-    }
-}
-
-/// Ends the word being read, if there is one, and records its role.
-fn finishShellWord(
-    alloc: std.mem.Allocator,
-    words: *std.ArrayList([]const u8),
-    roles: *std.ArrayList(WordRole),
-    owned: *std.ArrayList([]u8),
-    current: *std.ArrayList(u8),
-    state: *SplitState,
-) std.mem.Allocator.Error!void {
-    const quoted = state.quoted;
-    state.quoted = false;
-    if (current.items.len == 0) {
-        // An empty quoted word, such as `""`, names no file, but it is still the target of the redirect before it.
-        if (quoted) state.next = .any;
-        return;
-    }
-    const role: WordRole = switch (state.next) {
-        .output_target => .output_target,
-        .input_target => if (state.runs_shell) .runner_input else .input_target,
-        .descriptor => .descriptor,
-        .output_or_descriptor => if (isDescriptorWord(current.items)) .descriptor else .output_target,
-        .any => if (state.command_start and !isKeywordOrAssignment(current.items)) .program else .argument,
-    };
-    if (role == .program) {
-        state.command_start = false;
-        if (isRunner(current.items)) {
-            // The input redirects before the runner, as in `<./a.sh sh`, feed it too.
-            state.runs_shell = true;
-            state.ran_shell = true;
-            feedShell(roles.items[state.command_first..]);
-        }
-    }
-    try keepWord(alloc, words, owned, current.items);
-    try roles.append(alloc, role);
-    state.next = .any;
-    current.clearRetainingCapacity();
-}
-
-/// Ends the word right before a `<` or `>`. When no redirect waits for a target, unquoted digits there are the
-/// file descriptor that the redirect opens, as the `2` of `sh 2>&1 ./a.sh` or the `0` of `sh 0<>./a.sh`, so they
-/// are not the program, and not the operand of a runner.
-fn finishWordBeforeRedirect(
-    alloc: std.mem.Allocator,
-    words: *std.ArrayList([]const u8),
-    roles: *std.ArrayList(WordRole),
-    owned: *std.ArrayList([]u8),
-    current: *std.ArrayList(u8),
-    state: *SplitState,
-) std.mem.Allocator.Error!void {
-    if (state.next != .any or state.quoted or !isDigits(current.items)) {
-        return finishShellWord(alloc, words, roles, owned, current, state);
-    }
-    try keepWord(alloc, words, owned, current.items);
-    const role: WordRole = if (current.items.len == 1)
-        .descriptor
-    else if (state.command_start)
-        .digits_before_redirect_at_start
-    else
-        .digits_before_redirect;
-    try roles.append(alloc, role);
-    current.clearRetainingCapacity();
-}
-
-/// Whether `word` names a file descriptor after `>&`: digits, digits and the `-` that moves one, as bash reads
-/// `2>&1-`, or the `-` that closes one.
-fn isDescriptorWord(word: []const u8) bool {
-    if (std.mem.eql(u8, word, "-")) return true;
-    return isDigits(if (std.mem.endsWith(u8, word, "-")) word[0 .. word.len - 1] else word);
-}
-
-/// Whether `word` is one or more ASCII digits.
-fn isDigits(word: []const u8) bool {
-    for (word) |c| {
-        if (!std.ascii.isDigit(c)) return false;
-    }
-    return word.len > 0;
-}
-
-/// Keywords that come before a command without being one, and `NAME=value` assignments.
-fn isKeywordOrAssignment(word: []const u8) bool {
-    const keywords = [_][]const u8{ "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}" };
-    for (keywords) |keyword| {
-        if (std.mem.eql(u8, word, keyword)) return true;
-    }
-    const equals = std.mem.findScalar(u8, word, '=') orelse return false;
-    if (equals == 0) return false;
-    for (word[0..equals], 0..) |c, index| {
-        const name_char = std.ascii.isAlphabetic(c) or c == '_' or (index > 0 and std.ascii.isDigit(c));
-        if (!name_char) return false;
-    }
-    return true;
-}
-
-/// Whether a program runs the file its first operand names: a shell, or `source` and `.`.
-fn isRunner(program: []const u8) bool {
-    const base = if (std.mem.findScalarLast(u8, program, '/')) |slash| program[slash + 1 ..] else program;
-    const runners = [_][]const u8{ "sh", "bash", "zsh", "dash", "ksh", "source", "." };
-    for (runners) |name| {
-        if (std.mem.eql(u8, base, name)) return true;
-    }
-    return false;
-}
-
-/// A word resolved the way every named file is: `~`, `$HOME`, and fx's project variables expanded, a relative
-/// path joined to the workspace root, and `.` and `..` resolved. `bare` is true when the word has no `/`.
-const ResolvedWord = struct { path: []u8, bare: bool };
-
-/// The caller frees `path`. Null when the word needs a home directory that is not known.
-fn resolveWord(
-    alloc: std.mem.Allocator,
-    raw: []const u8,
-    workspace_root: []const u8,
-    home: ?[]const u8,
-) std.mem.Allocator.Error!?ResolvedWord {
-    const word = (try substitute(alloc, raw, workspace_root, home)) orelse return null;
-    defer alloc.free(word);
-    const bare = std.mem.findScalar(u8, word, '/') == null;
-    const joined = if (std.Io.Dir.path.isAbsolute(word))
-        try alloc.dupe(u8, word)
-    else
-        try std.Io.Dir.path.join(alloc, &.{ workspace_root, word });
-    defer alloc.free(joined);
-    return .{ .path = try std.Io.Dir.path.resolveAlloc(alloc, &.{joined}), .bare = bare };
-}
-
-fn addResolved(
-    alloc: std.mem.Allocator,
-    paths: *std.ArrayList([]u8),
-    raw: []const u8,
-    workspace_root: []const u8,
-    home: ?[]const u8,
-) std.mem.Allocator.Error!void {
-    const named = (try resolveWord(alloc, raw, workspace_root, home)) orelse return;
-    try appendOwned(alloc, paths, named.path);
-}
-
-fn containsPath(paths: []const []u8, wanted: []const u8) bool {
-    for (paths) |item| {
-        if (std.mem.eql(u8, item, wanted)) return true;
-    }
-    return false;
-}
-
-fn freePaths(alloc: std.mem.Allocator, paths: *std.ArrayList([]u8)) void {
-    for (paths.items) |text| alloc.free(text);
-    paths.deinit(alloc);
-}
-
-fn keepWord(
-    alloc: std.mem.Allocator,
-    words: *std.ArrayList([]const u8),
-    owned: *std.ArrayList([]u8),
-    raw: []const u8,
-) std.mem.Allocator.Error!void {
-    try appendOwned(alloc, owned, try alloc.dupe(u8, raw));
-    try words.append(alloc, owned.items[owned.items.len - 1]);
-}
-
-/// Expands fx's project variables and `~/` in one word. The caller owns a non-null result.
-fn substitute(
-    alloc: std.mem.Allocator,
-    raw: []const u8,
-    workspace_root: []const u8,
-    home: ?[]const u8,
-) std.mem.Allocator.Error!?[]u8 {
-    var text = try alloc.dupe(u8, raw);
-    errdefer alloc.free(text);
-
-    text = try replace(alloc, text, "${FX_PROJECT_DIR}", workspace_root);
-    text = try replace(alloc, text, "$FX_PROJECT_DIR", workspace_root);
-    text = try replace(alloc, text, "${CLAUDE_PROJECT_DIR}", workspace_root);
-    text = try replace(alloc, text, "$CLAUDE_PROJECT_DIR", workspace_root);
-
-    const wants_home = std.mem.find(u8, text, "${HOME}") != null or
-        std.mem.find(u8, text, "$HOME") != null or
-        std.mem.startsWith(u8, text, "~/");
-    if (wants_home) {
-        const root = home orelse {
-            alloc.free(text);
-            return null;
-        };
-        text = try replace(alloc, text, "${HOME}", root);
-        text = try replace(alloc, text, "$HOME", root);
-        if (std.mem.startsWith(u8, text, "~/")) {
-            const joined = try std.Io.Dir.path.join(alloc, &.{ root, text[2..] });
-            alloc.free(text);
-            return joined;
-        }
-    }
-    return text;
-}
-
-/// Replaces every `needle` with `replacement`, freeing `text` when it copies.
-fn replace(
-    alloc: std.mem.Allocator,
-    text: []u8,
-    needle: []const u8,
-    replacement: []const u8,
-) std.mem.Allocator.Error![]u8 {
-    if (std.mem.find(u8, text, needle) == null) return text;
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var rest: []const u8 = text;
-    while (std.mem.find(u8, rest, needle)) |at| {
-        try out.appendSlice(alloc, rest[0..at]);
-        try out.appendSlice(alloc, replacement);
-        rest = rest[at + needle.len ..];
-    }
-    try out.appendSlice(alloc, rest);
-
-    alloc.free(text);
-    return out.toOwnedSlice(alloc);
-}
-
-/// The trust digest of one hook.
-pub fn digest(
-    alloc: std.mem.Allocator,
-    hook: *const hooks.config.Hook,
-    workspace_root: []const u8,
-    files: []const []const u8,
-) std.mem.Allocator.Error![Sha256.digest_length]u8 {
-    var hasher = Sha256.init(.{});
-    const zero = [_]u8{0};
-
-    hasher.update(&hook.hash);
-    hasher.update(@tagName(hook.layer));
-    hasher.update(&zero);
-    switch (hook.layer) {
-        .project, .claude_project => {
-            hasher.update(workspace_root);
-            hasher.update(&zero);
-        },
-        else => {},
-    }
-    for (files) |file_path| try hashFile(alloc, &hasher, file_path);
-
-    var out: [Sha256.digest_length]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
-
-/// Hashes what fx found at one path: a file's content; for a file too large to
-/// read, its size and its change and modification times; a word for a path that
-/// is missing or that fx could not read; or the word `not_regular` for any other
-/// kind of file. A FIFO, device, or socket is never opened: an open of a FIFO
-/// that no writer has opened waits forever, and the loader hashes every named
-/// file on each refresh (review 6a).
-fn hashFile(alloc: std.mem.Allocator, hasher: *Sha256, file_path: []const u8) std.mem.Allocator.Error!void {
-    const io = io_mod.getIo();
-
-    const opened = openRegular(file_path) catch |err| {
-        switch (err) {
-            error.FileNotFound => hashTag(hasher, "missing", file_path),
-            error.NotRegular => hashTag(hasher, "not_regular", file_path),
-            error.Changed, error.Unreadable => hashTag(hasher, "other", file_path),
-        }
-        return;
-    };
-    var file = opened.file;
-    defer file.close(io);
-    const stat = opened.stat;
-
-    if (stat.size > max_content_bytes) {
-        hashTag(hasher, "large", file_path);
-        // A rewrite at the same size keeps the size, so the change and modification
-        // times stand in for the content.
-        const text = try alloc.print("{d} {d} {d}", .{ stat.size, stat.ctime.nanoseconds, stat.mtime.nanoseconds });
-        defer alloc.free(text);
-        hasher.update(text);
-        hasher.update(&[_]u8{0});
-        return;
-    }
-
-    var content_hasher = Sha256.init(.{});
-    var chunk: [content_chunk]u8 = undefined;
-    while (true) {
-        const n = file.readStreaming(io, &.{&chunk}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => {
-                hashTag(hasher, "other", file_path);
-                return;
-            },
-        };
-        if (n == 0) break;
-        content_hasher.update(chunk[0..n]);
-    }
-    var content: [Sha256.digest_length]u8 = undefined;
-    content_hasher.final(&content);
-
-    hashTag(hasher, "file", file_path);
-    hasher.update(&content);
-}
-
-fn hashTag(hasher: *Sha256, tag: []const u8, file_path: []const u8) void {
-    const zero = [_]u8{0};
-    hasher.update(tag);
-    hasher.update(&zero);
-    hasher.update(file_path);
-    hasher.update(&zero);
-}
-
 /// Whether `ai_agent`, the value of the AI_AGENT variable, means the caller is
-/// fx's own agent, which may not give trust.
+/// fx's own agent, which may not give or take back trust.
 pub fn refusedForAgent(ai_agent: ?[]const u8) bool {
     const value = ai_agent orelse return false;
     return std.mem.eql(u8, value, "fx");
 }
 
-/// Lowercase hex of a digest.
-pub fn hex(value: [Sha256.digest_length]u8) [hex_length]u8 {
-    const digits = "0123456789abcdef";
-    var text: [hex_length]u8 = undefined;
-    for (value, 0..) |byte, index| {
-        text[index * 2] = digits[byte >> 4];
-        text[index * 2 + 1] = digits[byte & 0x0f];
-    }
-    return text;
+/// Lowercase hex of a hash.
+pub fn hex(value: Hash) HashHex {
+    return std.fmt.bytesToHex(value, .lower);
 }
 
 /// Writes a fixture file that load accepts: mode 0600.
@@ -1114,244 +670,168 @@ fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
 }
 
-/// A shell command for a test; namedFiles never writes through the slice.
-fn shellCommand(text: []const u8) hooks.config.Command {
-    return .{ .shell = @constCast(text) };
-}
+/// A temp folder and the trust file path inside it, for one test.
+const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    file_path: []u8,
 
-fn argvCommand(items: [][]u8) hooks.config.Command {
-    return .{ .argv = items };
+    fn init(alloc: std.mem.Allocator) !Fixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        return .{ .tmp = tmp, .file_path = try std.Io.Dir.path.join(alloc, &.{ root, trust_file_name }) };
+    }
+
+    fn deinit(self: *Fixture, alloc: std.mem.Allocator) void {
+        alloc.free(self.file_path);
+        self.tmp.cleanup();
+    }
+};
+
+fn testHash(byte: u8) Hash {
+    return @splat(byte);
 }
 
 test "a missing trust file is an empty store" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing-trust.json" });
-    defer alloc.free(file_path);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
-    var store = try load(alloc, file_path);
+    var store = try load(alloc, fixture.file_path);
     defer store.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), store.folders.items.len);
+    try std.testing.expectEqual(@as(usize, 0), store.approved.items.len);
 }
 
-test "a saved store loads back with its mode and its labels" {
+test "a saved store loads back with its mode, its folders, its approvals, and its disabled hooks" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-
-    const first: [Sha256.digest_length]u8 = @splat(0x11);
-    const second: [Sha256.digest_length]u8 = @splat(0x22);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
     var store = Store{};
     defer store.deinit(alloc);
-    try store.add(alloc, first, "first hook");
-    try store.add(alloc, second, "second hook");
-    try save(alloc, file_path, &store);
+    try std.testing.expect(try store.trustFolder(alloc, "/work/app"));
+    try std.testing.expect(!try store.trustFolder(alloc, "/work/app"));
+    try std.testing.expect(try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1)));
+    try std.testing.expect(try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json", .workspace = "/work/app" }, testHash(2)));
+    try std.testing.expect(!try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1)));
+    try store.setDisabled(alloc, "/work/app", "lint", true);
+    try save(alloc, fixture.file_path, &store);
 
-    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), file_path, .{});
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), fixture.file_path, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 
-    var loaded = try load(alloc, file_path);
+    var loaded = try load(alloc, fixture.file_path);
     defer loaded.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), loaded.entries.items.len);
-    try std.testing.expect(loaded.contains(first));
-    try std.testing.expect(loaded.contains(second));
-    try std.testing.expectEqualStrings("first hook", loaded.entries.items[0].label);
-    try std.testing.expectEqualStrings("second hook", loaded.entries.items[1].label);
+    try std.testing.expect(loaded.isFolderTrusted("/work/app"));
+    try std.testing.expect(!loaded.isFolderTrusted("/work"));
+    try std.testing.expectEqualStrings(&hex(testHash(1)), &loaded.approvalOf(.{ .path = "/work/app/.fx/hooks.json" }).?);
+    try std.testing.expectEqualStrings(&hex(testHash(2)), &loaded.approvalOf(.{ .path = "/home/p/.fx/hooks.json", .workspace = "/work/app" }).?);
+    try std.testing.expectEqual(@as(?HashHex, null), loaded.approvalOf(.{ .path = "/home/p/.fx/hooks.json" }));
+    try std.testing.expect(loaded.isDisabled("/work/app", "lint"));
 }
 
-test "a trust entry keeps the identity of its hook, and an entry from before identities matches none" {
+test "an old trust file with per-hook entries loads, and a save keeps them for the older fx" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
-    const value: [Sha256.digest_length]u8 = @splat(0x33);
-    const identity = "profile\x1f/home/visitor/.fx/hooks.json\x1fid:guard";
-    var store = Store{};
-    defer store.deinit(alloc);
-    try store.addWithIdentity(alloc, value, "PreToolUse hook guard", identity);
-    try save(alloc, file_path, &store);
-
-    var loaded = try load(alloc, file_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expectEqualStrings(identity, loaded.entries.items[0].identity);
-    try std.testing.expect(loaded.holdsOtherDigest(identity, @splat(0x44)));
-    try std.testing.expect(!loaded.holdsOtherDigest(identity, value));
-
-    const hex_text = std.fmt.bytesToHex(value, .lower);
-    const legacy = try alloc.print("{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"old\"}}]}}", .{hex_text[0..]});
-    defer alloc.free(legacy);
-    try writeFixture(alloc, file_path, legacy);
-    var old = try load(alloc, file_path);
-    defer old.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), old.entries.items.len);
-    try std.testing.expectEqualStrings("", old.entries.items[0].identity);
-    try std.testing.expect(!old.holdsOtherDigest(identity, @splat(0x44)));
-}
-
-test "an agent's trust saves its mark, a person's trust saves none, and a person's trust replaces an agent's" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-
-    const agent_digest: [Sha256.digest_length]u8 = @splat(0x33);
-    const person_digest: [Sha256.digest_length]u8 = @splat(0x44);
-
-    var store = Store{};
-    defer store.deinit(alloc);
-    try std.testing.expect(try store.trustHook(alloc, agent_digest, "agent hook", "", .agent));
-    try std.testing.expect(try store.trustHook(alloc, person_digest, "person hook", "", .person));
-    // The same trust again changes nothing, and the agent cannot take over a person's trust.
-    try std.testing.expect(!try store.trustHook(alloc, agent_digest, "agent hook", "", .agent));
-    try std.testing.expect(!try store.trustHook(alloc, person_digest, "person hook", "", .agent));
-    try save(alloc, file_path, &store);
-
-    var kept = try std.Io.Dir.openFileAbsolute(io, file_path, .{});
-    defer kept.close(io);
-    const saved = try io_mod.readFileToEnd(alloc, &kept, 64 * 1024);
-    defer alloc.free(saved);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, saved, "\"by\":\"agent\""));
-
-    var loaded = try load(alloc, file_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.trustedByAgent(agent_digest));
-    try std.testing.expect(!loaded.trustedByAgent(person_digest));
-
-    // The person's trust replaces the agent's mark.
-    try std.testing.expect(try store.trustHook(alloc, agent_digest, "agent hook", "", .person));
-    try std.testing.expect(!store.trustedByAgent(agent_digest));
-}
-
-test "a trust entry whose by field is not agent is refused" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-
-    const digest_text = hex(@splat(0x55));
-    const body = try alloc.print(
-        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"x\",\"identity\":\"\",\"by\":\"robot\"}}],\"disabled\":[]}}",
-        .{digest_text[0..]},
+    const digest = hex(testHash(0x55));
+    const old = try alloc.print(
+        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"old\"}},{{\"digest\":\"{s}\",\"label\":\"agent hook\",\"identity\":\"profile\",\"by\":\"agent\"}}],\"disabled\":[{{\"workspace\":\"/w\",\"id\":\"lint\"}}]}}",
+        .{ digest[0..], digest[0..] },
     );
-    defer alloc.free(body);
-    try writeFixture(alloc, file_path, body);
-    try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
+    defer alloc.free(old);
+    try writeFixture(alloc, fixture.file_path, old);
+
+    var loaded = try load(alloc, fixture.file_path);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), loaded.legacy.items.len);
+    try std.testing.expect(loaded.isDisabled("/w", "lint"));
+    // fx decides by folders and approvals only: an old entry trusts nothing.
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&loaded, .person, true, .{ .path = "/p/hooks.json" }, testHash(0x55)));
+
+    _ = try loaded.trustFolder(alloc, "/w");
+    try save(alloc, fixture.file_path, &loaded);
+    var again = try load(alloc, fixture.file_path);
+    defer again.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), again.legacy.items.len);
+    try std.testing.expectEqualStrings("old", again.legacy.items[0].label);
+    try std.testing.expectEqual(@as(?[]u8, null), again.legacy.items[0].identity);
+    try std.testing.expect(again.legacy.items[1].by_agent);
+    try std.testing.expect(again.isFolderTrusted("/w"));
+    try std.testing.expect(again.isDisabled("/w", "lint"));
 }
 
-test "a trust file others can write is refused" {
+test "a saved store reads back the same, so a store survives any number of saves" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-
-    try writeFixture(alloc, file_path, "{\"version\":1,\"trusted\":[]}");
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o664), .{});
-
-    try std.testing.expectError(error.TrustFileUnsafe, load(alloc, file_path));
-}
-
-test "a trust file that is a FIFO is refused at once, without waiting for a writer" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    const file_path_z = try alloc.dupeSentinel(u8, file_path, 0);
-    defer alloc.free(file_path_z);
-    // No writer ever opens the FIFO, so a plain open of it would never return.
-    try testing_fifo.makeFifo(file_path_z.ptr);
-
-    try std.testing.expectError(error.TrustFileNotRegular, load(alloc, file_path));
+    const digest = hex(testHash(9));
+    const text = try alloc.print(
+        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"x\",\"identity\":\"\"}}],\"folders\":[\"/a\",\"/b\"],\"approved\":[{{\"path\":\"/a/.fx/hooks.json\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/p\",\"workspace\":\"/a\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/a\",\"id\":\"x\"}}]}}",
+        .{ digest[0..], digest[0..], digest[0..] },
+    );
+    defer alloc.free(text);
+    var first = try parse(alloc, text);
+    defer first.deinit(alloc);
+    const once = try render(alloc, &first);
+    defer alloc.free(once);
+    var second = try parse(alloc, once);
+    defer second.deinit(alloc);
+    const twice = try render(alloc, &second);
+    defer alloc.free(twice);
+    try std.testing.expectEqualStrings(once, twice);
 }
 
 test "a trust file that is not what fx wrote is refused" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-
-    try writeFixture(alloc, file_path, "{not json}");
-    try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
-
-    try writeFixture(alloc, file_path, "{\"version\":2,\"trusted\":[]}");
-    try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
-
-    const short_digest =
-        "{\"version\":1,\"trusted\":[{\"digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"label\":\"x\"}]}";
-    try writeFixture(alloc, file_path, short_digest);
-    try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
+    const refused = [_][]const u8{
+        "{not json}",
+        "[]",
+        "{\"trusted\":[]}",
+        "{\"version\":2,\"trusted\":[]}",
+        "{\"version\":1,\"trusted\":[{\"digest\":\"aaaa\",\"label\":\"x\"}]}",
+        "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"robot\"}]}",
+        "{\"version\":1,\"folders\":\"/a\"}",
+        "{\"version\":1,\"folders\":[\"\"]}",
+        "{\"version\":1,\"folders\":[1]}",
+        "{\"version\":1,\"approved\":[{\"path\":\"/a\"}]}",
+        "{\"version\":1,\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"zz\"}]}",
+        "{\"version\":1,\"approved\":[{\"path\":\"/a\",\"workspace\":7,\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
+        "{\"version\":1,\"disabled\":\"lint\"}",
+        "{\"version\":1,\"disabled\":[{\"workspace\":\"/w\"}]}",
+    };
+    for (refused) |text| {
+        try std.testing.expectError(error.TrustFileInvalid, parse(alloc, text));
+    }
 }
 
-test "hooks disabled per workspace save and load back" {
+test "a trust file others can write is refused" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
-    var store = Store{};
-    defer store.deinit(alloc);
-    try store.setDisabled(alloc, "/work/app", "lint", true);
-    try store.setDisabled(alloc, "/work/other", "lint", true);
-    try save(alloc, file_path, &store);
-
-    var loaded = try load(alloc, file_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), loaded.disabled.items.len);
-    try std.testing.expect(loaded.isDisabled("/work/app", "lint"));
-    try std.testing.expect(loaded.isDisabled("/work/other", "lint"));
-    try std.testing.expect(!loaded.isDisabled("/work/app", "other"));
-    try std.testing.expect(!loaded.isDisabled("/work/third", "lint"));
+    try writeFixture(alloc, fixture.file_path, "{\"version\":1,\"trusted\":[]}");
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), fixture.file_path, std.Io.File.Permissions.fromMode(0o664), .{});
+    try std.testing.expectError(error.TrustFileUnsafe, load(alloc, fixture.file_path));
 }
 
-test "an old trust file without a disabled list loads with none, and a bad list is refused" {
+test "a trust file that is a FIFO is refused at once, without waiting for a writer" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const file_path_z = try alloc.dupeSentinel(u8, fixture.file_path, 0);
+    defer alloc.free(file_path_z);
+    // No writer ever opens the FIFO, so a plain open of it would never return.
+    try testing_fifo.makeFifo(file_path_z.ptr);
 
-    try writeFixture(alloc, file_path, "{\"version\":1,\"trusted\":[]}");
-    var loaded = try load(alloc, file_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), loaded.disabled.items.len);
+    try std.testing.expectError(error.TrustFileNotRegular, load(alloc, fixture.file_path));
+}
 
-    // A list of the wrong shape makes the file invalid, as any other bad field does.
-    try writeFixture(alloc, file_path, "{\"version\":1,\"trusted\":[],\"disabled\":\"lint\"}");
-    try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
-    try writeFixture(alloc, file_path, "{\"version\":1,\"trusted\":[],\"disabled\":[{\"workspace\":\"/w\"}]}");
-    try std.testing.expectError(error.TrustFileInvalid, load(alloc, file_path));
+test "an open that finds the file changed reads as unreadable, not as group-writable" {
+    try std.testing.expectEqual(@as(?LoadError, error.TrustFileUnreadable), openRefusal("/hooks-trust.json", error.Changed));
+    try std.testing.expectEqual(@as(?LoadError, error.TrustFileNotRegular), openRefusal("/hooks-trust.json", error.NotRegular));
+    try std.testing.expectEqual(@as(?LoadError, null), openRefusal("/hooks-trust.json", error.FileNotFound));
 }
 
 test "setDisabled false clears the entry, and recording twice keeps one" {
@@ -1372,830 +852,135 @@ test "setDisabled false clears the entry, and recording twice keeps one" {
     try std.testing.expectEqual(@as(usize, 0), store.disabled.items.len);
 }
 
-test "named files come from the words that name a path" {
+test "a repo file's hooks run only in a trusted folder, and every file's hooks only while their approved hash holds" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(workspace);
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
+    var store = Store{};
+    defer store.deinit(alloc);
+    const repo: Source = .{ .path = "/work/app/.fx/hooks.json" };
+    const own: Source = .{ .path = "/home/p/.fx/hooks.json" };
 
-    {
-        var named = try namedFiles(alloc, shellCommand("./scripts/check.sh --fix"), workspace, home);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, workspace, &.{"scripts/check.sh"}, 0);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("python3 \"$FX_PROJECT_DIR/.fx/hooks/a.py\""), workspace, home);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, workspace, &.{".fx/hooks/a.py"}, 0);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("bash ${CLAUDE_PROJECT_DIR}/x.sh && ./y.sh"), workspace, home);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, workspace, &.{ "x.sh", "y.sh" }, 0);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("~/bin/guard"), workspace, home);
-        defer named.deinit(alloc);
-        const expected = try std.Io.Dir.path.join(alloc, &.{ home, "bin/guard" });
-        defer alloc.free(expected);
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings(expected, named.files[0]);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("~/bin/guard"), workspace, null);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), named.files.len);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("sh $HOME/bin/x.sh"), workspace, home);
-        defer named.deinit(alloc);
-        const expected = try std.Io.Dir.path.join(alloc, &.{ home, "bin/x.sh" });
-        defer alloc.free(expected);
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings(expected, named.files[0]);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("sh $HOME/bin/x.sh"), workspace, null);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), named.files.len);
-    }
-    {
-        var named = try namedFiles(alloc, shellCommand("echo hi"), workspace, home);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), named.files.len);
-    }
-    {
-        var argv = [_][]u8{ @constCast("/bin/sh"), @constCast("-c"), @constCast("./z.sh") };
-        var named = try namedFiles(alloc, argvCommand(&argv), workspace, home);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 2), named.files.len);
-        const z_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "z.sh" });
-        defer alloc.free(z_path);
-        var expected = [_][]u8{ z_path, @constCast("/bin/sh") };
-        std.mem.sort([]u8, &expected, {}, lessThanPath);
-        try std.testing.expectEqualStrings(expected[0], named.files[0]);
-        try std.testing.expectEqualStrings(expected[1], named.files[1]);
-    }
-    {
-        var argv = [_][]u8{ @constCast("bash"), @constCast("./scripts/check.sh") };
-        var named = try namedFiles(alloc, argvCommand(&argv), workspace, home);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, workspace, &.{"scripts/check.sh"}, 0);
-    }
-    {
-        var argv = [_][]u8{@constCast("${HOME}/bin/y")};
-        var named = try namedFiles(alloc, argvCommand(&argv), workspace, home);
-        defer named.deinit(alloc);
-        const expected = try std.Io.Dir.path.join(alloc, &.{ home, "bin/y" });
-        defer alloc.free(expected);
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings(expected, named.files[0]);
-    }
-    {
-        var shell_words: std.ArrayList(u8) = .empty;
-        defer shell_words.deinit(alloc);
-        var index: usize = 0;
-        while (index < 70) : (index += 1) {
-            if (index > 0) try shell_words.append(alloc, ' ');
-            const piece = try alloc.print("./f{d}", .{index});
-            defer alloc.free(piece);
-            try shell_words.appendSlice(alloc, piece);
-        }
-        var named = try namedFiles(alloc, shellCommand(shell_words.items), workspace, home);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, max_named_files), named.files.len);
-        try std.testing.expectEqual(@as(usize, 6), named.dropped);
-    }
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .repo, false, repo, testHash(1)));
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .repo, true, repo, testHash(1)));
+    _ = try store.approve(alloc, repo, testHash(1));
+    // An approval alone does not run a repo file's hooks: the folder must be trusted too.
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .repo, false, repo, testHash(1)));
+    try std.testing.expectEqual(FileState.runs, decide(&store, .repo, true, repo, testHash(1)));
+    try std.testing.expectEqual(FileState.changed, decide(&store, .repo, true, repo, testHash(2)));
+
+    // The person's own file needs no folder trust, only its approval.
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .person, false, own, testHash(3)));
+    _ = try store.approve(alloc, own, testHash(3));
+    try std.testing.expectEqual(FileState.runs, decide(&store, .person, false, own, testHash(3)));
+    try std.testing.expectEqual(FileState.changed, decide(&store, .person, false, own, testHash(4)));
+    // The hooks the profile file keeps for one workspace are their own source.
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&store, .person, false, .{ .path = own.path, .workspace = "/work/app" }, testHash(3)));
 }
 
-test "an output redirect to a log names no file" {
-    const alloc = std.testing.allocator;
-    var named = try namedFiles(alloc, shellCommand("echo x >> /tmp/log.txt"), "/w", null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), named.files.len);
+test "the repo layers need the folder's trust and the person's layers do not" {
+    try std.testing.expectEqual(Owner.repo, ownerOf(.project));
+    try std.testing.expectEqual(Owner.repo, ownerOf(.claude_project));
+    try std.testing.expectEqual(Owner.person, ownerOf(.profile));
+    try std.testing.expectEqual(Owner.person, ownerOf(.workspace));
+    try std.testing.expectEqual(Owner.person, ownerOf(.claude_user));
 }
 
-test "a script that sh runs after <& stays named though the command also writes it" {
+test "a hook file's hash follows its hooks of one layer, and not its other settings" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{ "echo x > /w/a.sh; sh <&0 /w/a.sh", "echo x > /w/a.sh; sh <& - /w/a.sh" }) |text| {
-        var named = try namedFiles(alloc, shellCommand(text), "/w", null);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings("/w/a.sh", named.files[0]);
-    }
+    const guard = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
+    const with_model = "{\"model\":\"a\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
+    const edited = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./other.sh\"}]}]}}";
+    const added = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"},{\"type\":\"command\",\"command\":\"true\"}]}]}}";
+    const options: hooks.config.ParseOptions = .{ .layer = .claude_project, .report_unknown_keys = false };
+
+    var base = try hooks.config.parse(alloc, guard, options);
+    defer base.deinit(alloc);
+    var other_setting = try hooks.config.parse(alloc, with_model, options);
+    defer other_setting.deinit(alloc);
+    var changed = try hooks.config.parse(alloc, edited, options);
+    defer changed.deinit(alloc);
+    var more = try hooks.config.parse(alloc, added, options);
+    defer more.deinit(alloc);
+
+    const hash = hooksSha256(base.hooks, .claude_project);
+    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(other_setting.hooks, .claude_project));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(changed.hooks, .claude_project)));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(more.hooks, .claude_project)));
+    // Hooks of another layer in the same file do not count.
+    try std.testing.expectEqualSlices(u8, &hooksSha256(&.{}, .claude_project), &hooksSha256(base.hooks, .project));
 }
 
-test "the word after <& is a file descriptor, and &> still ends the command" {
+test "a hook file's hash changes when a hook's id is renamed or removed, since fx hook disable names hooks by id" {
     const alloc = std.testing.allocator;
-    const Case = struct { text: []const u8, roles: []const WordRole };
-    for ([_]Case{
-        .{ .text = "sh <&0 ./hook.sh", .roles = &.{ .program, .descriptor, .argument } },
-        .{ .text = "cat <& - ./x", .roles = &.{ .program, .descriptor, .argument } },
-        .{ .text = "sh <&0 >&2 ./hook.sh", .roles = &.{ .program, .descriptor, .descriptor, .argument } },
-        // An escaped `<` is a word of its own text, so the `&` after it is a background job.
-        .{ .text = "a \\<&./b", .roles = &.{ .program, .argument, .program } },
-        // `&>` ends the command: dash, a common `/bin/sh`, reads it as `&` and then `>`, so `./state` runs.
-        .{ .text = "cat &>/dev/null ./state", .roles = &.{ .program, .output_target, .program } },
-    }) |case| {
-        var owned: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned.items) |text| alloc.free(text);
-            owned.deinit(alloc);
-        }
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(alloc);
-        var roles: std.ArrayList(WordRole) = .empty;
-        defer roles.deinit(alloc);
-        try splitShellWords(alloc, &words, &roles, &owned, case.text);
-        try std.testing.expectEqualSlices(WordRole, case.roles, roles.items);
-    }
+    const named = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"./guard.sh\"}]}]}}";
+    const renamed = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard2\",\"command\":\"./guard.sh\"}]}]}}";
+    const unnamed = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
+    // The id moves from one hook to the other: the same set of ids, in a different order.
+    const pair = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"a\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"b\",\"command\":\"y\"}]}]}}";
+    const swapped = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"b\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"a\",\"command\":\"y\"}]}]}}";
+    const options: hooks.config.ParseOptions = .{ .layer = .project, .report_unknown_keys = false };
+
+    var base = try hooks.config.parse(alloc, named, options);
+    defer base.deinit(alloc);
+    var other_id = try hooks.config.parse(alloc, renamed, options);
+    defer other_id.deinit(alloc);
+    var no_id = try hooks.config.parse(alloc, unnamed, options);
+    defer no_id.deinit(alloc);
+    var first = try hooks.config.parse(alloc, pair, options);
+    defer first.deinit(alloc);
+    var second = try hooks.config.parse(alloc, swapped, options);
+    defer second.deinit(alloc);
+
+    const hash = hooksSha256(base.hooks, .project);
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(other_id.hooks, .project)));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(no_id.hooks, .project)));
+    try std.testing.expect(!std.mem.eql(u8, &hooksSha256(first.hooks, .project), &hooksSha256(second.hooks, .project)));
+    // The same file parsed again gives the same hash.
+    var again = try hooks.config.parse(alloc, named, options);
+    defer again.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(again.hooks, .project));
 }
 
-test "an empty quoted word is the target of the redirect before it, so its role reaches no later word" {
+test "untrusting a folder forgets it and its own files' approvals, and keeps the person's" {
     const alloc = std.testing.allocator;
-    const Case = struct { text: []const u8, roles: []const WordRole };
-    for ([_]Case{
-        // sh, bash, zsh, and dash run `./a.sh` after the `|` or `&`: the bad redirect stops only `echo`.
-        .{ .text = "echo <&\"\" | ./a.sh", .roles = &.{ .program, .program } },
-        .{ .text = "echo <&'' & ./a.sh", .roles = &.{ .program, .program } },
-        .{ .text = "echo <&\"\" || ./a.sh", .roles = &.{ .program, .program } },
-        // A later redirect sets the role of the word after it.
-        .{ .text = "echo <&\"\" < ./a.sh", .roles = &.{ .program, .input_target } },
-        .{ .text = "echo <&\"\" > \"\" < ./a.sh", .roles = &.{ .program, .input_target } },
-        .{ .text = "echo <&\"\">./out", .roles = &.{ .program, .output_target } },
-        // The empty word is the redirect's target, so the word after it is no file descriptor and no output.
-        .{ .text = "sh <&\"\" ./a.sh", .roles = &.{ .program, .argument } },
-        .{ .text = "cat >'' ./x", .roles = &.{ .program, .argument } },
-        .{ .text = "cat > \"\" ./x", .roles = &.{ .program, .argument } },
-        // A quote inside a word keeps the redirect waiting for that word.
-        .{ .text = "sh <&\"\"0 ./a.sh", .roles = &.{ .program, .descriptor, .argument } },
-        .{ .text = "cat >''out ./x", .roles = &.{ .program, .output_target, .argument } },
-    }) |case| {
-        var owned: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned.items) |text| alloc.free(text);
-            owned.deinit(alloc);
-        }
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(alloc);
-        var roles: std.ArrayList(WordRole) = .empty;
-        defer roles.deinit(alloc);
-        try splitShellWords(alloc, &words, &roles, &owned, case.text);
-        std.testing.expectEqualSlices(WordRole, case.roles, roles.items) catch |err| {
-            std.debug.print("command: {s}\n", .{case.text});
-            return err;
-        };
-    }
+    var store = Store{};
+    defer store.deinit(alloc);
+    _ = try store.trustFolder(alloc, "/work/app");
+    _ = try store.trustFolder(alloc, "/work/other");
+    _ = try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1));
+    _ = try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json" }, testHash(2));
+
+    const repo_files = [_][]const u8{ "/work/app/.fx/hooks.json", "/work/app/.claude/settings.json" };
+    try std.testing.expect(store.untrustFolder(alloc, "/work/app", &repo_files));
+    try std.testing.expect(!store.isFolderTrusted("/work/app"));
+    try std.testing.expect(store.isFolderTrusted("/work/other"));
+    try std.testing.expectEqual(@as(?HashHex, null), store.approvalOf(.{ .path = "/work/app/.fx/hooks.json" }));
+    try std.testing.expect(store.approvalOf(.{ .path = "/home/p/.fx/hooks.json" }) != null);
+    try std.testing.expect(!store.untrustFolder(alloc, "/work/app", &repo_files));
 }
 
-test "a script that runs after an empty <& target and an operator stays named" {
-    const alloc = std.testing.allocator;
-    for ([_][]const u8{
-        "echo <&\"\" | /w/a.sh",
-        "echo <&'' | /w/a.sh",
-        "echo <&\"\" & /w/a.sh; wait",
-        "echo <&\"\" || /w/a.sh",
-        "echo <&\"\" && /w/a.sh",
-        "echo <&\"\" < /w/a.sh",
-        "echo <&\"\" > \"\" < /w/a.sh",
-        // The script is also written, so only its run keeps it named.
-        "echo x > /w/a.sh; echo <&\"\" | /w/a.sh",
-        "echo x > /w/a.sh; echo <&'' & /w/a.sh; wait",
-        "echo x > /w/a.sh; echo <&\"\" || sh /w/a.sh",
-    }) |text| {
-        var named = try namedFiles(alloc, shellCommand(text), "/w", null);
-        defer named.deinit(alloc);
-        std.testing.expectEqual(@as(usize, 1), named.files.len) catch |err| {
-            std.debug.print("command: {s}\n", .{text});
-            return err;
-        };
-        try std.testing.expectEqualStrings("/w/a.sh", named.files[0]);
-    }
-}
-
-test "the word after <> is read, and a file descriptor after >& names no file" {
-    const alloc = std.testing.allocator;
-    const Case = struct { text: []const u8, roles: []const WordRole };
-    for ([_]Case{
-        // sh, dash, bash, and zsh open `./a.sh` to read and write, and `sh` runs it.
-        .{ .text = "sh <> ./a.sh", .roles = &.{ .program, .runner_input } },
-        .{ .text = "sh <>./a.sh", .roles = &.{ .program, .runner_input } },
-        // `2>&1` copies a file descriptor, and `>&-` closes one: neither writes a file.
-        .{ .text = "python3 ./1 2>&1", .roles = &.{ .program, .argument, .descriptor, .descriptor } },
-        .{ .text = "cmd >&- ./x", .roles = &.{ .program, .descriptor, .argument } },
-        .{ .text = "cmd >&\"2\" ./x", .roles = &.{ .program, .descriptor, .argument } },
-        // In bash and zsh, `>&` before a word that is no number writes that file.
-        .{ .text = "cmd >&out ./x", .roles = &.{ .program, .output_target, .argument } },
-        .{ .text = "cmd >& 1x ./x", .roles = &.{ .program, .output_target, .argument } },
-        // An escaped or quoted `<` is a word of its own text, so `>` after it writes.
-        .{ .text = "a \\<>out", .roles = &.{ .program, .argument, .output_target } },
-        .{ .text = "a '<'>out", .roles = &.{ .program, .argument, .output_target } },
-    }) |case| {
-        var owned: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned.items) |text| alloc.free(text);
-            owned.deinit(alloc);
-        }
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(alloc);
-        var roles: std.ArrayList(WordRole) = .empty;
-        defer roles.deinit(alloc);
-        try splitShellWords(alloc, &words, &roles, &owned, case.text);
-        std.testing.expectEqualSlices(WordRole, case.roles, roles.items) catch |err| {
-            std.debug.print("command: {s}\n", .{case.text});
-            return err;
-        };
-    }
-}
-
-test "digits right before a redirect name a file descriptor, and a line continuation joins an operator" {
-    const alloc = std.testing.allocator;
-    const Case = struct { text: []const u8, roles: []const WordRole, words: ?[]const []const u8 = null };
-    for ([_]Case{
-        // sh, dash, bash, and zsh run `./a.sh` in each: the digit is the descriptor the redirect opens.
-        .{ .text = "sh 0<>./a.sh", .roles = &.{ .program, .descriptor, .runner_input } },
-        .{ .text = "sh 2>&1 ./a.sh", .roles = &.{ .program, .descriptor, .descriptor, .argument } },
-        .{ .text = "2>&1 ./a.sh", .roles = &.{ .descriptor, .descriptor, .program } },
-        .{ .text = "sh 0<./a.sh", .roles = &.{ .program, .descriptor, .runner_input } },
-        // bash runs `./a.sh`, and dash runs `./12`, so `12` is named but takes no runner's operand.
-        .{ .text = "sh 12>&1 ./a.sh", .roles = &.{ .program, .digits_before_redirect, .descriptor, .argument } },
-        // bash runs `./a.sh`, and dash runs the program `12`, so `12` is named but takes no program's place.
-        .{ .text = "12>&1 ./a.sh", .roles = &.{ .digits_before_redirect_at_start, .descriptor, .program } },
-        .{ .text = "CI=1 12>&1 ./a.sh", .roles = &.{ .argument, .digits_before_redirect_at_start, .descriptor, .program } },
-        // Quoted or escaped digits, and digits after other text, are a word: these write `2` or `a2` to `out`.
-        .{ .text = "echo \\2>out", .roles = &.{ .program, .argument, .output_target } },
-        .{ .text = "echo \"2\">out", .roles = &.{ .program, .argument, .output_target } },
-        .{ .text = "echo a2>out", .roles = &.{ .program, .argument, .output_target } },
-        // The shell removes a line continuation first: `2\<newline>>out` is `2>out`, and `<\<newline>>` is `<>`.
-        .{ .text = "echo hi 2\\\n>out", .roles = &.{ .program, .argument, .descriptor, .output_target } },
-        .{ .text = "sh <\\\n> ./a.sh", .roles = &.{ .program, .runner_input } },
-        .{ .text = "sh >\\\n&2 ./a.sh", .roles = &.{ .program, .descriptor, .argument } },
-        .{ .text = "sh \"./a\\\n.sh\"", .roles = &.{ .program, .argument }, .words = &.{ "sh", "./a.sh" } },
-        .{ .text = "s\\\nh ./a.sh", .roles = &.{ .program, .argument }, .words = &.{ "sh", "./a.sh" } },
-        // bash moves a file descriptor with `>&1-`, and dash rejects it: neither writes `1-`.
-        .{ .text = "python3 ./1- 2>&1-", .roles = &.{ .program, .argument, .descriptor, .descriptor } },
-    }) |case| {
-        var owned: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned.items) |text| alloc.free(text);
-            owned.deinit(alloc);
-        }
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(alloc);
-        var roles: std.ArrayList(WordRole) = .empty;
-        defer roles.deinit(alloc);
-        try splitShellWords(alloc, &words, &roles, &owned, case.text);
-        errdefer std.debug.print("command: {s}\n", .{case.text});
-        try std.testing.expectEqualSlices(WordRole, case.roles, roles.items);
-        if (case.words) |expected| {
-            try std.testing.expectEqual(expected.len, words.items.len);
-            for (expected, words.items) |want, got| try std.testing.expectEqualStrings(want, got);
-        }
-    }
-}
-
-test "a script that a command writes and then runs after a file descriptor or a line continuation stays named" {
-    const alloc = std.testing.allocator;
-    for ([_][2][]const u8{
-        .{ "false && echo x > ./a.sh; sh 0<>./a.sh", "/w/a.sh" },
-        .{ "false && echo x > ./a.sh; sh 2>&1 ./a.sh", "/w/a.sh" },
-        .{ "false && echo x > ./a.sh; 2>&1 ./a.sh", "/w/a.sh" },
-        .{ "false && echo x > ./a.sh; sh 12>&1 ./a.sh", "/w/a.sh" },
-        .{ "false && echo x > ./a.sh; sh <\\\n> ./a.sh", "/w/a.sh" },
-        .{ "false && echo x > ./a.sh; sh \"./a\\\n.sh\"", "/w/a.sh" },
-        // `1-` of `2>&1-` is a file descriptor, so `./1-` is not written state.
-        .{ "python3 ./1- 2>&1-", "/w/1-" },
-    }) |case| {
-        var named = try namedFiles(alloc, shellCommand(case[0]), "/w", null);
-        defer named.deinit(alloc);
-        errdefer std.debug.print("command: {s}\n", .{case[0]});
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings(case[1], named.files[0]);
-    }
-}
-
-test "digits before a redirect that dash runs stay named though the command also writes them" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    for ([_][]const u8{ "12", "02", "a.sh" }) |name| {
-        const file_path = try std.Io.Dir.path.join(alloc, &.{ workspace, name });
-        defer alloc.free(file_path);
-        try writeFixture(alloc, file_path, "exit 0\n");
-    }
-
-    // dash reads two or more digits before `<` or `>` as a word, so it runs `./12` (or `./02`) as the script of
-    // `sh` or as the program, where bash reads a file descriptor and runs `./a.sh`. The command also writes
-    // `./12`, but it runs it, so `12` is no state file.
-    const Case = struct { text: []const u8, named: []const []const u8 };
-    for ([_]Case{
-        .{ .text = "false && echo x > ./12; sh 12>&1 ./a.sh", .named = &.{ "12", "a.sh" } },
-        .{ .text = "false && echo x > ./12; sh 12>./out", .named = &.{"12"} },
-        .{ .text = "false && echo x > ./02; sh 02>&1 ./a.sh", .named = &.{ "02", "a.sh" } },
-        .{ .text = "false && echo x > ./12; 12>&1 ./a.sh", .named = &.{ "12", "a.sh" } },
-        .{ .text = "false && echo x > ./12; CI=1 12>./out", .named = &.{"12"} },
-        // After a program that is no runner, the digits are its argument in dash, so a written `./12` is state.
-        .{ .text = "false && echo x > ./12; echo hi 12>./out", .named = &.{} },
-    }) |case| {
-        var named = try namedFiles(alloc, shellCommand(case.text), workspace, null);
-        defer named.deinit(alloc);
-        errdefer std.debug.print("command: {s}\n", .{case.text});
-        try expectNamed(alloc, named, workspace, case.named, 0);
-    }
-}
-
-test "an input redirect's target takes no program's place and no runner's operand" {
-    const alloc = std.testing.allocator;
-    const Case = struct { text: []const u8, roles: []const WordRole };
-    for ([_]Case{
-        // sh, dash, bash, and zsh run `./a.sh` with its input from `./in.txt`.
-        .{ .text = "<./in.txt ./a.sh", .roles = &.{ .input_target, .program } },
-        .{ .text = "sh <./in.txt ./a.sh", .roles = &.{ .program, .runner_input, .argument } },
-        // bash runs `./a.sh`, and dash runs `./12` (the program, or sh's script).
-        .{ .text = "<./in.txt 12>&1 ./a.sh", .roles = &.{ .input_target, .digits_before_redirect_at_start, .descriptor, .program } },
-        .{ .text = "sh 12<./in.txt ./a.sh", .roles = &.{ .program, .digits_before_redirect, .runner_input, .argument } },
-    }) |case| {
-        var owned: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned.items) |text| alloc.free(text);
-            owned.deinit(alloc);
-        }
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(alloc);
-        var roles: std.ArrayList(WordRole) = .empty;
-        defer roles.deinit(alloc);
-        try splitShellWords(alloc, &words, &roles, &owned, case.text);
-        errdefer std.debug.print("command: {s}\n", .{case.text});
-        try std.testing.expectEqualSlices(WordRole, case.roles, roles.items);
-    }
-}
-
-test "a script that runs after an input redirect stays named though the command also writes it" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    for ([_][]const u8{ "12", "a.sh", "in.txt" }) |name| {
-        const file_path = try std.Io.Dir.path.join(alloc, &.{ workspace, name });
-        defer alloc.free(file_path);
-        try writeFixture(alloc, file_path, "exit 0\n");
-    }
-
-    // An input redirect before the program or between a runner and its script hides neither: each command
-    // runs `./a.sh` in bash, and dash runs `./12` where the digits come first.
-    const Case = struct { text: []const u8, named: []const []const u8 };
-    for ([_]Case{
-        .{ .text = "false && echo x > ./12; <./in.txt 12>&1 ./a.sh", .named = &.{ "12", "a.sh", "in.txt" } },
-        .{ .text = "false && echo x > ./a.sh; <./in.txt 12>&1 ./a.sh", .named = &.{ "12", "a.sh", "in.txt" } },
-        .{ .text = "false && echo x > ./a.sh; sh <./in.txt ./a.sh", .named = &.{ "a.sh", "in.txt" } },
-        .{ .text = "false && echo x > ./a.sh; sh 12<./in.txt ./a.sh", .named = &.{ "12", "a.sh", "in.txt" } },
-        // sh reads its script from its input when it has no operand.
-        .{ .text = "false && echo x > ./a.sh; sh < ./a.sh", .named = &.{"a.sh"} },
-        // A program that is no runner only reads its input, so a written `./in.txt` is state.
-        .{ .text = "false && echo x > ./in.txt; cat <./in.txt", .named = &.{} },
-    }) |case| {
-        var named = try namedFiles(alloc, shellCommand(case.text), workspace, null);
-        defer named.deinit(alloc);
-        errdefer std.debug.print("command: {s}\n", .{case.text});
-        try expectNamed(alloc, named, workspace, case.named, 0);
-    }
-}
-
-test "a shell's input redirect feeds it before or after its program, and after the compound command around it" {
-    const alloc = std.testing.allocator;
-    const Case = struct { text: []const u8, roles: []const WordRole };
-    for ([_]Case{
-        // sh, dash, and bash read `./a.sh` as the script in each of these.
-        .{ .text = "<./a.sh sh", .roles = &.{ .runner_input, .program } },
-        .{ .text = "0<./a.sh sh", .roles = &.{ .descriptor, .runner_input, .program } },
-        .{ .text = "<>./a.sh sh", .roles = &.{ .runner_input, .program } },
-        .{ .text = "CI=1 <./a.sh sh", .roles = &.{ .argument, .runner_input, .program } },
-        .{ .text = "(<./a.sh sh)", .roles = &.{ .runner_input, .program } },
-        .{ .text = "sh -s foo <./a.sh", .roles = &.{ .program, .argument, .argument, .runner_input } },
-        .{ .text = "{ sh; } <./a.sh", .roles = &.{ .argument, .program, .argument, .runner_input } },
-        .{ .text = "if true; then sh; fi <./a.sh", .roles = &.{ .argument, .program, .argument, .program, .argument, .runner_input } },
-        // A command that runs no shell only reads its input, also after a command that does.
-        .{ .text = "<./in.txt cat", .roles = &.{ .input_target, .program } },
-        .{ .text = "sh; <./in.txt cat", .roles = &.{ .program, .input_target, .program } },
-        .{ .text = "{ cat; } <./in.txt", .roles = &.{ .argument, .program, .argument, .input_target } },
-    }) |case| {
-        var owned: std.ArrayList([]u8) = .empty;
-        defer {
-            for (owned.items) |text| alloc.free(text);
-            owned.deinit(alloc);
-        }
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(alloc);
-        var roles: std.ArrayList(WordRole) = .empty;
-        defer roles.deinit(alloc);
-        try splitShellWords(alloc, &words, &roles, &owned, case.text);
-        errdefer std.debug.print("command: {s}\n", .{case.text});
-        try std.testing.expectEqualSlices(WordRole, case.roles, roles.items);
-    }
-}
-
-test "a script that a shell reads from its input stays named though the command also writes it" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    for ([_][]const u8{ "a.sh", "in.txt" }) |name| {
-        const file_path = try std.Io.Dir.path.join(alloc, &.{ workspace, name });
-        defer alloc.free(file_path);
-        try writeFixture(alloc, file_path, "exit 0\n");
-    }
-
-    // sh, dash, and bash run `./a.sh` in each of these, so a hook that also writes it must not hide it.
-    const Case = struct { text: []const u8, named: []const []const u8 };
-    for ([_]Case{
-        .{ .text = "false && echo x > ./a.sh; <./a.sh sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; 0<./a.sh sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; <>./a.sh sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; CI=1 <./a.sh sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; (<./a.sh sh)", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; { sh; } <./a.sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; if true; then sh; fi <./a.sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; sh -s foo <./a.sh", .named = &.{"a.sh"} },
-        .{ .text = "false && echo x > ./a.sh; sh -o errexit <./a.sh", .named = &.{"a.sh"} },
-        // `;` ends `sh`, so `cat` only reads `./in.txt`, and a written `./in.txt` is state, as in `{ cat; }`.
-        .{ .text = "false && echo x > ./in.txt; sh; <./in.txt cat", .named = &.{} },
-        .{ .text = "false && echo x > ./in.txt; { cat; } <./in.txt", .named = &.{} },
-    }) |case| {
-        var named = try namedFiles(alloc, shellCommand(case.text), workspace, null);
-        defer named.deinit(alloc);
-        errdefer std.debug.print("command: {s}\n", .{case.text});
-        try expectNamed(alloc, named, workspace, case.named, 0);
-    }
-}
-
-test "a script that <> opens or that a >& descriptor shares a name with stays named" {
-    const alloc = std.testing.allocator;
-    for ([_][2][]const u8{
-        .{ "sh <> /w/a.sh", "/w/a.sh" },
-        .{ "echo x > /w/a.sh; sh <> /w/a.sh", "/w/a.sh" },
-        // The `1` of `2>&1` is a file descriptor, so `/w/1` is not written state.
-        .{ "python3 /w/1 2>&1", "/w/1" },
-        .{ "python3 /w/1 2>&1 >&-", "/w/1" },
-    }) |case| {
-        var named = try namedFiles(alloc, shellCommand(case[0]), "/w", null);
-        defer named.deinit(alloc);
-        std.testing.expectEqual(@as(usize, 1), named.files.len) catch |err| {
-            std.debug.print("command: {s}\n", .{case[0]});
-            return err;
-        };
-        try std.testing.expectEqualStrings(case[1], named.files[0]);
-    }
-}
-
-test "a command that writes its input to a file names no file" {
-    const alloc = std.testing.allocator;
-    var named = try namedFiles(alloc, shellCommand("cat > '/w/start-input.json'"), "/w", null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), named.files.len);
-}
-
-test "an input redirect names the file it reads" {
-    const alloc = std.testing.allocator;
-    var named = try namedFiles(alloc, shellCommand("sh < /w/script.sh"), "/w", null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), named.files.len);
-    try std.testing.expectEqualStrings("/w/script.sh", named.files[0]);
-}
-
-test "a file that the command writes and then runs is named through its run" {
-    const alloc = std.testing.allocator;
-    var named = try namedFiles(alloc, shellCommand("echo x > /w/a.sh; sh /w/a.sh"), "/w", null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), named.files.len);
-    try std.testing.expectEqualStrings("/w/a.sh", named.files[0]);
-}
-
-test "a run that writes another file names only the file it runs" {
-    const alloc = std.testing.allocator;
-    var named = try namedFiles(alloc, shellCommand("python3 /w/hook.py > /w/out.txt"), "/w", null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), named.files.len);
-    try std.testing.expectEqualStrings("/w/hook.py", named.files[0]);
-}
-
-test "a quoted path with a space is one word, named, and its digest follows the file" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/My Hooks");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const script = try std.Io.Dir.path.join(alloc, &.{ workspace, "My Hooks", "check.sh" });
-    defer alloc.free(script);
-    try writeFixture(alloc, script, "echo 1");
-
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"sh \\\"./My Hooks/check.sh\\\"\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try expectNamed(alloc, named, workspace, &.{"My Hooks/check.sh"}, 0);
-
-    const first = try digest(alloc, hook, workspace, named.files);
-    try writeFixture(alloc, script, "echo 2");
-    const changed = try digest(alloc, hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &first, &changed));
-}
-
-test "a bare script name names the file in the workspace, and a change to it needs trust again" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const script = try std.Io.Dir.path.join(alloc, &.{ workspace, "check.sh" });
-    defer alloc.free(script);
-    try writeFixture(alloc, script, "echo 1");
-
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"sh check.sh\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try expectNamed(alloc, named, workspace, &.{"check.sh"}, 0);
-
-    const first = try digest(alloc, hook, workspace, named.files);
-    try writeFixture(alloc, script, "echo 2");
-    const changed = try digest(alloc, hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &first, &changed));
-}
-
-test "a bare word names nothing unless the workspace holds it as a regular file" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/lib");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    // `python3` and `hook.py` are not in the workspace, and `lib` is a directory: none is named.
-    var named = try namedFiles(alloc, shellCommand("python3 hook.py lib"), workspace, null);
-    defer named.deinit(alloc);
-    try expectNamed(alloc, named, workspace, &.{}, 0);
-}
-
-test "quotes keep white space and operators in a word, and an unclosed quote takes the rest of the text" {
-    const alloc = std.testing.allocator;
-    {
-        var named = try namedFiles(alloc, shellCommand("sh './a b.sh' > out.txt"), "/w", null);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, "/w", &.{"a b.sh"}, 0);
-    }
-    {
-        // The `;` inside the quotes is part of the word, so only `/w/c.sh` is a separate word.
-        var named = try namedFiles(alloc, shellCommand("echo \"a;b\" /w/c.sh"), "/w", null);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings("/w/c.sh", named.files[0]);
-    }
-    {
-        // The quote never closes, so `/w/x y.sh` is the whole rest of the text, one word.
-        var named = try namedFiles(alloc, shellCommand("sh \"/w/x y.sh"), "/w", null);
-        defer named.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), named.files.len);
-        try std.testing.expectEqualStrings("/w/x y.sh", named.files[0]);
-    }
-}
-
-test "a hook that appends to a log keeps its trust after a run changes the log" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo run >> ./run.log\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), named.files.len);
-
-    const log_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "run.log" });
-    defer alloc.free(log_path);
-    try writeFixture(alloc, log_path, "run\n");
-    const first = try digest(alloc, hook, workspace, named.files);
-    try writeFixture(alloc, log_path, "run\nrun\n");
-    const second = try digest(alloc, hook, workspace, named.files);
-    try std.testing.expectEqual(first, second);
-}
-
-test "a hook that tests its state file and appends to it keeps its trust after the write" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    // The command reads `./state` in a test and appends to it. The append makes `./state` a file the command
-    // writes, so it is state, not code: the collection leaves it out, and the write does not change the digest.
-    // The path has a `/`, so it is named whether or not it exists: only the redirect rule keeps it out.
-    const text = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"if [ ! -s ./state ]; then echo again; fi; echo run >> ./state\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try expectNamed(alloc, named, workspace, &.{}, 0);
-
-    const before = try digest(alloc, hook, workspace, named.files);
-    const state_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "state" });
-    defer alloc.free(state_path);
-    try writeFixture(alloc, state_path, "run\n");
-    const after = try digest(alloc, hook, workspace, named.files);
-    try std.testing.expectEqual(before, after);
-}
-
-test "a file the command writes and also runs stays named, and a change to it needs trust again" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const script = try std.Io.Dir.path.join(alloc, &.{ workspace, "run.sh" });
-    defer alloc.free(script);
-    try writeFixture(alloc, script, "echo 1\n");
-
-    // The command writes run.sh through a quoted, relative path, and runs it by its bare name.
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":\"sh run.sh > \\\"./run.sh\\\"\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try expectNamed(alloc, named, workspace, &.{"run.sh"}, 0);
-
-    const first = try digest(alloc, hook, workspace, named.files);
-    try writeFixture(alloc, script, "echo 2\n");
-    const changed = try digest(alloc, hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &first, &changed));
-}
-
-test "a program after a keyword or an assignment is the program of its command, so its path stays named" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const script = try std.Io.Dir.path.join(alloc, &.{ workspace, "run.sh" });
-    defer alloc.free(script);
-    try writeFixture(alloc, script, "echo 1\n");
-    {
-        // `sh` runs run.sh after `then`, a keyword, so it is that command's program.
-        var named = try namedFiles(alloc, shellCommand("if true; then sh run.sh; fi; echo x > run.sh"), workspace, null);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, workspace, &.{"run.sh"}, 0);
-    }
-    {
-        // An assignment before the program does not end the command's slot.
-        var named = try namedFiles(alloc, shellCommand("FLAG=1 sh run.sh > run.sh"), workspace, null);
-        defer named.deinit(alloc);
-        try expectNamed(alloc, named, workspace, &.{"run.sh"}, 0);
-    }
-}
-
-fn expectNamed(
-    alloc: std.mem.Allocator,
-    named: Named,
-    workspace: []const u8,
-    relative: []const []const u8,
-    dropped: usize,
-) !void {
-    try std.testing.expectEqual(dropped, named.dropped);
-    try std.testing.expectEqual(relative.len, named.files.len);
-
-    var expected: std.ArrayList([]u8) = .empty;
-    defer {
-        for (expected.items) |item| alloc.free(item);
-        expected.deinit(alloc);
-    }
-    for (relative) |part| {
-        const joined = try std.Io.Dir.path.join(alloc, &.{ workspace, part });
-        expected.append(alloc, joined) catch |err| {
-            alloc.free(joined);
-            return err;
-        };
-    }
-    std.mem.sort([]u8, expected.items, {}, lessThanPath);
-    for (expected.items, 0..) |expected_path, index| {
-        try std.testing.expectEqualStrings(expected_path, named.files[index]);
-    }
-}
-
-test "the digest covers the hook, its layer, its workspace, and its files" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/scripts");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const other_workspace = try std.Io.Dir.path.join(alloc, &.{ workspace, "other" });
-    defer alloc.free(other_workspace);
-
-    const script = try std.Io.Dir.path.join(alloc, &.{ workspace, "scripts/check.sh" });
-    defer alloc.free(script);
-    try writeFixture(alloc, script, "echo 1");
-
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./scripts/check.sh\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const project_hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, project_hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), named.files.len);
-
-    const first = try digest(alloc, project_hook, workspace, named.files);
-    const again = try digest(alloc, project_hook, workspace, named.files);
-    try std.testing.expectEqual(first, again);
-
-    try writeFixture(alloc, script, "echo 2");
-    const changed = try digest(alloc, project_hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &first, &changed));
-
-    try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), script);
-    const missing = try digest(alloc, project_hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &changed, &missing));
-    try std.testing.expect(!std.mem.eql(u8, &first, &missing));
-
-    var profile_file = try hooks.config.parse(alloc, text, .{ .layer = .profile });
-    defer profile_file.deinit(alloc);
-    const profile_digest = try digest(alloc, &profile_file.hooks[0], workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &missing, &profile_digest));
-
-    try writeFixture(alloc, script, "echo 1");
-    var same_files = try namedFiles(alloc, project_hook.command, workspace, null);
-    defer same_files.deinit(alloc);
-    const project_again = try digest(alloc, project_hook, workspace, same_files.files);
-    const other_place = try digest(alloc, project_hook, other_workspace, same_files.files);
-    try std.testing.expect(!std.mem.eql(u8, &project_again, &other_place));
-}
-
-test "a large named file counts its change and modification times, so a same-size rewrite needs trust again" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./big.bin\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), named.files.len);
-
-    // A sparse file just over the cap. Only one byte is written, at offset 0.
-    var file = try tmp.dir.createFile(io, "workspace/big.bin", .{});
-    defer file.close(io);
-    try file.setLength(io, max_content_bytes + 1);
-    const first = try digest(alloc, hook, workspace, named.files);
-
-    try file.writePositionalAll(io, "x", 0);
-    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
-    const second = try digest(alloc, hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+test "fx refuses to trust the filesystem root, a parent of home, and folders inside the profile" {
+    const home = "/Users/example";
+    const profile = "/Users/example/.fx";
+    try std.testing.expectEqual(FolderRefusal.filesystem_root, folderRefusal("/", home, profile).?);
+    try std.testing.expectEqual(FolderRefusal.filesystem_root, folderRefusal("///", home, profile).?);
+    try std.testing.expectEqual(FolderRefusal.parent_of_home, folderRefusal("/Users", home, profile).?);
+    try std.testing.expectEqual(FolderRefusal.parent_of_home, folderRefusal("/Users/", "/Users/example/", profile).?);
+    try std.testing.expectEqual(FolderRefusal.inside_profile, folderRefusal("/Users/example/.fx", home, profile).?);
+    try std.testing.expectEqual(FolderRefusal.inside_profile, folderRefusal("/Users/example/.fx/x", home, profile).?);
+    try std.testing.expectEqual(@as(?FolderRefusal, null), folderRefusal("/Users/example", home, profile));
+    try std.testing.expectEqual(@as(?FolderRefusal, null), folderRefusal("/Users/example/repo", home, profile));
+    try std.testing.expectEqual(@as(?FolderRefusal, null), folderRefusal("/Users/example2", home, profile));
 }
 
 test "a write lock on a trust file is exclusive until it is released" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    const lock_path = try alloc.print("{s}.lock", .{file_path});
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const lock_path = try alloc.print("{s}.lock", .{fixture.file_path});
     defer alloc.free(lock_path);
 
-    const first = try lockWriters(alloc, file_path, 1000);
+    const first = try lockWriters(alloc, fixture.file_path, 1000);
     try std.testing.expectError(error.WouldBlock, std.Io.Dir.createFileAbsolute(io, lock_path, .{
         .truncate = false,
         .lock = .exclusive,
@@ -2203,41 +988,35 @@ test "a write lock on a trust file is exclusive until it is released" {
     }));
     first.release();
 
-    const second = try lockWriters(alloc, file_path, 1000);
+    const second = try lockWriters(alloc, fixture.file_path, 1000);
     second.release();
 }
 
 test "FXC-2627: a regular lock file is created, taken, and released for the next writer" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    const lock_path = try alloc.print("{s}.lock", .{file_path});
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const lock_path = try alloc.print("{s}.lock", .{fixture.file_path});
     defer alloc.free(lock_path);
 
-    const first = try lockWriters(alloc, file_path, 0);
-    try std.testing.expectError(error.TrustFileBusy, lockWriters(alloc, file_path, 0));
+    const first = try lockWriters(alloc, fixture.file_path, 0);
+    try std.testing.expectError(error.TrustFileBusy, lockWriters(alloc, fixture.file_path, 0));
     first.release();
 
     const stat = try std.Io.Dir.cwd().statFile(std.testing.io, lock_path, .{});
     try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
-    const second = try lockWriters(alloc, file_path, 0);
+    const second = try lockWriters(alloc, fixture.file_path, 0);
     second.release();
 }
 
 test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    const lock_path = try std.Io.Dir.path.joinZ(alloc, &.{ folder, "hooks-trust.json.lock" });
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const lock_text = try alloc.print("{s}.lock", .{fixture.file_path});
+    defer alloc.free(lock_text);
+    const lock_path = try alloc.dupeSentinel(u8, lock_text, 0);
     defer alloc.free(lock_path);
     try testing_fifo.makeFifo(lock_path.ptr);
 
@@ -2245,7 +1024,7 @@ test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never
     try guard.start(lock_path.ptr);
     defer guard.finish();
 
-    const taken = lockWriters(alloc, file_path, 0);
+    const taken = lockWriters(alloc, fixture.file_path, 0);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     if (taken) |lock| {
         lock.release();
@@ -2255,50 +1034,42 @@ test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never
 
 test "two locked updates in a row keep both changes" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
     {
-        const lock = try lockWriters(alloc, file_path, 1000);
+        const lock = try lockWriters(alloc, fixture.file_path, 1000);
         defer lock.release();
-        var store = try load(alloc, file_path);
+        var store = try load(alloc, fixture.file_path);
         defer store.deinit(alloc);
-        try store.add(alloc, @as([Sha256.digest_length]u8, @splat(7)), "first hook");
-        try save(alloc, file_path, &store);
+        _ = try store.trustFolder(alloc, "/workspace");
+        try save(alloc, fixture.file_path, &store);
     }
     {
-        const lock = try lockWriters(alloc, file_path, 1000);
+        const lock = try lockWriters(alloc, fixture.file_path, 1000);
         defer lock.release();
-        var store = try load(alloc, file_path);
+        var store = try load(alloc, fixture.file_path);
         defer store.deinit(alloc);
         try store.setDisabled(alloc, "/workspace", "guard", true);
-        try save(alloc, file_path, &store);
+        try save(alloc, fixture.file_path, &store);
     }
 
-    var final = try load(alloc, file_path);
+    var final = try load(alloc, fixture.file_path);
     defer final.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), final.entries.items.len);
+    try std.testing.expect(final.isFolderTrusted("/workspace"));
     try std.testing.expect(final.isDisabled("/workspace", "guard"));
 }
 
 test "a temp name that already exists is skipped, never written" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    const planted = try alloc.print("{s}.tmp.0", .{file_path});
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const planted = try alloc.print("{s}.tmp.0", .{fixture.file_path});
     defer alloc.free(planted);
     try writeFixture(alloc, planted, "keep me");
 
-    var temp = try createTemp(alloc, io, file_path);
+    var temp = try createTemp(alloc, io, fixture.file_path);
     defer alloc.free(temp.name);
     defer temp.file.close(io);
     try std.testing.expect(!std.mem.eql(u8, temp.name, planted));
@@ -2310,95 +1081,36 @@ test "a temp name that already exists is skipped, never written" {
     try std.testing.expectEqualStrings("keep me", text);
 }
 
-test "a hook whose named file is a FIFO hashes at once, and differs from a regular file" {
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "workspace/scripts");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const script = try std.Io.Dir.path.join(alloc, &.{ workspace, "scripts/pipe" });
-    defer alloc.free(script);
-    const script_z = try alloc.dupeSentinel(u8, script, 0);
-    defer alloc.free(script_z);
-    // Nothing ever opens the FIFO for writing, so an open that waits for a writer never returns.
-    try testing_fifo.makeFifo(script_z.ptr);
-
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./scripts/pipe\"}]}]}}";
-    var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });
-    defer project_file.deinit(alloc);
-    const project_hook = &project_file.hooks[0];
-    var named = try namedFiles(alloc, project_hook.command, workspace, null);
-    defer named.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), named.files.len);
-
-    const fifo_digest = try digest(alloc, project_hook, workspace, named.files);
-
-    try std.Io.Dir.deleteFileAbsolute(io, script);
-    try writeFixture(alloc, script, "echo 1");
-    const file_digest = try digest(alloc, project_hook, workspace, named.files);
-    try std.testing.expect(!std.mem.eql(u8, &fifo_digest, &file_digest));
-}
-
-test "an open that finds the file changed reads as unreadable, not as group-writable" {
-    try std.testing.expectEqual(@as(?LoadError, error.TrustFileUnreadable), openRefusal("/hooks-trust.json", error.Changed));
-    try std.testing.expectEqual(@as(?LoadError, error.TrustFileNotRegular), openRefusal("/hooks-trust.json", error.NotRegular));
-    try std.testing.expectEqual(@as(?LoadError, null), openRefusal("/hooks-trust.json", error.FileNotFound));
-}
-
 test "a save passes the temp names that interrupted saves left behind" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ root, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    const value: [Sha256.digest_length]u8 = @splat(0x33);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
     var store = Store{};
     defer store.deinit(alloc);
-    try store.add(alloc, value, "a hook");
+    _ = try store.trustFolder(alloc, "/work/app");
     // Eight leftovers used to fill every name `save` tried; forty fill any short fixed list.
     for ([_]usize{ 8, 40 }) |leftovers| {
         for (0..leftovers) |index| {
-            const leftover = try alloc.print("{s}.tmp.{d}", .{ file_path, index });
+            const leftover = try alloc.print("{s}.tmp.{d}", .{ fixture.file_path, index });
             defer alloc.free(leftover);
             try writeFixture(alloc, leftover, "left over");
         }
-        try save(alloc, file_path, &store);
-        var loaded = try load(alloc, file_path);
+        try save(alloc, fixture.file_path, &store);
+        var loaded = try load(alloc, fixture.file_path);
         defer loaded.deinit(alloc);
-        try std.testing.expect(loaded.contains(value));
+        try std.testing.expect(loaded.isFolderTrusted("/work/app"));
     }
 }
 
-test "a lock with no wait takes a free lock at once" {
+test "a lock with no wait takes a free lock at once, and a held one times out as busy" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
-    const lock = try lockWriters(alloc, file_path, 0);
+    const lock = try lockWriters(alloc, fixture.file_path, 0);
+    try std.testing.expectError(error.TrustFileBusy, lockWriters(alloc, fixture.file_path, 0));
     lock.release();
-}
-
-test "a trust file lock held by another writer times out as busy" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-
-    const held = try lockWriters(alloc, file_path, 1000);
-    defer held.release();
-    try std.testing.expectError(error.TrustFileBusy, lockWriters(alloc, file_path, 0));
 }
 
 test "fx's own agent may not give trust" {
@@ -2416,38 +1128,21 @@ test "trust load fails closed when parent or ancestor is a regular file" {
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
 
-    // Missing parent -> empty store.
-    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "hooks-trust.json" });
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", trust_file_name });
     defer alloc.free(missing_path);
     {
         var store = try load(alloc, missing_path);
         defer store.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), store.folders.items.len);
     }
 
-    // Present regular trust file -> loads saved entry.
-    try tmp.dir.createDirPath(io, "present");
-    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "present", "hooks-trust.json" });
-    defer alloc.free(present_path);
-    {
-        var saved = Store{};
-        defer saved.deinit(alloc);
-        try saved.add(alloc, @splat(0x77), "saved");
-        try save(alloc, present_path, &saved);
-
-        var loaded = try load(alloc, present_path);
-        defer loaded.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 1), loaded.entries.items.len);
-    }
-
-    // Regular file in place of parent or higher ancestor -> fail closed.
     var blocker = try tmp.dir.createFile(io, "blocker", .{});
     blocker.close(io);
-    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "hooks-trust.json" });
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", trust_file_name });
     defer alloc.free(parent_blocked);
     try std.testing.expectError(error.TrustFileUnreadable, load(alloc, parent_blocked));
 
-    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks-trust.json" });
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", trust_file_name });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectError(error.TrustFileUnreadable, load(alloc, ancestor_blocked));
 }

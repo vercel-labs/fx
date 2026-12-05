@@ -6313,20 +6313,21 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       let subagentSends = 0;
       // Held for the whole test; withFx releases it when the test ends.
       const unanswered = held();
-      const never = unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
+      // Each waiting request gets its own response: a body can be read once.
+      const never = () => unanswered.promise.then(() => new Response("released when the test ended", { status: 503 }));
       await withFx(async (body) => {
         if (!isMainRequest(body)) {
           // A short command first, so the subagent's next request starts
           // after main's.
           if (!body.includes('"solo_sleep"')) return toolCall("solo_sleep", "shell", { action: "run", command: "sleep 1" });
           subagentSends += 1;
-          return never;
+          return never();
         }
         if (!body.includes('"main_solo"')) {
           return toolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
         }
         mainSends += 1;
-        return never;
+        return never();
       }, async (session, context) => {
         await session.sendText("SWITCH_USER go");
         await until("main's request", () => mainSends === 1, 30_000);
@@ -9463,18 +9464,18 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
             childReply.release();
             await showAgent(session, "worker");
             // The woken turn holds no request of the person's and none of
-            // main's, so no review can run, and fx asks the person. A review
-            // of the probe against main's request would run it at once.
-            const asked = await session.waitForPane(
-              (pane) =>
-                (pane.includes("Safety review unavailable (invalid_context)") && pane.includes("GC_PROBE")) || pane.includes("GC_WORKER_DONE"),
-              20_000,
+            // main's, so the probe is reviewed on what it does alone: never
+            // against main's request, and never put to the person.
+            const done = await session.waitForPane(
+              (pane) => pane.includes("Safety review unavailable") || (pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane)),
+              30_000,
             );
-            expect(classifierRequests.filter((request) => request.body.includes("GC_PROBE"))).toHaveLength(0);
-            expect(asked).toContain("Safety review unavailable (invalid_context)");
-            // No: the worker's turn ends without the probe.
-            await session.sendKeys("3");
-            await session.waitForPane((pane) => pane.includes("GC_WORKER_DONE") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+            expect(done).not.toContain("Safety review unavailable");
+            const reviews = classifierRequests.filter((request) => request.body.includes("GC_PROBE"));
+            expect(reviews).toHaveLength(1);
+            expect(reviews[0]!.body).toContain("review_context_kind: normal");
+            expect(reviews[0]!.body).not.toContain("GC_MAIN_REQUEST");
+            expect(reviews[0]!.body).not.toContain("GC_PARENT_TASK");
           },
         );
       } finally {

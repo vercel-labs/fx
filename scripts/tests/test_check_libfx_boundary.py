@@ -5,11 +5,13 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 
-from scripts import check_libfx_boundary
+from scripts import check_libfx_boundary, zig_facts
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -134,21 +136,22 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
 
     def test_an_import_inside_a_comment_inside_an_import_call_does_not_count(self) -> None:
-        # Zig parses this call but reads no path from it, since its operand is
-        # in brackets: the check must not find one in the comment instead.
-        found = self.crossings(
-            {
-                "src/acp/server.zig": (
-                    "const config = @import(\n"
-                    '    // not @import("../ui/render.zig")\n'
-                    '    ("../core/config/config.zig"),\n'
-                    ");\n"
-                ),
-                "src/core/config/config.zig": "",
-                "src/ui/render.zig": "",
-            }
-        )
-        self.assertEqual([], found)
+        # Zig parses this call but rejects it, since its operand is in
+        # brackets and not a string literal: the check fails on it, as Zig
+        # does, and never finds a path in the comment instead.
+        with self.assertRaisesRegex(check_libfx_boundary.CheckError, r"src/acp/server.zig: Zig rejects the @import on line 1: it takes one string literal"):
+            self.crossings(
+                {
+                    "src/acp/server.zig": (
+                        "const config = @import(\n"
+                        '    // not @import("../ui/render.zig")\n'
+                        '    ("../core/config/config.zig"),\n'
+                        ");\n"
+                    ),
+                    "src/core/config/config.zig": "",
+                    "src/ui/render.zig": "",
+                }
+            )
 
     def test_a_multiline_string_after_code_on_its_line_does_not_count(self) -> None:
         found = self.crossings(
@@ -239,7 +242,7 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([1], [c.line for c in found])
 
-    def test_a_file_that_is_not_utf8_or_cannot_be_read_fails_with_the_reason(self) -> None:
+    def test_a_file_zig_cannot_parse_or_that_cannot_be_read_fails_with_the_reason(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             write_tree(root, ROOTS)
@@ -249,9 +252,9 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
             with redirect_stderr(stderr):
                 status = check_libfx_boundary.main(["--repo", str(root)])
         self.assertEqual(1, status)
-        self.assertIn("libfx boundary check: src/acp/server.zig is not UTF-8", stderr.getvalue())
+        self.assertIn("libfx boundary check: src/acp/server.zig: Zig cannot parse it: line 1: ", stderr.getvalue())
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(check_libfx_boundary.CheckError, "src/wasm_core_main.zig cannot be read"):
+            with self.assertRaisesRegex(check_libfx_boundary.CheckError, "src/wasm_core_main.zig: cannot be read: FileNotFound"):
                 check_libfx_boundary.crossings(pathlib.Path(tmp))
 
     def test_a_banned_file_is_not_followed_further(self) -> None:
@@ -314,6 +317,27 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:2 imports loopdir/x.zig, which cannot be read", stderr.getvalue())
 
+    def test_a_root_or_an_import_that_is_not_a_regular_file_fails_with_its_name(self) -> None:
+        # The deep review of #4260: a named pipe as an entry point hung the
+        # check, and one as an import, like a folder, was skipped.
+        cases = {
+            "a named pipe as an entry point": ("src/wasm_core_main.zig", os.mkfifo, "libfx boundary check: src/wasm_core_main.zig: is not a regular file"),
+            "a named pipe as an import": ("src/acp/server.zig", os.mkfifo, "libfx boundary check: src/wasm_core_main.zig:1 imports acp/server.zig, which is not a regular file"),
+            "a folder as an import": ("src/acp/server.zig", os.mkdir, "libfx boundary check: src/wasm_core_main.zig:1 imports acp/server.zig, which is not a regular file"),
+        }
+        # Built here, so each run below has only its own time limit.
+        zig_facts.tool()
+        for case, (path, make, message) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_tree(root, {name: text for name, text in ROOTS.items() if name != path})
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                make(root / path)
+                command = [sys.executable, "-B", "-m", "scripts.check_libfx_boundary", "--repo", str(root)]
+                result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertEqual(message + "\n", result.stderr)
+
     def run_main(self, files: dict[str, str | bytes]) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -359,7 +383,7 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
             "src/acp/s\x07.zig": b"\xff\n",
         })
         self.assertEqual(1, status)
-        self.assert_printed_safely(err, "src/acp/s\\x07.zig is not UTF-8")
+        self.assert_printed_safely(err, "src/acp/s\\x07.zig: Zig cannot parse it: line 1: ")
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             write_tree(root, {**ROOTS, "src/acp/server.zig": 'const l = @import("link.zig");\n', "src/ui/a\x1b[2J.zig": ""})

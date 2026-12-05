@@ -50,7 +50,9 @@ pub const Read = union(enum) {
 pub fn value(comptime T: type, comptime v: T) Read {
     return .{ .int = switch (@typeInfo(T)) {
         .bool => @intFromBool(v),
-        .int => |int| if (int.bits > 64)
+        .int => |int| if (int.bits == 0)
+            @compileError("a value of no bits is not a read")
+        else if (int.bits > 64)
             @compileError("a value of more than 64 bits is more than one read")
         else
             @as(@Int(.unsigned, int.bits), @bitCast(v)),
@@ -86,6 +88,36 @@ pub fn encode(comptime reads: []const Read) []const u8 {
         const done = bytes[0..bytes.len].*;
         break :encoded &done;
     };
+}
+
+/// Encodes `parts`, a tuple or slice of unsigned integers and byte strings, in the order a fuzz test reads
+/// them: each integer as an `int` read and each string as a `bytes` read, as `encode` writes them.
+pub fn sequence(comptime parts: anytype) []const u8 {
+    return comptime encoded: {
+        @setEvalBranchQuota(100_000);
+        var reads: []const Read = &.{};
+        for (parts) |part| reads = reads ++ [_]Read{switch (@typeInfo(@TypeOf(part))) {
+            .pointer => .{ .bytes = part },
+            else => .{ .int = part },
+        }};
+        break :encoded encode(reads);
+    };
+}
+
+/// Runs `fuzz_fn` on each of `seeds` and fails when a seed has bytes left after
+/// the run. A seed written read by read (`encode`) then has more reads than
+/// the test makes, such as after a read was dropped or a seed got one too
+/// many. A test that makes more reads than a seed holds reads past its end as
+/// the least values, which no check can see from outside.
+pub fn expectSeedsReadWhole(context: anytype, comptime fuzz_fn: anytype, seeds: []const []const u8) !void {
+    for (seeds) |seed| {
+        var smith: std.testing.Smith = .{ .in = seed };
+        try fuzz_fn(context, &smith);
+        const left = smith.in.?.len;
+        if (left == 0) continue;
+        std.debug.print("a seed has {d} bytes its fuzz test never reads: \"{f}\"\n", .{ left, preview(seed) });
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn slice(comptime bytes: []const u8) []const u8 {
@@ -245,8 +277,31 @@ test "a body followed by each tail reads back as the body, then the tail's reads
     }
 }
 
+test "a sequence of numbers and strings is the seed of an int read for each number and a bytes read for each string" {
+    try std.testing.expectEqualSlices(u8, encode(&.{ .{ .int = 3 }, .{ .bytes = "two\xff" }, .{ .int = 0 }, .{ .bytes = "" } }), sequence(.{ 3, "two\xff", 0, "" }));
+    const draws: []const u64 = &.{ 1, std.math.maxInt(u64), 7 };
+    try std.testing.expectEqualSlices(u8, encode(&.{ .{ .int = 1 }, .{ .int = std.math.maxInt(u64) }, .{ .int = 7 } }), sequence(draws));
+    try std.testing.expectEqualSlices(u8, "", sequence(.{}));
+    var smith: std.testing.Smith = .{ .in = sequence(.{ 2, "ab", 40 }) };
+    try std.testing.expectEqual(2, smith.index(3));
+    var buffer: [8]u8 = undefined;
+    try expectEqualEscaped("ab", buffer[0..smith.slice(&buffer)]);
+    try std.testing.expectEqual(40, smith.valueRangeAtMost(u16, 1, 1000));
+    try std.testing.expectEqual(0, smith.in.?.len);
+}
+
 test "a value read out of its range replays as the range's least value" {
     var smith: std.testing.Smith = .{ .in = encode(&.{ .{ .int = 9 }, ranged(i64, 5) }) };
     try std.testing.expectEqual(1, smith.valueRangeAtMost(u8, 1, 6));
     try std.testing.expectEqual(-2, smith.valueRangeAtMost(i64, -2, 4));
+}
+
+fn readsTwoValues(_: void, smith: *std.testing.Smith) !void {
+    _ = smith.valueRangeAtMost(u8, 0, 9);
+    _ = smith.value(bool);
+}
+
+test "a seed is read whole only when its fuzz test reads every byte of it" {
+    try expectSeedsReadWhole({}, readsTwoValues, &.{ "", encode(&.{ .{ .int = 3 }, value(bool, true) }) });
+    try std.testing.expectError(error.TestUnexpectedResult, expectSeedsReadWhole({}, readsTwoValues, &.{encode(&.{ .{ .int = 3 }, value(bool, true), .{ .int = 1 } })}));
 }

@@ -541,7 +541,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     host.unavailable_secret_store,
                 .model = provider_runtime.modelOf(app, agent),
-                .reviewer_model = if (comptime @hasField(App, "review_model")) app.review_model else "",
+                .reviewer_model = agent_settings.review_model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
@@ -1649,6 +1649,8 @@ pub fn Runtime(comptime App: type) type {
             const arena = arena_state.allocator();
 
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
+            // The compaction stops the warmer before its summary request.
+            deps.cache_warmer = cacheWarmerFor(app, agent);
             const provider_capabilities: provider_set.Bundle.Capabilities = if (comptime @hasDecl(App, "providerSet")) blk: {
                 const bundle = app.providerSet().select(job.provider);
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();

@@ -61,6 +61,8 @@ const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const compaction_activity = @import("../core/output/compaction_activity.zig");
+const activity_status = @import("../core/output/activity_status.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
@@ -209,6 +211,12 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.crash_loop,
             .message = recovery_rules.crash_loop_notice,
             .data = .{ .code = "crash_loop" },
+        } },
+        // Only a compaction's save reports it (`session_adapter.Session.commitCompaction`),
+        // so a turn whose own compaction hit it says what `/compact` says.
+        error.SessionPersistenceUncertain => .{ .rpc_error = .{
+            .code = ErrorCode.internal_error,
+            .message = manualCompactFailureMessage(err),
         } },
         else => err,
     };
@@ -389,6 +397,47 @@ const AgentMessageKind = enum {
     operational,
 };
 
+/// How the agent text a request sent so far ends. A client without notices
+/// reads fx's notice as agent text, and many join every message into one
+/// text, so a notice is its own paragraph between the text before it and the
+/// text after it (`AcpContext.sendAgentTextPart`).
+const AgentTextEnd = enum {
+    none,
+    open_line,
+    line_break,
+    blank_line,
+
+    /// The line breaks that end text with a blank line.
+    const blank_line_breaks = "\n\n".len;
+
+    /// How the text ends once `text` follows text that ended at `end`. Text
+    /// streams in chunks, so a chunk of line breaks alone adds to the line
+    /// breaks before it. Line breaks before any text show nothing.
+    fn after(end: AgentTextEnd, text: []const u8) AgentTextEnd {
+        if (text.len == 0) return end;
+        const breaks = text.len - std.mem.trimEnd(u8, text, "\n").len;
+        if (breaks == text.len) return switch (end) {
+            .none => .none,
+            .open_line => if (breaks == 1) .line_break else .blank_line,
+            .line_break, .blank_line => .blank_line,
+        };
+        return switch (breaks) {
+            0 => .open_line,
+            1 => .line_break,
+            else => .blank_line,
+        };
+    }
+
+    /// What goes before the next text so that it starts a new paragraph.
+    fn paragraphBreak(end: AgentTextEnd) []const u8 {
+        return switch (end) {
+            .none, .blank_line => "",
+            .line_break => "\n",
+            .open_line => "\n\n",
+        };
+    }
+};
+
 /// What a turn reads of the session's model route.
 const RouteView = struct {
     provider: model_provider.ProviderId,
@@ -501,6 +550,10 @@ const AcpContext = struct {
     on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
+    text_end: AgentTextEnd = .none,
+    /// The last agent text with more than line breaks in it was fx's notice,
+    /// so the text after it starts a new paragraph.
+    after_notice: bool = false,
     stop_reason: acp_types.StopReason = .end_turn,
     /// The request ended on fx's content-filter status: the filter blocked
     /// the reply and every resend of it.
@@ -654,12 +707,48 @@ const AcpContext = struct {
     }
 
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        try self.sendAgentTextPart(message_id, text, .text);
+    }
+
+    /// fx's notice as agent text, for a client without notices.
+    fn sendNoticeAsText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        try self.sendAgentTextPart(message_id, text, .notice);
+    }
+
+    fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        const content = std.mem.trimStart(u8, plain, "\n");
+        const leading = plain[0 .. plain.len - content.len];
+        // Line breaks alone start no paragraph: they only add to how the text
+        // ends. fx sets the line breaks around its notice itself, so the
+        // notice sits one blank line from the text around it, however the
+        // agent loop framed it: a notice drops the line breaks it starts
+        // with, ends with at most a blank line, and a part of only line
+        // breaks sends no more than the text needs for a blank line.
+        const lead = if (content.len == 0)
+            ""
+        else if (part == .notice)
+            self.text_end.paragraphBreak()
+        else if (self.after_notice)
+            self.text_end.after(leading).paragraphBreak()
+        else
+            "";
+        const body = switch (part) {
+            .text => plain,
+            .notice => if (content.len == 0)
+                plain[0..@min(plain.len, self.text_end.paragraphBreak().len)]
+            else
+                content[0..@min(content.len, std.mem.trimEnd(u8, content, "\n").len + AgentTextEnd.blank_line_breaks)],
+        };
+        const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
+        defer if (lead.len > 0) self.alloc.free(chunk);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeAgentMessageChunk(&out.writer, message_id, plain);
+        try acp_types.writeAgentMessageChunk(&out.writer, message_id, chunk);
         try self.sendUpdate(out.writer.buffered());
+        self.text_end = self.text_end.after(chunk);
+        if (content.len > 0) self.after_notice = part == .notice;
     }
 
     /// A hook's notice as an ACP v1 Session Notice, with the tone as its severity.
@@ -1098,6 +1187,7 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
+            .reviewer_model = self.state.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
@@ -1105,6 +1195,8 @@ const AcpContext = struct {
             .fast_mode = route.fast_mode,
             .ultrafast_mode = route.ultrafast_mode,
             .effort = route.effort,
+            .provider_order = if (route.provider == .gateway) self.state.provider_order else &.{},
+            .provider_strict = route.provider == .gateway and self.state.provider_strict,
             .first_call_tool_choice = session.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
@@ -1854,31 +1946,18 @@ fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcom
     }
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_request,
-        .message = "No context to compact.",
+        .message = activity_status.compactionFeedbackLabel(.{ .outcome = .no_op }),
     } };
 }
 
-fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
-    const deps: *const agent_runtime.AgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
-    const warmer = deps.cache_warmer orelse return;
-    warmer.disarm("manual_compaction");
-    const usage = warmer.takeUsage() orelse return;
-    const record = deps.record_usage orelse return;
-    record(deps.ctx, usage) catch |err| {
-        debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
-    };
-}
-
+/// The terminal app's text for the same failure. Almost every failure here
+/// comes after the compactor chose turns to summarize, so it counts as one
+/// in the summary.
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
-    if (err == error.SessionPersistenceUncertain or session_adapter.writeMayHaveLanded(err)) {
-        return "Compaction could not confirm saved context. Reopen the session before retrying.";
-    }
-    return switch (err) {
-        error.ContextCapacityExceeded => "Context is too large to compact. Choose a model with a larger context window.",
-        error.ContextCompactionUnavailable => "Compaction was not started. Check authentication.",
-        error.NothingToCompact => "No context to compact.",
-        else => "Compaction failed.",
-    };
+    var feedback = compaction_activity.failure(err, .summary, false);
+    // A session write that failed with an I/O fault may still have landed.
+    if (session_adapter.writeMayHaveLanded(err)) feedback.publication = .uncertain;
+    return activity_status.compactionFeedbackLabel(feedback);
 }
 
 /// What `/compact` does once the compactor has found turns to compact, before
@@ -1892,7 +1971,6 @@ const ManualCompactStart = struct {
     fn run(raw: *anyopaque) anyerror!void {
         const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
         sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
-        try disarmManualCompactWarmer(@ptrCast(@constCast(self.deps)));
     }
 };
 
@@ -1905,7 +1983,7 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
         debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
         return;
     } orelse return;
-    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendAgentText(ctx.operationalMessageId(), note);
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
     // A closed client or no memory drops the note; the compaction still answers its prompt.
     sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
 }
@@ -1964,10 +2042,11 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
-    var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
-    provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
+    // The summary request takes the session's settings from the builder its
+    // prompts use, so it sends their routing too.
+    const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
+    const provider_options = turn_config.requestProviderOptions(model_capabilities.resolveProviderOptionsForCapabilities(capabilities, turn_config.effort, turn_config.fast_mode));
 
     var compact_usage: types.Usage = .{};
     defer {
@@ -2410,8 +2489,7 @@ pub fn handlePromptWithInputId(
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        // A host that stores inputs first already holds the prompt.
-        journal.barrier_next_progress = !journal.inputs_durable;
+        journal.startTurn();
         journal.startYieldClock(prompt_input.yield_at_ms);
         // A new turn's first progress records the host's id for it; a
         // resumed turn keeps the id it started with.
@@ -2916,6 +2994,8 @@ fn buildAgentConfig(
         .fast_mode = session.fast_mode,
         .ultrafast_mode = session.ultrafast_mode,
         .effort = session.effort,
+        .provider_order = if (session.provider == .gateway) state.provider_order else &.{},
+        .provider_strict = session.provider == .gateway and state.provider_strict,
         .first_call_tool_choice = session.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
@@ -4922,7 +5002,7 @@ fn runReportTurns(
         if (session.journal) |*journal| {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            journal.barrier_next_progress = !journal.inputs_durable;
+            journal.startTurn();
             journal.nameNextTurn(null);
         }
         if (session.v2) |v2| {
@@ -5380,19 +5460,22 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
     };
     if (text.len == 0) return;
-    // fx's own text about the turn is a notice for a client that shows them.
-    // Why a turn failed and the reply fx saves stay in the conversation: ACP
-    // v1 says an agent must not rely on a notice to report a fatal error,
-    // and session/load replays what fx saved (`tests/tla/acp/AcpNotices.tla`
-    // OperationalAsNotice, FailureReportIsMessage, ConversationStaysMessages).
+    // fx's own text about the turn is a notice for a client that shows them,
+    // and a paragraph of its own for one that does not. Why a turn failed and
+    // the reply fx saves stay in the conversation: ACP v1 says an agent must
+    // not rely on a notice to report a fatal error, and session/load replays
+    // what fx saved (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice,
+    // FailureReportIsMessage, ConversationStaysMessages).
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    switch (emission) {
-        .assistant_restarted, .operational => if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-            debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
-        },
-        else => {},
-    }
-    ctx.sendAgentText(message_id, text) catch |err| {
+    const notice = switch (emission) {
+        .assistant_restarted, .operational => true,
+        else => false,
+    };
+    if (notice and ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
+        debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+    };
+    const sent = if (notice) ctx.sendNoticeAsText(message_id, text) else ctx.sendAgentText(message_id, text);
+    sent catch |err| {
         debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
 }
@@ -5454,7 +5537,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
         debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
-    ctx.sendAgentText(message_id, text) catch |err| {
+    ctx.sendNoticeAsText(message_id, text) catch |err| {
         debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
@@ -6485,6 +6568,17 @@ test "ACP ends a turn stopped at the crash-loop guard with the notice and its co
     }
 }
 
+test "ACP ends a turn whose compaction could not confirm its save by telling the client to reopen the session" {
+    const outcome = try promptExecutionFailure(error.SessionPersistenceUncertain);
+    switch (outcome) {
+        .rpc_error => |rpc_error| {
+            try std.testing.expectEqual(ErrorCode.internal_error, rpc_error.code);
+            try std.testing.expectEqualStrings("Compaction could not confirm saved context. Reopen the session before retrying.", rpc_error.message);
+        },
+        .stop_reason => return error.UnexpectedStopReason,
+    }
+}
+
 test "ACP maps selected-model image capability failures to one stable error" {
     const failures = [_]anyerror{
         error.ModelImageCapabilityUnavailable,
@@ -7234,6 +7328,99 @@ test "a hook's tone is the ACP notice severity" {
     try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
 }
 
+/// Joins the agent text an ACP client gets, as a client that ignores message
+/// ids does, and counts the notices, for the notice paragraph test.
+const AgentTextCapture = struct {
+    text: std.ArrayList(u8) = .empty,
+    notices: usize = 0,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        const self: *AgentTextCapture = @ptrCast(@alignCast(raw.?));
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?.object;
+        const kind = update.get("sessionUpdate").?.string;
+        if (std.mem.eql(u8, kind, "notice")) self.notices += 1;
+        if (!std.mem.eql(u8, kind, "agent_message_chunk")) return;
+        try self.text.appendSlice(std.testing.allocator, update.get("content").?.object.get("text").?.string);
+    }
+};
+
+test "fx's notice that a client without notices reads as text is its own paragraph" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const notice = recovery_rules.crash_loop_notice;
+    const Case = struct { before: []const u8, after: []const u8, joined: []const u8 };
+    const cases = [_]Case{
+        // The text a resumed turn's earlier run wrote, then the crash-loop
+        // guard's notice (`sdk/tests/test-journal.mjs`).
+        .{ .before = "answer to remember plums", .after = "", .joined = "answer to remember plums\n\n" ++ notice },
+        .{ .before = "a line\n", .after = "", .joined = "a line\n\n" ++ notice },
+        .{ .before = "a paragraph\n\n", .after = "", .joined = "a paragraph\n\n" ++ notice },
+        .{ .before = "", .after = "", .joined = notice },
+        .{ .before = "", .after = "the reply", .joined = notice ++ "\n\nthe reply" },
+    };
+    state.client_notices = false;
+    for (cases) |case| {
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        if (case.before.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.before });
+        try pushSystemNotice(@ptrCast(&ctx), notice);
+        if (case.after.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.after });
+        try std.testing.expectEqualStrings(case.joined, capture.text.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.notices);
+
+    // A reply streams in chunks, and fx's operational text brings its own
+    // line breaks: the agent loop sends a "\n" after a notice line, and one
+    // before the notice that follows a cut reply. Either way a notice sits
+    // one blank line from the text around it.
+    const restarted = "\n\n↻ Restarted the answer\n\n";
+    const ultrafast = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
+    const Step = union(enum) { reply: []const u8, system: []const u8, operational: []const u8, restarted: []const u8 };
+    const Run = struct { steps: []const Step, joined: []const u8 };
+    const runs = [_]Run{
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .system = notice } }, .joined = "a line\n\n" ++ notice },
+        .{ .steps = &.{ .{ .system = notice }, .{ .system = notice } }, .joined = notice ++ "\n\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\x1b[0m" }, .{ .system = notice }, .{ .reply = "\x1b[1m" }, .{ .reply = "the reply" } }, .joined = "a line\n\n" ++ notice ++ "\n\nthe reply" },
+        .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\nthe reply" } }, .joined = notice ++ "\n\nthe reply" },
+        .{ .steps = &.{ .{ .reply = "ok" }, .{ .operational = ultrafast } }, .joined = "ok\n\n" ++ ultrafast },
+        .{ .steps = &.{ .{ .reply = "cut reply" }, .{ .operational = "\n" }, .{ .operational = "Asking the model to continue." }, .{ .operational = "\n" }, .{ .reply = "continued reply" } }, .joined = "cut reply\n\nAsking the model to continue.\n\ncontinued reply" },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .operational = "\n" }, .{ .operational = "Asking the model to continue." }, .{ .operational = "\n" }, .{ .reply = "continued reply" } }, .joined = "a line\n\nAsking the model to continue.\n\ncontinued reply" },
+        .{ .steps = &.{ .{ .operational = "Asking it to continue." }, .{ .operational = "\n" }, .{ .reply = "the reply" } }, .joined = "Asking it to continue.\n\nthe reply" },
+        .{ .steps = &.{ .{ .operational = "\n" }, .{ .operational = "Asking it to continue." } }, .joined = "Asking it to continue." },
+        .{ .steps = &.{ .{ .system = "a notice\n\n\n" }, .{ .reply = "the reply" } }, .joined = "a notice\n\nthe reply" },
+        .{ .steps = &.{ .{ .reply = "partial reply" }, .{ .restarted = restarted }, .{ .reply = "restarted reply" } }, .joined = "partial reply\n\n↻ Restarted the answer\n\nrestarted reply" },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .restarted = restarted } }, .joined = "a line\n\n↻ Restarted the answer\n\n" },
+    };
+    for (runs) |run| {
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        for (run.steps) |step| switch (step) {
+            .reply => |text| try pushText(@ptrCast(&ctx), .{ .assistant_source = text }),
+            .system => |text| try pushSystemNotice(@ptrCast(&ctx), text),
+            .operational => |text| try pushText(@ptrCast(&ctx), .{ .operational = text }),
+            .restarted => |text| try pushText(@ptrCast(&ctx), .{ .assistant_restarted = text }),
+        };
+        try std.testing.expectEqualStrings(run.joined, capture.text.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), capture.notices);
+
+    // A client that shows notices gets the notice apart and the text as sent.
+    state.client_notices = true;
+    capture.text.clearRetainingCapacity();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "the answer" });
+    try pushSystemNotice(@ptrCast(&ctx), notice);
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
+    try std.testing.expectEqualStrings("the answer goes on", capture.text.items);
+    try std.testing.expectEqual(@as(usize, 1), capture.notices);
+}
+
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7332,9 +7519,11 @@ test "ACP stream adapter forwards raw Markdown and suppresses rendered duplicate
         source_spans[0],
         source_spans[1],
         source_spans[2],
-        "status\n[docs](https://example.com)\n",
-        "Response interrupted. Restarting.\n",
-        "Replacement response.",
+        // fx's operational text and the restart line are each a paragraph of
+        // their own for a client without notices, and so is the reply after them.
+        "\nstatus\n[docs](https://example.com)\n",
+        "\nResponse interrupted. Restarting.\n",
+        "\nReplacement response.",
     };
     const operational_span =
         "\x1b[1mstatus\x1b[22m\n" ++
@@ -7640,6 +7829,39 @@ test "a subagent's tool context borrows the sign-in its run already owns" {
     const tool_ctx = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualStrings("route-key", tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == sign_in.api_key.ptr);
+}
+
+test "a gateway turn's request and tool context carry the server's provider routing, and every tool context its review model" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .auto);
+    defer state.deinit();
+    const slugs = [_][]const u8{ "azure", "anthropic" };
+    state.provider_order = try alloc.alloc([]const u8, slugs.len);
+    @memset(state.provider_order, "");
+    for (state.provider_order, slugs) |*slot, slug| slot.* = try alloc.dupe(u8, slug);
+    state.provider_strict = true;
+    state.review_model = try alloc.dupe(u8, "openai/test-review-model");
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
+    const session = &state.active_session.?;
+
+    const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.provider_order);
+    try std.testing.expect(gateway_config.provider_strict);
+    const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.provider_order);
+    try std.testing.expect(gateway_tools.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
+
+    // Another provider has no gateway routing, as in the terminal and `fx ask`.
+    session.provider = .codex;
+    const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+    try std.testing.expectEqual(@as(usize, 0), codex_config.provider_order.len);
+    try std.testing.expect(!codex_config.provider_strict);
+    const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
+    try std.testing.expectEqual(@as(usize, 0), codex_tools.provider_order.len);
+    try std.testing.expect(!codex_tools.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
 }
 
 test "a refresh and a tool call share the server's sign-in" {
@@ -10238,6 +10460,22 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .max_tool_result_bytes = 64 * 1024,
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+}
+
+test "ACP /compact failure text is the terminal app's for the same failure" {
+    const cases = [_]struct { err: anyerror, text: []const u8 }{
+        .{ .err = error.ContextCompactionUnavailable, .text = "Compaction was not started. Check authentication and try /compact again." },
+        .{ .err = error.Timeout, .text = "Compaction failed. Try /compact again." },
+        .{ .err = error.ContextCapacityExceeded, .text = "Context is too large to compact. Choose a model with a larger context window." },
+        .{ .err = error.NothingToCompact, .text = "No context to compact." },
+        .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
+        // A session write that failed with an I/O fault may still have landed.
+        .{ .err = error.NoSpaceLeft, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
+        // Stopped without a cancel from the client.
+        .{ .err = error.Cancelled, .text = "Compaction cancelled. Try /compact again when ready." },
+        .{ .err = error.Aborted, .text = "Compaction failed. Try /compact again." },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.text, manualCompactFailureMessage(case.err));
 }
 
 test "ACP isManualCompactParams matches only bare text /compact on native non-journaled sessions" {

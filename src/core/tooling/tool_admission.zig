@@ -6351,10 +6351,14 @@ test "automatic admission honors reviewer clear when command appears in tool out
     try std.testing.expectEqualStrings(command, fake.exact_command.?);
 }
 
-test "missing contextual review authority maps to unavailable without reviewer transport" {
+// A turn with no words of the user's, such as one a subagent's report opened
+// after compaction folded every request of the user's, still gets its
+// review: the reviewer decides, and the person is never asked in its place.
+test "a command in a turn with no words of the user's is reviewed, never put to the person" {
     const State = struct {
         review_calls: usize = 0,
         transport_calls: usize = 0,
+        calls: [1]types.ToolCall = undefined,
 
         fn send(
             raw_ctx: *anyopaque,
@@ -6366,7 +6370,8 @@ test "missing contextual review authority maps to unavailable without reviewer t
         ) anyerror!permission_auto_classifier.TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.transport_calls += 1;
-            return .{ .failed = permission_auto_classifier.TransportFailure.ofHttpStatus(400, null) };
+            self.calls = .{.{ .id = "review", .name = permission_auto_classifier.tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
         }
 
         fn build(
@@ -6415,6 +6420,8 @@ test "missing contextual review authority maps to unavailable without reviewer t
     var review_turn = testReviewTurn();
     review_turn.trusted_root_context = "";
     input.permission_review_turn = review_turn;
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.personPrompter();
 
     const outcome = try requestPermissionOutcome(
         input,
@@ -6428,11 +6435,11 @@ test "missing contextual review authority maps to unavailable without reviewer t
         &.{},
     );
 
-    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, outcome.denial_reason.?);
-    try std.testing.expect(outcome.execution_authority == null);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expect(outcome.execution_authority != null);
     try std.testing.expectEqual(@as(usize, 1), state.review_calls);
-    try std.testing.expectEqual(@as(usize, 0), state.transport_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
 test "ask-only policy bypasses prompt and reviewer in auto and uses the ordinary prompt in ask" {

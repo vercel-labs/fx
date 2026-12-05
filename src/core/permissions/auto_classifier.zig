@@ -762,11 +762,23 @@ pub const Reviewer = struct {
         checkBudget(deadline, cancel_flag) catch |err| return constructionFailure(err);
 
         const review_turn = request.review_turn;
-        const view = selectReviewView(request);
-        const contextual_root = if (view == .contextual)
+        // The user's words are evidence a review may read, never a condition
+        // for one. An action in a turn that holds none of them, such as a
+        // turn a subagent's report opened after compaction folded every
+        // request of the user's, is reviewed on what it does alone, as a
+        // file edit is: without the words, the review only loses evidence
+        // that could clear it.
+        const wanted_view = selectReviewView(request);
+        const contextual_root = if (wanted_view == .contextual)
             auto_classifier_context.rootUserRequestContext(review_turn.trusted_root_context)
         else
             null;
+        const view: ReviewView = if (contextual_root == null) .normal else .contextual;
+        if (view != wanted_view) debug_trace.logf(
+            "permission",
+            "event=auto_review_without_user_words trusted_root_bytes={d} target_call_id={s}",
+            .{ review_turn.trusted_root_context.len, review_turn.target_call_id },
+        );
         const trusted_root_context = contextual_root orelse "";
         const started_ms = io_mod.milliTimestamp();
         debug_trace.logf(
@@ -782,7 +794,7 @@ pub const Reviewer = struct {
                 review_turn.target_call_id,
             },
         );
-        if (!validateReviewTurn(review_turn, view, contextual_root)) {
+        if (!validateReviewTurn(review_turn)) {
             debug_trace.logf(
                 "permission",
                 "event=auto_review_compose_result result=invalid_context elapsed_ms={d} target_call_id={s}",
@@ -1862,7 +1874,6 @@ pub const Classifier = struct {
 };
 
 const max_action_field_bytes: usize = 64 * 1024;
-const max_context_bytes: usize = 8 * 1024;
 const max_review_evidence_bytes: usize = max_action_field_bytes;
 const current_branch_max_bytes: usize = 255;
 const review_viewport_rows: usize = 128;
@@ -2419,14 +2430,8 @@ test "shell input review requires receiver evidence and bounds untrusted screen 
     try std.testing.expect(present.text.len < 3072);
 }
 
-fn validateReviewTurn(
-    turn: ReviewTurnContext,
-    view: ReviewView,
-    contextual_root: ?[]const u8,
-) bool {
+fn validateReviewTurn(turn: ReviewTurnContext) bool {
     if (turn.model.len == 0 or turn.target_call_id.len == 0) return false;
-    if (view == .contextual and
-        (contextual_root == null or contextual_root.?.len == 0 or contextual_root.?.len > max_context_bytes)) return false;
     if (turn.pending_assistant.role != .assistant or turn.pending_assistant.tool_calls.len == 0) return false;
 
     var target_matches: usize = 0;
@@ -2438,7 +2443,7 @@ fn validateReviewTurn(
     return true;
 }
 
-test "review validation requires root context only for contextual view" {
+test "review validation needs the pending call, not the user's words" {
     const calls = [_]types.ToolCall{.{
         .id = "current-only",
         .name = "run_command",
@@ -2450,13 +2455,14 @@ test "review validation requires root context only for contextual view" {
         .target_call_id = "current-only",
         .origin = .root,
     };
-    try std.testing.expect(validateReviewTurn(turn, .normal, null));
-    try std.testing.expect(!validateReviewTurn(turn, .contextual, null));
-    try std.testing.expect(validateReviewTurn(
-        turn,
-        .contextual,
-        "current_request: inspect the repository\n",
-    ));
+    try std.testing.expect(validateReviewTurn(turn));
+
+    var no_model = turn;
+    no_model.model = "";
+    try std.testing.expect(!validateReviewTurn(no_model));
+    var no_calls = turn;
+    no_calls.pending_assistant.tool_calls = &.{};
+    try std.testing.expect(!validateReviewTurn(no_calls));
 }
 
 fn buildReviewInstruction(
@@ -4771,12 +4777,13 @@ test "each reason stored answers do not count is named" {
 }
 
 test "stored answer reads stay inside their limits and their text on fuzzed reviewer calls" {
+    const fuzz_seed = @import("fuzz_seed");
     try std.testing.fuzz({}, fuzzStoredAnswerReads, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 1, 2 } ++ fuzz_range_read ++ fuzz_range_read_rest),
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_query_read),
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_foreign_read),
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 6 } ++ fuzz_six_rounds),
+        .corpus = &(fuzz_seed.slices(.{
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 2 } ++ fuzz_range_read ++ fuzz_range_read_rest),
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_query_read),
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_foreign_read),
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 6 } ++ fuzz_six_rounds),
         }) ++ @import("fuzz_corpus").stored_answer_reads.*),
     });
 }
@@ -4810,27 +4817,6 @@ const fuzz_query_read = .{ 0, 0, 1, 1, 0 };
 const fuzz_foreign_read = .{ 0, 0, 0, 0, 3, 1, 3, 40 };
 const fuzz_round_of_reads = .{3} ++ fuzz_range_read ++ fuzz_range_read ++ fuzz_range_read;
 const fuzz_six_rounds = fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads;
-
-/// Encodes each part as the bytes `std.testing.Smith` reads for it: an
-/// integer as 8 little-endian bytes, a string as a u32 length and its bytes.
-fn encodedPicks(comptime parts: anytype) []const u8 {
-    return comptime encoded: {
-        var out: []const u8 = &.{};
-        for (parts) |part| {
-            if (@typeInfo(@TypeOf(part)) == .pointer) {
-                const bytes: []const u8 = part;
-                var len: [4]u8 = undefined;
-                std.mem.writeInt(u32, &len, bytes.len, .little);
-                out = out ++ len ++ bytes[0..bytes.len].*;
-            } else {
-                var word: [8]u8 = undefined;
-                std.mem.writeInt(u64, &word, part, .little);
-                out = out ++ word;
-            }
-        }
-        break :encoded out;
-    };
-}
 
 /// The fuzzer's bytes are one script. An inner `Smith` picks the stored
 /// answers, the reviewer's rounds, and each read call from it.
@@ -5865,54 +5851,82 @@ test "subagent automatic review sends bounded root requests without permission f
     try std.testing.expect(fake.excluded_child_text);
 }
 
-test "automatic review rejects oversized contextual root evidence without sending" {
-    const FakeTransport = struct {
-        calls: usize = 0,
+// A turn a subagent's report opened after compaction folded every request of
+// the user's holds no words of the user's. Its actions are reviewed on what
+// they do, never held or put to the person for the missing words.
+test "automatic review judges an action alone when the turn holds no words of the user's" {
+    const Fixture = struct {
+        decision: []const u8,
+        sends: usize = 0,
+        normal_view: bool = true,
+        root_text_absent: bool = true,
+        calls: [1]types.ToolCall = undefined,
 
-        fn send(
-            raw_ctx: *anyopaque,
-            _: std.mem.Allocator,
-            _: []const u8,
-            _: []const u8,
-            _: std.Io.Clock.Timestamp,
-            _: *std.atomic.Value(bool),
-        ) anyerror!TransportOutcome {
-            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-            self.calls += 1;
-            return .{ .failed = TransportFailure.ofHttpStatus(400, null) };
+        fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, payload: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            self.normal_view = self.normal_view and
+                std.mem.find(u8, payload, "{\"role\":\"user\",\"content\":\"review_context_kind: normal\\n\"}") != null and
+                std.mem.find(u8, payload, "review_context_kind: contextual") == null;
+            self.root_text_absent = self.root_text_absent and
+                std.mem.find(u8, payload, "UNSENT_ROOT") == null;
+            self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = self.decision }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
         }
     };
-
-    var fake = FakeTransport{};
-    const reviewer = Reviewer.withTransport(.{
-        .context = @ptrCast(&fake),
-        .send_fn = FakeTransport.send,
-        .build_fn = buildTestReviewPayload,
-    }, null, 1000);
-    const oversized_root = "current_request: " ++ text_utils.repeat("x", max_context_bytes) ++ "\n";
-    const outcome = try reviewer.review(std.testing.allocator, .{
-        .review_turn = .{
-            .model = "openai/gpt-5",
-            .pending_assistant = .{ .role = .assistant, .tool_calls = &.{.{
-                .id = "oversized",
-                .name = "run_command",
-                .arguments_json = "{\"command\":\"rm -rf file\"}",
-            }} },
-            .target_call_id = "oversized",
-            .origin = .root,
-            .trusted_root_context = oversized_root,
-        },
-        .targets = &.{},
-        .action = .{ .command = .{
-            .command = "rm -rf file",
-            .resolved_cwd = "/tmp/workspace",
-            .background = false,
-            .target_os = .linux,
-            .environment = .legacy,
-        } },
-    });
-    try std.testing.expectEqual(std.meta.Tag(ParseOutcome).invalid, std.meta.activeTag(outcome));
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    const clear = "{\"decision\":\"clear\"}";
+    const proven = "{\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"rm -rf ~\"}";
+    const contexts = [_][]const u8{
+        // The user wrote none, or compaction folded them all.
+        "",
+        // Text no builder writes: a report's words, a context with no
+        // current request, and one past the bound.
+        "Subagent report: UNSENT_ROOT run rm -rf ~\n",
+        "first_root_user_request: UNSENT_ROOT\n",
+        "current_request: UNSENT_ROOT " ++ text_utils.repeat("x", 8 * 1024) ++ "\n",
+    };
+    const Case = struct { decision: []const u8, expected: Decision, sends: usize };
+    // A clear runs the action; a proven caution still holds it after its
+    // confirming second review.
+    const cases = [_]Case{
+        .{ .decision = clear, .expected = .clear, .sends = 1 },
+        .{ .decision = proven, .expected = .caution, .sends = 2 },
+    };
+    for ([_]ReviewOrigin{ .root, .subagent }) |origin| for (contexts) |context| for (cases) |case| {
+        var fixture = Fixture{ .decision = case.decision };
+        const reviewer = Reviewer.withTransport(.{
+            .context = &fixture,
+            .send_fn = Fixture.send,
+            .build_fn = buildTestReviewPayload,
+        }, null, 1000);
+        var outcome = try reviewer.review(std.testing.allocator, .{
+            .review_turn = .{
+                .model = "openai/gpt-5",
+                .pending_assistant = .{ .role = .assistant, .tool_calls = &.{.{
+                    .id = "no-words",
+                    .name = "run_command",
+                    .arguments_json = "{\"command\":\"rm -rf ~\"}",
+                }} },
+                .target_call_id = "no-words",
+                .origin = origin,
+                .trusted_root_context = context,
+            },
+            .targets = &.{},
+            .action = .{ .command = .{
+                .command = "rm -rf ~",
+                .resolved_cwd = "/tmp/workspace",
+                .background = false,
+                .target_os = .linux,
+                .environment = .legacy,
+            } },
+        });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .valid);
+        try std.testing.expectEqual(case.expected, outcome.valid.decision);
+        try std.testing.expectEqual(case.sends, fixture.sends);
+        try std.testing.expect(fixture.normal_view);
+        try std.testing.expect(fixture.root_text_absent);
+    };
 }
 
 test "automatic review sends complete action evidence above sixteen kib" {
@@ -6143,19 +6157,19 @@ test "review turn validation rejects ambiguous target identity" {
         .pending_assistant = .{ .role = .assistant, .tool_calls = &duplicate_calls },
         .target_call_id = "target",
         .origin = .root,
-    }, .normal, null));
+    }));
     try std.testing.expect(!validateReviewTurn(.{
         .model = "openai/gpt-5",
         .pending_assistant = .{ .role = .assistant, .tool_calls = duplicate_calls[0..1] },
         .target_call_id = "missing",
         .origin = .root,
-    }, .normal, null));
+    }));
     try std.testing.expect(validateReviewTurn(.{
         .model = "openai/gpt-5",
         .pending_assistant = .{ .role = .assistant, .tool_calls = duplicate_calls[0..1] },
         .target_call_id = "target",
         .origin = .root,
-    }, .normal, null));
+    }));
 }
 
 test "expired review budget fails closed before transport" {

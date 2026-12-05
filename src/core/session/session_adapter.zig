@@ -47,6 +47,7 @@ pub const validSessionId = sm.validId;
 const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const io_mod = @import("../shared/io.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
@@ -1881,13 +1882,18 @@ const BlobHost = struct {
         return hash;
     }
 
-    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) session_child_store.BlobError!void {
+    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) session_child_store.RecordError!void {
         const host = from(ctx);
         const io = io_mod.getIo();
         host.life.lockUncancelable(io);
         defer host.life.unlock(io);
         const handle = host.session orelse return error.BlobStoreClosed;
-        const hash = handle.putBlob(bytes) catch |err| return host.storeFailed(err);
+        const hash = handle.putBlob(bytes) catch |err| {
+            // A session an earlier fault failed takes no more writes (D40),
+            // so this compaction can say only what the first one said: reopen.
+            if (handle.failedCause() != null) return error.SessionPersistenceUncertain;
+            return host.storeFailed(err);
+        };
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         try host.records_added.ensureUnusedCapacity(host.alloc, 1);
@@ -2750,6 +2756,7 @@ pub const Session = struct {
     /// token's written starts, with nothing streamed, is superseded rather
     /// than continued (`othersOpenTurn`, D98).
     pub fn commitTurn(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
+        holdUnfinishedEnd(turn);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.commitTurnLocked(turn, language, 0);
@@ -2767,6 +2774,7 @@ pub const Session = struct {
     /// (`othersOpenTurn`). Any other token commits the turn without
     /// captures (D98).
     pub fn commitTurnWithCaptures(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
+        holdUnfinishedEnd(turn);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const token = @backingInt(capture);
@@ -2777,6 +2785,18 @@ pub const Session = struct {
             self.clearCapturesOf(token);
             if (token == self.capture_turn) self.capture_turn = 0 else self.ended_turn = 0;
         }
+    }
+
+    /// Once a close saved the turns, a turn that did not complete never
+    /// ends: a cancel after the save, from a client's `session/cancel`, Esc,
+    /// or a stopped subagent, and a failure after it, such as an open that
+    /// walked away at its deadline, hold here until the closer ends fx. The
+    /// close left the turn open, and the next launch continues it
+    /// (`tests/tla/recovery/HeadlessClose.tla` CloseResumes,
+    /// NoStepAfterClose). A completed turn still commits. It holds before
+    /// the session's lock, which the close takes to mark the turn.
+    fn holdUnfinishedEnd(turn: types.HistoryTurn) void {
+        if (turn == .interrupted) close_latch.holdWhileClosing("turn_end");
     }
 
     /// `owner` is the capture token whose captures the turn takes, current
@@ -4308,6 +4328,9 @@ pub const Session = struct {
     /// held workspace captures go with it, and a continuation it was does not
     /// mark the next turn as one (D98).
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
+        // A failed turn that a host leaves out after a close's save would
+        // end the turn the close left open (`holdUnfinishedEnd`).
+        close_latch.holdWhileClosing("turn_drop");
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.dropOpenTurnLocked(reason);
@@ -4433,7 +4456,16 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
-        _ = try self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }});
+        _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
+            // Some or all of the line may be in the log, and the session
+            // refuses every later write (D29, D40): only a reopen reads what
+            // the log holds, so every host says to reopen.
+            if (writeMayHaveLanded(err)) {
+                debug_trace.logf("session", "event=sessions_v2_compaction_uncertain session={s} err={s}", .{ self.id(), @errorName(err) });
+                return error.SessionPersistenceUncertain;
+            }
+            return err;
+        };
         self.trim = if (trim.tool_steps != 0 or trim.steering != 0) trim else .{};
         // fx's history is now the summary, then the retained turns.
         var kept: std.ArrayList(?u64) = .empty;
@@ -7108,12 +7140,11 @@ fn releaseHeld(sink: ReplaySink, held: *?HeldTurn, waiting: *WaitingSummaries) !
 }
 
 /// Compaction summaries a replay read while a stopped turn waited for its
-/// continuation. Only a turn that stays ends that wait, as only such a turn
-/// joins fx's history: a turn fx drops, or a compaction, leaves the stopped
-/// turn to its continuation (`tests/tla/session/HistoryReadBack.tla`
-/// LiveIsReload). The summaries go to the sink when the wait ends, after
-/// the stopped turn when nothing continued it and before the turn that did,
-/// so each keeps its place in the conversation.
+/// continuation, or while that continuation ran. Only a turn that stays ends
+/// that wait, as only such a turn joins fx's history: a turn fx drops, a
+/// continuation fx gives up, or a compaction leaves the stopped turn waiting
+/// (`tests/tla/session/HistoryReadBack.tla` LiveIsReload). The summaries go
+/// to the sink when the wait ends, in log order (`endStayingTurn`).
 const WaitingSummaries = struct {
     arena: std.heap.ArenaAllocator,
     items: std.ArrayList([]const u8) = .empty,
@@ -7191,6 +7222,52 @@ fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: typ
     };
     held.* = null;
     return .{ .turn = try mergeContinued(alloc, value.turn, turn), .number = value.number, .held_kept = value.kept };
+}
+
+/// What becomes of a turn that stays when it ends.
+const StayingEnd = union(enum) {
+    /// It is final: the sink takes it now.
+    final,
+    /// A crash or a closed window stopped it: it waits for the next turn,
+    /// which may continue it, as the held turn under this number unless it
+    /// continues one.
+    held: u64,
+};
+
+/// Ends `turn`, a turn that stays, numbered `number`, in log order, whatever
+/// ends it (`tests/tla/session/HistoryReadBack.tla` DetailInLogOrder): a held
+/// turn it does not continue ended first, so it goes to the sink first; the
+/// summaries read while a stopped turn waited come next, since this turn
+/// ends after them; then the turn itself, joined to the held turn it
+/// continues, or, for `.held`, as the new held turn. `kept` says whether the
+/// skipped compaction kept it.
+fn endStayingTurn(
+    alloc: Allocator,
+    sink: ReplaySink,
+    held: *?HeldTurn,
+    waiting: *WaitingSummaries,
+    continues_held: *bool,
+    turn: types.HistoryTurn,
+    number: ?u64,
+    kept: bool,
+    end: StayingEnd,
+) !void {
+    if (!continues_held.*) sinkHeld(sink, held) catch |err| {
+        types.freeHistoryTurn(alloc, turn);
+        return err;
+    };
+    const joined = try joinHeld(alloc, held, continues_held, turn, number);
+    waiting.flush(sink) catch |err| {
+        types.freeHistoryTurn(alloc, joined.turn);
+        return err;
+    };
+    switch (end) {
+        .final => {
+            countKept(sink, kept or joined.held_kept);
+            try sink.turn(joined.turn, joined.number);
+        },
+        .held => |fallback| held.* = .{ .turn = joined.turn, .number = joined.number orelse fallback, .kept = kept or joined.held_kept },
+    }
 }
 
 /// Drops the open builder of a continuation that never ended. Its held turn
@@ -7607,26 +7684,18 @@ noinline fn replay(
                         .toolbox_noted => |value| try builder.setToolboxNoted(value),
                         .turn_completed => |value| {
                             dropReplaced(alloc, &replaced);
-                            if (!continues_held) try releaseHeld(sink, &held, &waiting);
                             const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
-                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
-                            const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
-                            try waiting.flush(sink);
-                            countKept(sink, !passed_skip or open_kept or joined.held_kept);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
-                            try sink.turn(joined.turn, joined.number);
+                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
+                            try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
                         },
                         .interrupted => |value| {
                             interrupted_item = true;
                             dropReplaced(alloc, &replaced);
-                            if (!continues_held) try releaseHeld(sink, &held, &waiting);
                             const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(value));
-                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
-                            const joined = try joinHeld(alloc, &held, &continues_held, finished, lastStarted(entry));
-                            try waiting.flush(sink);
-                            countKept(sink, !passed_skip or open_kept or joined.held_kept);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
-                            try sink.turn(joined.turn, joined.number);
+                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
+                            try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
                         },
                         .context_checkpoint => return error.InvalidConversationFrame,
                     }
@@ -7654,9 +7723,6 @@ noinline fn replay(
                     }
                     dropReplaced(alloc, &replaced);
                     if (interrupted_item or builder.isIdle()) continue;
-                    // A turn that stays, and continues nothing, ends the held
-                    // turn's wait: the next turn can no longer continue it.
-                    if (!continues_held) try releaseHeld(sink, &held, &waiting);
                     var turn = try builder.finishInterrupted(.{ .reason = switch (ended.reason) {
                         .cancel, .closed => .cancelled,
                         .failed, .crash => .failed,
@@ -7671,31 +7737,24 @@ noinline fn replay(
                     };
                     if (answered > 0) debug_trace.logf("session", "event=sessions_v2_replay_unfinished_tools session={s} turn={d} calls={d}", .{ src.id, ended.turn, answered });
                     var shown = try presentStoredResults(src, alloc, turn);
+                    forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                     // A turn that a yield, a crash, or a closed window stopped
                     // waits for the next turn, which may continue it: one that
                     // continues it repeats its pieces. If none does, it shows as
                     // it ended (`tests/tla/session/TurnStream.tla` Continue).
-                    if (ended.reason == .closed or ended.reason == .crash) {
-                        shown.interrupted.yielded = yield_item;
-                        // Held under its chain's first turn number when it continues one (RULES R1.8).
-                        const joined = try joinHeld(alloc, &held, &continues_held, shown, ended.turn);
-                        held = .{ .turn = joined.turn, .number = joined.number orelse ended.turn, .kept = !passed_skip or open_kept or joined.held_kept };
-                    } else {
-                        // Numbered as its chain's first turn when it continues one (RULES R1.8).
-                        const joined = try joinHeld(alloc, &held, &continues_held, shown, ended.turn);
-                        try waiting.flush(sink);
-                        countKept(sink, !passed_skip or open_kept or joined.held_kept);
-                        try sink.turn(joined.turn, joined.number);
-                    }
-                    forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
+                    const stopped = ended.reason == .closed or ended.reason == .crash;
+                    if (stopped) shown.interrupted.yielded = yield_item;
+                    // Numbered, or held, under its chain's first turn number when it continues one (RULES R1.8).
+                    try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, shown, ended.turn, !passed_skip or open_kept, if (stopped) .{ .held = ended.turn } else .final);
                 },
                 .compacted => |line| {
                     // A compaction inside a continuation leaves it going: its
                     // pieces after the line join its held turn at its end. A
                     // compaction read while a stopped turn waits for its
-                    // continuation waits with it, so a later continuation
-                    // still joins it.
-                    if (waiting.waits() or (held != null and !continues_held)) {
+                    // continuation, or while that continuation runs, waits with
+                    // it: a later continuation still joins the stopped turn, and
+                    // one fx gives up leaves the stopped turn before the summary.
+                    if (waiting.waits() or held != null or replaced != null) {
                         try waiting.add(line.data);
                     } else try sink.summary(line.data);
                 },
@@ -7983,8 +8042,11 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
 /// v1's error names for a failed resume, so every host reports the same
 /// error whichever backend is on.
 /// Whether a failed write may still have reached the log: after any I/O
-/// fault, whatever its cause, durability is unknown (D29).
+/// fault, whatever its cause, durability is unknown (D29). A compaction
+/// reports such a write as `SessionPersistenceUncertain`
+/// (`Session.commitCompaction`).
 pub fn writeMayHaveLanded(err: anyerror) bool {
+    if (err == error.SessionPersistenceUncertain) return true;
     inline for (comptime @typeInfo(sm.IoFault).error_set.error_names.?) |fault_name| {
         if (err == @field(sm.IoFault, fault_name)) return true;
     }
@@ -9896,7 +9958,7 @@ test "streamed pieces are written once, and the commit adds only the rest" {
 }
 
 test "any I/O fault may have left a write in the log" {
-    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig }) |err| {
+    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
         try testing.expect(writeMayHaveLanded(err));
     }
     try testing.expect(!writeMayHaveLanded(error.Busy));
@@ -11769,8 +11831,10 @@ test "a given-up continuation whose log turn a mismatch wrote again after its co
 }
 
 test "a summary read while a stopped turn waits keeps its place, and a turn fx drops leaves the stopped turn to its continuation" {
-    const Case = enum { next_turn_stays, next_turn_dropped };
-    for ([_]Case{ .next_turn_stays, .next_turn_dropped }) |case| {
+    // `continuation_stops`: the continuation stops again, as a closed window
+    // stops it, and its summary still comes before it.
+    const Case = enum { next_turn_stays, next_turn_dropped, continuation_stops };
+    for ([_]Case{ .next_turn_stays, .next_turn_dropped, .continuation_stops }) |case| {
         var t: TestHome = undefined;
         try t.init();
         defer t.deinit();
@@ -11797,13 +11861,13 @@ test "a summary read while a stopped turn waits keeps its place, and a turn fx d
         try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
         switch (case) {
             .next_turn_stays => try c.commitTurn(.{ .assistant = .{ .user = next_user, .assistant = @constCast("next done") } }, types.ConversationLanguage.default()),
-            .next_turn_dropped => {
+            .next_turn_dropped, .continuation_stops => {
                 // Its request fails and fx leaves it out, and the stopped turn goes on.
                 try c.dropOpenTurn("dropped_failure");
                 c.setContinuesYielded(&restored.history[1].interrupted.execution, 1);
                 try c.beginTurn();
                 try c.appendProgress(stopped_user, .{ .tool_steps = steps }, .{});
-                try c.commitTurn(.{ .assistant = .{ .user = stopped_user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
+                if (case == .next_turn_dropped) try c.commitTurn(.{ .assistant = .{ .user = stopped_user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
             },
         }
         c.close();
@@ -11817,15 +11881,21 @@ test "a summary read while a stopped turn waits keeps its place, and a turn fx d
             .next_turn_stays => {
                 try testing.expectEqual(@as(usize, 4), detail.len);
                 try testing.expectEqualStrings("work", detail[1].interrupted.user.text);
-                try testing.expect(detail[2] == .compacted_summary);
+                try testing.expectEqual(@as(usize, 2), detail[2].compacted_summary.removed_turn_count);
                 try testing.expectEqualStrings("next", detail[3].assistant.user.text);
             },
             // The continued turn ended after it, as one turn with both steps.
             .next_turn_dropped => {
                 try testing.expectEqual(@as(usize, 3), detail.len);
-                try testing.expect(detail[1] == .compacted_summary);
+                try testing.expectEqual(@as(usize, 1), detail[1].compacted_summary.removed_turn_count);
                 try testing.expectEqualStrings("work", detail[2].assistant.user.text);
                 try testing.expectEqual(@as(usize, 2), detail[2].assistant.execution.tool_steps.len);
+            },
+            .continuation_stops => {
+                try testing.expectEqual(@as(usize, 3), detail.len);
+                try testing.expectEqual(@as(usize, 1), detail[1].compacted_summary.removed_turn_count);
+                try testing.expectEqualStrings("work", detail[2].interrupted.user.text);
+                try testing.expectEqual(@as(usize, 2), detail[2].interrupted.execution.tool_steps.len);
             },
         }
 
@@ -11844,8 +11914,47 @@ test "a summary read while a stopped turn waits keeps its place, and a turn fx d
                 try testing.expectEqual(@as(usize, 2), reread.history.len);
                 try testing.expectEqual(@as(usize, 2), reread.history[1].assistant.execution.tool_steps.len);
             },
+            .continuation_stops => {
+                try testing.expectEqual(@as(usize, 2), reread.history.len);
+                try testing.expectEqual(@as(usize, 2), reread.history[1].interrupted.execution.tool_steps.len);
+            },
         }
     }
+}
+
+test "a summary read inside a continuation that fx gives up comes after the stopped turn" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    // The continuation compacts inside, and then fx gives it up.
+    const c = try resumeContinuingStopped(&t, id);
+    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
+    c.endFailedContinuation();
+    c.close();
+
+    // The stopped turn ended before the compaction, so it shows before the
+    // summary, which counts it, as for a stopped turn nothing continued.
+    const detail = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
+    defer types.freeHistoryTurnSlice(testing.allocator, detail);
+    try testing.expectEqual(@as(usize, 3), detail.len);
+    try testing.expectEqualStrings("first", detail[0].assistant.user.text);
+    try testing.expectEqualStrings("work", detail[1].interrupted.user.text);
+    try testing.expectEqual(@as(usize, 1), detail[1].interrupted.execution.tool_steps.len);
+    try testing.expectEqual(@as(usize, 2), detail[2].compacted_summary.removed_turn_count);
 }
 
 test "a continuation that compacts inside and commits reads back as one turn after the summary" {
@@ -11971,6 +12080,53 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     const reference_id = try writeCutReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
+}
+
+test "a compaction whose write may have landed reports the save as uncertain, and a reopen reads the log as it is" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const log_bytes = (try t.tmp.dir.statFile(io, log_path, .{})).size;
+    const summary = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(summary);
+    @memset(summary, 's');
+    {
+        // A file-size limit just past the log, with SIGXFSZ ignored: part of
+        // the compaction's line lands, then the write fails with FileTooBig,
+        // as a full disk fails with NoSpaceLeft.
+        var saved_action: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.XFSZ, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &saved_action);
+        defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_action, null);
+        const saved_limit = try std.posix.getrlimit(.FSIZE);
+        try std.posix.setrlimit(.FSIZE, .{ .cur = log_bytes + 512, .max = saved_limit.max });
+        // Safe: it only sets back the limit read above, which stays within the hard limit, so it cannot fail.
+        defer std.posix.setrlimit(.FSIZE, saved_limit) catch {};
+        try testing.expectError(error.SessionPersistenceUncertain, s.commitCompaction(.{ .summary = summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
+    }
+    // The session keeps the fault's own cause for every later write (D40).
+    try testing.expectError(error.FileTooBig, commitPlainTurn(s, "second"));
+    // So a later compaction cannot keep its records either, and says what
+    // the first one said.
+    const records = result_store.compactorStore(try s.childCapability());
+    try testing.expectError(error.SessionPersistenceUncertain, records.write(testing.allocator, "compacted-M1.txt", "M1 first\n"));
+    s.close();
+
+    // The torn line is not a compaction: the reopened session holds the turn.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("first", restored.history[0].assistant.user.text);
 }
 
 /// Commits a turn with no tool steps, as a session's turn before the one under test.
@@ -14620,6 +14776,52 @@ fn lineCount(manager: *sm.Manager, id: []const u8) !usize {
     var page = try manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
     return page.entries.len;
+}
+
+test "once a close saved, a turn's cancelled end holds until fx ends, and a completed turn still commits" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPrompt(s, "before");
+    close_latch.close();
+    // `tests/tla/recovery/HeadlessClose.tla` Finish: a turn that completes
+    // after the save is saved as it is.
+    const before_completed = s.last_seq;
+    try commitPrompt(s, "completed after the save");
+    try testing.expect(s.last_seq > before_completed);
+
+    // LateEnd: a cancel after the save ends nothing.
+    const Cancelled = struct {
+        session: *Session,
+        failure: ?anyerror = null,
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.session.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("cancelled after the save") }, .terminal_reason = .cancelled } }, types.ConversationLanguage.default()) catch |err| {
+                self.failure = err;
+            };
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var cancelled = Cancelled{ .session = s };
+    const before_cancelled = s.last_seq;
+    const thread = try std.Thread.spawn(.{}, Cancelled.run, .{&cancelled});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const returned_while_closing = cancelled.returned.load(.seq_cst);
+    const seq_while_closing = s.last_seq;
+    // Ends the hold, as only a test can, so the commit goes on.
+    close_latch.resetForTest();
+    thread.join();
+    try testing.expect(!returned_while_closing);
+    try testing.expectEqual(before_cancelled, seq_while_closing);
+    try testing.expectEqual(@as(?anyerror, null), cancelled.failure);
 }
 
 test "fork points list every turn's prompt, an interrupted one included (D58)" {

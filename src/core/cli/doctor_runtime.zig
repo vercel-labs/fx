@@ -589,7 +589,7 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, profile_paths.displayText("check that you own the folders in ~/.fx/session-files and ~/.fx/terminal, then run fx doctor --fix again"));
     }
     if (report.keeps_left_out > 0) {
-        const detail = try alloc.print("{d} earlier session folder(s) under ~/.fx/sessions keep files their conversion left out", .{report.keeps_left_out});
+        const detail = try keptFoldersDetail(alloc, report.keeps_left_out);
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     const convertible = report.unconverted - report.stuck.items.len;
@@ -598,6 +598,10 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
+}
+
+fn keptFoldersDetail(alloc: Allocator, kept: usize) ![]u8 {
+    return alloc.print("{d} earlier session folder(s) under {s}/sessions keep files their conversion left out", .{ kept, profile_paths.displayRoot() });
 }
 
 fn appendDamagedSessionCheck(checks: *std.ArrayList(Check), alloc: Allocator, id: []const u8) !void {
@@ -1146,6 +1150,20 @@ fn permissionModeLabel(mode: types.PermissionMode) []const u8 {
         .auto => "auto",
         .yolo => "full access",
     };
+}
+
+test "the earlier session folders hint names the folder FX_HOME moves" {
+    const alloc = std.testing.allocator;
+    profile_paths.resetFxHomeForTest();
+    const plain = try keptFoldersDetail(alloc, 2);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("2 earlier session folder(s) under ~/.fx/sessions keep files their conversion left out", plain);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try keptFoldersDetail(alloc, 2);
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("2 earlier session folder(s) under $FX_HOME/sessions keep files their conversion left out", moved);
 }
 
 test "format config presence names existing layers" {
