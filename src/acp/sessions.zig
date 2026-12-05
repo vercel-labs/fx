@@ -5573,8 +5573,8 @@ test "a session/load replays a failed shell call with its saved display output, 
     const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
     defer alloc.free(out);
     // The saved turn's frames, before the session info (its clock is not fixed).
-    const info_line = std.mem.indexOf(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
-    const replay = out[0 .. (std.mem.lastIndexOfScalar(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
+    const info_line = std.mem.find(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
+    const replay = out[0 .. (std.mem.findScalarLast(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
     const normalized = try std.mem.replaceOwned(u8, alloc, replay, sid, "<sid>");
     defer alloc.free(normalized);
     try std.testing.expectEqualStrings(
@@ -5655,8 +5655,8 @@ test "a session/load replays a saved subagent call with its report, as these byt
     defer read_back.close(io_mod.getIo());
     const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
     defer alloc.free(out);
-    const info_line = std.mem.indexOf(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
-    const replay = out[0 .. (std.mem.lastIndexOfScalar(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
+    const info_line = std.mem.find(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
+    const replay = out[0 .. (std.mem.findScalarLast(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
     const normalized = try std.mem.replaceOwned(u8, alloc, replay, sid, "<sid>");
     defer alloc.free(normalized);
     try std.testing.expectEqualStrings(
