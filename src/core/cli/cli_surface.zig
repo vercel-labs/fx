@@ -2116,7 +2116,7 @@ fn runNonInteractiveWithDeps(
             // sent first, so logins stopped one after another do not fill the
             // record past `pending_revocation.max_entries`, which drops the
             // oldest unrevoked.
-            try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+            try failIfLoginTerminalHungUp();
             retryKeptSignOuts(alloc, cfg, deps, login_provider);
             if (login_provider == .google) {
                 return runGooglePlanLogin(alloc, cfg, deps);
@@ -5845,6 +5845,12 @@ const LogoutWaitLine = struct {
 /// Revokes the provider's sign-outs that earlier logouts kept because it did
 /// not confirm them (`pending_revocation`). A refused retry keeps them for the
 /// next one and prints nothing: the logout that kept them already warned.
+/// Ends `fx login` before its first request when its terminal hung up, with
+/// the same check each sign-in starts with.
+fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+}
+
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
