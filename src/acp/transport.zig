@@ -7,6 +7,7 @@ const testing_allocator = @import("shared").testing_allocator;
 const io_mod = @import("shared").io;
 const host_target = @import("../core/hosts/target.zig");
 const Writer = @import("../protocol/libfx/writer.zig").Writer;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
@@ -219,6 +220,32 @@ test "ACP frames stay one parseable line and read the same however they are spli
     try std.testing.fuzz({}, fuzzAcpFrames, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").acp_jsonrpc.*),
     });
+}
+
+// `jsonrpc.writeJsonStr` and `text_utils.writeByteEscape` each keep a copy of
+// the `\xNN` rule, since `src/protocol/` imports only std. A frame and the
+// terminal must show a bad byte the same way.
+test "a frame string shows each byte that is not UTF-8 as the terminal does" {
+    const alloc = std.testing.allocator;
+    var cases: std.ArrayList([]const u8) = .empty;
+    defer cases.deinit(alloc);
+    var lone: [0x80][1]u8 = undefined;
+    for (&lone, 0x80..) |*byte, value| {
+        byte.* = .{@intCast(value)};
+        try cases.append(alloc, byte);
+    }
+    // A 2-byte and a 3-byte sequence cut short, at the end and before more text.
+    try cases.appendSlice(alloc, &.{ "\xc3", "\xc3a", "\xe2\x82", "\xe2\x82a", "d\xffr" });
+    for (cases.items) |bytes| {
+        var frame: std.Io.Writer.Allocating = .init(alloc);
+        defer frame.deinit();
+        try jsonrpc.writeJsonStr(bytes, &frame.writer);
+        const text = try std.json.parseFromSlice([]const u8, alloc, frame.written(), .{});
+        defer text.deinit();
+        const shown = try alloc.print("{f}", .{text_utils.terminalSafe(bytes)});
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(shown, text.value);
+    }
 }
 
 const fuzz_text_pieces = [_][]const u8{
