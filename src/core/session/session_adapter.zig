@@ -4038,6 +4038,35 @@ pub const Session = struct {
         self.continues_yielded = false;
     }
 
+    /// Ends the open turn as a closed window does, through the manager's
+    /// `endOpenTurnAsClosed`, and keeps the session open. The turn then reads
+    /// as interrupted, so `interruptedRequest` finds it in this process, as a
+    /// new process finds a turn a crash left. A host calls this for a turn it
+    /// gives up with nobody's answer, such as fx acp's resume question after
+    /// an error reply. Its captures stay with their token, as for any turn
+    /// that ends. Refused with InvalidTransition, and a trace line, when no
+    /// turn is open.
+    pub fn endOpenTurnAsClosed(self: *Session) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (!self.turn_open) {
+            debug_trace.logf("session", "event=sessions_v2_end_open_turn_refused session={s} reason=no_open_turn", .{self.id()});
+            return error.InvalidTransition;
+        }
+        _ = self.handle.endOpenTurnAsClosed() catch |err| {
+            debug_trace.logf("session", "event=sessions_v2_end_open_turn_refused session={s} err={s}", .{ self.id(), @errorName(err) });
+            return err;
+        };
+        debug_trace.logf("session", "event=sessions_v2_open_turn_ended session={s} turn={d} reason=closed", .{ self.id(), self.last_turn });
+        self.turn_open = false;
+        self.turn_stale = false;
+        self.open_extends = false;
+        self.open_continued = false;
+        self.open_cut_copy = false;
+        self.turn_token = 0;
+        self.clearStreamed();
+    }
+
     /// Closes the open turn as superseded, which readers drop whole; the
     /// next write starts the turn afresh, with its start captures again
     /// (D98).
@@ -9257,6 +9286,24 @@ test "a running tool call is saved once, and resume answers it as possibly run" 
     try testing.expectEqualStrings("bash", step.tool_results[0].tool_name);
     try testing.expectEqual(types.PersistedToolStatus.failure, step.tool_results[0].status);
     try testing.expectEqualStrings(unfinished_tool_output, step.tool_results[0].output);
+}
+
+test "a turn a host ends as closed is found in the same process, with its newest record, as a reopen finds it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const user: types.UserTurn = .{ .text = @constCast("go") };
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x22) });
+    try testing.expect(try s.saveRecovery(.{ .save = @splat(0x33) }));
+    // While the turn is open, it is no interrupted request.
+    try testing.expectEqual(@as(?Session.InterruptedRequest, null), try s.interruptedRequest());
+    try s.endOpenTurnAsClosed();
+    const found = (try s.interruptedRequest()).?;
+    try testing.expectEqual(@as([32]u8, @splat(0x33)), found.record.?);
+    try testing.expectError(error.InvalidTransition, s.endOpenTurnAsClosed());
 }
 
 test "a send's record rides with the turn's first write, and a reopen finds the newest" {
