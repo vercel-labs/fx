@@ -80,6 +80,60 @@ pub const Snapshot = struct {
 /// Reads the hooks of a workspace for doctor's hooks check. Tests stand in for it, so they never read a real profile.
 pub const HookSummaryFn = *const fn (Allocator, bool, []const u8, []const u8) anyerror!output_contracts.HooksSummary;
 
+const Arg = union(enum) {
+    s: []const u8,
+    safe: []const u8,
+    u: u64,
+    i: i64,
+};
+
+noinline fn writeDecU64(w: *std.Io.Writer, val: u64) !void {
+    var buf: [24]u8 = undefined;
+    var n = val;
+    var idx: usize = buf.len;
+    while (true) {
+        idx -= 1;
+        buf[idx] = '0' + @as(u8, @intCast(n % 10));
+        n /= 10;
+        if (n == 0) break;
+    }
+    try w.writeAll(buf[idx..]);
+}
+
+noinline fn writeTemplate(w: *std.Io.Writer, tmpl: []const u8, args: []const Arg) !void {
+    var pos: usize = 0;
+    var arg_idx: usize = 0;
+    while (pos < tmpl.len) {
+        const hit = std.mem.findPos(u8, tmpl, pos, "{}") orelse {
+            try w.writeAll(tmpl[pos..]);
+            return;
+        };
+        try w.writeAll(tmpl[pos..hit]);
+        pos = hit + 2;
+        switch (args[arg_idx]) {
+            .s => |text| try w.writeAll(text),
+            .safe => |text| try w.print("{f}", .{text_utils.terminalSafe(text)}),
+            .u => |val| try writeDecU64(w, val),
+            .i => |val| {
+                if (val < 0) {
+                    try w.writeByte('-');
+                    try writeDecU64(w, @intCast(-@as(i128, val)));
+                } else {
+                    try writeDecU64(w, @intCast(val));
+                }
+            },
+        }
+        arg_idx += 1;
+    }
+}
+
+noinline fn fmtTemplate(alloc: Allocator, tmpl: []const u8, args: []const Arg) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    writeTemplate(&out.writer, tmpl, args) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
 const CollectOptions = struct {
     version: []const u8 = "",
     channel: []const u8 = "",
@@ -121,7 +175,7 @@ pub fn collect(
         snapshot.auth.deinit(alloc);
     }
 
-    const workspace_detail = try alloc.print("using workspace {s}", .{snapshot.workspace_root});
+    const workspace_detail = try fmtTemplate(alloc, "using workspace {}", &.{.{ .s = snapshot.workspace_root }});
     try appendCheckOwned(&checks, alloc, "workspace", .ok, workspace_detail);
     try appendInstallCheck(&checks, alloc, options.version, options.channel);
 
@@ -219,14 +273,15 @@ fn appendConfigDiagnosticChecks(
         const rejected = causeRejectsLayer(diagnostic.cause);
         var detail_writer: std.Io.Writer.Allocating = .init(alloc);
         defer detail_writer.deinit();
-        try detail_writer.writer.print(
-            "{s}{s}: {s}",
-            .{ file, if (rejected) " is ignored" else "", @tagName(diagnostic.cause) },
-        );
+        try writeTemplate(&detail_writer.writer, "{}{}: {}", &.{
+            .{ .s = file },
+            .{ .s = if (rejected) " is ignored" else "" },
+            .{ .s = @tagName(diagnostic.cause) },
+        });
         try config_runtime.writeDiagnosticMetadata(&detail_writer.writer, diagnostic);
         const detail = try detail_writer.toOwnedSlice();
         if (rejected) {
-            try appendCheckPrintedFix(checks, alloc, "config", .fail, detail, "fix or remove {s}, then run fx doctor again", .{file});
+            try appendCheckTemplateFix(checks, alloc, "config", .fail, detail, "fix or remove {}, then run fx doctor again", &.{.{ .s = file }});
         } else {
             const fix = blk: {
                 errdefer alloc.free(detail);
@@ -240,17 +295,17 @@ fn appendConfigDiagnosticChecks(
 /// What to change for a diagnostic that leaves its settings file in use.
 fn configWarningFix(alloc: Allocator, diagnostic: config_runtime.ConfigDiagnostic, file: []const u8) ![]u8 {
     return switch (diagnostic.cause) {
-        .invalid_additional_directories => alloc.print("fix additional_directories in {s}", .{file}),
-        .ignored_project_user_only_setting => alloc.print("move {s} from .fx.json to {s}", .{ diagnostic.setting_key orelse "that setting", profile_paths.displayText("~/.fx/settings.json") }),
-        .legacy_workspace_preferences => alloc.print("move these preferences out of workspaces in {s}", .{file}),
+        .invalid_additional_directories => fmtTemplate(alloc, "fix additional_directories in {}", &.{.{ .s = file }}),
+        .ignored_project_user_only_setting => fmtTemplate(alloc, "move {} from .fx.json to {}", &.{ .{ .s = diagnostic.setting_key orelse "that setting" }, .{ .s = profile_paths.displayText("~/.fx/settings.json") } }),
+        .legacy_workspace_preferences => fmtTemplate(alloc, "move these preferences out of workspaces in {}", &.{.{ .s = file }}),
         .manual_backup_available => if (diagnostic.recovery_path) |path| blk: {
             const quoted = try command_lex.quoteWord(alloc, path);
             defer alloc.free(quoted);
-            break :blk alloc.print("to go back to the last good settings, copy {s} to {s}", .{ quoted, file });
-        } else alloc.print("fix or remove {s}, then run fx doctor again", .{file}),
-        .private_state_permissions_tightened => alloc.print("check {s} if you did not write it yourself", .{file}),
-        .reserved_provider_id => alloc.print("rename or remove the reserved connection in {s}", .{file}),
-        else => alloc.print("fix or remove {s}, then run fx doctor again", .{file}),
+            break :blk fmtTemplate(alloc, "to go back to the last good settings, copy {} to {}", &.{ .{ .s = quoted }, .{ .s = file } });
+        } else fmtTemplate(alloc, "fix or remove {}, then run fx doctor again", &.{.{ .s = file }}),
+        .private_state_permissions_tightened => fmtTemplate(alloc, "check {} if you did not write it yourself", &.{.{ .s = file }}),
+        .reserved_provider_id => fmtTemplate(alloc, "rename or remove the reserved connection in {}", &.{.{ .s = file }}),
+        else => fmtTemplate(alloc, "fix or remove {}, then run fx doctor again", &.{.{ .s = file }}),
     };
 }
 
@@ -282,7 +337,7 @@ fn appendUnknownSettingChecksFor(
     const unknown = try settings_keys.findUnknown(alloc, parsed.value, file);
     defer alloc.free(unknown);
     for (unknown) |key| {
-        try appendCheckPrintedFix(checks, alloc, "config", .warn, try settings_messages.formatUnknownSetting(alloc, key, display_path), "rename or remove that key in {s}", .{display_path});
+        try appendCheckTemplateFix(checks, alloc, "config", .warn, try settings_messages.formatUnknownSetting(alloc, key, display_path), "rename or remove that key in {}", &.{.{ .s = display_path }});
     }
     if (parsed.value != .object) return;
     try appendOldYolo(checks, alloc, parsed.value.object, null, display_path);
@@ -300,7 +355,7 @@ fn appendUnknownSettingChecksFor(
 fn appendOldYolo(checks: *std.ArrayList(Check), alloc: Allocator, object: std.json.ObjectMap, workspace: ?[]const u8, display_path: []const u8) !void {
     const mode = object.get("permission_mode") orelse return;
     if (mode != .string or !std.mem.eql(u8, mode.string, "yolo")) return;
-    try appendCheckPrintedFix(checks, alloc, "config", .warn, try settings_messages.formatOldYolo(alloc, workspace, display_path), "set permission_mode to full-access in {s}", .{display_path});
+    try appendCheckTemplateFix(checks, alloc, "config", .warn, try settings_messages.formatOldYolo(alloc, workspace, display_path), "set permission_mode to full-access in {}", &.{.{ .s = display_path }});
 }
 
 fn appendConfigCheck(
@@ -413,7 +468,7 @@ fn appendConfiguredAuthCheck(
 ) !void {
     switch (definition.auth) {
         .none => {
-            const detail = try alloc.print("connection {s} uses auth type none", .{definition.id});
+            const detail = try fmtTemplate(alloc, "connection {} uses auth type none", &.{.{ .s = definition.id }});
             try appendCheckOwned(checks, alloc, "auth", .ok, detail);
         },
         .bearer => |env| {
@@ -421,7 +476,7 @@ fn appendConfiguredAuthCheck(
                 try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = loginCommand(provider) });
                 return;
             }
-            const detail = try alloc.print("connection {s} uses auth type bearer ({s})", .{ definition.id, env });
+            const detail = try fmtTemplate(alloc, "connection {} uses auth type bearer ({})", &.{ .{ .s = definition.id }, .{ .s = env } });
             try appendCheckOwned(checks, alloc, "auth", .ok, detail);
         },
         .command => |argv| {
@@ -433,15 +488,15 @@ fn appendConfiguredAuthCheck(
                 defer alloc.free(resolved);
                 const safe_resolved = text_utils.utf8PrefixByBytes(resolved, max_resolved_display_bytes);
                 const detail = if (std.Io.Dir.path.isAbsolute(program))
-                    try alloc.print("connection {s} uses auth type command ({f}, executable)", .{ definition.id, text_utils.terminalSafe(safe_program) })
+                    try fmtTemplate(alloc, "connection {} uses auth type command ({}, executable)", &.{ .{ .s = definition.id }, .{ .safe = safe_program } })
                 else
-                    try alloc.print("connection {s} uses auth type command ({f}, resolved to {f})", .{ definition.id, text_utils.terminalSafe(safe_program), text_utils.terminalSafe(safe_resolved) });
+                    try fmtTemplate(alloc, "connection {} uses auth type command ({}, resolved to {})", &.{ .{ .s = definition.id }, .{ .safe = safe_program }, .{ .safe = safe_resolved } });
                 try appendCheckOwned(checks, alloc, "auth", .ok, detail);
             } else {
-                const detail = try alloc.print("connection {s} uses auth type command ({f}, not found or not executable)", .{ definition.id, text_utils.terminalSafe(safe_program) });
-                try appendCheckPrintedFix(checks, alloc, "auth", .fail, detail, "check providers.{s}.auth.command in {s} or PATH", .{
-                    definition.id,
-                    profile_paths.displayText("~/.fx/settings.json"),
+                const detail = try fmtTemplate(alloc, "connection {} uses auth type command ({}, not found or not executable)", &.{ .{ .s = definition.id }, .{ .safe = safe_program } });
+                try appendCheckTemplateFix(checks, alloc, "auth", .fail, detail, "check providers.{}.auth.command in {} or PATH", &.{
+                    .{ .s = definition.id },
+                    .{ .s = profile_paths.displayText("~/.fx/settings.json") },
                 });
             }
         },
@@ -500,10 +555,11 @@ fn appendResolvedStartupCheck(
     snapshot.model = model;
     snapshot.owned_model = model;
 
-    const detail = try alloc.print(
-        "resolved model={s}, permission_mode={s}, agent_step_limit={d}",
-        .{ snapshot.model, permissionModeLabel(snapshot.permission_mode), snapshot.agent_step_limit },
-    );
+    const detail = try fmtTemplate(alloc, "resolved model={}, permission_mode={}, agent_step_limit={}", &.{
+        .{ .s = snapshot.model },
+        .{ .s = permissionModeLabel(snapshot.permission_mode) },
+        .{ .u = snapshot.agent_step_limit },
+    });
     try appendCheckOwned(checks, alloc, "startup", .ok, detail);
 }
 
@@ -515,9 +571,9 @@ fn appendConfigLoadFailureCheck(checks: *std.ArrayList(Check), alloc: Allocator,
 fn formatConfigLoadFailure(alloc: Allocator, prefix: []const u8, err: anyerror) ![]u8 {
     if (try config_runtime.configuredProviderMessage(alloc, err)) |message| {
         defer alloc.free(message);
-        return alloc.print("{s}: {s}", .{ prefix, message });
+        return fmtTemplate(alloc, "{}: {}", &.{ .{ .s = prefix }, .{ .s = message } });
     }
-    return alloc.print("{s}: {s}", .{ prefix, @errorName(err) });
+    return fmtTemplate(alloc, "{}: {}", &.{ .{ .s = prefix }, .{ .s = @errorName(err) } });
 }
 
 /// How `appendStateChecks` checks the saved sessions.
@@ -560,19 +616,19 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
     for (report.damaged.items) |id| try appendDamagedSessionCheck(checks, alloc, id);
     for (report.stuck.items) |stuck| try appendStuckCheck(checks, alloc, stuck);
     for (report.kept_children) |kept| {
-        const detail = try alloc.print("session {s}, a subagent an older fx saved, is kept as it is: {s}", .{ kept.id, kept.reason });
+        const detail = try fmtTemplate(alloc, "session {}, a subagent an older fx saved, is kept as it is: {}", &.{ .{ .s = kept.id }, .{ .s = kept.reason } });
         try appendCheckOwned(checks, alloc, "session", .ok, detail);
     }
     if (report.unfinished > 0) {
         const detail = if (options.limit_ms) |limit_ms|
-            try alloc.print("{d} of {d} session(s) were not checked to the end in doctor's {d} s limit; fx doctor --deep checks them all", .{ report.unfinished, report.checked + report.unfinished, @divCeil(limit_ms, 1000) })
+            try fmtTemplate(alloc, "{} of {} session(s) were not checked to the end in doctor's {} s limit; fx doctor --deep checks them all", &.{ .{ .u = report.unfinished }, .{ .u = report.checked + report.unfinished }, .{ .i = @divCeil(limit_ms, 1000) } })
         else
-            try alloc.print("{d} session(s) were not checked to the end", .{report.unfinished});
+            try fmtTemplate(alloc, "{} session(s) were not checked to the end", &.{.{ .u = report.unfinished }});
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     if (report.v1_incomplete) {
         const detail = if (options.limit_ms) |limit_ms|
-            try alloc.print("sessions saved by an older fx were not all read in doctor's {d} s limit; fx doctor --deep reads them all", .{@divCeil(limit_ms, 1000)})
+            try fmtTemplate(alloc, "sessions saved by an older fx were not all read in doctor's {} s limit; fx doctor --deep reads them all", &.{.{ .i = @divCeil(limit_ms, 1000) }})
         else
             try alloc.dupe(u8, "sessions saved by an older fx were not all read");
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
@@ -581,11 +637,11 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
     if (report.checked + report.unfinished < report.sessions + report.unconverted) try appendSessionDiagnosticsTruncatedCheck(checks, alloc, report.checked + report.unfinished);
     if (report.removable > 0) try appendRemovableFoldersCheck(checks, alloc, report.removable);
     if (report.removed > 0) {
-        const detail = try alloc.print("removed {d} terminal or side folder(s) whose session is gone", .{report.removed});
+        const detail = try fmtTemplate(alloc, "removed {} terminal or side folder(s) whose session is gone", &.{.{ .u = report.removed }});
         try appendCheckOwned(checks, alloc, "session", .ok, detail);
     }
     if (report.kept > 0) {
-        const detail = try alloc.print("{d} terminal or side folder(s) whose session is gone could not be removed", .{report.kept});
+        const detail = try fmtTemplate(alloc, "{} terminal or side folder(s) whose session is gone could not be removed", &.{.{ .u = report.kept }});
         try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, profile_paths.displayText("check that you own the folders in ~/.fx/session-files and ~/.fx/terminal, then run fx doctor --fix again"));
     }
     if (report.keeps_left_out > 0) {
@@ -594,23 +650,23 @@ pub fn appendStateChecks(checks: *std.ArrayList(Check), alloc: Allocator, option
     }
     const convertible = report.unconverted - report.stuck.items.len;
     if (convertible > 0) {
-        const detail = try alloc.print("{d} session(s) saved by an older fx will be converted when first opened", .{convertible});
+        const detail = try fmtTemplate(alloc, "{} session(s) saved by an older fx will be converted when first opened", &.{.{ .u = convertible }});
         try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
     }
     try appendSessionsCountCheck(checks, alloc, report.sessions, report.latest orelse "", report.unconverted > 0);
 }
 
 fn keptFoldersDetail(alloc: Allocator, kept: usize) ![]u8 {
-    return alloc.print("{d} earlier session folder(s) under {s}/sessions keep files their conversion left out", .{ kept, profile_paths.displayRoot() });
+    return fmtTemplate(alloc, "{} earlier session folder(s) under {}/sessions keep files their conversion left out", &.{ .{ .u = kept }, .{ .s = profile_paths.displayRoot() } });
 }
 
 fn appendDamagedSessionCheck(checks: *std.ArrayList(Check), alloc: Allocator, id: []const u8) !void {
-    const detail = try alloc.print("session {s} has a damaged log; `fx session recover {s}` copies its good turns", .{ id, id });
-    try appendCheckPrintedFix(checks, alloc, "session", .warn, detail, "fx session recover {s}", .{id});
+    const detail = try fmtTemplate(alloc, "session {} has a damaged log; `fx session recover {}` copies its good turns", &.{ .{ .s = id }, .{ .s = id } });
+    try appendCheckTemplateFix(checks, alloc, "session", .warn, detail, "fx session recover {}", &.{.{ .s = id }});
 }
 
 fn appendRemovableFoldersCheck(checks: *std.ArrayList(Check), alloc: Allocator, removable: usize) !void {
-    const detail = try alloc.print("{d} old terminal or side folder(s) whose session is gone can be removed", .{removable});
+    const detail = try fmtTemplate(alloc, "{} old terminal or side folder(s) whose session is gone can be removed", &.{.{ .u = removable }});
     try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, "fx doctor --fix");
 }
 
@@ -621,7 +677,7 @@ fn appendStateFailure(checks: *std.ArrayList(Check), alloc: Allocator, status: C
         error.PrivateStatePermissionsUnsupported => profile_paths.displayText("make ~/.fx private with chmod -R go-rwx ~/.fx, then run fx doctor again"),
         else => profile_paths.displayText("check that you own ~/.fx and can read it, then run fx doctor again"),
     };
-    try appendCheckOwnedStaticFix(checks, alloc, "state", status, try alloc.print("failed to inspect sessions: {s}", .{@errorName(err)}), fix);
+    try appendCheckOwnedStaticFix(checks, alloc, "state", status, try fmtTemplate(alloc, "failed to inspect sessions: {}", &.{.{ .s = @errorName(err) }}), fix);
 }
 
 /// A session an older fx saved that can't be converted, with what
@@ -629,24 +685,16 @@ fn appendStateFailure(checks: *std.ArrayList(Check), alloc: Allocator, status: C
 fn appendStuckCheck(checks: *std.ArrayList(Check), alloc: Allocator, stuck: session_adapter.Doctor.Stuck) !void {
     if (stuck.recover == .nothing) {
         // The one problem with no fix: fx can copy nothing out of it.
-        const detail = try alloc.print(
-            "session {s} saved by an older fx can't be converted: {s}; nothing in it can be copied, so it is kept as it is",
-            .{ stuck.id, stuck.reason },
-        );
+        const detail = try fmtTemplate(alloc, "session {} saved by an older fx can't be converted: {}; nothing in it can be copied, so it is kept as it is", &.{ .{ .s = stuck.id }, .{ .s = stuck.reason } });
         return appendCheckOwned(checks, alloc, "session", .warn, detail);
     }
-    const detail = switch (stuck.recover) {
-        .without_rules => try alloc.print(
-            "session {s} saved by an older fx can't be converted: {s}; `fx session recover {s}` copies its conversation without its saved permission rules",
-            .{ stuck.id, stuck.reason, stuck.id },
-        ),
-        .good_turns => try alloc.print(
-            "session {s} saved by an older fx can't be converted: {s}; `fx session recover {s}` copies its good turns",
-            .{ stuck.id, stuck.reason, stuck.id },
-        ),
+    const tail: []const u8 = switch (stuck.recover) {
+        .without_rules => "copies its conversation without its saved permission rules",
+        .good_turns => "copies its good turns",
         .nothing => unreachable,
     };
-    try appendCheckPrintedFix(checks, alloc, "session", .warn, detail, "fx session recover {s}", .{stuck.id});
+    const detail = try fmtTemplate(alloc, "session {} saved by an older fx can't be converted: {}; `fx session recover {}` {}", &.{ .{ .s = stuck.id }, .{ .s = stuck.reason }, .{ .s = stuck.id }, .{ .s = tail } });
+    try appendCheckTemplateFix(checks, alloc, "session", .warn, detail, "fx session recover {}", &.{.{ .s = stuck.id }});
 }
 
 fn appendSessionDiagnosticsTruncatedCheck(
@@ -654,10 +702,10 @@ fn appendSessionDiagnosticsTruncatedCheck(
     alloc: Allocator,
     inspected_count: usize,
 ) !void {
-    const detail = try alloc.print(
-        "session diagnostics truncated after {d} session director{s} to keep doctor bounded",
-        .{ inspected_count, if (inspected_count == 1) "y" else "ies" },
-    );
+    const detail = try fmtTemplate(alloc, "session diagnostics truncated after {} session director{} to keep doctor bounded", &.{
+        .{ .u = inspected_count },
+        .{ .s = if (inspected_count == 1) "y" else "ies" },
+    });
     try appendCheckOwnedStaticFix(checks, alloc, "session", .warn, detail, "run fx session ID to check a session doctor did not reach");
 }
 
@@ -674,7 +722,7 @@ fn appendSessionsCountCheck(
         return;
     }
 
-    const detail = try alloc.print("{d} saved session(s); latest={s}", .{ count, latest_id });
+    const detail = try fmtTemplate(alloc, "{} saved session(s); latest={}", &.{ .{ .u = count }, .{ .s = latest_id } });
     try appendCheckOwned(checks, alloc, "sessions", .ok, detail);
 }
 
@@ -719,11 +767,11 @@ fn inGitRepository(alloc: Allocator, workspace_root: []const u8) !bool {
 /// The running fx, and any other `fx` on PATH that a shell could run instead.
 fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: []const u8, channel: []const u8) !void {
     const self_path = std.process.executablePathAlloc(io_mod.getIo(), alloc) catch {
-        try appendCheckOwnedStaticFix(checks, alloc, "install", .warn, try alloc.print("fx {s}; fx could not find its own binary", .{version}), "reinstall fx from https://fx.sh, then run fx doctor again");
+        try appendCheckOwnedStaticFix(checks, alloc, "install", .warn, try fmtTemplate(alloc, "fx {}; fx could not find its own binary", &.{.{ .s = version }}), "reinstall fx from https://fx.sh, then run fx doctor again");
         return;
     };
     defer alloc.free(self_path);
-    try appendCheckOwned(checks, alloc, "install", .ok, try alloc.print("fx {s} at {s} ({s} channel)", .{ version, self_path, channel }));
+    try appendCheckOwned(checks, alloc, "install", .ok, try fmtTemplate(alloc, "fx {} at {} ({} channel)", &.{ .{ .s = version }, .{ .s = self_path }, .{ .s = channel } }));
     const self_real = io_mod.realpathAlloc(alloc, self_path) catch try alloc.dupe(u8, self_path);
     defer alloc.free(self_real);
     const path_env = io_mod.getenv("PATH") orelse return;
@@ -765,7 +813,7 @@ fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate
         alloc,
         "install",
         .warn,
-        try alloc.print("another fx at {s} is on PATH; a shell may run it instead of this one", .{candidate}),
+        try fmtTemplate(alloc, "another fx at {} is on PATH; a shell may run it instead of this one", &.{.{ .s = candidate }}),
         "remove the copy you do not use, so one fx is on PATH",
     );
 }
@@ -780,14 +828,14 @@ fn appendEnvChecks(
 ) !void {
     if (io_mod.getenv("FX_PERMISSION_MODE")) |raw| if (config_runtime.parsePermissionMode(raw) == null) {
         const used = permissionModeLabel(configured_mode orelse config_runtime.default_permission_mode);
-        try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, try alloc.print("FX_PERMISSION_MODE={s} is not a mode; fx uses {s}", .{ raw, used }), "set it to ask, auto, or full-access, or unset it");
+        try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, try fmtTemplate(alloc, "FX_PERMISSION_MODE={} is not a mode; fx uses {}", &.{ .{ .s = raw }, .{ .s = used } }), "set it to ask, auto, or full-access, or unset it");
     };
     if (io_mod.getenv("FX_MAX_AGENT_STEPS")) |raw| if (agent_steps.parseMaxAgentSteps(raw) == null) {
         const used = agent_steps.resolveMaxAgentSteps(configured_steps, default_steps);
         const detail = if (used == 0)
-            try alloc.print("FX_MAX_AGENT_STEPS={s} is not a whole number; fx uses no step limit", .{raw})
+            try fmtTemplate(alloc, "FX_MAX_AGENT_STEPS={} is not a whole number; fx uses no step limit", &.{.{ .s = raw }})
         else
-            try alloc.print("FX_MAX_AGENT_STEPS={s} is not a whole number; fx uses {d}", .{ raw, used });
+            try fmtTemplate(alloc, "FX_MAX_AGENT_STEPS={} is not a whole number; fx uses {}", &.{ .{ .s = raw }, .{ .u = used } });
         try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set it to a whole number, or unset it");
     };
 }
@@ -812,7 +860,7 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
     };
     const place = try skillDiagnosticPlace(alloc, diagnostic);
     defer alloc.free(place);
-    try appendCheckOwnedStaticFix(checks, alloc, "skills", .warn, try alloc.print("{s} {s}", .{ place, why[0] }), why[1]);
+    try appendCheckOwnedStaticFix(checks, alloc, "skills", .warn, try fmtTemplate(alloc, "{} {}", &.{ .{ .s = place }, .{ .s = why[0] } }), why[1]);
 }
 
 /// The place a skill diagnostic names. A mod's skill names its mod, so the
@@ -820,7 +868,7 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
 fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnostic) ![]u8 {
     if (diagnostic.source == .mod) {
         if (skill_runtime.modNameOfVersionPath(diagnostic.path)) |name| {
-            return alloc.print("mod {s}: {s}", .{ name, diagnostic.path });
+            return fmtTemplate(alloc, "mod {}: {}", &.{ .{ .s = name }, .{ .s = diagnostic.path } });
         }
     }
     return alloc.dupe(u8, diagnostic.path);
@@ -892,10 +940,10 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
 }
 
 /// One warning for a name that two or more mods define. `kind` starts its sentence and `fix` is not allocated.
-fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []const u8, fix: []const u8) !void {
+noinline fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, kind: []const u8, subject: []const u8, mods: []const []const u8, fix: []const u8) !void {
     const mod_list = try joinNames(alloc, mods);
     defer alloc.free(mod_list);
-    try appendCheckOwnedStaticFix(checks, alloc, name, .warn, try alloc.print(kind ++ " '{s}' is defined by multiple mods ({s}), so neither loads", .{ subject, mod_list }), fix);
+    try appendCheckOwnedStaticFix(checks, alloc, name, .warn, try fmtTemplate(alloc, "{} '{}' is defined by multiple mods ({}), so neither loads", &.{ .{ .s = kind }, .{ .s = subject }, .{ .s = mod_list } }), fix);
 }
 
 fn joinNames(alloc: Allocator, items: []const []const u8) ![]u8 {
@@ -951,9 +999,9 @@ pub fn appendCheckOwnedStaticFix(checks: *std.ArrayList(Check), alloc: Allocator
     try checks.append(alloc, .{ .name = name, .status = status, .detail = detail, .owned_detail = detail, .fix = fix });
 }
 
-/// Like `appendCheckOwnedFix`, for a fix written from `fmt`. `detail` is freed when the fix can't be allocated either.
-fn appendCheckPrintedFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, comptime fmt: []const u8, args: anytype) !void {
-    const fix = alloc.print(fmt, args) catch |err| {
+/// Like `appendCheckOwnedFix`, for a fix written from `tmpl`. `detail` is freed when the fix can't be allocated either.
+noinline fn appendCheckTemplateFix(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []u8, tmpl: []const u8, args: []const Arg) !void {
+    const fix = fmtTemplate(alloc, tmpl, args) catch |err| {
         alloc.free(detail);
         return err;
     };
@@ -990,26 +1038,26 @@ fn appendHooksCheck(
     };
     const summary = summarize(arena, enabled, home, workspace_root) catch |err| {
         debug_trace.logf("hooks", "doctor did not read the hooks: {s}", .{@errorName(err)});
-        const detail = try alloc.print("could not read the hook files: {s}", .{@errorName(err)});
+        const detail = try fmtTemplate(alloc, "could not read the hook files: {}", &.{.{ .s = @errorName(err) }});
         return appendCheckOwnedStaticFix(checks, alloc, "hooks", .warn, detail, hook_list_hint);
     };
     if (!summary.trust_refused and summary.problems.len == 0) {
         const detail = if (summary.count == 0)
             try alloc.dupe(u8, "no hooks for this workspace")
         else if (summary.changed == 0)
-            try alloc.print("{d} hook{s}: {d} trusted, {d} waiting for trust", .{
-                summary.count,
-                if (summary.count == 1) "" else "s",
-                summary.trusted,
-                summary.waiting,
+            try fmtTemplate(alloc, "{} hook{}: {} trusted, {} waiting for trust", &.{
+                .{ .u = summary.count },
+                .{ .s = if (summary.count == 1) "" else "s" },
+                .{ .u = summary.trusted },
+                .{ .u = summary.waiting },
             })
         else
-            try alloc.print("{d} hook{s}: {d} trusted, {d} waiting for trust, {d} changed since trusted", .{
-                summary.count,
-                if (summary.count == 1) "" else "s",
-                summary.trusted,
-                summary.waiting,
-                summary.changed,
+            try fmtTemplate(alloc, "{} hook{}: {} trusted, {} waiting for trust, {} changed since trusted", &.{
+                .{ .u = summary.count },
+                .{ .s = if (summary.count == 1) "" else "s" },
+                .{ .u = summary.trusted },
+                .{ .u = summary.waiting },
+                .{ .u = summary.changed },
             });
         return appendCheckOwned(checks, alloc, "hooks", .ok, detail);
     }
@@ -1019,9 +1067,9 @@ fn appendHooksCheck(
     for (summary.problems) |problem| {
         if (out.written().len > 0) try out.writer.writeAll("; ");
         if (problem.where.len == 0) {
-            try out.writer.print("{s}: {s}", .{ problem.file, problem.message });
+            try writeTemplate(&out.writer, "{}: {}", &.{ .{ .s = problem.file }, .{ .s = problem.message } });
         } else {
-            try out.writer.print("{s} ({s}): {s}", .{ problem.file, problem.where, problem.message });
+            try writeTemplate(&out.writer, "{} ({}): {}", &.{ .{ .s = problem.file }, .{ .s = problem.where }, .{ .s = problem.message } });
         }
     }
     return appendCheckOwnedStaticFix(checks, alloc, "hooks", .warn, try out.toOwnedSlice(), hook_list_hint);
@@ -1037,15 +1085,12 @@ fn appendMcpConfigCheck(
         .warning => |warning| {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            try out.writer.print(
-                "{s}/mcp.json warning: {s}",
-                .{ profile_paths.displayRoot(), @tagName(warning.cause) },
-            );
-            if (warning.key()) |key| try out.writer.print(" key={s}", .{key});
-            try out.writer.print(
-                " additional_matches={d}",
-                .{warning.additional_matches},
-            );
+            try writeTemplate(&out.writer, "{}/mcp.json warning: {}", &.{
+                .{ .s = profile_paths.displayRoot() },
+                .{ .s = @tagName(warning.cause) },
+            });
+            if (warning.key()) |key| try writeTemplate(&out.writer, " key={}", &.{.{ .s = key }});
+            try writeTemplate(&out.writer, " additional_matches={}", &.{.{ .u = warning.additional_matches }});
             const fix = switch (warning.cause) {
                 .ignored_mcp_servers_alias, .suspicious_server_key => profile_paths.displayText("put each server under \"mcp\" in ~/.fx/mcp.json"),
                 .suspicious_key_scan_indeterminate => profile_paths.displayText("check the keys in ~/.fx/mcp.json"),
@@ -1054,10 +1099,10 @@ fn appendMcpConfigCheck(
             return;
         },
         .failed => |err| {
-            const detail = try alloc.print(
-                "failed to load {s}/mcp.json: {s}",
-                .{ profile_paths.displayRoot(), @errorName(err) },
-            );
+            const detail = try fmtTemplate(alloc, "failed to load {}/mcp.json: {}", &.{
+                .{ .s = profile_paths.displayRoot() },
+                .{ .s = @errorName(err) },
+            });
             try appendCheckOwnedStaticFix(checks, alloc, "mcp_config", .fail, detail, profile_paths.displayText("fix or remove ~/.fx/mcp.json, then run fx doctor again"));
             return;
         },
@@ -1071,7 +1116,7 @@ fn appendMcpConfigCheck(
 fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues: []const mcp_health.ConfigurationIssue) !void {
     for (issues) |issue| {
         if (issue.mod_name) |mod_name| {
-            try appendCheckPrintedFix(checks, alloc, "mcp_config", .fail, try alloc.dupe(u8, issue.message), "fix {s}/mods/{s}/mod.json, then run fx doctor again", .{ profile_paths.displayRoot(), mod_name });
+            try appendCheckTemplateFix(checks, alloc, "mcp_config", .fail, try alloc.dupe(u8, issue.message), "fix {}/mods/{}/mod.json, then run fx doctor again", &.{ .{ .s = profile_paths.displayRoot() }, .{ .s = mod_name } });
         } else {
             const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then run fx doctor again") else "fix .mcp.json, then run fx doctor again";
             try appendCheckOwnedStaticFix(checks, alloc, "mcp_config", .fail, try alloc.dupe(u8, issue.message), fix);
@@ -1898,4 +1943,55 @@ test "appendModAssetChecks warns on mod MCP clashes and skips profile-shadowed n
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expectEqualStrings("MCP server 'clash' is defined by multiple mods (alpha, beta), so neither loads", checks.items[0].detail);
     try std.testing.expectEqualStrings("disable or remove one of those mods, or define the server in ~/.fx/mcp.json", checks.items[0].fix.?);
+}
+
+test "golden byte-exact doctor_runtime check details and fixes" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+
+    try appendDamagedSessionCheck(&checks, alloc, "s-1");
+    try appendRemovableFoldersCheck(&checks, alloc, 3);
+    try appendStateFailure(&checks, alloc, .fail, error.AccessDenied);
+    try appendStuckCheck(&checks, alloc, .{ .id = @constCast("old-1"), .reason = @constCast("bad json"), .recover = .nothing });
+    try appendStuckCheck(&checks, alloc, .{ .id = @constCast("old-2"), .reason = @constCast("bad rules"), .recover = .without_rules });
+    try appendStuckCheck(&checks, alloc, .{ .id = @constCast("old-3"), .reason = @constCast("truncated"), .recover = .good_turns });
+    try appendSessionDiagnosticsTruncatedCheck(&checks, alloc, 1);
+    try appendSessionDiagnosticsTruncatedCheck(&checks, alloc, 50);
+    try appendSessionsCountCheck(&checks, alloc, 4, "latest-9", false);
+    try appendOtherFxCheck(&checks, alloc, "/usr/local/bin/fx");
+    try appendModClashCheck(&checks, alloc, "theme", "Theme", "ocean", &.{ "a", "b" }, "fix it");
+    try appendMcpConfigCheck(&checks, alloc, .{ .failed = error.AccessDenied });
+
+    const kept = try keptFoldersDetail(alloc, 2);
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("2 earlier session folder(s) under ~/.fx/sessions keep files their conversion left out", kept);
+
+    const expected = [_]struct { name: []const u8, detail: []const u8, fix: ?[]const u8 }{
+        .{ .name = "session", .detail = "session s-1 has a damaged log; `fx session recover s-1` copies its good turns", .fix = "fx session recover s-1" },
+        .{ .name = "session", .detail = "3 old terminal or side folder(s) whose session is gone can be removed", .fix = "fx doctor --fix" },
+        .{ .name = "state", .detail = "failed to inspect sessions: AccessDenied", .fix = "check that you own ~/.fx and can read it, then run fx doctor again" },
+        .{ .name = "session", .detail = "session old-1 saved by an older fx can't be converted: bad json; nothing in it can be copied, so it is kept as it is", .fix = null },
+        .{ .name = "session", .detail = "session old-2 saved by an older fx can't be converted: bad rules; `fx session recover old-2` copies its conversation without its saved permission rules", .fix = "fx session recover old-2" },
+        .{ .name = "session", .detail = "session old-3 saved by an older fx can't be converted: truncated; `fx session recover old-3` copies its good turns", .fix = "fx session recover old-3" },
+        .{ .name = "session", .detail = "session diagnostics truncated after 1 session directory to keep doctor bounded", .fix = "run fx session ID to check a session doctor did not reach" },
+        .{ .name = "session", .detail = "session diagnostics truncated after 50 session directories to keep doctor bounded", .fix = "run fx session ID to check a session doctor did not reach" },
+        .{ .name = "sessions", .detail = "4 saved session(s); latest=latest-9", .fix = null },
+        .{ .name = "install", .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead of this one", .fix = "remove the copy you do not use, so one fx is on PATH" },
+        .{ .name = "theme", .detail = "Theme 'ocean' is defined by multiple mods (a, b), so neither loads", .fix = "fix it" },
+        .{ .name = "mcp_config", .detail = "failed to load ~/.fx/mcp.json: AccessDenied", .fix = "fix or remove ~/.fx/mcp.json, then run fx doctor again" },
+    };
+    try std.testing.expectEqual(expected.len, checks.items.len);
+    for (expected, checks.items) |want, got| {
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqualStrings(want.detail, got.detail);
+        if (want.fix) |wf| {
+            try std.testing.expectEqualStrings(wf, got.fix.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), got.fix);
+        }
+    }
 }
