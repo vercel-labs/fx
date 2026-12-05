@@ -11,9 +11,18 @@ import platform
 import re
 import shutil
 import struct
-import subprocess
 
+from scripts import child_process
 from scripts.pgso.qualify import MeasurementResult, measure_startup
+
+# How long `codesign --verify` may take, and how long each other query may
+# take.
+VERIFY_SECONDS = 60
+QUERY_SECONDS = 30
+
+
+def query(argv: list[str], cwd: pathlib.Path | None = None) -> str:
+    return child_process.run(argv, timeout_s=QUERY_SECONDS, cwd=cwd, stderr=None, text=True, check=True).stdout.strip()
 
 
 def measurement_record(result: MeasurementResult) -> dict:
@@ -102,8 +111,8 @@ def main() -> None:
     for label, path in binaries.items():
         if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError(f"invalid {label} binary")
-        subprocess.run(["codesign", "--verify", "--strict", "--check-notarization", "-R=notarized", str(path)], check=True, timeout=60)
-        details = subprocess.run(["codesign", "--display", "--verbose=4", str(path)], capture_output=True, text=True, check=True, timeout=30).stderr
+        child_process.run(["codesign", "--verify", "--strict", "--check-notarization", "-R=notarized", str(path)], timeout_s=VERIFY_SECONDS, stdout=None, stderr=None, check=True)
+        details = child_process.run(["codesign", "--display", "--verbose=4", str(path)], timeout_s=QUERY_SECONDS, text=True, check=True).stderr
         page = 4096 if label == "control" else 16384
         for required in ("Identifier=com.vercel.fx", "TeamIdentifier=JW6Y669B67", f"Page size={page}", "flags=0x10000(runtime)", "Timestamp="):
             if required not in details:
@@ -112,10 +121,10 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=False)
     manifest.update({
         "artifact_source_sha": args.source_sha,
-        "driver_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+        "driver_sha": query(["git", "rev-parse", "HEAD"], cwd=repo),
         "platform": platform.platform(),
-        "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
-        "hyperfine": subprocess.check_output(["hyperfine", "--version"], text=True).strip(),
+        "cpu": query(["sysctl", "-n", "machdep.cpu.brand_string"]),
+        "hyperfine": query(["hyperfine", "--version"]),
         "samples_per_binary_per_command_per_cohort": samples, "cohorts": 2,
         "calibration": {"cohort": 2, "commands": ["status"], "pair": "control versus identical control"},
         "order": "alternating rounds; equal-length paths; reversed lanes in cohort 1",

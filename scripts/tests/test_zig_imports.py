@@ -1,12 +1,14 @@
 """Checks how every repository script reads Zig imports: Zig's own parser
 (scripts/zig_facts.py) finds exactly the imports Zig compiles, with their
-paths decoded, and scripts/zig_imports.py names the file each path leads to
-as Zig does. Also checks
+paths decoded, scripts/zig_imports.py names the file each path leads to as
+Zig does, and scripts/zig_text.py reads Zig source as its bytes, with its
+lines as Zig counts them. Also checks
 two rules for every shell script and Python check in the repository: each cd
 clears CDPATH, and no check writes bytecode."""
 
 from __future__ import annotations
 
+import ast
 import os
 import pathlib
 import re
@@ -14,11 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts, zig_imports
+from scripts import check_boundaries, zig_facts, zig_imports, zig_text
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -78,7 +81,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "zig_imports.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -98,6 +101,10 @@ class ShellScriptTests(unittest.TestCase):
                     # A scan's allowed places, a file or a folder.
                     for place in getattr(rule, "allowed", ()):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
+                    # A call scan's files whose named functions may hold its calls.
+                    names += [path for path, _ in getattr(rule, "allowed_in", ())]
+                    # The files whose functions a start-door rule names.
+                    names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
@@ -327,6 +334,138 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(r'a"b\c\x0ad\x07.zig', zig_imports.display(target))
 
 
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def names_zig(node: ast.AST, zig_names: set[str]) -> bool:
+    """Whether `node` names a Zig file: it holds a string that ends in .zig,
+    such as a path or a glob, or a name bound to one."""
+    return any(
+        (isinstance(part, ast.Constant) and isinstance(part.value, str) and part.value.endswith(".zig"))
+        or (isinstance(part, ast.Name) and part.id in zig_names)
+        for part in ast.walk(node)
+    )
+
+
+def scope_nodes(body: list[ast.stmt]) -> list[ast.AST]:
+    """Every node of `body`, without the functions and classes in it."""
+    found, stack = [], list(body)
+    while stack:
+        node = stack.pop()
+        found.append(node)
+        stack += [child for child in ast.iter_child_nodes(node) if not isinstance(child, SCOPES)]
+    return found
+
+
+def zig_names_in(nodes: list[ast.AST], zig_names: set[str]) -> set[str]:
+    """`zig_names` with each name that `nodes` bind to a Zig file, by a for
+    loop or an assignment, through other such names too."""
+    names = set(zig_names)
+    while True:
+        more = set(names)
+        for node in nodes:
+            if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name) and names_zig(node.iter, more):
+                more.add(node.target.id)
+            elif isinstance(node, ast.Assign) and names_zig(node.value, more):
+                more |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+        if more == names:
+            return names
+        names = more
+
+
+def open_mode(call: ast.Call, at: int) -> str | None:
+    """The mode a call to an open function gives, from its argument at `at`
+    or its `mode=` keyword, when it is written as a string."""
+    written = call.args[at] if len(call.args) > at else next((keyword.value for keyword in call.keywords if keyword.arg == "mode"), None)
+    return written.value if isinstance(written, ast.Constant) and isinstance(written.value, str) else None
+
+
+def zig_text_reads(source: bytes, shown: str) -> list[str]:
+    """Each place in `source` that reads a Zig file as text without
+    scripts/zig_text.py, as `shown:line: call`: `path.read_text()`,
+    `path.open()`, or `open(path)` through any module, such as `io.open` or
+    `codecs.open`, on a path that names a Zig file, unless its mode is binary
+    or writes. A name bound in a function holds only there; one bound at the
+    top of the file holds in every function."""
+    tree = ast.parse(source, filename=shown)
+    top = [node for node in tree.body if not isinstance(node, SCOPES)]
+    module_names = zig_names_in(scope_nodes(top), set())
+    bodies = [top] + [node.body for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    found = set()
+    for body in bodies:
+        nodes = scope_nodes(body)
+        zig_names = zig_names_in(nodes, module_names)
+        for node in nodes:
+            if not isinstance(node, ast.Call):
+                continue
+            call = node.func
+            name = call.attr if isinstance(call, ast.Attribute) else call.id if isinstance(call, ast.Name) else None
+            on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
+            if name == "read_text" and on_path:
+                found.add(f"{shown}:{node.lineno}: read_text")
+            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names))):
+                mode = open_mode(node, 0 if on_path else 1)
+                if mode is None or not set(mode) & set("bwax"):
+                    found.add(f"{shown}:{node.lineno}: open")
+    return sorted(found, key=lambda line: int(line.split(":")[1]))
+
+
+class ZigTextTests(unittest.TestCase):
+    """scripts/zig_text.py, the one reader of Zig source as text."""
+
+    def test_every_script_reads_zig_source_through_zig_text(self) -> None:
+        # The gate of #4360 found scripts/themes/audit.py reading theme.zig
+        # with read_text(); on main before #4360 this finds it and 11 more.
+        found = []
+        for path in sorted((ROOT / "scripts").rglob("*.py")):
+            if path != ROOT / "scripts" / "zig_text.py":
+                found += zig_text_reads(path.read_bytes(), str(path.relative_to(ROOT)))
+        self.assertEqual([], found, "read Zig source with scripts/zig_text.py")
+
+    def test_the_check_finds_a_zig_file_read_as_text(self) -> None:
+        source = textwrap.dedent(
+            """
+            THEME_ZIG = ROOT / "src" / "theme.zig"
+            def a():
+                return THEME_ZIG.read_text()
+            def b(src):
+                for path in src.rglob("*.zig"):
+                    text = open(path).read()
+                    data = open(path, "rb").read()
+                    raw = path.read_bytes()
+                    with path.open(encoding="utf-8") as file:
+                        pass
+                    with path.open("w") as file:
+                        pass
+                    io.open(path, mode="r")
+                    codecs.open(path, encoding="utf-8")
+                name = src / "x.zig"
+            def c(name):
+                open("src/lib.zig", "w")
+                open("src/lib.zig")
+                return name.read_text()
+            """
+        ).encode()
+        self.assertEqual(
+            ["x.py:4: read_text", "x.py:7: open", "x.py:10: open", "x.py:14: open", "x.py:15: open", "x.py:19: open"],
+            zig_text_reads(source, "x.py"),
+        )
+
+    def test_a_line_ends_only_at_a_line_feed(self) -> None:
+        # str.splitlines() would also break at each of these.
+        self.assertEqual(["a\u2028b\u2029c\x85d\x0ce\x0bf\x1cg\rh", "i\r", ""], zig_text.lines("a\u2028b\u2029c\x85d\x0ce\x0bf\x1cg\rh\ni\r\n"))
+
+    def test_a_file_reads_as_its_bytes(self) -> None:
+        # A byte that is not UTF-8 stays that byte, and a lone carriage
+        # return stays one, where read_text() would fail or make it a line feed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_bytes(b"a\xffb\rc\r\n")
+            text = zig_text.read(path)
+        self.assertEqual("a\udcffb\rc\r\n", text)
+        self.assertEqual(b"a\xffb\rc\r\n", text.encode("utf-8", "surrogateescape"))
+
+
 class ImportPathTests(unittest.TestCase):
     """The file an import path names, as Zig reads it."""
 
@@ -379,7 +518,7 @@ class ToolTests(unittest.TestCase):
             top = pathlib.Path(folder).resolve()
             repository = top / "repository"
             (repository / "scripts").mkdir(parents=True)
-            for name in ("__init__.py", "zig_imports.py", "zig_facts.py", "zig_facts.zig"):
+            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig"):
                 shutil.copy(ROOT / "scripts" / name, repository / "scripts" / name)
             run = top / "run"
             run.mkdir()

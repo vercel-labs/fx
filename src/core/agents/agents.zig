@@ -5,6 +5,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Agent = @import("agent.zig").Agent;
+/// One request's tool context for a command's `fx mcp call`, which the app
+/// builds on its own thread (`Agent.mcp_call`).
+pub const McpCallBuild = @import("mcp_call_agent.zig").Build;
+pub const setMcpCallWake = @import("mcp_call_agent.zig").setWake;
 pub const Role = @import("agent.zig").Role;
 pub const max_history_turns = @import("agent.zig").max_history_turns;
 pub const ChildRun = @import("child_run.zig").ChildRun;

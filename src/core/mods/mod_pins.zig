@@ -9,6 +9,7 @@
 //! libfx and builds standalone in unit tests (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const manifest = @import("manifest.zig");
@@ -95,12 +96,12 @@ pub const ModPins = struct {
         });
         defer listing.deinit(alloc);
 
-        var pinned: std.ArrayList(pins.Pin) = .empty;
+        var pinned: collections.List(pins.Pin) = .empty;
         errdefer {
             for (pinned.items) |*p| p.release(alloc, io);
             pinned.deinit(alloc);
         }
-        var problems: std.ArrayList([]u8) = .empty;
+        var problems: collections.List([]u8) = .empty;
         errdefer {
             for (problems.items) |msg| alloc.free(msg);
             problems.deinit(alloc);
@@ -180,7 +181,7 @@ pub const ModPins = struct {
         const root_copy = try alloc.dupeSentinel(u8, root, 0);
         errdefer alloc.free(root_copy);
 
-        var cloned: std.ArrayList(pins.Pin) = .empty;
+        var cloned: collections.List(pins.Pin) = .empty;
         errdefer {
             for (cloned.items) |*p| p.release(alloc, self.io);
             cloned.deinit(alloc);
@@ -188,7 +189,11 @@ pub const ModPins = struct {
         try cloned.ensureTotalCapacity(alloc, self.pins.len);
         for (self.pins) |p| {
             switch (try pins.pinVersion(alloc, root_copy, p.name, p.token, ops.pin_ops)) {
-                .pinned => |np| cloned.appendAssumeCapacity(np),
+                .pinned => |np| {
+                    var pinned_copy = np;
+                    errdefer pinned_copy.release(alloc, self.io);
+                    try cloned.append(alloc, pinned_copy);
+                },
                 .not_installed, .bad_link, .busy => {},
             }
         }
@@ -216,7 +221,7 @@ pub const ModPins = struct {
     /// after its pin goes (`tests/tla/mods/ModUse.tla` Check). On error `next`
     /// still belongs to the caller; on success it belongs to this set.
     pub fn replaceWith(self: *ModPins, alloc: std.mem.Allocator, root_path: []const u8, ops: Ops, next: ModPins) !void {
-        var collect_names: std.ArrayList([]u8) = .empty;
+        var collect_names: collections.List([]u8) = .empty;
         defer freeNames(alloc, &collect_names);
         try self.appendNamesNotPinnedBy(alloc, &collect_names, &next);
 
@@ -246,7 +251,7 @@ pub const ModPins = struct {
     /// Without memory for the names it returns none, and the next change
     /// collects.
     pub fn releaseForCleanup(self: *ModPins, alloc: std.mem.Allocator, current: ?*const ModPins) [][]u8 {
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         // Without memory for the names, none are returned, and the next change collects.
         self.appendNamesNotPinnedBy(alloc, &names, current) catch {};
         self.deinit(alloc);
@@ -257,7 +262,7 @@ pub const ModPins = struct {
     }
 
     /// Appends a copy of each name this set pins at a version `other` does not pin.
-    fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *std.ArrayList([]u8), other: ?*const ModPins) !void {
+    fn appendNamesNotPinnedBy(self: *const ModPins, alloc: std.mem.Allocator, names: *collections.List([]u8), other: ?*const ModPins) !void {
         for (self.pins) |p| {
             if (other) |o| if (findPinToken(o.pins, p.name, &p.token)) continue;
             const copy = try alloc.dupe(u8, p.name);
@@ -270,7 +275,7 @@ pub const ModPins = struct {
     /// whose version folder contains `kind` as a real directory (not a symlink).
     pub fn roots(self: *const ModPins, alloc: std.mem.Allocator, kind: RootKind) !ModRoots {
         const sub = kind.subDir();
-        var list: std.ArrayList(ModRoot) = .empty;
+        var list: collections.List(ModRoot) = .empty;
         errdefer {
             for (list.items) |item| {
                 alloc.free(item.mod_name);
@@ -390,7 +395,7 @@ fn errorStamp(name: []const u8) u64 {
     return h.final();
 }
 
-fn freeNames(alloc: std.mem.Allocator, names: *std.ArrayList([]u8)) void {
+fn freeNames(alloc: std.mem.Allocator, names: *collections.List([]u8)) void {
     for (names.items) |name| alloc.free(name);
     names.deinit(alloc);
 }

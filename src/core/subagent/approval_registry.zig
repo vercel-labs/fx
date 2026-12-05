@@ -432,8 +432,8 @@ pub const Registry = struct {
     }
 
     /// What `refuseNoted` dropped: the requests whose worker took the refusal,
-    /// and those whose worker was already gone (RULES.md R3.8: the trace must
-    /// not undercount what was dropped).
+    /// and those no longer waiting, whose worker was gone or already had its
+    /// answer (RULES.md R3.8: the trace must not undercount what was dropped).
     pub const RefusedCounts = struct { accepted: usize = 0, gone: usize = 0 };
 
     /// Refuses every noted request of `root_id`, as `resolve` refuses one.
@@ -473,9 +473,9 @@ pub const Registry = struct {
     }
 
     /// Refuses every pending request of `child_id` with `feedback`: what a stop
-    /// or a close of that subagent does before it ends the turn, so the
-    /// subagent's call is refused with the reason and nothing runs
-    /// (`tests/tla/subagent/ParentApproval.tla` Stop, which drops the request).
+    /// or a close of that subagent does once it has cancelled the turn, so
+    /// nothing runs and the call is saved as cancelled
+    /// (`tests/tla/subagent/ParentApproval.tla` StopEnd).
     /// Takes only the registry's mutex, and releases it before answering a
     /// worker (`resolveIndexLocked`), so a caller that holds no other lock
     /// cannot deadlock with the note path (worker mutex, then registry) or with

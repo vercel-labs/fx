@@ -243,17 +243,6 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
     }
   }
 
-  let watcher: FSWatcher | null = null;
-  try {
-    watcher = watch(join(home, ".fx"), (_eventType, filename) => {
-      if (!filename || filename === "google-auth.json") {
-        syncDiskState();
-      }
-    });
-  } catch {
-    watcher = null;
-  }
-
   const apiAttempts = new Map<string, number>();
 
   async function handleToken(request: Request, label: string): Promise<Response> {
@@ -445,11 +434,28 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
     })(), "fake Google stopped"),
   });
 
+  // Opened after the server starts, so a server that fails to start leaves
+  // no watcher behind.
+  let watcher: FSWatcher | null = null;
+  try {
+    watcher = watch(join(home, ".fx"), (_eventType, filename) => {
+      if (!filename || filename === "google-auth.json") {
+        syncDiskState();
+      }
+    });
+  } catch {
+    watcher = null;
+  }
+
   const baseUrl = `http://127.0.0.1:${server.port}`;
 
   return {
     home,
     baseUrl,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     events,
     tokenRequests,
     syncDiskState,

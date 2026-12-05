@@ -4,6 +4,7 @@
 //! pass fakes. Only `disk` touches the disk.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_fifo = @import("../../shared/testing_fifo.zig");
 
@@ -297,14 +298,14 @@ fn parseCliConfig(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator
 /// reason, never the file's value or path (R4.8).
 fn traceTeamRejection(trace: Trace, reason: TeamRejection) void {
     var buffer: [128]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
     trace.write(text);
 }
 
 /// One trace line: the source and the outcome. Never the token or a path.
 fn traceOutcome(trace: Trace, source: []const u8, result: AuthResult) void {
     var buffer: [128]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
     trace.write(text);
 }
 

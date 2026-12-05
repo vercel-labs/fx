@@ -4,7 +4,9 @@
 # them. Once a close saved the turns, net_proxy.open holds every request until
 # the closer ends fx (tests/tla/recovery/HeadlessClose.tla NoStepAfterClose).
 # Production code outside the door, everything above each file's first test,
-# never opens a request with std.http.Client itself.
+# never opens a request or a socket with std.http.Client or a raw socket, and
+# never looks up a host name itself; Zig's own parser reads the calls, so a
+# call zig fmt splits over lines is still found.
 # scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail

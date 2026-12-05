@@ -9,6 +9,7 @@
 //! session when nothing chose a model and any prompt (so side calls, such as
 //! the title, know the team).
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const credentials = @import("../auth/credentials.zig");
 const jwt_claims = @import("../auth/jwt_claims.zig");
@@ -85,7 +86,7 @@ fn oidcSubject(alloc: Allocator, token: []const u8) ?[]u8 {
     defer parsed.deinit();
     const owner = claimString(parsed.value.object, "owner_id") orelse return null;
     const project = claimString(parsed.value.object, "project_id") orelse return null;
-    return alloc.print("{s}\x00{s}", .{ owner, project }) catch null;
+    return fmt_rt.allocPrint(alloc, "{s}\x00{s}", .{ owner, project }) catch null;
 }
 
 fn claimString(claims: std.json.ObjectMap, key: []const u8) ?[]const u8 {

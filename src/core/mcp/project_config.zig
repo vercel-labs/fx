@@ -5,6 +5,7 @@
 //! moved into `McpRuntime`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
@@ -229,7 +230,8 @@ pub fn renderWorkspaceDiagnostic(
             @tagName(value)
         else
             "value";
-        return alloc.print(
+        return fmt_rt.allocPrint(
+            alloc,
             "{s} server '{s}' field {s} requires environment variable '{s}'; set it or use ${{{s}:-default}}.",
             .{
                 file,
@@ -240,7 +242,8 @@ pub fn renderWorkspaceDiagnostic(
             },
         );
     }
-    if (diagnostic.cause == .ignored_key) return alloc.print(
+    if (diagnostic.cause == .ignored_key) return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' sets \"{s}\", which fx ignores; remove it.",
         .{ file, encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
     );
@@ -248,9 +251,10 @@ pub fn renderWorkspaceDiagnostic(
         const misspelled = diagnostic.misspelled orelse return alloc.dupe(u8, "the profile has a key that looks like a misspelling of its servers key.");
         const words = try misspelledWords(alloc, misspelled);
         defer alloc.free(words);
-        return alloc.print("{s}: {s}.", .{ file, words });
+        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
     }
-    if (diagnostic.cause == .mod_clash) return alloc.print(
+    if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
+        alloc,
         "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
         .{ encoded_server.bytes, diagnostic.mod_list orelse "multiple mods" },
     );
@@ -259,7 +263,8 @@ pub fn renderWorkspaceDiagnostic(
         "the file has both \"mcp\" and \"mcpServers\", and fx reads only \"mcp\"; merge them into one"
     else
         @tagName(diagnostic.cause);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' was skipped: {s}.",
         .{ file, encoded_server.bytes, why },
     );
@@ -312,7 +317,7 @@ fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Alloca
     if (diagnostic.mod_name) |mod_name| {
         var encoded_mod = try text_utils.encodeTerminalSafe(alloc, mod_name, 160);
         defer encoded_mod.deinit(alloc);
-        return alloc.print("{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
+        return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
     }
     return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
 }
@@ -395,11 +400,13 @@ pub fn misspelledWords(alloc: Allocator, misspelled: MisspelledKey) Allocator.Er
     var encoded = try text_utils.encodeTerminalSafe(alloc, misspelled.key(), max_misspelled_key_words_bytes);
     defer encoded.deinit(alloc);
     const real = misspelled.real();
-    if (misspelled.cut or encoded.truncated) return alloc.print(
+    if (misspelled.cut or encoded.truncated) return fmt_rt.allocPrint(
+        alloc,
         "the key that starts with \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete that key",
         .{ encoded.bytes, real, real },
     );
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "the key \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete \"{s}\"",
         .{ encoded.bytes, real, real, encoded.bytes },
     );

@@ -4,6 +4,7 @@
 //! between, so the person trusts only what they were shown.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const loader = @import("loader.zig");
@@ -85,7 +86,7 @@ pub fn review(gpa: std.mem.Allocator, paths: loader.Paths) std.mem.Allocator.Err
     result.refusal = try trust.resolvedFolderRefusal(arena, paths.workspace_root);
     if (result.trust_refused or result.refusal != null) return result;
 
-    var files: std.ArrayList(ListedFile) = .empty;
+    var files: collections.List(ListedFile) = .empty;
     var has_repo_file = false;
     for (snapshot.hook_files) |hook_file| {
         if (hook_file.owner() == .repo) has_repo_file = true;
@@ -101,7 +102,7 @@ pub fn review(gpa: std.mem.Allocator, paths: loader.Paths) std.mem.Allocator.Err
 fn listFile(arena: std.mem.Allocator, snapshot: *const loader.Snapshot, hook_file: loader.HookFile) std.mem.Allocator.Error!ListedFile {
     var copy = hook_file;
     copy.path = try arena.dupe(u8, hook_file.path);
-    var listed: std.ArrayList(ListedHook) = .empty;
+    var listed: collections.List(ListedHook) = .empty;
     for (snapshot.files[hook_file.file_index].hooks) |*hook| {
         if (hook.layer != hook_file.layer) continue;
         try listed.append(arena, .{
