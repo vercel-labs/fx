@@ -110,23 +110,34 @@ async function continueChild(addonPath, home, workspace, sessionId) {
 function child(args, label) {
   const proc = spawn(process.execPath, [scriptPath, ...args], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, FX_SOUND: "0" } });
   const lines = [];
+  const waiters = new Set();
   let buffered = "";
   proc.stdout.on("data", (chunk) => {
     buffered += chunk.toString("utf8");
     const parts = buffered.split("\n");
     buffered = parts.pop();
     for (const part of parts) if (part) lines.push(JSON.parse(part));
+    for (const waiter of waiters) waiter();
   });
   const exited = new Promise((resolveExit) => proc.on("exit", (code, signal) => resolveExit({ code, signal })));
-  const line = async (ready) => {
-    const deadline = Date.now() + STEP_MS;
-    while (Date.now() < deadline) {
-      const found = lines.find(ready);
-      if (found) return found;
-      await new Promise((resolveWait) => setTimeout(resolveWait, 2));
-    }
-    throw new Error(`timed out waiting for ${label}`);
-  };
+  // Resolves with the first line `ready` takes, looking again on each
+  // chunk the child writes; the timer only bounds the wait.
+  const line = (ready) =>
+    new Promise((resolveLine, rejectLine) => {
+      const look = () => {
+        const found = lines.find(ready);
+        if (!found) return;
+        clearTimeout(timer);
+        waiters.delete(look);
+        resolveLine(found);
+      };
+      const timer = setTimeout(() => {
+        waiters.delete(look);
+        rejectLine(new Error(`timed out waiting for ${label}`));
+      }, STEP_MS);
+      waiters.add(look);
+      look();
+    });
   return { proc, line, exited };
 }
 

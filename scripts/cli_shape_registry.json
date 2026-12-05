@@ -177,6 +177,22 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_CANCEL_END_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_END_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_MARK_DEFERRED": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_MARK_SYNCED": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_CHATGPT_REVOKE_URL": {
       "job": "test",
       "stability": "internal"
