@@ -2276,6 +2276,68 @@ test("close keeps the end of a turn that ended before it with nobody reading it"
   assert.equal(text, "beta-0 beta-1 beta-2", "a reader after close sees the whole turn");
 });
 
+// A memory() durability whose session log reads are counted, and whose UI writes of turn_end lines fail
+// when `failEnds` is set.
+function countingLogReads({ failEnds = false } = {}) {
+  const counts = { reads: 0 };
+  const durability = memory();
+  const create = durability.create;
+  return [{
+    ...durability,
+    create() {
+      const backend = create();
+      return {
+        ...backend,
+        async session(id) {
+          const log = await backend.session(id);
+          const read = (...args) => {
+            counts.reads += 1;
+            return log.read(...args);
+          };
+          const write = (lines) => (failEnds && lines.some((line) => JSON.parse(line).type === "turn_end") ? Promise.reject(new Error("ui write failed")) : log.ui.write(lines));
+          return { ...log, read, ui: { ...log.ui, write } };
+        },
+      };
+    },
+  }, counts];
+}
+
+async function endedUnread(agent, word) {
+  const turn = agent.session().prompt(word, { messageId: `turn-${word}` });
+  const { sessionId } = await turn.accepted;
+  let words = [];
+  for (let waited = 0; words.length < 3 && waited < 5000; waited += 20) {
+    await sleep(20);
+    words = JSON.parse(decoder.decode(await agent.session(sessionId).checkpoint()));
+  }
+  assert.deepEqual(words, [0, 1, 2].map((step) => `${word}-${step}`), "the turn ended");
+  return turn;
+}
+
+if (durabilityKind === "memory") {
+  test("close reads no log for an unread turn this process ended", async () => {
+    const [durability, counts] = countingLogReads();
+    const agent = createAgent({ durability });
+    await endedUnread(agent, "gamma");
+    // Returns once the worker that ran the turn has ended, so only close's own reads count.
+    await agent.handOff();
+    const before = counts.reads;
+    await agent.close();
+    assert.equal(counts.reads, before, "close read the log for a turn this process ended");
+  });
+
+  test("close asks the log about a turn whose end line failed to write", async () => {
+    const [durability, counts] = countingLogReads({ failEnds: true });
+    const agent = createAgent({ durability });
+    await endedUnread(agent, "delta");
+    // Returns once the worker that ran the turn has ended, so only close's own reads count.
+    await agent.handOff();
+    const before = counts.reads;
+    await agent.close();
+    assert.equal(counts.reads, before + 1, "close counted a turn as ended here before its end line was written");
+  });
+}
+
 // Runs one burst turn on `durability`, with the chunk write of each word in
 // `slowWords` taking `delayMs` more, and returns what a reader open from the
 // start, the turn's own events, a reader that came after, and a reconnect
