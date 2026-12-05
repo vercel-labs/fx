@@ -711,7 +711,13 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PROMPT_RELEASE",
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
+  // fx never reads this one. Every test process sets it below, so an
+  // environment that still holds it is a copy of process.env, which
+  // TmuxSession refuses (buildTmuxLaunchCommand), on every machine.
+  "FX_TEST_RUNNER_CANARY",
 ] as const;
+
+process.env.FX_TEST_RUNNER_CANARY = "1";
 
 /// The environment a test starts fx with: `inherited` without
 /// `DEFAULT_UNSET_ENV_KEYS`, then `own` on top, so each key the caller sets,
