@@ -396,13 +396,13 @@ fn toolSubagent(arena: Allocator, facts: ?types.SubagentOutcomeFacts) Allocator.
 
 // A client words a card from these names, so the spec and its schema list
 // each one a card's outcome can carry.
-test "sh-fx.md and its schema name every kind, reason and cause of a tool card's outcome" {
+test "sh-fx.md and its schema name every kind, reason and cause of a tool card's outcome, and every kind of record it reopened" {
     const spec = @embedFile("../spec/sh-fx.md");
     const schema = @embedFile("../spec/sh-fx.schema.json");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    inline for (.{ types.ToolOutcomeKind, types.ToolOutcomeReason, types.TerminalFailurePresentation, types.NotExecutedCause }) |Enum| {
+    inline for (.{ types.ToolOutcomeKind, types.ToolOutcomeReason, types.TerminalFailurePresentation, types.NotExecutedCause, types.OpenedRecord.Kind }) |Enum| {
         for (std.enums.values(Enum)) |value| {
             // A cancelled shell action is the kind `cancelled`, with no reason.
             if (comptime Enum == types.TerminalFailurePresentation) {
