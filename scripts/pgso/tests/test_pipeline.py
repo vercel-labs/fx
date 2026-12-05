@@ -808,7 +808,7 @@ print('{{}}')""",
             OUTLINE_CLEANUP_FLAGS,
         )
         self.assertEqual(
-            ("-internalize-public-api-list=main,_mh_execute_header",),
+            ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",),
             macos.public_api_flags(self.toolchain, self.paths),
         )
         self.assertEqual(
@@ -904,7 +904,7 @@ print('{{}}')""",
             (
                 str(self.toolchain.opt),
                 "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
-                "-internalize-public-api-list=main,_mh_execute_header",
+                "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",
                 str(self.paths.outlined_bitcode),
                 "-o",
                 str(self.paths.profile_use_bitcode),
