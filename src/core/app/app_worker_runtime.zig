@@ -3092,7 +3092,7 @@ const testRecoveryText = types.testRecoveryText;
 fn testWaitingStatus(attempt: usize) types.RouteRecoveryStatus {
     return .{
         .kind = .waiting,
-        .text = testRecoveryText("Connection lost · next try in 4s · attempt 1 · 3s"),
+        .text = testRecoveryText("Connection lost · retrying in 4s (try 2) · 3s"),
         .attempt = attempt,
     };
 }
@@ -3626,7 +3626,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ Connection lost · next try in 4s · attempt 1 · 3s", thinking.label);
+            try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

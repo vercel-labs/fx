@@ -73,6 +73,7 @@ const allowlist: AllowRule[] = [
   rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
   rule("src/core/cli/cli_surface.zig", "(?:setupTerminalAvailableDefault|enable)", /fixed_descriptor/, "terminal_probe", "masked setup prompt TTY and raw-mode setup"),
   rule("src/core/cli/cli_surface.zig", "stderrIsTerminal", /stdio_acquisition/, "terminal_probe", "fx doctor wait notice TTY probe"),
+  rule("src/core/cli/cli_surface.zig", "failIfLoginTerminalHungUp", /fixed_descriptor/, "terminal_probe", "fx login hang-up probe of stdin and stdout before it sends kept sign-outs"),
   rule("src/core/cli/cli_surface.zig", "watchStdout", /fixed_descriptor/, "terminal_probe", "fx login and fx provider hang-up probe of stdout while the model list loads"),
   rule("src/core/auth/login_flow.zig", "(?:canUseInteractiveTeamPicker|enable)", /fixed_descriptor/, "terminal_probe", "auth login team-picker TTY probe"),
   rule("src/core/auth/login_flow.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "CLI auth login output"),

@@ -51,6 +51,11 @@ pub const Variable = struct {
     value: ?[]const u8,
 };
 
+/// The variable that holds `Identity.session_id`.
+pub const session_id_name = "FX_SESSION_ID";
+/// The variable that holds `Identity.agent`.
+pub const agent_name = "FX_AGENT";
+
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
 pub fn variables(identity: Identity) [3]Variable {
@@ -58,9 +63,18 @@ pub fn variables(identity: Identity) [3]Variable {
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
         .{ .name = "AI_AGENT", .value = "fx" },
-        .{ .name = "FX_SESSION_ID", .value = nonEmpty(identity.session_id) },
-        .{ .name = "FX_AGENT", .value = nonEmpty(identity.agent) },
+        .{ .name = session_id_name, .value = nonEmpty(identity.session_id) },
+        .{ .name = agent_name, .value = nonEmpty(identity.agent) },
     };
+}
+
+/// The target `fx session` reads for `identity`: `<session>` for the agent at
+/// the top, `<session>/<names>` for a subagent. Null when it names no session.
+/// The caller owns the result.
+pub fn sessionTarget(alloc: std.mem.Allocator, identity: Identity) std.mem.Allocator.Error!?[]u8 {
+    const session_id = nonEmpty(identity.session_id) orelse return null;
+    const agent = nonEmpty(identity.agent) orelse return try alloc.dupe(u8, session_id);
+    return try std.mem.concat(alloc, u8, &.{ session_id, "/", agent });
 }
 
 /// Sets or removes every variable of `variables(identity)` in `environment`.
@@ -138,4 +152,23 @@ test "an identity's copy owns its names and equals the original" {
     try std.testing.expect(!copy.eql(.{ .session_id = "chat-2", .agent = "reviewer" }));
     // `terminal/contracts.zig` "owned action request cleans every allocation
     // failure" runs `dupe` through every allocation failure.
+}
+
+test "a program's session target is its chat, with the subagent's names below it" {
+    const alloc = std.testing.allocator;
+    const main = (try sessionTarget(alloc, .{ .session_id = "chat-1" })).?;
+    defer alloc.free(main);
+    try std.testing.expectEqualStrings("chat-1", main);
+
+    const helper = (try sessionTarget(alloc, .{ .session_id = "chat-1", .agent = "reviewer/helper" })).?;
+    defer alloc.free(helper);
+    try std.testing.expectEqualStrings("chat-1/reviewer/helper", helper);
+
+    const empty_agent = (try sessionTarget(alloc, .{ .session_id = "chat-1", .agent = "" })).?;
+    defer alloc.free(empty_agent);
+    try std.testing.expectEqualStrings("chat-1", empty_agent);
+
+    // Names without a chat name no session.
+    try std.testing.expect(try sessionTarget(alloc, .{ .agent = "reviewer" }) == null);
+    try std.testing.expect(try sessionTarget(alloc, .{ .session_id = "" }) == null);
 }

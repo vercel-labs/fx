@@ -64,6 +64,7 @@ const prompt_policy = @import("../config/prompt_policy.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const child_env = @import("../child_env/child_env.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
@@ -447,11 +448,14 @@ const WorkspaceOptions = struct {
 
 const SessionDetailTarget = union(enum) {
     last,
+    /// The session of the command that runs `fx session`: the one its
+    /// environment names (`child_env.sessionTarget`).
+    current,
     id: []u8,
 
     fn deinit(self: *SessionDetailTarget, alloc: Allocator) void {
         switch (self.*) {
-            .last => {},
+            .last, .current => {},
             .id => |value| alloc.free(value),
         }
         self.* = undefined;
@@ -480,9 +484,23 @@ const SessionRecoveryOptions = struct {
     }
 };
 
+/// What `fx session fork` copies: the newest session here, or an id.
+const SessionForkTarget = union(enum) {
+    last,
+    id: []u8,
+
+    fn deinit(self: *SessionForkTarget, alloc: Allocator) void {
+        switch (self.*) {
+            .last => {},
+            .id => |value| alloc.free(value),
+        }
+        self.* = undefined;
+    }
+};
+
 const SessionForkOptions = struct {
     format: output_contracts.OutputFormat = .text,
-    target: SessionDetailTarget,
+    target: SessionForkTarget,
 
     fn deinit(self: *SessionForkOptions, alloc: Allocator) void {
         self.target.deinit(alloc);
@@ -2110,6 +2128,14 @@ fn runNonInteractiveWithDeps(
                     try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
                 return if (saved) .handled_success else .handled_failure;
             }
+            // A hung-up terminal still ends the login before any request
+            // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Then the
+            // sign-outs that earlier stopped logins or failed logouts kept are
+            // sent first, so logins stopped one after another do not fill the
+            // record past `pending_revocation.max_entries`, which drops the
+            // oldest unrevoked.
+            try failIfLoginTerminalHungUp();
+            retryKeptSignOuts(alloc, cfg, deps, login_provider);
             if (login_provider == .google) {
                 return runGooglePlanLogin(alloc, cfg, deps);
             }
@@ -4735,9 +4761,10 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
     return if (skipped.len == 0) .handled_success else .handled_failure;
 }
 
-/// `fx session last|{id}|{id}/{agent}` on v2, read without the session's
-/// lock (D37). `last` alone is a summary; with `--tail` it is the newest
-/// session's last turns.
+/// `fx session last|current|{id}|{id}/{agent}` on v2, read without the
+/// session's lock (D37). `last` alone is a summary; with `--tail` it is the
+/// newest session's last turns. `current` reads `{id}` or `{id}/{agent}` from
+/// the environment that fx gives its agent's commands.
 fn runSessionDetail(
     alloc: Allocator,
     deps: RunDeps,
@@ -4766,19 +4793,41 @@ fn runSessionDetail(
             if (tail == null) return writeSessionSummary(alloc, deps, page.summaries.items[0], format);
             return writeRootDetail(alloc, deps, &store, page.summaries.items[0].id, format, tail);
         },
-        .id => |id| {
-            const parsed = session_adapter.parseSessionTarget(id) catch |err| {
-                try writeLookupFailure(alloc, deps, "session", err, format);
+        .current => {
+            const identity: child_env.Identity = .{
+                .session_id = io_mod.getenv(child_env.session_id_name),
+                .agent = io_mod.getenv(child_env.agent_name),
+            };
+            const id = try child_env.sessionTarget(alloc, identity) orelse {
+                try writeLookupFailure(alloc, deps, "session", error.NotInFxSession, format);
                 return .handled_failure;
             };
-            switch (parsed) {
-                .session => return writeRootDetail(alloc, deps, &store, id, format, tail),
-                .agent => |address| return writeAgentDetail(alloc, deps, &store, id, address, format, tail),
-                .invalid => |problem| {
-                    try writeAgentAddressInvalid(alloc, deps, id, problem, format);
-                    return .handled_failure;
-                },
-            }
+            defer alloc.free(id);
+            return writeTargetDetail(alloc, deps, &store, id, format, tail);
+        },
+        .id => |id| return writeTargetDetail(alloc, deps, &store, id, format, tail),
+    }
+}
+
+/// `fx session {id}` or `fx session {id}/{agent}`.
+fn writeTargetDetail(
+    alloc: Allocator,
+    deps: RunDeps,
+    store: *session_adapter.Store,
+    id: []const u8,
+    format: output_contracts.OutputFormat,
+    tail: ?usize,
+) !RunResult {
+    const parsed = session_adapter.parseSessionTarget(id) catch |err| {
+        try writeLookupFailure(alloc, deps, "session", err, format);
+        return .handled_failure;
+    };
+    switch (parsed) {
+        .session => return writeRootDetail(alloc, deps, store, id, format, tail),
+        .agent => |address| return writeAgentDetail(alloc, deps, store, id, address, format, tail),
+        .invalid => |problem| {
+            try writeAgentAddressInvalid(alloc, deps, id, problem, format);
+            return .handled_failure;
         },
     }
 }
@@ -4953,7 +5002,7 @@ fn resolveForkSource(
     alloc: Allocator,
     deps: RunDeps,
     store: *session_adapter.Store,
-    target: SessionDetailTarget,
+    target: SessionForkTarget,
     format: output_contracts.OutputFormat,
 ) !?[]u8 {
     switch (target) {
@@ -5010,6 +5059,9 @@ fn writeLookupFailure(
         },
         error.InvalidSessionId => {
             try writeStderr(deps, "fx session: invalid session id\n");
+        },
+        error.NotInFxSession => {
+            try writeStderr(deps, "fx session: " ++ not_in_fx_session_message ++ "\n");
         },
         error.SessionRecoveryNotNeeded => {
             try writeStderr(
@@ -5124,6 +5176,9 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
     };
 }
 
+/// Why `fx session current` has no session to read.
+const not_in_fx_session_message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";
+
 fn lookupFailureMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NoSavedSessions => "no saved sessions for this workspace",
@@ -5132,6 +5187,7 @@ fn lookupFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionFormat => "record is corrupt; run `fx doctor` for recovery guidance",
         error.UnsupportedSessionSchema => "record uses an unsupported session version",
         error.InvalidSessionId => "invalid session id",
+        error.NotInFxSession => not_in_fx_session_message,
         error.SessionRecoveryNotNeeded => "recovery was refused because the session has a valid commit boundary; resume it normally",
         error.SessionRecoveryBoundaryInvalid => "no exact trustworthy recovery boundary was found; the source was left unchanged",
         error.SessionBusy => "session is busy or the filesystem cannot provide the required lock",
@@ -5834,30 +5890,52 @@ const LogoutWaitLine = struct {
     }
 };
 
+/// Ends `fx login` before its first request when its terminal hung up, with
+/// the same check each sign-in starts with.
+fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+}
+
 /// Revokes the provider's sign-outs that earlier logouts kept because it did
 /// not confirm them (`pending_revocation`). A refused retry keeps them for the
 /// next one and prints nothing: the logout that kept them already warned.
+/// Sign-outs fx dropped before it could revoke them get one stderr line.
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
         .codex => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex_kept };
-            _ = chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Codex", chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .grok => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok_kept };
-            _ = grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Grok", grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .google => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google_kept };
-            _ = google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Google", google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .gateway => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login_kept };
-            _ = login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Vercel", login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         else => {},
     }
+}
+
+/// Tells the person on stderr how many of `provider`'s kept sign-outs fx
+/// dropped before it could revoke them, when the retry reports any.
+fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, provider: []const u8, outcome: pending_revocation.RetryOutcome) void {
+    if (outcome.dropped == 0) return;
+    const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = provider };
+    const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+        return;
+    };
+    defer alloc.free(line);
+    writeStderr(deps, line) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+    };
 }
 
 /// Whether doctor's stderr is a terminal, for its wait notice.
@@ -6335,6 +6413,8 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
+    else if (!parsed.exact_id and std.mem.eql(u8, target, "current"))
+        .current
     else
         .{ .id = try alloc.dupe(u8, target) };
     return options;
@@ -7198,6 +7278,21 @@ test "parse session detail args owns string ids and frees through deinit" {
     try std.testing.expectError(error.InvalidSessionDetailArgs, parseSessionDetailArgs(std.testing.allocator, &.{@constCast("")}));
 }
 
+test "session detail args read current as this session, and --id current as an id" {
+    var current = try parseSessionDetailArgs(std.testing.allocator, &.{ "current", "--tail", "2", "--json" });
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(SessionDetailTarget.current, current.target.?);
+    try std.testing.expectEqual(@as(?usize, 2), current.tail);
+    try std.testing.expectEqual(output_contracts.OutputFormat.json, current.format);
+
+    var exact = try parseSessionDetailArgs(std.testing.allocator, &.{ "--id", "current" });
+    defer exact.deinit(std.testing.allocator);
+    switch (exact.target.?) {
+        .id => |value| try std.testing.expectEqualStrings("current", value),
+        else => return error.TestExpectedExactId,
+    }
+}
+
 test "session target flags keep the last --id and reject two targets" {
     var repeated = try parseSessionDetailArgs(std.testing.allocator, &.{ "--id=a", "--id", "last", "--json" });
     defer repeated.deinit(std.testing.allocator);
@@ -7237,7 +7332,7 @@ test "parse session detail args accepts explicit id flag" {
 
     try std.testing.expectEqual(output_contracts.OutputFormat.json, specific.format);
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("release.2026.06", id),
     }
 }
@@ -7250,7 +7345,7 @@ test "parse session detail args treats last after id flag as exact id" {
     defer specific.deinit(std.testing.allocator);
 
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("last", id),
     }
 }

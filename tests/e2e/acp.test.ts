@@ -803,8 +803,6 @@ class AcpClient {
     // The model-backed tests below start fx on the developer's own key.
     const inheritedEnv: Record<string, string | undefined> = fxChildEnv({}, { keepCredentials: true });
     if (opts?.omitHome) delete inheritedEnv.HOME;
-    // A test never plays sound, unless it sets FX_SOUND itself.
-    inheritedEnv.FX_SOUND = "0";
     for (const [key, value] of Object.entries(opts?.env ?? {})) {
       if (value === undefined) {
         delete inheritedEnv[key];
@@ -1138,7 +1136,7 @@ test("configured provider ACP names a missing first response and its setting in 
     }
     expect(waiting.attempt).toBe(1);
     expect(waiting.cause).toBe("dropped");
-    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt 1$/);
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try 2\)$/);
     client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
     let ended: any = null;
     while (ended === null) {
@@ -3977,7 +3975,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · next try in 1s · attempt 1"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · retrying in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
@@ -18732,6 +18730,47 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after an assignment or a redirection whose word holds a pattern gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pattern-word-note-");
+      // bash with extglob and zsh read `@(a|b)` and `test(N)` as part of their word, so each command runs `rm`.
+      const commands = [
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`pattern_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a removal on the line after an su -c script's line with no program gets its note",
     async () => {
       const root = createIsolatedRoot("fx-acp-su-next-line-note-");
@@ -20330,6 +20369,263 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // ---- a command's `fx mcp call` in ACP (`src/acp/mcp_call_lease.zig`) ----
+  // An editor shows a permission request only in a prompt turn, so each turn
+  // lends its prompter to the session's commands; between turns a call that
+  // needs a person waits for the next turn, and a call that needs none runs.
+  const MCP_CALL_WAITS_FOR_TURN = "needs a person and waits for a turn of its agent";
+  const mcpCallRoot = (label: string, settings: Record<string, unknown>) => {
+    const root = createIsolatedRoot(`fx-acp-mcp-call-${label}-`);
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(settings));
+    return { ...root, trace: join(root.root, "trace.log"), code: join(root.workspace, "call.code") };
+  };
+  type McpCallRoot = ReturnType<typeof mcpCallRoot>;
+  // A command that waits for the file go, then makes one call and writes its exit code.
+  const waitingCallCommand = (text: string) =>
+    `while [ ! -f go ]; do sleep 0.1; done; ${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"${text}"}' > out.json 2> err.txt; echo $? > call.code`;
+  const fileValue = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").trim() : "");
+  const waitForValue = async (path: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (fileValue(path) === "" && Date.now() < deadline) await Bun.sleep(50);
+    return fileValue(path);
+  };
+  const waitForTrace = async (root: McpCallRoot, text: string, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!fileValue(root.trace).includes(text) && Date.now() < deadline) await Bun.sleep(50);
+    return fileValue(root.trace).includes(text);
+  };
+  // The questions of commands' calls, each under a card of its own.
+  const permissionRequests = (acp: AcpClient) =>
+    acp.rawLines.map((line) => JSON.parse(line)).filter((message: any) => message.method === "session/request_permission"
+      && String(message.params?.toolCall?.toolCallId ?? "").startsWith("fx-mcp-call-"));
+  // The model starts `command` in turn 1 and ends the turn once its run call
+  // returns. Any later prompt waits for the call's exit code, then ends.
+  const mcpCallGateway = (root: McpCallRoot, command: string) =>
+    startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+      const prompt = acpLatestPromptText(body);
+      if (prompt.includes("START_COMMAND")) {
+        if (body.includes('"toolCallId":"start_command"')) return finalText("COMMAND_STARTED");
+        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+      }
+      if (prompt.includes("Go on.")) {
+        await waitForValue(root.code, 20_000);
+        return finalText("NEXT_TURN_DONE");
+      }
+      return finalText("Title");
+    }, { classifierDecision: "clear" });
+  const startMcpCallSession = async (root: McpCallRoot, gateway: ReturnType<typeof startFakeGateway>, mode: "auto" | "full-access", env: Record<string, string> = {}) => {
+    const acp = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: root.trace, FX_TRACE_SCOPES: "mcp-call", ...env },
+    });
+    await acp.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await acp.request("session/new", {
+      cwd: root.workspace,
+      mcpServers: [{ name: "fixture", command: process.execPath, args: [MCP_STDIO_FIXTURE], env: [] }],
+    }, 2) as any;
+    expect(created.error).toBeUndefined();
+    await acp.readLine();
+    await acp.request("session/set_mode", { modeId: mode }, 3);
+    return { acp, sessionId: created.result.sessionId as string };
+  };
+  // In auto, the reviewer clears the shell command, and the rule makes the
+  // MCP tool's call need a person.
+  const askSettings = { permission: { [MCP_TOOL_NAME]: "ask" } };
+
+  test(
+    "ACP: a command's fx mcp call that needs approval between prompt turns waits, is asked in the next turn, and runs when allowed",
+    async () => {
+      const root = mcpCallRoot("next-turn", askSettings);
+      const gateway = mcpCallGateway(root, waitingCallCommand("between"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto"));
+        acp.setPermissionOption("allow_once");
+        sendPrompt(acp, 10, "START_COMMAND");
+        const first = await readUntilResponses(acp, [10], TIMEOUT);
+        expect(first.responses.get(10).result.stopReason).toBe("end_turn");
+        // No turn runs: the call waits for one, and no question is shown.
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(fileValue(root.code)).toBe("");
+
+        sendPrompt(acp, 11, "Go on.");
+        const second = await readUntilResponses(acp, [11], TIMEOUT);
+        expect(second.responses.get(11).result.stopReason).toBe("end_turn");
+        expect(fileValue(root.code)).toBe("0");
+        const asked = permissionRequests(acp);
+        expect(asked).toHaveLength(1);
+        const cardId = asked[0].params.toolCall.toolCallId as string;
+        expect(cardId).toMatch(/^fx-mcp-call-\d+-turn-\d+$/);
+        // The call's own card ends with the answer.
+        expect(second.messages.some((message: any) => message.method === "session/update"
+          && message.params?.update?.toolCallId === cardId
+          && message.params?.update?.status === "completed")).toBe(true);
+        expect(readFileSync(join(root.workspace, "out.json"), "utf8").length).toBeGreaterThan(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP: a prompt turn that ends while a command's question is open takes it back, and the next turn asks again",
+    async () => {
+      const root = mcpCallRoot("taken-back", askSettings);
+      const endTurn = join(root.root, "end-turn");
+      // The call starts at once, in turn 1, and the turn ends only once the
+      // test has seen its question.
+      const command = `${JSON.stringify(FX_BIN)} mcp call ${MCP_TOOL_NAME} '{"text":"again"}' > out.json 2> err.txt; echo $? > call.code`;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        const prompt = acpLatestPromptText(body);
+        if (prompt.includes("START_COMMAND")) {
+          if (!body.includes('"toolCallId":"start_command"')) {
+            return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+          }
+          const deadline = Date.now() + 20_000;
+          while (!existsSync(endTurn) && Date.now() < deadline) await Bun.sleep(50);
+          return finalText("TURN_ONE_DONE");
+        }
+        if (prompt.includes("Go on.")) {
+          await waitForValue(root.code, 20_000);
+          return finalText("NEXT_TURN_DONE");
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto"));
+        acp.setHoldPermissionRequests(true);
+        sendPrompt(acp, 20, "START_COMMAND");
+        let question: any = null;
+        const deadline = Date.now() + 20_000;
+        while (question === null && Date.now() < deadline) {
+          const message = await acp.readLine(20_000) as any;
+          if (message.method === "session/request_permission" && String(message.params?.toolCall?.toolCallId ?? "").startsWith("fx-mcp-call-")) question = message;
+        }
+        expect(question).not.toBeNull();
+        writeFileSync(endTurn, "");
+        const first = await readUntilResponses(acp, [20], TIMEOUT);
+        expect(first.responses.get(20).result.stopReason).toBe("end_turn");
+        // The turn's end took the question back, and nothing ran.
+        expect(first.messages.some((message: any) => message.method === "$/cancel_request"
+          && message.params?.requestId === question.id)).toBe(true);
+        expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
+        expect(fileValue(root.code)).toBe("");
+        // A late answer to the question that was taken back runs nothing. A
+        // fixed window is the point: nothing announces a call that never runs.
+        acp.send({ jsonrpc: "2.0", id: question.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+        await Bun.sleep(300);
+        expect(fileValue(root.code)).toBe("");
+
+        acp.setHoldPermissionRequests(false);
+        acp.setPermissionOption("allow_once");
+        sendPrompt(acp, 21, "Go on.");
+        const second = await readUntilResponses(acp, [21], TIMEOUT);
+        expect(second.responses.get(21).result.stopReason).toBe("end_turn");
+        expect(fileValue(root.code)).toBe("0");
+        const asked = permissionRequests(acp);
+        expect(asked).toHaveLength(2);
+        expect(asked[1].params.toolCall.toolCallId).not.toBe(asked[0].params.toolCall.toolCallId);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP: in full access, a command's fx mcp call runs between prompt turns, with no question",
+    async () => {
+      const root = mcpCallRoot("no-person", {});
+      const gateway = mcpCallGateway(root, waitingCallCommand("idle"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "full-access"));
+        sendPrompt(acp, 30, "START_COMMAND");
+        const first = await readUntilResponses(acp, [30], TIMEOUT);
+        expect(first.responses.get(30).result.stopReason).toBe("end_turn");
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(root.code, 15_000)).toBe("0");
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(fileValue(root.trace)).not.toContain(MCP_CALL_WAITS_FOR_TURN);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP: a command's call that needs approval and gets no prompt turn within the limit exits 3, says why, and runs nothing",
+    async () => {
+      const root = mcpCallRoot("no-turn", askSettings);
+      const gateway = mcpCallGateway(root, waitingCallCommand("late"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto", { FX_TEST_MCP_CALL_TURN_WAIT_MS: "1500" }));
+        sendPrompt(acp, 40, "START_COMMAND");
+        await readUntilResponses(acp, [40], TIMEOUT);
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(root.code, 15_000)).toBe("3");
+        const err = fileValue(join(root.workspace, "err.txt"));
+        expect(err).toContain("needs a person's approval");
+        expect(err).toContain("no turn in 1500 ms");
+        expect(err).toContain("Nothing ran");
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP: a new session ends the old one's agent, so its command's waiting call is let go at once and runs nothing",
+    async () => {
+      const root = mcpCallRoot("session-ends", askSettings);
+      const gateway = mcpCallGateway(root, waitingCallCommand("orphan"));
+      let acp: AcpClient | null = null;
+      try {
+        ({ acp } = await startMcpCallSession(root, gateway, "auto"));
+        sendPrompt(acp, 50, "START_COMMAND");
+        await readUntilResponses(acp, [50], TIMEOUT);
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
+        const started = Date.now();
+        const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 51) as any;
+        expect(created.error).toBeUndefined();
+        expect(await waitForValue(root.code, 10_000)).toBe("3");
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(fileValue(join(root.workspace, "err.txt"))).toContain("The session or run that started this command ended while the call waited for a turn of its agent. Nothing ran.");
+        expect(permissionRequests(acp)).toHaveLength(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }

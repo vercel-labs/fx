@@ -27,16 +27,20 @@
 (*                                                                         *)
 (* `Fallback` is fx ask's refusal of every waiting request once main is    *)
 (* idle with no mail, the loop is not blocked, and every waiting request   *)
-(* is noted ("your parent ended its turn without answering"). `Stop` is    *)
-(* main's stop of a waiting subagent, a tool call in its turn. `Resume`    *)
-(* runs an allowed action and withholds a refused one.                     *)
+(* is noted ("your parent ended its turn without answering").              *)
+(* `StopBegin` and `StopEnd` are main's stop of a waiting subagent, a tool  *)
+(* call in its turn (`stopChild` in tool_host.zig): it cancels the          *)
+(* subagent's turn, then refuses the request it waits on. `Resume` runs an  *)
+(* allowed action and withholds a refused one, and a subagent whose turn    *)
+(* was cancelled saves the call as cancelled, with no result.              *)
 (*                                                                         *)
 (* The rules are that an action runs only when main's own check allowed    *)
 (* it (RULES.md R4.3), that main's approve always finds the request its    *)
 (* note named, and that the fallback refuses only requests main had a turn *)
-(* to answer. TLC reports a waiting request that nothing can answer as a   *)
-(* deadlock, since every behavior otherwise ends with every subagent       *)
-(* resumed or stopped (`Finished`).                                        *)
+(* to answer, and that a subagent main stopped saves its call as          *)
+(* cancelled (`StopSavesCancelled`). TLC reports a waiting request that    *)
+(* nothing can answer as a deadlock, since every behavior otherwise ends   *)
+(* with every subagent resumed or stopped (`Finished`).                    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -53,7 +57,8 @@ Bugs == {"none",
          "no_fallback",  \* no fallback at all
          "note_lost",    \* a failed note leaves the request registered
          "no_nudge",     \* the mark does not wake the blocked loop
-         "acp_no_ask"}   \* ACP ignores unanswered approvals and keeps waiting
+         "acp_no_ask",   \* ACP ignores unanswered approvals and keeps waiting
+         "refuse_first"} \* fx before this change: a stop refuses before it cancels
 
 ASSUME Bug \in Bugs
 ASSUME Surface \in {"ask", "acp"}
@@ -72,9 +77,18 @@ VARIABLES
   blocked,         \* the loop waits with nothing to fall back on
   wake,            \* a mark (or a nudge) asks the loop to look again
   clientAsked,     \* kids whose unanswered request ACP sent to the client
-  cancelled        \* whether the ACP prompt received session/cancel
+  cancelled,       \* whether the ACP prompt received session/cancel
+  stopping         \* each: "no", or main's stop of it: "cancelled" (the design's
+                   \* first step), "refused" (refuse_first's first step), "done"
 
-vars == <<kid, req, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, wake, clientAsked, cancelled>>
+vars == <<kid, req, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, wake, clientAsked, cancelled, stopping>>
+
+\* Whether main's stop has cancelled the subagent's turn.
+TurnCancelled(k) == stopping[k] \in {"cancelled", "done"}
+
+\* The stop's refusal of the request `k` waits on: one main or the fallback
+\* already answered keeps its answer.
+StopRefusal(k) == [req EXCEPT ![k] = IF @ \in {"allowed", "refused"} THEN @ ELSE "refused"]
 
 \* The two states of a registered request `answerApproval` and the fallback
 \* act on; "allowed" and "refused" are resolved and wait for `Resume`.
@@ -95,6 +109,7 @@ Init ==
   /\ wake = FALSE
   /\ clientAsked = {}
   /\ cancelled = FALSE
+  /\ stopping = [k \in Kids |-> "no"]
 
 \* `requestChildPermission`: the subagent's call needs approval. The design
 \* registers the exact call, then notes it (`PostNote`). Before this change
@@ -122,18 +137,20 @@ Ask(k) ==
        /\ mail' = mail
        /\ posted' = posted
        /\ blocked' = blocked
-  /\ UNCHANGED <<policy, seen, main, authorized, fallbackRefused, lost, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, policy, seen, main, authorized, fallbackRefused, lost, wake, clientAsked, cancelled>>
 
-\* `noteChildApproval`: one note to main, posted after the request exists.
+\* `noteChildApproval`: one note to main, posted after the request exists. A
+\* stop drops a note that has not gone out, so none goes out after it.
 PostNote(k) ==
   /\ Bug \notin {"today", "note_first", "note_lost"}
   /\ kid[k] = "waiting"
+  /\ stopping[k] = "no"
   /\ req[k] = "registered"
   /\ k \notin posted
   /\ posted' = posted \cup {k}
   /\ mail' = mail \cup {k}
   /\ blocked' = FALSE
-  /\ UNCHANGED <<kid, req, policy, seen, main, authorized, fallbackRefused, lost, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, req, policy, seen, main, authorized, fallbackRefused, lost, wake, clientAsked, cancelled>>
 
 \* `markNoted`: the note went out, so the request counts as noted. The design
 \* wakes the loop here, so a mark that lands after `Block` is not lost.
@@ -145,7 +162,7 @@ MarkNoted(k) ==
   /\ req' = [req EXCEPT ![k] = "noted"]
   /\ posted' = posted \ {k}
   /\ IF Bug = "no_nudge" THEN wake' = wake ELSE wake' = TRUE
-  /\ UNCHANGED <<kid, policy, mail, seen, main, authorized, fallbackRefused, lost, blocked, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, authorized, fallbackRefused, lost, blocked, clientAsked, cancelled>>
 
 \* Planted `note_first`: the registration that came after the note.
 LateRegister(k) ==
@@ -156,7 +173,7 @@ LateRegister(k) ==
   /\ req' = [req EXCEPT ![k] = "noted"]
   /\ posted' = posted \ {k}
   /\ wake' = TRUE
-  /\ UNCHANGED <<kid, policy, mail, seen, main, authorized, fallbackRefused, lost, blocked, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, authorized, fallbackRefused, lost, blocked, clientAsked, cancelled>>
 
 \* The note's post fails. The design refuses the request at once, so the
 \* subagent never waits on a note nobody got. `note_lost` leaves it
@@ -169,7 +186,7 @@ NoteFails(k) ==
   /\ k \notin posted
   /\ req' = [req EXCEPT ![k] = "refused"]
   /\ wake' = TRUE
-  /\ UNCHANGED <<kid, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, clientAsked, cancelled>>
 
 \* Main takes the notes waiting as mail in its turn.
 TakeMail ==
@@ -179,7 +196,7 @@ TakeMail ==
   /\ main' = "turn"
   /\ seen' = seen \cup mail
   /\ mail' = {}
-  /\ UNCHANGED <<kid, req, policy, authorized, fallbackRefused, lost, posted, blocked, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, req, policy, authorized, fallbackRefused, lost, posted, blocked, wake, clientAsked, cancelled>>
 
 \* What `answerApproval` with `approve` does to the request: main's own check
 \* decides, except that `final_answer` resolves it allowed without the
@@ -206,7 +223,7 @@ Approve(k) ==
   /\ main = "turn"
   /\ k \in seen
   /\ ApproveResolves(k)
-  /\ UNCHANGED <<kid, policy, mail, seen, main, fallbackRefused, blocked, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, fallbackRefused, blocked, wake, clientAsked, cancelled>>
 
 \* `answerApproval` with `deny`: refused, always.
 Deny(k) ==
@@ -216,13 +233,15 @@ Deny(k) ==
   /\ Requested(k)
   /\ req' = [req EXCEPT ![k] = "refused"]
   /\ posted' = posted \ {k}
-  /\ UNCHANGED <<kid, policy, mail, seen, main, authorized, fallbackRefused, lost, blocked, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, authorized, fallbackRefused, lost, blocked, wake, clientAsked, cancelled>>
 
-\* Main ends its turn.
+\* Main ends its turn, never in the middle of a stop, which is one of its
+\* tool calls.
 EndTurn ==
   /\ main = "turn"
+  /\ \A k \in Kids : stopping[k] \in {"no", "done"}
   /\ main' = "idle"
-  /\ UNCHANGED <<kid, req, policy, mail, seen, authorized, fallbackRefused, lost, posted, blocked, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, req, policy, mail, seen, authorized, fallbackRefused, lost, posted, blocked, wake, clientAsked, cancelled>>
 
 \* Whether fx ask's fallback has something it may refuse right now.
 CanFallback ==
@@ -248,7 +267,7 @@ Fallback ==
   /\ LET W == {k \in Kids : kid[k] = "waiting" /\ Requested(k)} IN
        /\ req' = [k \in Kids |-> IF k \in W THEN "refused" ELSE req[k]]
        /\ fallbackRefused' = fallbackRefused \cup W
-  /\ UNCHANGED <<kid, policy, mail, seen, main, authorized, lost, posted, blocked, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, authorized, lost, posted, blocked, wake, clientAsked, cancelled>>
 
 \* ACP asks the client directly when main's turn left noted approvals
 \* unanswered (`askUnansweredApprovals` in tool_host.zig).
@@ -261,7 +280,7 @@ AskClient(k) ==
   /\ Requested(k)
   /\ clientAsked' = clientAsked \cup {k}
   /\ ApproveResolves(k)
-  /\ UNCHANGED <<kid, policy, mail, seen, main, fallbackRefused, blocked, wake, cancelled>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, fallbackRefused, blocked, wake, cancelled>>
 
 \* ACP receives `session/cancel` while waiting on approvals.
 CancelPrompt ==
@@ -271,7 +290,7 @@ CancelPrompt ==
   /\ cancelled' = TRUE
   /\ req' = [k \in Kids |-> IF Requested(k) THEN "refused" ELSE req[k]]
   /\ wake' = TRUE
-  /\ UNCHANGED <<kid, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, clientAsked>>
+  /\ UNCHANGED <<stopping, kid, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, clientAsked>>
 
 \* `awaitMailOrQuiet` stops checking and waits: main idle, no mail, and no
 \* unanswered handler may run. Only a wake or new mail clears this.
@@ -282,7 +301,7 @@ Block ==
   /\ ~CanUnanswered
   /\ ~cancelled
   /\ blocked' = TRUE
-  /\ UNCHANGED <<kid, req, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, wake, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, req, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, wake, clientAsked, cancelled>>
 
 \* The loop looks again: a mark woke it, or its `cancel_poll` re-check came.
 Wake ==
@@ -290,29 +309,58 @@ Wake ==
   /\ wake
   /\ blocked' = FALSE
   /\ wake' = FALSE
-  /\ UNCHANGED <<kid, req, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, kid, req, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, clientAsked, cancelled>>
 
 \* The subagent resumes: an allowed action runs; a refused one does not. A
 \* resume changes which requests wait, so a blocked loop must look again.
+\* A subagent whose turn main's stop cancelled reads the cancel first, whatever
+\* the answer: the agent loop saves the call as cancelled, with no result, and
+\* nothing runs (`src/core/agent/runtime/orchestrator.zig`).
 Resume(k) ==
   /\ kid[k] = "waiting"
   /\ req[k] \in {"allowed", "refused"}
-  /\ kid' = [kid EXCEPT ![k] = IF req[k] = "allowed" THEN "ran" ELSE "refused"]
+  /\ kid' = [kid EXCEPT ![k] = IF TurnCancelled(k) THEN "stopped"
+                               ELSE IF req[k] = "allowed" THEN "ran" ELSE "refused"]
   /\ req' = [req EXCEPT ![k] = "none"]
   /\ wake' = TRUE
-  /\ UNCHANGED <<policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, clientAsked, cancelled>>
+  /\ UNCHANGED <<stopping, policy, mail, seen, main, authorized, fallbackRefused, lost, posted, blocked, clientAsked, cancelled>>
 
-\* Main's stop of a waiting subagent, a tool call in its turn: it first refuses
-\* the request the subagent waits on (the call is refused, nothing runs), then
-\* drops it and any note still waiting.
-Stop(k) ==
+\* Main's stop of a waiting subagent, a tool call in its turn, in two steps
+\* (`stopChild` in tool_host.zig). The design's first step is `Owner.stop`,
+\* in the stop's admission section: it cancels the subagent's turn and drops
+\* any note still waiting. A cancel does not end the wait, so the subagent
+\* still waits. `refuse_first` is fx before this change, which refused the
+\* request first: a subagent that read the refusal before the cancel saved the
+\* call as refused.
+StopBegin(k) ==
   /\ main = "turn"
   /\ kid[k] = "waiting"
-  /\ kid' = [kid EXCEPT ![k] = "stopped"]
-  /\ req' = [req EXCEPT ![k] = "none"]
-  /\ mail' = mail \ {k}
-  /\ posted' = posted \ {k}
-  /\ UNCHANGED <<policy, seen, main, authorized, fallbackRefused, lost, blocked, wake, clientAsked, cancelled>>
+  /\ stopping[k] = "no"
+  /\ IF Bug = "refuse_first"
+       THEN /\ stopping' = [stopping EXCEPT ![k] = "refused"]
+            /\ req' = StopRefusal(k)
+            /\ wake' = TRUE
+            /\ UNCHANGED <<mail, posted>>
+       ELSE /\ stopping' = [stopping EXCEPT ![k] = "cancelled"]
+            /\ mail' = mail \ {k}
+            /\ posted' = posted \ {k}
+            /\ UNCHANGED <<req, wake>>
+  /\ UNCHANGED <<kid, policy, seen, main, authorized, fallbackRefused, lost, blocked, clientAsked, cancelled>>
+
+\* The stop's second step. The design's is `refuseChild`, after the stop left
+\* its admission section: it refuses the request the subagent waits on, which
+\* wakes it to a turn already cancelled. `refuse_first` cancels here.
+StopEnd(k) ==
+  /\ stopping[k] \in {"cancelled", "refused"}
+  /\ stopping' = [stopping EXCEPT ![k] = "done"]
+  /\ IF stopping[k] = "refused"
+       THEN /\ mail' = mail \ {k}
+            /\ posted' = posted \ {k}
+            /\ UNCHANGED <<req, wake>>
+       ELSE /\ req' = StopRefusal(k)
+            /\ wake' = TRUE
+            /\ UNCHANGED <<mail, posted>>
+  /\ UNCHANGED <<kid, policy, seen, main, authorized, fallbackRefused, lost, blocked, clientAsked, cancelled>>
 
 \* Every subagent is done and main has no mail, or an ACP prompt was
 \* cancelled after refusing its waiting requests: the behavior is over.
@@ -327,7 +375,7 @@ Finished ==
 Next ==
   \/ \E k \in Kids : Ask(k) \/ PostNote(k) \/ MarkNoted(k) \/ LateRegister(k)
                      \/ NoteFails(k) \/ Approve(k) \/ Deny(k) \/ AskClient(k)
-                     \/ Resume(k) \/ Stop(k)
+                     \/ Resume(k) \/ StopBegin(k) \/ StopEnd(k)
   \/ TakeMail
   \/ EndTurn
   \/ Fallback
@@ -350,6 +398,7 @@ FairSpec ==
        /\ WF_vars(NoteFails(k))
        /\ WF_vars(AskClient(k))
        /\ WF_vars(Resume(k))
+       /\ WF_vars(StopEnd(k))
 
 TypeOK ==
   /\ kid \in [Kids -> {"working", "waiting", "ran", "refused", "stopped"}]
@@ -366,9 +415,14 @@ TypeOK ==
   /\ wake \in BOOLEAN
   /\ clientAsked \subseteq Kids
   /\ cancelled \in BOOLEAN
+  /\ stopping \in [Kids -> {"no", "cancelled", "refused", "done"}]
 
 \* An action runs only when main's own check allowed it (RULES.md R4.3).
 Authority == \A k \in Kids : kid[k] = "ran" => k \in authorized
+
+\* A subagent main stopped ends its turn as a cancel does (RULES.md R2.4): its
+\* call never runs and is never saved as refused.
+StopSavesCancelled == \A k \in Kids : stopping[k] # "no" => kid[k] \notin {"ran", "refused"}
 
 \* Main's approve always finds the request its note named.
 NoLostApprove == lost = {}

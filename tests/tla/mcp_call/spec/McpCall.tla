@@ -7,8 +7,12 @@
 (* still open.                                                             *)
 (*                                                                         *)
 (* Each core event is one action with the same name: Started, Stopped,     *)
-(* OwnerAdded, Follow, Unfollow, OwnerRemoved, Request, Authorized,        *)
-(* CallFinished, ReplyDone, ClientGone, and QueueTimeout. An allowed       *)
+(* OwnerAdded, OwnerRemoved, TurnStarted, TurnEnded, Request, Authorized,  *)
+(* CallFinished, ReplyDone, ClientGone, QueueTimeout, and TurnWaitTimeout. *)
+(* An owner is a command; it acts for the agent that ran it, whose         *)
+(* permission check it uses for its whole life, so no shell call has to    *)
+(* follow it. A check that needs a person when none can answer (an editor  *)
+(* between prompt turns) waits for that agent's next turn. An allowed      *)
 (* request waits its turn in the queue, first in first out, for one of     *)
 (* MaxInFlight calls. The environment acts through the values those events *)
 (* carry and through Crash:                                                *)
@@ -17,12 +21,13 @@
 (*   - every answer the shell owes can be late, duplicated, or name a      *)
 (*     request that is gone or was never admitted (a garbage peer);        *)
 (*   - a client can disconnect at any step, and a reply can be lost;       *)
-(*   - the session can stop, and a subagent can end, mid-call;             *)
+(*   - the session can stop, and a command can end, mid-call;              *)
+(*   - an agent's turns can start and end at any step;                     *)
 (*   - the process can crash at any step, which drops all core state.      *)
 (* A second process is not modeled: the core lives in one fx process, and  *)
 (* a second fx process has its own bridge, socket, and tokens.             *)
 (*                                                                         *)
-(* open, registered, followed, next, and entries are `abstract(state)` in  *)
+(* open, registered, turning, next, and entries are `abstract(state)` in   *)
 (* the code. out is the effects the step returned, and act is the event    *)
 (* the step took, recorded so the laws can name it. Tokens are names here; *)
 (* in the code they are 32 random bytes the shell makes.                   *)
@@ -35,20 +40,26 @@ CONSTANTS
     MaxIds         \* the model's bound on requests per process
 
 Owners == {"main", "child"}
+Agents == {"a1", "a2"}
 Tokens == {"t1", "t2"}
 Presented == Tokens \cup {"forged"}
 Versions == {1, 2}
 Ids == 0..(MaxIds - 1)
-Stages == {"authorizing", "queued", "calling", "replying", "answering", "abandoned_auth", "abandoned_call"}
+Stages == {"authorizing", "awaiting_turn", "queued", "calling", "replying", "answering", "abandoned_auth", "abandoned_call"}
 \* busy: the call waited its deadline for room on its MCP server, which
 \* already ran its most calls, and never reached it.
 Outcomes == {"ok", "tool_error", "failed", "busy"}
-ReplyOutcomes == {"ok", "tool_error", "failed", "denied", "busy", "ended"}
-Reasons == {"closed", "unauthorized", "unsupported_version", "not_followed", "busy"}
+\* no_turn: the check needed a person, and no turn of the agent came to ask
+\* one before the wait ran out.
+ReplyOutcomes == {"ok", "tool_error", "failed", "denied", "busy", "ended", "no_turn"}
+\* needs_turn: the check needs a person, and none can answer until the
+\* agent's next turn.
+Decisions == {"allow", "deny", "needs_turn"}
+Reasons == {"closed", "unauthorized", "unsupported_version", "busy"}
 Drops == {"stale", "result_dropped", "reply_lost"}
 
 Entries == [id: Ids, owner: Owners, stage: Stages]
-Registrations == [owner: Owners, token: Tokens]
+Registrations == [owner: Owners, token: Tokens, agent: Agents]
 
 Effects == [kind: {"refuse"}, reason: Reasons]
            \cup [kind: {"authorize", "call"}, id: Ids, owner: Owners]
@@ -58,19 +69,18 @@ Effects == [kind: {"refuse"}, reason: Reasons]
 
 Acts == [name: {"Init", "Stopped", "Crash"}]
         \cup [name: {"Started"}, token: Tokens]
-        \cup [name: {"OwnerAdded"}, owner: Owners, token: Tokens]
-        \cup [name: {"Follow"}, owner: Owners]
-        \cup [name: {"Unfollow"}, owner: Owners, cancel: BOOLEAN]
+        \cup [name: {"OwnerAdded"}, owner: Owners, token: Tokens, agent: Agents]
         \cup [name: {"OwnerRemoved"}, owner: Owners]
+        \cup [name: {"TurnStarted", "TurnEnded"}, agent: Agents]
         \cup [name: {"Request"}, token: Presented, version: Versions]
-        \cup [name: {"Authorized"}, id: Ids, allow: BOOLEAN]
+        \cup [name: {"Authorized"}, id: Ids, decision: Decisions]
         \cup [name: {"CallFinished"}, id: Ids, outcome: Outcomes]
         \cup [name: {"ReplyDone"}, id: Ids, delivered: BOOLEAN]
-        \cup [name: {"ClientGone", "QueueTimeout"}, id: Ids]
+        \cup [name: {"ClientGone", "QueueTimeout", "TurnWaitTimeout"}, id: Ids]
 
-VARIABLES open, registered, followed, next, entries, out, act
+VARIABLES open, registered, turning, next, entries, out, act
 
-vars == <<open, registered, followed, next, entries, out, act>>
+vars == <<open, registered, turning, next, entries, out, act>>
 
 EntryIds == {e.id : e \in entries}
 Entry(i) == CHOOSE e \in entries : e.id = i
@@ -82,6 +92,11 @@ RegOwners == {r.owner : r \in registered}
 TokenOwner(t) == IF \E r \in registered : r.token = t
                  THEN (CHOOSE r \in registered : r.token = t).owner
                  ELSE "main"
+\* The agent an owner acts for. Only a registered owner holds a live entry
+\* (LiveWorkHasOwner); a gone one acts for no agent.
+AgentOf(o) == IF \E r \in registered : r.owner = o
+              THEN (CHOOSE r \in registered : r.owner = o).agent
+              ELSE "none"
 
 SetStage(i, s) == {IF e.id = i THEN [e EXCEPT !.stage = s] ELSE e : e \in entries}
 
@@ -109,105 +124,94 @@ Log(i, what) == [kind |-> "log", id |-> i, what |-> what]
 \* that waits for room ran nothing, and its client hears that it ended.
 Abandon(e) == CASE e.stage = "authorizing" -> [e EXCEPT !.stage = "abandoned_auth"]
                 [] e.stage = "calling" -> [e EXCEPT !.stage = "abandoned_call"]
-                [] e.stage = "queued" -> [e EXCEPT !.stage = "answering"]
+                [] e.stage \in {"queued", "awaiting_turn"} -> [e EXCEPT !.stage = "answering"]
                 [] OTHER -> e
 LetGo(e) == CASE e.stage = "authorizing" -> {[kind |-> "withdraw", id |-> e.id]}
               [] e.stage = "calling" -> {[kind |-> "cancel", id |-> e.id]}
-              [] e.stage = "queued" -> {[kind |-> "reply", id |-> e.id, outcome |-> "ended"]}
+              [] e.stage \in {"queued", "awaiting_turn"} -> {[kind |-> "reply", id |-> e.id, outcome |-> "ended"]}
               [] OTHER -> {}
 AbandonAll(S) ==
     /\ entries' = {IF e \in S THEN Abandon(e) ELSE e : e \in entries}
     /\ out' = UNION {LetGo(e) : e \in S}
-
-IsFollowed(o) == o = "main" \/ o \in followed
 
 \* `refusal`: the first check a request fails, or "none".
 FirstRefusal(t, v) ==
     CASE ~open -> "closed"
       [] t \notin InUse -> "unauthorized"
       [] v # 1 -> "unsupported_version"
-      [] ~IsFollowed(TokenOwner(t)) -> "not_followed"
       [] Cardinality(entries) >= MaxEntries -> "busy"
       [] OTHER -> "none"
 
 Init ==
     /\ open = FALSE
     /\ registered = {}
-    /\ followed = {}
+    /\ turning = {}
     /\ next = 0
     /\ entries = {}
     /\ out = {}
     /\ act = [name |-> "Init"]
 
-\* The shell opened the bridge for a session and made the session's token.
-\* Requests of an earlier session in this process may still be draining.
+\* The shell opened the bridge and made its own token, which acts for agent
+\* a1. Requests of an earlier run in this process may still be draining. An
+\* agent's turn outlives the bridge, so turning stays.
 Started(t) ==
     /\ act' = [name |-> "Started", token |-> t]
     /\ out' = {}
     /\ IF open
-       THEN UNCHANGED <<open, registered, followed>>
+       THEN UNCHANGED <<open, registered>>
        ELSE /\ open' = TRUE
-            /\ registered' = {[owner |-> "main", token |-> t]}
-            /\ followed' = {}
-    /\ UNCHANGED <<next, entries>>
+            /\ registered' = {[owner |-> "main", token |-> t, agent |-> "a1"]}
+    /\ UNCHANGED <<turning, next, entries>>
 
-\* The session ends (quit, /new, /resume): every token is revoked and all
+\* The bridge stops after its last command: every token is revoked and all
 \* work in flight is let go.
 Stopped ==
     /\ act' = [name |-> "Stopped"]
     /\ IF open
        THEN /\ open' = FALSE
-            /\ followed' = {}
             /\ registered' = {}
             /\ AbandonAll(entries)
        ELSE /\ out' = {}
-            /\ UNCHANGED <<open, registered, followed, entries>>
-    /\ UNCHANGED next
+            /\ UNCHANGED <<open, registered, entries>>
+    /\ UNCHANGED <<turning, next>>
 
-\* A subagent or command starts and gets its own token, initially unfollowed.
-OwnerAdded(o, t) ==
-    /\ act' = [name |-> "OwnerAdded", owner |-> o, token |-> t]
+\* A command starts and gets its own token, acting for the agent that ran it.
+OwnerAdded(o, t, a) ==
+    /\ act' = [name |-> "OwnerAdded", owner |-> o, token |-> t, agent |-> a]
     /\ out' = {}
     /\ IF open /\ o \notin RegOwners /\ t \notin InUse
-       THEN registered' = registered \cup {[owner |-> o, token |-> t]}
+       THEN registered' = registered \cup {[owner |-> o, token |-> t, agent |-> a]}
        ELSE UNCHANGED registered
-    /\ UNCHANGED <<open, followed, next, entries>>
+    /\ UNCHANGED <<open, turning, next, entries>>
 
-\* A shell call now follows this owner and lends its permission check.
-Follow(o) ==
-    /\ act' = [name |-> "Follow", owner |-> o]
-    /\ out' = {}
-    /\ IF o # "main" /\ o \in RegOwners
-       THEN followed' = followed \cup {o}
-       ELSE UNCHANGED followed
-    /\ UNCHANGED <<open, registered, next, entries>>
-
-\* A shell call stopped following this owner; with `cancel`, its work is let
-\* go, while keeping the owner and its token.
-Unfollow(o, cancel) ==
-    /\ act' = [name |-> "Unfollow", owner |-> o, cancel |-> cancel]
-    /\ IF o # "main" /\ o \in RegOwners
-       THEN /\ registered' = registered
-            /\ followed' = followed \ {o}
-            /\ IF cancel
-               THEN AbandonAll({e \in entries : e.owner = o})
-               ELSE /\ out' = {}
-                    /\ UNCHANGED entries
-       ELSE /\ out' = {}
-            /\ UNCHANGED <<registered, followed, entries>>
-    /\ UNCHANGED <<open, next>>
-
-\* A command ends: its token is revoked and its work let go. The session's
+\* A command ends: its token is revoked and its work let go. The bridge's
 \* own owner leaves only with Stopped.
 OwnerRemoved(o) ==
     /\ act' = [name |-> "OwnerRemoved", owner |-> o]
     /\ IF o # "main" /\ o \in RegOwners
        THEN /\ registered' = {r \in registered : r.owner # o}
-            /\ followed' = followed \ {o}
             /\ AbandonAll({e \in entries : e.owner = o})
        ELSE /\ out' = {}
-            /\ UNCHANGED <<registered, followed, entries>>
-    /\ UNCHANGED <<open, next>>
+            /\ UNCHANGED <<registered, entries>>
+    /\ UNCHANGED <<open, turning, next>>
+
+\* A turn of agent a starts, so a person can answer its prompts: each of its
+\* requests that waits for a turn is checked again, with the agent's rules
+\* as they are now.
+TurnStarted(a) ==
+    /\ act' = [name |-> "TurnStarted", agent |-> a]
+    /\ turning' = turning \cup {a}
+    /\ LET waiting == {e \in entries : e.stage = "awaiting_turn" /\ AgentOf(e.owner) = a} IN
+       /\ entries' = {IF e \in waiting THEN [e EXCEPT !.stage = "authorizing"] ELSE e : e \in entries}
+       /\ out' = {[kind |-> "authorize", id |-> e.id, owner |-> e.owner] : e \in waiting}
+    /\ UNCHANGED <<open, registered, next>>
+
+\* The turn ends; requests that need a person wait for the next one.
+TurnEnded(a) ==
+    /\ act' = [name |-> "TurnEnded", agent |-> a]
+    /\ turning' = turning \ {a}
+    /\ out' = {}
+    /\ UNCHANGED <<open, registered, next, entries>>
 
 \* A client sent one complete request line.
 Request(t, v) ==
@@ -216,29 +220,37 @@ Request(t, v) ==
     /\ LET reason == FirstRefusal(t, v) IN
        IF reason # "none"
        THEN /\ out' = {[kind |-> "refuse", reason |-> reason]}
-            /\ UNCHANGED <<open, registered, followed, next, entries>>
+            /\ UNCHANGED <<open, registered, turning, next, entries>>
        ELSE LET e == [id |-> next, owner |-> TokenOwner(t), stage |-> "authorizing"] IN
             /\ entries' = entries \cup {e}
             /\ next' = next + 1
             /\ out' = {[kind |-> "authorize", id |-> e.id, owner |-> e.owner]}
-            /\ UNCHANGED <<open, registered, followed>>
+            /\ UNCHANGED <<open, registered, turning>>
 
 \* The permission check answered. An allowed request joins the queue, and
-\* runs at once only when it is first and a call fits.
-Authorized(i, allow) ==
-    /\ act' = [name |-> "Authorized", id |-> i, allow |-> allow]
+\* runs at once only when it is first and a call fits. A check that needs a
+\* person waits for its agent's next turn; when a turn of that agent already
+\* runs, it started after this check began, so the check runs again at once.
+Authorized(i, d) ==
+    /\ act' = [name |-> "Authorized", id |-> i, decision |-> d]
     /\ CASE Holds(i, {"authorizing"}) ->
-              IF allow
-              THEN Settle(SetStage(i, "queued"), {})
-              ELSE /\ entries' = SetStage(i, "answering")
-                   /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "denied"]}
+              (CASE d = "allow" -> Settle(SetStage(i, "queued"), {})
+                 [] d = "deny" ->
+                      /\ entries' = SetStage(i, "answering")
+                      /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "denied"]}
+                 [] OTHER ->
+                      IF AgentOf(Entry(i).owner) \in turning
+                      THEN /\ entries' = entries
+                           /\ out' = {[kind |-> "authorize", id |-> i, owner |-> Entry(i).owner]}
+                      ELSE /\ entries' = SetStage(i, "awaiting_turn")
+                           /\ out' = {})
          [] Holds(i, {"abandoned_auth"}) ->
               /\ entries' = Remove(i)
               /\ out' = {}
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, followed, next>>
+    /\ UNCHANGED <<open, registered, turning, next>>
 
 \* The MCP call ended. A call cancelled before it finished ends "failed",
 \* and one that never found room on its server ends "busy".
@@ -252,7 +264,7 @@ CallFinished(i, o) ==
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, followed, next>>
+    /\ UNCHANGED <<open, registered, turning, next>>
 
 \* The shell finished writing a reply, or could not.
 ReplyDone(i, delivered) ==
@@ -261,21 +273,22 @@ ReplyDone(i, delivered) ==
        THEN Settle(Remove(i), IF delivered THEN {} ELSE {Log(i, "reply_lost")})
        ELSE /\ entries' = entries
             /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, followed, next>>
+    /\ UNCHANGED <<open, registered, turning, next>>
 
-\* The client's connection closed: the command ended or was cancelled.
+\* The client's connection closed: the command ended or was cancelled. A
+\* request that waits for room or for a turn ran nothing, so it just leaves.
 ClientGone(i) ==
     /\ act' = [name |-> "ClientGone", id |-> i]
     /\ CASE Holds(i, {"authorizing", "calling"}) ->
               /\ entries' = {IF e.id = i THEN Abandon(e) ELSE e : e \in entries}
               /\ out' = LetGo(Entry(i))
-         [] Holds(i, {"queued"}) ->
+         [] Holds(i, {"queued", "awaiting_turn"}) ->
               /\ entries' = Remove(i)
               /\ out' = {}
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {}
-    /\ UNCHANGED <<open, registered, followed, next>>
+    /\ UNCHANGED <<open, registered, turning, next>>
 
 \* A request waited its full time for room: it ran nothing, and its client
 \* hears that fx is busy and why.
@@ -286,15 +299,26 @@ QueueTimeout(i) ==
             /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "busy"]}
        ELSE /\ entries' = entries
             /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, followed, next>>
+    /\ UNCHANGED <<open, registered, turning, next>>
+
+\* A request waited its full time for a turn of its agent: it ran nothing,
+\* and its client hears that it needed a person and no turn came to ask.
+TurnWaitTimeout(i) ==
+    /\ act' = [name |-> "TurnWaitTimeout", id |-> i]
+    /\ IF Holds(i, {"awaiting_turn"})
+       THEN /\ entries' = SetStage(i, "answering")
+            /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "no_turn"]}
+       ELSE /\ entries' = entries
+            /\ out' = {Log(i, "stale")}
+    /\ UNCHANGED <<open, registered, turning, next>>
 
 \* The process dies; the next one starts from the core's zero state. Its
-\* clients' connections die with it.
+\* clients' connections and its agents' turns die with it.
 Crash ==
     /\ act' = [name |-> "Crash"]
     /\ open' = FALSE
     /\ registered' = {}
-    /\ followed' = {}
+    /\ turning' = {}
     /\ next' = 0
     /\ entries' = {}
     /\ out' = {}
@@ -302,28 +326,37 @@ Crash ==
 Next ==
     \/ \E t \in Tokens : Started(t)
     \/ Stopped
-    \/ \E o \in Owners, t \in Tokens : OwnerAdded(o, t)
-    \/ \E o \in Owners : Follow(o)
-    \/ \E o \in Owners, c \in BOOLEAN : Unfollow(o, c)
+    \/ \E o \in Owners, t \in Tokens, a \in Agents : OwnerAdded(o, t, a)
     \/ \E o \in Owners : OwnerRemoved(o)
+    \/ \E a \in Agents : TurnStarted(a) \/ TurnEnded(a)
     \/ \E t \in Presented, v \in Versions : Request(t, v)
-    \/ \E i \in Ids, a \in BOOLEAN : Authorized(i, a)
+    \/ \E i \in Ids, d \in Decisions : Authorized(i, d)
     \/ \E i \in Ids, o \in Outcomes : CallFinished(i, o)
     \/ \E i \in Ids, d \in BOOLEAN : ReplyDone(i, d)
     \/ \E i \in Ids : ClientGone(i)
     \/ \E i \in Ids : QueueTimeout(i)
+    \/ \E i \in Ids : TurnWaitTimeout(i)
     \/ Crash
 
 \* What the shell owes for each request it holds: a permission answer (a
 \* withdrawn prompt answers too), the end of each call it started (a
-\* cancelled call ends too), and the end of each reply it writes.
-Answer(i) == Holds(i, {"authorizing", "abandoned_auth"}) /\ \E a \in BOOLEAN : Authorized(i, a)
+\* cancelled call ends too), the end of each reply it writes, and the end of
+\* each wait for a turn, which has a deadline.
+Answer(i) == Holds(i, {"authorizing", "abandoned_auth"}) /\ \E d \in Decisions : Authorized(i, d)
 Finish(i) == Holds(i, {"calling", "abandoned_call"}) /\ \E o \in Outcomes : CallFinished(i, o)
 Deliver(i) == Holds(i, {"replying", "answering"}) /\ \E d \in BOOLEAN : ReplyDone(i, d)
+\* A check eventually decides: a person answers or the review decides. Its
+\* request can go back and forth between checking and waiting for a turn as
+\* turns start and end, so this, like the turn wait's deadline, is strong:
+\* the wait's deadline counts every period the request waits.
+Decide(i) == Holds(i, {"authorizing"}) /\ \E d \in {"allow", "deny"} : Authorized(i, d)
+EndWait(i) == Holds(i, {"awaiting_turn"}) /\ TurnWaitTimeout(i)
 
 \* The queue's deadline is not among them: room frees as calls end, so a
 \* queued request drains without it (Drained).
-Spec == Init /\ [][Next]_vars /\ \A i \in Ids : WF_vars(Answer(i)) /\ WF_vars(Finish(i)) /\ WF_vars(Deliver(i))
+Spec == Init /\ [][Next]_vars
+        /\ \A i \in Ids : WF_vars(Answer(i)) /\ WF_vars(Finish(i)) /\ WF_vars(Deliver(i))
+                          /\ SF_vars(Decide(i)) /\ SF_vars(EndWait(i))
 
 -----------------------------------------------------------------------------
 (* Laws. DESIGN.md names each one and where it is enforced. Each is stated *)
@@ -331,25 +364,30 @@ Spec == Init /\ [][Next]_vars /\ \A i \in Ids : WF_vars(Answer(i)) /\ WF_vars(Fi
 (* bug in a helper cannot hide from the law that checks it.                *)
 
 Live == {"authorizing", "calling"}
+\* Stages that ran nothing and wait: for room, or for a turn.
+Waiting == {"queued", "awaiting_turn"}
 Advances == {<<s, s>> : s \in Stages}
             \cup {<<"authorizing", "queued">>, <<"authorizing", "calling">>, <<"authorizing", "answering">>,
                   <<"authorizing", "abandoned_auth">>, <<"queued", "calling">>, <<"queued", "answering">>,
-                  <<"calling", "replying">>, <<"calling", "abandoned_call">>}
+                  <<"calling", "replying">>, <<"calling", "abandoned_call">>,
+                  <<"authorizing", "awaiting_turn">>, <<"awaiting_turn", "authorizing">>,
+                  <<"awaiting_turn", "answering">>}
 \* The events whose arrival ends an entry, by the stage it ends from.
 Ends == {<<"Authorized", "abandoned_auth">>, <<"CallFinished", "abandoned_call">>, <<"ReplyDone", "replying">>,
-         <<"ReplyDone", "answering">>, <<"ClientGone", "queued">>}
+         <<"ReplyDone", "answering">>, <<"ClientGone", "queued">>, <<"ClientGone", "awaiting_turn">>}
 \* The events each stage waits for.
 Expected == {<<"Authorized", "authorizing">>, <<"Authorized", "abandoned_auth">>,
              <<"CallFinished", "calling">>, <<"CallFinished", "abandoned_call">>,
              <<"ReplyDone", "replying">>, <<"ReplyDone", "answering">>,
              <<"ClientGone", "authorizing">>, <<"ClientGone", "calling">>,
-             <<"ClientGone", "queued">>, <<"QueueTimeout", "queued">>}
-IdEvents == {"Authorized", "CallFinished", "ReplyDone", "ClientGone", "QueueTimeout"}
+             <<"ClientGone", "queued">>, <<"QueueTimeout", "queued">>,
+             <<"ClientGone", "awaiting_turn">>, <<"TurnWaitTimeout", "awaiting_turn">>}
+IdEvents == {"Authorized", "CallFinished", "ReplyDone", "ClientGone", "QueueTimeout", "TurnWaitTimeout"}
 
 TypeOK ==
     /\ open \in BOOLEAN
     /\ registered \subseteq Registrations
-    /\ followed \subseteq (Owners \ {"main"})
+    /\ turning \subseteq Agents
     /\ next \in 0..MaxIds
     /\ entries \subseteq Entries
     /\ out \subseteq Effects
@@ -361,7 +399,7 @@ Bounded ==
     /\ Cardinality(entries) <= MaxEntries
     /\ Cardinality({e \in entries : e.stage \in {"calling", "replying", "abandoned_call"}}) <= MaxInFlight
     /\ Cardinality(out) <= MaxEntries
-    /\ Cardinality(out) > 1 => act.name \in {"Stopped", "Unfollow", "OwnerRemoved", "CallFinished", "ReplyDone"}
+    /\ Cardinality(out) > 1 => act.name \in {"Stopped", "OwnerRemoved", "TurnStarted", "CallFinished", "ReplyDone"}
     /\ \A i \in EntryIds : Cardinality({e \in entries : e.id = i}) = 1
     /\ \A o \in Owners : Cardinality({r \in registered : r.owner = o}) <= 1
     /\ \A t \in Tokens : Cardinality({r \in registered : r.token = t}) <= 1
@@ -374,15 +412,15 @@ EffectsCarryEntryOwner ==
     \A e \in out : e.kind \in {"authorize", "call"} =>
         \E x \in entries : x.id = e.id /\ x.owner = e.owner
 
-\* L9: no prompt waits, no call runs, and no request waits for room for an
-\* owner whose token is revoked.
-LiveWorkHasOwner == \A x \in entries : x.stage \in Live \cup {"queued"} => x.owner \in {r.owner : r \in registered}
+\* L9: no prompt waits, no call runs, and no request waits for room or for a
+\* turn for an owner whose token is revoked.
+LiveWorkHasOwner == \A x \in entries : x.stage \in Live \cup Waiting => x.owner \in {r.owner : r \in registered}
 
 \* L10: a closed bridge holds no token and starts no prompt or call.
-ClosedIsQuiet == ~open => (registered = {} /\ followed = {} /\ \A e \in out : e.kind \notin {"authorize", "call"})
+ClosedIsQuiet == ~open => (registered = {} /\ \A e \in out : e.kind \notin {"authorize", "call"})
 
 \* L14: a new process starts from nothing.
-CrashResets == act.name \in {"Init", "Crash"} => (~open /\ registered = {} /\ followed = {} /\ next = 0 /\ entries = {} /\ out = {})
+CrashResets == act.name \in {"Init", "Crash"} => (~open /\ registered = {} /\ turning = {} /\ next = 0 /\ entries = {} /\ out = {})
 
 \* L1: a request is admitted only on an open bridge, with a token in force,
 \* the supported version, and room for one more entry. Its entry waits for
@@ -399,28 +437,27 @@ AdmitOnlyValid ==
                                  /\ \E r \in registered : r.token = act'.token /\ r.owner = e.owner]_vars
 
 \* L2: a refused request changes nothing and gets one reason, the first check
-\* it failed in the order closed, unauthorized, version, not_followed, busy. A
-\* client without a token in force learns nothing about versions, followers, or load.
+\* it failed in the order closed, unauthorized, version, busy. A client
+\* without a token in force learns nothing about versions or load. No refusal
+\* waits on a shell call: a command's token is enough (B13).
 RefusalsAreQuiet ==
     [][(\E e \in out' : e.kind = "refuse") =>
           /\ act'.name = "Request"
           /\ Cardinality(out') = 1
-          /\ UNCHANGED <<open, registered, followed, next, entries>>
+          /\ UNCHANGED <<open, registered, turning, next, entries>>
           /\ LET reason == (CHOOSE e \in out' : TRUE).reason
                  known == \E r \in registered : r.token = act'.token
-                 owner == TokenOwner(act'.token)
-                 ok_follow == owner = "main" \/ owner \in followed
              IN /\ (reason = "closed") <=> ~open
                 /\ (reason = "unauthorized") <=> (open /\ ~known)
-                /\ (reason = "unsupported_version") => (open /\ known /\ act'.version # 1)
-                /\ (reason = "not_followed") => (open /\ known /\ act'.version = 1 /\ ~ok_follow)
-                /\ (reason = "busy") => (open /\ known /\ act'.version = 1 /\ ok_follow /\ Cardinality(entries) >= MaxEntries)]_vars
+                /\ (reason = "unsupported_version") <=> (open /\ known /\ act'.version # 1)
+                /\ (reason = "busy") <=> (open /\ known /\ act'.version = 1 /\ Cardinality(entries) >= MaxEntries)]_vars
 
 \* L3: each admission takes the next id, and only an admission or a new
-\* process moves it.
+\* process moves it. A check that runs again names a request the table holds.
 FreshIds ==
-    [][/\ \A e \in out' : e.kind = "authorize" => (e.id = next /\ next' = next + 1 /\ e.id \notin EntryIds)
-       /\ next' # next => (act'.name = "Crash" \/ \E e \in out' : e.kind = "authorize")]_vars
+    [][/\ act'.name = "Request" => \A e \in out' : e.kind = "authorize" => (e.id = next /\ next' = next + 1 /\ e.id \notin EntryIds)
+       /\ act'.name # "Request" => \A e \in out' : e.kind = "authorize" => e.id \in EntryIds
+       /\ next' # next => (act'.name = "Crash" \/ (act'.name = "Request" /\ \E e \in out' : e.kind = "authorize"))]_vars
 
 \* L4: a call starts only for a request the permission check allowed: on the
 \* allow itself, or later from the queue. The request moves to calling. With
@@ -431,7 +468,7 @@ CallOnlyWhenAllowed ==
           /\ \E x \in entries :
                 /\ x.id = e.id
                 /\ \/ x.stage = "queued"
-                   \/ x.stage = "authorizing" /\ act'.name = "Authorized" /\ act'.id = e.id /\ act'.allow]_vars
+                   \/ x.stage = "authorizing" /\ act'.name = "Authorized" /\ act'.id = e.id /\ act'.decision = "allow"]_vars
 
 \* L5: a request's stage only moves forward, its owner never changes, and it
 \* leaves the table only on the event that ends it, or with its process.
@@ -444,24 +481,25 @@ StagesOnlyAdvance ==
 \* once.
 OneReplyPerRequest ==
     [][\A e \in out' : e.kind = "reply" =>
-          /\ \E x \in entries : x.id = e.id /\ x.stage \in Live \cup {"queued"}
+          /\ \E x \in entries : x.id = e.id /\ x.stage \in Live \cup Waiting
           /\ \E y \in entries' : y.id = e.id /\ y.stage \in {"replying", "answering"}]_vars
 
 \* L7: the reply says what happened: the call's own outcome, a denial, a wait
-\* for room that ran out, or an end that let a waiting request go.
+\* for room or for a turn that ran out, or an end that let a waiting request go.
 ReplyMatchesOutcome ==
     [][\A e \in out' : e.kind = "reply" =>
           \/ act'.name = "CallFinished" /\ act'.id = e.id /\ e.outcome = act'.outcome
-          \/ act'.name = "Authorized" /\ act'.id = e.id /\ ~act'.allow /\ e.outcome = "denied"
+          \/ act'.name = "Authorized" /\ act'.id = e.id /\ act'.decision = "deny" /\ e.outcome = "denied"
           \/ act'.name = "QueueTimeout" /\ act'.id = e.id /\ e.outcome = "busy"
-          \/ act'.name \in {"Stopped", "OwnerRemoved", "Unfollow"} /\ e.outcome = "ended"]_vars
+          \/ act'.name = "TurnWaitTimeout" /\ act'.id = e.id /\ e.outcome = "no_turn"
+          \/ act'.name \in {"Stopped", "OwnerRemoved"} /\ e.outcome = "ended"]_vars
 
 \* L11: an answer for a request that is gone, or that its stage does not wait
 \* for (late, duplicated, or garbage), changes nothing and is logged. A
 \* disconnect after the work ended is expected and says nothing.
 StaleIsQuiet ==
     [][(act'.name \in IdEvents /\ ~\E x \in entries : x.id = act'.id /\ <<act'.name, x.stage>> \in Expected) =>
-          /\ UNCHANGED <<open, registered, followed, next, entries>>
+          /\ UNCHANGED <<open, registered, turning, next, entries>>
           /\ out' = IF act'.name = "ClientGone" THEN {} ELSE {[kind |-> "log", id |-> act'.id, what |-> "stale"]}]_vars
 
 \* L12: user data the core drops is logged with its request id: a result for
@@ -476,20 +514,26 @@ DroppedStateIsLogged ==
 \* shell owes.
 Drained == \A i \in Ids : (i \in EntryIds) ~> (i \notin EntryIds)
 
-\* L16: an admission happens only for main or a followed owner.
-AdmitOnlyFollowed ==
-    [][\A i \in {e.id : e \in entries'} \ EntryIds :
-          \E e \in entries' : e.id = i /\ (e.owner = "main" \/ e.owner \in followed)]_vars
+\* L16: no request waits for a turn while a turn of its agent runs, so a
+\* turn that starts while its check runs is never missed.
+NoLostTurn == \A x \in entries : x.stage = "awaiting_turn" => AgentOf(x.owner) \notin turning
 
-\* L17: Unfollow never removes the owner or revokes its token.
-UnfollowKeepsOwner ==
-    [][act'.name = "Unfollow" => registered' = registered]_vars
+\* L17: a request starts waiting for a turn only when its check needed a
+\* person and no turn of its agent ran.
+WaitOnlyWithoutTurn ==
+    [][\A y \in entries' :
+          (y.stage = "awaiting_turn" /\ ~\E x \in entries : x.id = y.id /\ x.stage = "awaiting_turn")
+              => /\ act'.name = "Authorized" /\ act'.id = y.id /\ act'.decision = "needs_turn"
+                 /\ \E r \in registered : r.owner = y.owner /\ r.agent \notin turning]_vars
 
-\* L18: after Unfollow with cancel, no entry of that owner is authorizing,
-\* calling, or waiting for room.
-CancelLetsGo ==
-    [][(act'.name = "Unfollow" /\ act'.owner # "main" /\ act'.cancel) =>
-          ~\E e \in entries' : e.owner = act'.owner /\ e.stage \in Live \cup {"queued"}]_vars
+\* L18: a turn's start checks again every request of its agent that waited
+\* for one, with an authorize effect for each.
+TurnRechecks ==
+    [][act'.name = "TurnStarted" =>
+          \A x \in entries :
+              (x.stage = "awaiting_turn" /\ \E r \in registered : r.owner = x.owner /\ r.agent = act'.agent)
+                  => /\ [kind |-> "authorize", id |-> x.id, owner |-> x.owner] \in out'
+                     /\ \E y \in entries' : y.id = x.id /\ y.stage = "authorizing"]_vars
 
 \* L19: first in first out: a request that starts its call never passes a
 \* queued request with a lower id, so no request jumps the queue.
@@ -504,10 +548,10 @@ WorkConserving ==
         => Cardinality({e \in entries : e.stage \in {"calling", "replying", "abandoned_call"}}) = MaxInFlight
 
 \* L21: a request whose client left starts no more work: after ClientGone its
-\* entry no longer waits for a prompt, a call, or room.
+\* entry no longer waits for a prompt, a call, room, or a turn.
 GoneLetsGo ==
     [][act'.name = "ClientGone" =>
-          ~\E e \in entries' : e.id = act'.id /\ e.stage \in Live \cup {"queued"}]_vars
+          ~\E e \in entries' : e.id = act'.id /\ e.stage \in Live \cup Waiting]_vars
 
 -----------------------------------------------------------------------------
 \* MCQueue.cfg's environment. Its three entries let two requests wait at once,
@@ -516,7 +560,8 @@ GoneLetsGo ==
 \* disconnect at any stage, and the session's stop and start. MCMcpCall.cfg
 \* checks every other fault with two entries.
 QueueFocus ==
-    /\ act'.name \notin {"OwnerAdded", "Follow", "Unfollow", "OwnerRemoved", "Crash"}
+    /\ act'.name \notin {"OwnerAdded", "OwnerRemoved", "TurnStarted", "TurnEnded", "TurnWaitTimeout", "Crash"}
+    /\ act'.name = "Authorized" => act'.decision # "needs_turn"
     /\ act'.name = "Request" => (act'.token \in InUse /\ act'.version = 1)
     /\ act'.name \in IdEvents \ {"ClientGone"} =>
            \E x \in entries : x.id = act'.id /\ <<act'.name, x.stage>> \in Expected

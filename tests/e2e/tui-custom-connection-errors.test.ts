@@ -194,10 +194,10 @@ describe("TUI custom connection errors", () => {
       await tui.waitForComposer(15000);
       await tui.sendText("hello");
       await tui.sendKeys("Enter");
-      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
       // A narrow row wraps the status and keeps all of it.
       await tui.resizeWindow(60, 30);
-      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
       expect(f.requests.length).toBeGreaterThan(0);
     } finally {
       await tui?.kill();
