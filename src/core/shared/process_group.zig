@@ -175,7 +175,7 @@ pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError
 }
 
 /// wasm starts no process, and its word is too short to pack one.
-const can_start = builtin.os.tag != .wasi and @bitSizeOf(Word) >= 64;
+const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
 fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     close_latch.holdWhileClosing("process_start");
