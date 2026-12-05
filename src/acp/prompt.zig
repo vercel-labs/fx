@@ -9894,6 +9894,105 @@ test "only the client that lists sh.fx/toolPresentation gets the saved names and
     try std.testing.expectEqualStrings(expected, outcomes.items);
 }
 
+// Pins that a reopened record's target and a card's target mask a command
+// the same way, with `maskSecrets`, for the owner and in the followers'
+// `rawInput`: an assignment such as `--token=v` and a key with a known prefix
+// are masked, and a value given apart from its flag, `--token v`, is not.
+// That last one is a known limit: a rule for it changes both places in one
+// commit.
+test "a reopened record's target and a card's target mask a command the same way" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = "sk-" ++ "abcdefghijklmnopqrstuvwxyz123456";
+    const Case = struct { command: []const u8, shown: []const u8, hidden: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .command = "deploy --token=abc111", .shown = "deploy --token=[redacted]", .hidden = "abc111" },
+        .{ .command = "deploy --token " ++ key, .shown = "deploy --token [redacted]", .hidden = key },
+        // The known limit: a value apart from its flag.
+        .{ .command = "deploy --token abc333", .shown = "deploy --token abc333", .hidden = null },
+    };
+    for (cases, 0..) |case, index| {
+        const run_id = try arena.print("run_{d}", .{index});
+        const reopen_id = try arena.print("reopen_{d}", .{index});
+        var arguments: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(.{ .action = "run", .command = case.command }, .{}, &arguments.writer);
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena, 7, null, .{ .id = run_id, .name = "shell", .arguments_json = arguments.written() }, null, &.{});
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = reopen_id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_tool_result",
+            .activity_kind = .read,
+            .arguments_json = "{\"handle\":\"call-7\"}",
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = reopen_id },
+            .outcome = .{ .kind = .completed, .summary = "row" },
+            .result_memory = .{ .opened_record = .{ .kind = .run, .target = case.command } },
+        } } } });
+    }
+
+    const owner = owner_wire.bytes.items;
+    for (cases) |case| {
+        var shown: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(case.shown, .{}, &shown.writer);
+        const target = try std.mem.concat(arena, u8, &.{ "\"activity\":\"command\",\"target\":", shown.written(), "}}" });
+        const record = try std.mem.concat(arena, u8, &.{ "\"openedRecord\":{\"kind\":\"run\",\"target\":", shown.written(), "}" });
+        const raw_input = try std.mem.concat(arena, u8, &.{ "\"rawInput\":{\"action\":\"run\",\"command\":", shown.written(), "}" });
+        // The owner: the card's target and the reopened record's target.
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, target));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, record));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, raw_input));
+        // The followers: the card's arguments.
+        for (&wires) |*wire| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire.bytes.items, raw_input));
+        if (case.hidden) |value| {
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, owner, value));
+            for (&wires) |*wire| try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, wire.bytes.items, value));
+        }
+    }
+}
+
 // Pins the result text a card's outcome carries: only the client that lists
 // `sh.fx/toolPresentation` gets, in `outcome.resultText`, the call's result
 // exactly as fx's terminal keeps it for Ctrl+O and the row's reason line,
