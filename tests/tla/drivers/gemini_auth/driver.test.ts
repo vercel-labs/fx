@@ -85,14 +85,27 @@ const runs = new Map<string, { events: GeminiAuthEvent[]; config: TraceConfig; v
 // What withWorld started and has not cleaned up yet: each home, with its world
 // while that world runs. A test that times out never reaches withWorld's
 // finally, but Bun still runs afterEach, which stops each world before it
-// removes its home.
+// removes its home. Every home goes, also when a world's stop throws; the
+// first error is thrown after the last home.
 const live = new Map<string, FakeGoogleWorld | null>();
 function cleanupLive(): void {
-  for (const [home, world] of live) {
-    world?.stop();
-    cleanupHome(home);
-  }
+  const entries = [...live];
   live.clear();
+  let failed = false;
+  let firstError: unknown;
+  const attempt = (step: () => void) => {
+    try {
+      step();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  };
+  for (const [home, world] of entries) {
+    attempt(() => world?.stop());
+    attempt(() => cleanupHome(home));
+  }
+  if (failed) throw firstError;
 }
 afterEach(cleanupLive);
 
@@ -158,6 +171,19 @@ test("the cleanup after a timed-out withWorld stops its world and removes its ho
   expect(existsSync(world.home)).toBe(false);
   release.resolve();
   await expect(run).rejects.toThrow("released after the cleanup");
+});
+
+test("the cleanup removes every home and stops every world, also when a world's stop throws", async () => {
+  const throwing = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-stop-throws-"));
+  const after = mkdtempSync(join(tmpdir(), "fx-tla-gemini-auth-after-"));
+  const world = startFakeGoogleWorld({ home: after });
+  live.set(throwing, { stop() { throw new Error("stop failed"); } } as unknown as FakeGoogleWorld);
+  live.set(after, world);
+  expect(() => cleanupLive()).toThrow("stop failed");
+  expect(existsSync(throwing)).toBe(false);
+  expect(existsSync(after)).toBe(false);
+  expect(live.size).toBe(0);
+  expect(await fetch(world.baseUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
 });
 
 test(

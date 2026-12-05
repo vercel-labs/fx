@@ -52,10 +52,23 @@ import {
 // as Bun runs afterEach then too (RULES.md R3.9): each fake server, each temp
 // home, and each stalled listener. A test
 // that cleans up itself still does; stopping or removing twice does nothing.
+// Every cleanup runs, newest first, also when one throws; the first error is
+// thrown after the last, and the list is empty for the next test.
 const afterTest: Array<() => void> = [];
-afterEach(() => {
-  while (afterTest.length > 0) afterTest.pop()!();
-});
+function runAfterTest(): void {
+  let failed = false;
+  let firstError: unknown;
+  for (const cleanup of afterTest.splice(0).reverse()) {
+    try {
+      cleanup();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  }
+  if (failed) throw firstError;
+}
+afterEach(runAfterTest);
 
 function tempHome(prefix: string): string {
   const home = mkdtempSync(join(tmpdir(), prefix));
@@ -2304,4 +2317,17 @@ test("the shared-login world's stop ends an fx login model reply its hold still 
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("the cleanup after each test runs every step, newest first, also when one throws", () => {
+  const ran: string[] = [];
+  afterTest.push(() => ran.push("first"));
+  afterTest.push(() => {
+    ran.push("throws");
+    throw new Error("cleanup failed");
+  });
+  afterTest.push(() => ran.push("last"));
+  expect(() => runAfterTest()).toThrow("cleanup failed");
+  expect(ran).toEqual(["last", "throws", "first"]);
+  expect(afterTest).toEqual([]);
 });
