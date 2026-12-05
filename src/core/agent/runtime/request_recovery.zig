@@ -388,9 +388,6 @@ pub const RequestRecovery = struct {
         return !self.closed and self.record_live;
     }
 
-    /// Whether fx closed this request for a closed window, leaving its turn
-    /// open with a clean record for the next launch to resume
-    /// (`tests/tla/recovery/Resume.tla` Close).
     /// The resume question this request waits on (`recovery.resumeQuestionText`),
     /// or null when it waits on none.
     pub fn resumeQuestionText(self: *RequestRecovery) ?[]const u8 {
@@ -401,6 +398,9 @@ pub const RequestRecovery = struct {
         return recovery.resumeQuestionText(self.state.need orelse return null);
     }
 
+    /// Whether fx closed this request for a closed window, leaving its turn
+    /// open with a clean record for the next launch to resume
+    /// (`tests/tla/recovery/Resume.tla` Close).
     pub fn isClosed(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
