@@ -1275,3 +1275,59 @@ test "resume menu escapes terminal control sequences in saved workspace basename
         display_width.visibleWidth(plain_text[0..plain_age]),
     );
 }
+test "a pasted URL title keeps the age and turns in their column on a wide row" {
+    const alloc = std.testing.allocator;
+    // The report: a session whose title is a URL with no spaces, on a wide
+    // terminal, carried the metadata to the far edge of the row.
+    var title_buf: [280]u8 = undefined;
+    @memset(&title_buf, 'a');
+    @memcpy(title_buf[0.."https://example.com/".len], "https://example.com/");
+    const summaries = [_]session_store.SessionSummary{
+        .{
+            .id = @constCast("url"),
+            .workspace_root = @constCast("/Users/example/Developer/Fx/worktrees/resume-catalog"),
+            .title = &title_buf,
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 3,
+        },
+        .{
+            .id = @constCast("short"),
+            .workspace_root = @constCast("/Users/example/Developer/Fx/worktrees/resume-catalog"),
+            .title = @constCast("Short title"),
+            .created_at_ms = 1,
+            .updated_at_ms = 1_000,
+            .conversation_language = .literal("en"),
+            .history_len = 12,
+        },
+    };
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .scope = .current_workspace,
+        .now_ms = 1_000 + 8 * std.time.ms_per_min,
+    };
+
+    for ([_]u16{ 120, 200, 320 }) |width| {
+        var url_row = try composeSessionMenuRow(alloc, projection, 2, width, 5);
+        defer url_row.deinit(alloc);
+        var short_row = try composeSessionMenuRow(alloc, projection, 3, width, 5);
+        defer short_row.deinit(alloc);
+
+        const label = sessionWorkspaceLabel(summaries[0]);
+        const url_cluster = std.mem.find(u8, url_row.items, label) orelse return error.TestMissingMetadata;
+        const short_cluster = std.mem.find(u8, short_row.items, label) orelse return error.TestMissingMetadata;
+        const url_column = display_width.visibleWidthIgnoringAnsi(url_row.items[0..url_cluster]);
+        const short_column = display_width.visibleWidthIgnoringAnsi(short_row.items[0..short_cluster]);
+        // The title column is capped at 60, so the cluster cannot pass 80
+        // columns whatever the row holds, and both rows put it in the same
+        // place. The bound is a literal so a change to the cap is caught.
+        try std.testing.expect(url_column <= 80);
+        try std.testing.expectEqual(url_column, short_column);
+        try std.testing.expect(std.mem.find(u8, url_row.items, "8m") != null);
+        try std.testing.expect(std.mem.find(u8, url_row.items, "3 turns") != null);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(url_row.items) <= width);
+    }
+}
