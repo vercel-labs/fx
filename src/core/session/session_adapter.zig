@@ -135,10 +135,14 @@ const Continuation = struct {
 pub const files_dir_name = profile_paths.session_files_dir_name;
 /// Folder of v2 sessions' hosted terminal state, under `~/.fx` (D45).
 pub const terminal_dir_name = profile_paths.terminal_dir_name;
-/// The profile's home folder, opened for listing: creating `~/.fx` in it
-/// syncs it, and Linux cannot sync a folder opened any other way (`O_PATH`).
-fn openHome(home: []const u8) !io_mod.VerifiedDir {
-    return .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true, .follow_symlinks = false }) };
+/// The folder that holds fx's folder (`profile_paths.rootParent`), opened for
+/// listing and for making fx's folder in it. It follows symlinks: the folder
+/// belongs to the person, and a parent of `$FX_HOME` may be a link, as macOS's
+/// `/tmp` is to `/private/tmp`. fx's own folders below it are opened without
+/// following (D67). Creating `~/.fx` in it syncs it, and Linux cannot sync a
+/// folder opened any other way (`O_PATH`).
+fn openFxFolderParent(parent: []const u8) !io_mod.VerifiedDir {
+    return .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent, .{ .iterate = true, .follow_symlinks = true }) };
 }
 
 /// Pieces larger than this go to a blob; the line keeps a reference.
@@ -271,8 +275,16 @@ pub const Store = struct {
     /// the first write; one that others can read converts (D61).
     fn checkSessionsPath(home: []const u8) !void {
         // Start from the folder that holds fx's folder, so FX_HOME is checked.
-        var parent = openHome(profile_paths.rootParent(home)) catch |err| switch (err) {
-            error.FileNotFound => return,
+        var parent = openFxFolderParent(profile_paths.rootParent(home)) catch |err| switch (err) {
+            error.FileNotFound => {
+                // A link to nothing is refused as NotDir, as before; a missing folder is made later.
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), profile_paths.rootParent(home), .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
+                    error.FileNotFound => return,
+                    else => return stat_err,
+                };
+                if (stat.kind == .sym_link) return error.NotDir;
+                return;
+            },
             else => return err,
         };
         defer parent.close();
@@ -305,7 +317,7 @@ pub const Store = struct {
     /// install script keeps the default mode, and refusing it would refuse
     /// every resume.
     fn openProfileFolder(store: *Store, name: []const u8) !?io_mod.VerifiedDir {
-        var home = try openHome(profile_paths.rootParent(store.home));
+        var home = try openFxFolderParent(profile_paths.rootParent(store.home));
         defer home.close();
         _ = home.dir.statFile(io_mod.getIo(), profile_paths.rootName(), .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -319,7 +331,7 @@ pub const Store = struct {
     /// `~/.fx/{name}`, made `0700` when missing; `~/.fx` too, as v1's
     /// writable root makes it.
     fn makeProfileFolder(store: *Store, name: []const u8) !io_mod.VerifiedDir {
-        var home = try openHome(profile_paths.rootParent(store.home));
+        var home = try openFxFolderParent(profile_paths.rootParent(store.home));
         defer home.close();
         var fx = try io_mod.openOrCreateVerifiedPrivateDir(&home, profile_paths.rootName());
         defer fx.close();
@@ -9582,6 +9594,84 @@ test "the store refuses a sessions folder that is a file or a symlink, and opens
     try tmp.dir.createDirPath(io, "elsewhere");
     try tmp.dir.symLink(io, "../elsewhere", ".fx/sessions", .{ .is_directory = true });
     try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, home));
+}
+
+test "a symlinked folder above FX_HOME is followed, and a session saves under FX_HOME" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real/home");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "link", "home" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    var store = try Store.open(testing.allocator, root);
+    defer store.deinit(testing.allocator);
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var v2 = try tmp.dir.openDir(io, "real/home/sessions/v2", .{});
+    v2.close(io);
+    const r = try Session.resumeSession(testing.allocator, &store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("first answer", restored.history[0].assistant.assistant);
+}
+
+test "a dangling symlink above FX_HOME is refused as NotDir, not read as a folder not made yet" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.symLink(io, "missing", "dangling", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "dangling", "home" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    if (Store.open(testing.allocator, root)) |opened| {
+        var store = opened;
+        store.deinit(testing.allocator);
+        return error.TestExpectedNotDir;
+    } else |err| try testing.expectEqual(error.NotDir, err);
+}
+
+test "a symlinked FX_HOME folder, or a symlinked sessions folder under FX_HOME, is still refused (D67)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real/home");
+    try tmp.dir.createDirPath(io, "real/other");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "real/home", "homelink", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../elsewhere", "real/other/sessions", .{ .is_directory = true });
+    {
+        const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "homelink" });
+        defer testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, root));
+    }
+    {
+        const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "real", "other" });
+        defer testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, root));
+    }
 }
 
 fn testSeed(model: []u8) Seed {

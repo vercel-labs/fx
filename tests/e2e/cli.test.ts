@@ -546,7 +546,8 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
         expect(r.code).toBe(0);
         expect(r.stderr).toBe("");
         expect(r.stdout).toContain("Inspect, resume, fork, or recover saved sessions");
-        expect(r.stdout).toContain("session <last|id|id/agent>|--id <id> [--tail <1-1000>]");
+        expect(r.stdout).toContain("session <last|current|id|id/agent>|--id <id> [--tail <1-1000>]");
+        expect(r.stdout).toContain("Inspect the session of the fx agent that runs this command");
         expect(r.stdout).toContain("session resume [last|<id>|<folder>]");
         expect(r.stdout).toContain("session fork <last|id>|--id <id>");
         expect(r.stdout).toContain("session recover <id>|--id <id>");
@@ -10748,6 +10749,36 @@ describe("fx login Token Pass status", () => {
       expectKeptLoginRevoked(home, issuer.revocations, granted);
     } finally {
       gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a second fx login stopped before its save revokes the login the first one kept", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-stopped-twice-")));
+    const issuer = startCliLoginIssuer({ id: "team_x", slug: "x-team", name: "X Team" }, { teamsStatus: 500 });
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+    };
+    try {
+      const first = await runFx(["login"], { env });
+      expect(first.code).toBe(1);
+      expect(issuer.revocations).toEqual([]);
+      const kept = join(home, ".fx", "auth-revocations.json");
+      expect(readFileSync(kept, "utf8")).toContain("cli-refresh-token");
+
+      // Stopped logins in a row would otherwise fill the record and drop the oldest unrevoked.
+      const second = await runFx(["login"], { env });
+      expect(second.code).toBe(1);
+      expect(second.stderr).toContain("Vercel teams could not be loaded");
+      // An fx login revocation sends the refresh token, then the access token.
+      expect(issuer.revocations.map((form) => form.token)).toEqual(["cli-refresh-token", "cli-login-token"]);
+    } finally {
       issuer.stop();
       rmSync(home, { recursive: true, force: true });
     }

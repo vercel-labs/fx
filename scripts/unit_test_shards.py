@@ -10,11 +10,11 @@ Zig compiles a file's tests only when it reads the file, and in a filtered
 build the tests that reached a file may be filtered out. So
 src/unit_test_files.zig imports every file with named tests, and src/main.zig
 imports it from an unnamed test, which every shard keeps. CI writes that file
-with `imports` before each shard builds, so a new test file needs no update to
-the copy in git; the full `zig build test` reaches every file without it.
-`check` fails when the copy names a file that is gone, which breaks every
-test build, or a file without named tests, or imports anything outside its
-list, since the module boundary checks skip this file. Files whose tests run
+with `imports` before each shard builds. `check` fails when the copy in git
+leaves out a file with named tests, which a filtered local run would skip,
+names a file that is gone, which breaks every test build, or a file without
+named tests, or imports anything outside its list, since the module boundary
+checks skip this file. Files whose tests run
 in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
 in src/ that Python takes as a line break and Zig does not, such as U+2028,
 since this script reads tests line by line.
@@ -330,7 +330,8 @@ _ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
     """Lists what is wrong with src/unit_test_files.zig: an import that is not
-    one of its list lines, or a listed file that is gone or has no named tests.
+    one of its list lines, a file with named tests that it leaves out, or a
+    listed file that is gone or has no named tests.
     The module boundary checks skip this file, so it may import only files
     with tests of their own. `files` is `test_files(src)` when the caller has
     it already."""
@@ -352,6 +353,11 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which is gone: {fix}")
         elif name not in test_paths:
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which has no named tests: {fix}")
+    # A filtered local `zig build test-fx` compiles only the files this list
+    # reaches, so a file it leaves out has tests that run in CI alone.
+    left_out = sorted(test_paths - set(listed))
+    if left_out:
+        found.append(f"src/{IMPORTS_FILE} leaves out {len(left_out)} file(s) with named tests, such as src/{left_out[0]}: {fix}")
     return found
 
 

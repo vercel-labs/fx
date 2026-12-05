@@ -740,11 +740,11 @@ test "model recovery info update wraps the shared report and is clearable" {
     defer out.deinit();
     try writeModelRecoveryInfoUpdate(&out.writer, .{
         .kind = .waiting,
-        .text = core_types.testRecoveryText("Gateway error · next try in 8s · attempt 4 · 1m 12s"),
+        .text = core_types.testRecoveryText("Gateway error · retrying in 8s (try 5) · 1m 12s"),
         .attempt = 4,
     });
     try std.testing.expectEqualStrings(
-        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · next try in 8s · attempt 4 · 1m 12s\"}}}}",
+        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"fx\":{\"modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · retrying in 8s (try 5) · 1m 12s\"}}}}",
         out.writer.buffered(),
     );
 
