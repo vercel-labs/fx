@@ -1439,7 +1439,7 @@ test "a hook whose folder lost its trust after the load waits: it does not start
     runtime.native.base_env = &env;
     runtime.refresh();
 
-    _ = try folder_trust.untrust(alloc, fixture.home, fixture.workspace, false);
+    _ = try folder_trust.untrust(alloc, fixture.home, fixture.workspace);
     const fields = [_]hooks.Field{
         .{ .key = "tool_name", .value = .{ .string = "shell" } },
     };

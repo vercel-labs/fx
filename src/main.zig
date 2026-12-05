@@ -15121,7 +15121,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     {
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, home, &listed, false);
+        _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
     }
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -15316,7 +15316,7 @@ const HookHeldFixture = struct {
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
         var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.home });
         defer listed.deinit();
-        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed, false);
+        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed);
     }
 
     /// Submits a pick of `openai/gpt-5-mini` at high effort in the model
