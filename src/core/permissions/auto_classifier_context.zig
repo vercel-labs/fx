@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
@@ -271,7 +272,7 @@ fn mergePermissionFeedback(
         }
     }
     if (omitted > 0) {
-        try out.writer.print("{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
+        try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
     }
     return try out.toOwnedSlice();
 }
@@ -490,7 +491,7 @@ fn buildRootUserContextBounded(
 
     const omitted_recent = recent_total - selected_recent + prior_omitted_root_turns;
     if (omitted_recent > 0) {
-        try out.writer.print("{s}{d}\n", .{ omitted_root_user_label, omitted_recent });
+        try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_root_user_label, omitted_recent });
     }
     std.debug.assert(out.written().len <= max_bytes);
     return try out.toOwnedSlice();
@@ -534,7 +535,7 @@ fn buildTrustedPermissionFeedback(
     }
     const omitted = feedback.len - selected;
     if (omitted > 0) {
-        try out.writer.print("{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
+        try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
     }
     std.debug.assert(out.written().len <= max_bytes);
     return try out.toOwnedSlice();

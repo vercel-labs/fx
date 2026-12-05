@@ -793,7 +793,7 @@ const max_language_bytes = 24;
 fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) AppendError!void {
     if (events.len == 0) return error.InvalidArgument;
     for (events) |event| switch (event) {
-        .turn_started, .turn_committed => {},
+        .turn_started, .turn_committed, .turn_cancelling => {},
         .item => |piece| {
             if (!schema.validItemType(piece.type)) return error.InvalidArgument;
             try checkJson(gpa, piece.data);

@@ -16,6 +16,7 @@
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const json_depth = @import("../shared/json_depth.zig");
@@ -169,7 +170,7 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
         if (!std.mem.eql(u8, raw, "-")) break :blk raw;
         break :blk readStdinArguments(arena, std.Io.File.stdin()) catch |e| switch (e) {
             error.StreamTooLong => {
-                try err.print("fx mcp call: the arguments on stdin are larger than {d} bytes.\n", .{wire.max_request_bytes});
+                try fmt_rt.print(err, "fx mcp call: the arguments on stdin are larger than {d} bytes.\n", .{wire.max_request_bytes});
                 return null;
             },
             else => return e,
@@ -177,7 +178,7 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
     };
     // Checked before the parse: the bridge refuses a deeper object, so the user learns why here and nothing is sent.
     if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
-        try err.print("fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
+        try fmt_rt.print(err, "fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
         return null;
     }
     if (!(try isJsonObject(arena, arguments_json))) {

@@ -8112,6 +8112,88 @@ test("fx provider grok sends the Grok sign-outs that earlier logouts kept before
   }
 });
 
+// Before, `fx provider codex|grok` sent the kept sign-outs only before it
+// signed in: one refused then stayed kept after a sign-in that worked, while
+// `fx login` sends them again once it signed in.
+test("fx provider codex sends a kept sign-out refused before the sign-in again once it signed in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-provider-retry-after-"));
+  gateway = startFakeGateway([]);
+  // OpenAI refuses revocations until the sign-in page opens.
+  const codex: ReturnType<typeof startFakeChatGptOAuth> = startFakeChatGptOAuth({
+    get revokeStatus() {
+      return codex.requests.some((request) => request.path === "/oauth/authorize") ? 200 : 503;
+    },
+  });
+  chatgptOauth = codex;
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const selected = await runCodexLoginWithBrowser({
+    HOME: home,
+    AI_GATEWAY_API_KEY: ENV_TOKEN,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_NO_OPEN_BROWSER: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    ...codex.env,
+  }, ["provider", "codex"]);
+  expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+  expect(selected.stdout).toContain("Signed in with Codex.");
+  expect(selected.stderr).toBe("");
+  expect(codex.revocations().map((revocation) => revocation.form.token)).toEqual(["earlier-codex-refresh", "earlier-codex-refresh"]);
+  // Refused before the sign-in page, and sent again after it.
+  const paths = codex.requests.map((request) => request.path);
+  expect(paths.indexOf("/oauth/revoke")).toBeLessThan(paths.indexOf("/oauth/authorize"));
+  expect(paths.lastIndexOf("/oauth/revoke")).toBeGreaterThan(paths.indexOf("/oauth/authorize"));
+  expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+  expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+});
+
+test("fx provider grok sends a kept sign-out refused before the sign-in again once it signed in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-grok-provider-retry-after-"));
+  gateway = startFakeGateway([]);
+  // xAI refuses revocations until the sign-in page opens.
+  const grok: ReturnType<typeof startFakeGrokOAuth> = startFakeGrokOAuth({
+    get revokeStatus() {
+      return grok.requests.some((request) => request.path === "/oauth2/authorize") ? 200 : 503;
+    },
+  });
+  try {
+    const pending = writeKeptSignOuts(home, "grok-revocations.json", [
+      // The fake xAI confirms only the refresh tokens it issued; the new login gets "grok-refresh".
+      { saved_at_ms: Date.now() - 60_000, refresh_token: "grok-refresh-next" },
+    ]);
+    const selected = await runGrokLoginWithBrowser({
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      ...grok.env,
+    }, undefined, ["provider", "grok"]);
+    expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+    expect(selected.stdout).toContain("Signed in with Grok.");
+    expect(selected.stderr).toBe("");
+    const revoked = grok.requests.filter((request) => request.path === "/oauth2/revoke");
+    expect(revoked.map((request) => new URLSearchParams(request.body ?? "").get("token"))).toEqual(["grok-refresh-next", "grok-refresh-next"]);
+    // Refused before the sign-in page, and sent again after it.
+    const paths = grok.requests.map((request) => request.path);
+    expect(paths.indexOf("/oauth2/revoke")).toBeLessThan(paths.indexOf("/oauth2/authorize"));
+    expect(paths.lastIndexOf("/oauth2/revoke")).toBeGreaterThan(paths.indexOf("/oauth2/authorize"));
+    expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+    expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+  } finally {
+    grok.stop();
+  }
+});
+
 test("a kept sign-out older than 30 days is dropped without a request", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-kept-expired-"));
   const codex = startFakeChatGptOAuth();
@@ -11554,6 +11636,71 @@ tmuxTest(
       TIMEOUT,
     );
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "a /provider picker opened while the setup hub's team list loads redraws its rows when that list drops, with no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-hub-team-redraw-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    let teamCalls = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      // Call 1 answers the sign-in's team list; call 2 is the hub's Change team
+      // list, which waits until the test releases it.
+      teamsFor: async () => {
+        teamCalls += 1;
+        if (teamCalls === 2) await held;
+        return [
+          { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+          { id: "team_456", slug: "other-team", name: "Other Team" },
+        ];
+      },
+    });
+
+    try {
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+      await openProviderPicker(session);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => pane.includes("Vercel team · Search:") && pane.includes("Other Team"),
+        TIMEOUT,
+      );
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => /^› Vercel team/m.test(pane) && pane.includes("Connections"), TIMEOUT);
+
+      // Enter on the hub's Vercel team starts the Change team list, which is held.
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => teamCalls === 2 && pane.includes("loading teams..."), TIMEOUT);
+
+      // Esc closes the hub. The picker is opened while its list still loads.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Connections"), TIMEOUT);
+      await session.sendLiteral("/provider ");
+      await session.waitForText("loading teams...", TIMEOUT);
+
+      // Release the list. No key is sent: the drop alone must redraw the rows.
+      release();
+      await session.waitForPane(
+        (pane) =>
+          pane.includes("vercel") &&
+          pane.includes("codex") &&
+          pane.includes("grok") &&
+          !pane.includes("loading teams..."),
+        TIMEOUT,
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      release();
+    }
   },
   60_000,
 );

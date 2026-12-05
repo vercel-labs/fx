@@ -70,9 +70,11 @@ pub fn variables(identity: Identity) [3]Variable {
 
 /// The target `fx session` reads for `identity`: `<session>` for the agent at
 /// the top, `<session>/<names>` for a subagent. Null when it names no session.
-/// The caller owns the result.
-pub fn sessionTarget(alloc: std.mem.Allocator, identity: Identity) std.mem.Allocator.Error!?[]u8 {
+/// `error.InvalidSessionId` when the session id holds a `/`, which `fx
+/// session` would read as the start of the names. The caller owns the result.
+pub fn sessionTarget(alloc: std.mem.Allocator, identity: Identity) error{ OutOfMemory, InvalidSessionId }!?[]u8 {
     const session_id = nonEmpty(identity.session_id) orelse return null;
+    if (std.mem.findScalar(u8, session_id, '/') != null) return error.InvalidSessionId;
     const agent = nonEmpty(identity.agent) orelse return try alloc.dupe(u8, session_id);
     return try std.mem.concat(alloc, u8, &.{ session_id, "/", agent });
 }
@@ -171,4 +173,8 @@ test "a program's session target is its chat, with the subagent's names below it
     // Names without a chat name no session.
     try std.testing.expect(try sessionTarget(alloc, .{ .agent = "reviewer" }) == null);
     try std.testing.expect(try sessionTarget(alloc, .{ .session_id = "" }) == null);
+
+    // A session id with a `/` in it would read as the start of the names.
+    try std.testing.expectError(error.InvalidSessionId, sessionTarget(alloc, .{ .session_id = "chat-1/reviewer" }));
+    try std.testing.expectError(error.InvalidSessionId, sessionTarget(alloc, .{ .session_id = "chat-1/", .agent = "reviewer" }));
 }

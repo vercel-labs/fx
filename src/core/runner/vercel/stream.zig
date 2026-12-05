@@ -6,6 +6,7 @@
 //! this file.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
@@ -318,7 +319,7 @@ fn openCall(
     const url = transport.requestUrl(alloc, base, call.path) catch |err| return mapTransport(err);
     defer alloc.free(url);
     const uri = std.Uri.parse(url) catch return error.InvalidPath;
-    const authorization = try alloc.print("Bearer {s}", .{transport.bearerToken(base, real)});
+    const authorization = try fmt_rt.allocPrint(alloc, "Bearer {s}", .{transport.bearerToken(base, real)});
     defer secret.zeroAndFree(alloc, authorization);
 
     var connect: Connect = .{

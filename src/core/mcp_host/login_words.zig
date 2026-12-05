@@ -13,6 +13,7 @@
 //!
 //! `tests/tla/mcp_host/SignIn.tla` says when each reason can happen.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const discovery = @import("../../mcp/auth/discovery.zig");
 
@@ -116,9 +117,9 @@ pub fn refusal(arena: Allocator, name: []const u8, reason: Reason, which: Which)
     };
     const code = if (reason.code) |text| (if (isLogSafeCode(text)) text else "") else "";
     const description = if (reason.description) |text| try quoted(arena, text, max_description_bytes) else "";
-    if (code.len > 0 and description.len > 0) return try arena.print("{s} refused the {s} login ({s}: {s})", .{ server, what, code, description });
-    if (code.len > 0 or description.len > 0) return try arena.print("{s} refused the {s} login ({s})", .{ server, what, if (code.len > 0) code else description });
-    return try arena.print("{s} refused the {s} login", .{ server, what });
+    if (code.len > 0 and description.len > 0) return try fmt_rt.allocPrint(arena, "{s} refused the {s} login ({s}: {s})", .{ server, what, code, description });
+    if (code.len > 0 or description.len > 0) return try fmt_rt.allocPrint(arena, "{s} refused the {s} login ({s})", .{ server, what, if (code.len > 0) code else description });
+    return try fmt_rt.allocPrint(arena, "{s} refused the {s} login", .{ server, what });
 }
 
 /// What a server that waits for a login is short of, in a few words, for the
@@ -135,7 +136,7 @@ pub fn attention(reason: Reason) []const u8 {
 /// nothing to `needs login`.
 pub fn errorText(arena: Allocator, name: []const u8, reason: Reason) Allocator.Error!?[]const u8 {
     const sentence = try refusal(arena, name, reason, .saved) orelse return null;
-    return try arena.print("{s}.", .{sentence});
+    return try fmt_rt.allocPrint(arena, "{s}.", .{sentence});
 }
 
 fn safe(arena: Allocator, raw: []const u8, max: usize) Allocator.Error![]const u8 {
@@ -154,7 +155,7 @@ fn quoted(arena: Allocator, raw: []const u8, max: usize) Allocator.Error![]const
     }
     const text = try safe(arena, escaped.items, max);
     if (text.len == 0) return "";
-    return try arena.print("\"{s}\"", .{text});
+    return try fmt_rt.allocPrint(arena, "\"{s}\"", .{text});
 }
 
 /// An `error` that is a plain token, which may go in a log; anything else is

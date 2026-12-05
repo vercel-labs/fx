@@ -6,6 +6,7 @@
 //! comes from `fx_home`, which the host sets, never from model or tool input.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -259,7 +260,7 @@ pub fn isoTime(arena: std.mem.Allocator, now_s: i64) ![]const u8 {
     const day = epoch.getDaySeconds();
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return arena.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return fmt_rt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,

@@ -142,8 +142,14 @@ pub const RequestRecovery = struct {
     mutex: std.Io.Mutex = .init,
     // Everything below is guarded by `mutex`.
     state: recovery.State = .{},
-    /// Sends the module asked for, including the first: its attempt count.
+    /// Sends the module asked for in this process, including the first.
     attempts: u16 = 0,
+    /// The try number of the request's latest send, counted across the fx
+    /// processes it ran in (`recovery.currentTry`), or of the try a resume
+    /// cut off while it asks the user first. Kept after the module ends the
+    /// request, so `recovered` and `failed` name the try the status line
+    /// last named.
+    latest_try: u16 = 0,
     /// How the latest send goes out.
     send: Send = .{},
     /// The host showed a status for this request, so a success reports
@@ -364,6 +370,14 @@ pub const RequestRecovery = struct {
         }
         defer self.mutex.unlock(io);
         if (self.closed) return false;
+        // The person cancelled this turn: its cancel mark, which the close
+        // writes next, decides the next launch, and a clean record would say
+        // fx closed it instead (D108).
+        if (self.deps.cancel_intent) |flag| if (flag.load(.seq_cst)) {
+            self.closed = true;
+            debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=false reason=cancelled", .{});
+            return false;
+        };
         _ = self.stepLocked(.closing) catch |err| {
             debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
         };
@@ -626,7 +640,7 @@ pub const RequestRecovery = struct {
         self.host_showing = false;
         const recovered: types.RouteRecoveryStatus = .{
             .kind = .recovered,
-            .attempt = self.attempts,
+            .attempt = self.latest_try,
             .failure = self.last_failure,
         };
         defer self.saveStatusLocked(recovered);
@@ -667,7 +681,7 @@ pub const RequestRecovery = struct {
         self.host_showing = false;
         const failed_status: types.RouteRecoveryStatus = .{
             .kind = .failed,
-            .attempt = self.attempts,
+            .attempt = self.latest_try,
             .failure = self.last_failure,
         };
         self.deps.push_route_recovery_status(self.deps.ctx, failed_status) catch |err| {
@@ -892,6 +906,7 @@ pub const RequestRecovery = struct {
             .failed, .succeeded, .user_cancel => self.own_resend = null,
             else => {},
         }
+        if (plan.send != null or value == .start) self.latest_try = recovery.currentTry(&self.state);
         if (plan.send) |send| {
             self.attempts +|= 1;
             self.send = send;
@@ -902,10 +917,14 @@ pub const RequestRecovery = struct {
             };
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
-            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
+            // `attempt` counts this process's sends; `try` is the try of the
+            // request's latest send across processes, the one its reports
+            // name, kept after a step that ends the request.
+            debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} try={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
                 @tagName(value),
                 now_ms,
                 self.attempts,
+                self.latest_try,
                 if (plan.send != null) "true" else "false",
                 self.send.no_fast,
                 self.send.no_effort_updates,
@@ -937,17 +956,19 @@ pub const RequestRecovery = struct {
             // when the first failure exceeded the budget.
             .failed => {
                 if (self.record_live) {
-                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d}", .{
+                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d} try={d}", .{
                         if (self.last_failure) |cause| @tagName(cause) else "none",
                         self.attempts,
+                        self.latest_try,
                     });
                     _ = self.saveLocked(.clear);
                 }
                 self.recovery_shown = true;
                 self.budget_exhausted = true;
-                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} budget_ms={d}", .{
+                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} try={d} budget_ms={d}", .{
                     if (self.last_failure) |cause| @tagName(cause) else "none",
                     self.attempts,
+                    self.latest_try,
                     self.retry_budget_ms orelse 0,
                 });
             },
@@ -985,7 +1006,9 @@ pub const RequestRecovery = struct {
             debug_trace.eventf("recovery", "status_not_shown", self.trace_ctx, "need=content_filter reason=host_cannot_ask", .{});
             return;
         }
-        if (types.RouteRecoveryStatus.fromRecovery(status, self.attempts)) |converted| {
+        // A wait for try N reports N - 1, the sends so far, and try N on the
+        // wire reports N, counted across processes as the text counts them.
+        if (types.RouteRecoveryStatus.fromRecovery(status, recovery.currentTry(&self.state))) |converted| {
             var shown = converted;
             shown.failure = self.last_failure;
             self.recovery_shown = true;
@@ -1711,6 +1734,106 @@ test "a resumed request names its tries from the try that was cut off" {
     try std.testing.expectEqual(@as(?u16, 3), tryOf(request.takeOwnResend()));
 }
 
+/// The try a module status's text names, `(try N)`.
+fn namedTry(text: []const u8) ?usize {
+    const open = "(try ";
+    const start = (std.mem.find(u8, text, open) orelse return null) + open.len;
+    const end = std.mem.findScalarPos(u8, text, start, ')') orelse return null;
+    return std.fmt.parseInt(usize, text[start..end], 10) catch null;
+}
+
+test "a resumed request reports the try its status names" {
+    const Ending = enum { succeeds, fails, passes_budget };
+    for ([_]Ending{ .succeeds, .fails, .passes_budget }) |ending| {
+        var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+        defer fake.deinit();
+        const deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var first: recovery.State = .{};
+        const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        if (ending == .passes_budget) request.retry_budget_ms = recovery.min_test_retry_budget_ms;
+
+        _ = try request.start(false, .{ .record = on_the_wire });
+        switch (ending) {
+            .succeeds, .fails => {
+                _ = try request.failed(.{ .kind = .server });
+                _ = (try request.waitForSend()).?;
+                if (ending == .succeeds) try request.succeeded() else request.endWithError();
+            },
+            .passes_budget => {
+                _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+                try std.testing.expect(request.budgetExhausted());
+                request.endWithError();
+            },
+        }
+
+        // A wait for try N reports N - 1, the sends so far; try N on the
+        // wire reports N.
+        const statuses = fake.route_recovery_statuses.items;
+        try std.testing.expectEqualStrings("Resuming the interrupted request (try 2)", statuses[0].text.slice());
+        for (statuses[0 .. statuses.len - 1]) |status| {
+            const named = namedTry(status.text.slice()) orelse return error.TestUnexpectedResult;
+            const expected = if (status.kind == .waiting) named - 1 else named;
+            std.testing.expectEqual(expected, status.attempt) catch |err| {
+                std.debug.print("ending={s} status={s} attempt={d}\n", .{ @tagName(ending), status.text.slice(), status.attempt });
+                return err;
+            };
+        }
+        // The ending names the try of the request's latest send.
+        const last = statuses[statuses.len - 1];
+        const last_try: usize = if (ending == .passes_budget) 2 else 3;
+        try std.testing.expectEqual(@as(types.RouteRecoveryStatus.Kind, if (ending == .succeeds) .recovered else .failed), last.kind);
+        try std.testing.expectEqual(last_try, last.attempt);
+    }
+}
+
+test "a resumed request traces this process's sends beside the try its reports name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    // A host that saves the record, so the resend's record is live when the
+    // budget drops it.
+    fake.enable_recovery_record = true;
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var first: recovery.State = .{};
+    const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.retry_budget_ms = recovery.min_test_retry_budget_ms;
+
+    // The resume is this process's first send and the request's try 2; the
+    // budget then ends the request, which clears the module's state.
+    _ = try request.start(false, .{ .record = on_the_wire });
+    try std.testing.expect(request.sendRecord() == .save);
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    try std.testing.expect(request.budgetExhausted());
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.reader(std.testing.io, &read_buf);
+    const trace = try reader.interface.allocRemaining(alloc, std.Io.Limit.limited(64 * 1024));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=start now_ms=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, " attempt=1 try=2 send=true") != null);
+    try std.testing.expect(std.mem.find(u8, trace, " attempt=1 try=2 send=false") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "cause=server attempt=1 try=2 budget_ms=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=retry_budget_exhausted cause=server attempt=1 try=2") != null);
+}
+
 test "a failure past the retry budget makes no try of its own" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1901,6 +2024,28 @@ test "closing saves a clean record that resumes without a death, and nothing rep
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = fake.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
+}
+
+test "closing a request of a turn the person cancelled saves no clean record, and nothing after it does (D108)" {
+    defer RequestRecovery.resetClosingForTest();
+    var fake = recordingFake();
+    defer fake.deinit();
+    var deps = fake.deps();
+    var cancelled = std.atomic.Value(bool).init(true);
+    deps.cancel_intent = &cancelled;
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        // `tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel.
+        try std.testing.expectEqual(@as(usize, 0), RequestRecovery.closeActive());
+        try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
+        _ = try request.failed(.{ .kind = .dropped });
+        try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
+        try std.testing.expect(request.sendRecord() == .keep);
+    }
 }
 
 test "a yield saves a clean record that resumes without a death" {
@@ -2283,6 +2428,33 @@ test "an Enter as soon as a request's first question shows answers it" {
     try std.testing.expect(continue_flag.load(.seq_cst));
     try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
     try std.testing.expectEqual(@as(u16, 1), request.attempt());
+}
+
+test "a resume that opens on a question reports the try that was cut off" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    // A quota question after try 2, so the try differs from this process's
+    // sends, which are none.
+    var probe: recovery.State = .{};
+    _ = recovery.step(&probe, .{ .start = .{} }, 0);
+    _ = recovery.step(&probe, .{ .failed = .{ .kind = .server } }, 0);
+    try std.testing.expect(recovery.step(&probe, .tick, 60_000).send != null);
+    const record = recovery.step(&probe, .{ .failed = .{ .kind = .quota } }, 60_000).save.?;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .record = record }));
+    try std.testing.expectEqual(@as(u16, 0), request.attempt());
+    const asked = fake.route_recovery_statuses.items[0];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.need_user, asked.kind);
+    try std.testing.expectEqual(@as(usize, 2), asked.attempt);
+    // The request ends before it sends: its `failed` names the same try.
+    request.endWithError();
+    const last = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+    try std.testing.expectEqual(@as(usize, 2), last.attempt);
 }
 
 /// The record a request saves while it waits for a sign-in.

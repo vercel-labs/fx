@@ -2,6 +2,7 @@
 //! read loop, a deadline, and a kill that reaches everything it started.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
@@ -75,7 +76,7 @@ pub fn run(
         .pgid = 0,
     }, .{ .owner = owner }) catch |err| switch (err) {
         error.TooManyChildren => return refuseFull(alloc, request.argv),
-        else => return .{ .spawn_failed = try alloc.print("{s}: {s}", .{ request.argv[0], @errorName(err) }) },
+        else => return .{ .spawn_failed = try fmt_rt.allocPrint(alloc, "{s}: {s}", .{ request.argv[0], @errorName(err) }) },
     };
     var child = spawned.child;
     const slot = spawned.slot;

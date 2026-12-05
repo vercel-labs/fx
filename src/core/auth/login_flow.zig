@@ -1704,19 +1704,24 @@ fn take_login_session(
 }
 
 /// `fx teams`. `checker` checks each team before the list shows, as the TUI
-/// does; null skips the checks.
+/// does; null skips the checks. The caller sets `cancel_flag` to stop the
+/// team list and the checks, such as when the terminal hangs up; `runTeams`
+/// then returns `error.Cancelled` before it sends another request. A refresh
+/// of the login stops only until it starts to send
+/// (`oauth_transport.Cancellable` `cancel_until_sent`).
 pub fn runTeams(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     validator: TeamValidator,
     checker: ?TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
 ) !void {
-    var selection = try loadTeamSelection(alloc, transport);
+    var cancellable: oauth_transport.Cancellable = .{ .inner = transport, .cancel_flag = cancel_flag, .cancel_until_sent = true };
+    var selection = try loadTeamSelection(alloc, cancellable.provider());
     defer selection.deinit(alloc);
-    if (checker) |value| {
-        var cancel_flag = std.atomic.Value(bool).init(false);
-        try checkTeams(alloc, &selection, value, &cancel_flag);
-    }
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (checker) |value| try checkTeams(alloc, &selection, value, cancel_flag);
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     const selected_index = (try selectTeam(alloc, selection.teams.items, selection.currentTeam())) orelse
         return LoginError.NoTeams;
@@ -1787,11 +1792,11 @@ pub fn logout(
         if (before_revocation) |notice| notice.run(notice.context);
         revokeLoggedOutSession(alloc, transport, session) catch |err| {
             result.remote_revocation_failed = true;
-            result.retry_kept = local.kept and pending_revocation.retryable(err);
-            if (local.kept and !result.retry_kept) pending_revocation.forget(alloc, .fx_login, session.refresh_token);
+            result.retry_kept = local.kept != null and pending_revocation.retryable(err);
+            if (local.kept != null and !result.retry_kept) pending_revocation.forget(alloc, .fx_login, session.refresh_token);
             return result;
         };
-        if (local.kept) pending_revocation.forget(alloc, .fx_login, session.refresh_token);
+        if (local.kept != null) pending_revocation.forget(alloc, .fx_login, session.refresh_token);
     }
     return result;
 }
@@ -1803,9 +1808,10 @@ pub const LocalLogout = struct {
     /// Owned by the caller when set; release it with `Session.deinit` using
     /// the allocator passed to `logoutLocally`.
     session: ?oauth_session.Session = null,
-    /// Whether `session`'s tokens are kept to revoke later
-    /// (`pending_revocation`). Forget them once the revocation is confirmed.
-    kept: bool = false,
+    /// The lease this fx holds on `session`'s tokens, kept to revoke later
+    /// (`pending_revocation`), while it sends the revocation; null when they
+    /// were not kept. Forget them once the revocation is confirmed.
+    kept: ?pending_revocation.Lease = null,
 };
 
 /// Deletes the saved fx login session without contacting the issuer. Revoke
@@ -1813,7 +1819,7 @@ pub const LocalLogout = struct {
 pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
     var session: ?oauth_session.Session = null;
     var session_load_failed = false;
-    var kept = false;
+    var kept: ?pending_revocation.Lease = null;
     const delete_result = blk: {
         var mutation = (oauth_session.beginExistingMutation() catch {
             return LogoutError.SessionDeleteFailed;
@@ -1840,10 +1846,10 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
         }
         break :blk deleted;
     };
-    if (kept and !delete_result.session_deleted) {
+    if (kept != null and !delete_result.session_deleted) {
         // The login is still saved, so its tokens must not be revoked later.
         pending_revocation.forget(alloc, .fx_login, session.?.refresh_token);
-        kept = false;
+        kept = null;
     }
     return .{
         .result = .{

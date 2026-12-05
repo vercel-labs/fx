@@ -10,7 +10,7 @@ import {
 } from "./render-lab/analyzer";
 import { renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
-import { DEFAULT_UNSET_ENV_KEYS, tmuxAvailable } from "./tmux-helpers";
+import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmuxAvailable } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 120_000;
@@ -186,6 +186,50 @@ test("a render-lab pane starts without the names TmuxSession clears and keeps it
   expect(paneEnv.filter((row) => row.includes("=stale-"))).toEqual([]);
   expect(paneEnv).toContain("FX_PERMISSION_MODE=render-lab-own");
   expect(paneEnv).toContain(`HOME=${outDir}`);
+});
+
+// A pane starts from the tmux server's environment, not from the client that
+// asks for it, so a server that runs already with the developer's
+// FX_SOUND=max must not give it to fx.
+test.skipIf(SKIP)("a render-lab pane mutes fx on a tmux server that already runs with FX_SOUND=max", () => {
+  outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-pane-sound-test-"));
+  const socket = `fx-render-lab-sound-${process.pid}-${Date.now().toString(36)}`;
+  const envPath = join(outDir, "env.txt");
+  const configPath = join(outDir, "config.json");
+  const probe = join(outDir, "probe");
+  const quoted = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+  writeFileSync(
+    probe,
+    [
+      "#!/bin/sh",
+      `env > ${quoted(envPath)}`,
+      `${quoted(FX_BIN)} config list --json > ${quoted(configPath)} 2>&1`,
+      `tmux -L ${quoted(socket)} wait-for -S probe-done`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  try {
+    execFileSync("tmux", ["-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 60"], {
+      env: { ...fxChildEnv(), FX_SOUND: "max" },
+    });
+    const command = renderLabPaneCommand(probe, { HOME: outDir, FX_DISABLE_KEYCHAIN: "1" });
+    execFileSync("tmux", ["-L", socket, ...renderLabSessionArgs("render-lab", 80, 24, outDir, command)], {
+      env: fxChildEnv(),
+    });
+    // The probe signals once both files are written.
+    execFileSync("tmux", ["-L", socket, "wait-for", "probe-done"], { timeout: 30_000 });
+    const paneEnv = readFileSync(envPath, "utf8").split("\n");
+    expect(paneEnv).toContain("FX_SOUND=0");
+    const listed = JSON.parse(readFileSync(configPath, "utf8")) as { entries?: { key: string; value: unknown }[] };
+    const sound = (listed.entries ?? []).filter((entry) => entry.key.startsWith("sound."));
+    expect(sound.length).toBeGreaterThan(0);
+    expect(sound.filter((entry) => entry.value !== false)).toEqual([]);
+  } finally {
+    try {
+      execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "pipe" });
+    } catch {}
+  }
 });
 
 test("render-lab analyzer flags excess gap before transient activity", () => {
