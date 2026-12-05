@@ -190,6 +190,52 @@ test "toolUpdateContentText clips long output and guards unsafe bytes" {
     try std.testing.expectEqualStrings(denied_json, denied);
 }
 
+fn expectNoControlBytes(text: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    for (text, 0..) |byte, index| {
+        try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+        if (byte == 0xc2 and index + 1 < text.len) try std.testing.expect(text[index + 1] < 0x80 or text[index + 1] > 0x9f);
+    }
+}
+
+// A title is text fx writes for the client to show (`title` in the ACP tool
+// call), so a name or MCP title from outside fx shows its control bytes as
+// visible escapes; `name` and `rawInput` stay as the call sent them.
+test "an ACP tool call title escapes a tool name and an MCP title from outside fx" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{} };
+    const hostile = "evil\x1b]2;T\x07\x1b[31m\x1b]52;c;QQ==\x07\u{9b}\x7f\xff";
+
+    const unknown = try describeToolCall(registry, arena, .{ .id = "unknown", .name = hostile, .arguments_json = "{}" }, null);
+    try expectNoControlBytes(unknown.title);
+    try std.testing.expect(std.mem.find(u8, unknown.title, "\\x1b]2;T\\x07") != null);
+
+    const titled = try describeToolCall(registry, arena, .{ .id = "mcp", .name = "mcp_srv_tool", .arguments_json = "{}" }, .{
+        .server = try arena.dupe(u8, "srv"),
+        .tool = try arena.dupe(u8, "tool"),
+        .title = try arena.dupe(u8, hostile),
+    });
+    try expectNoControlBytes(titled.title);
+    try std.testing.expect(std.mem.find(u8, titled.title, "\\x1b]2;T\\x07") != null);
+
+    const untitled = try describeToolCall(registry, arena, .{ .id = "mcp", .name = "mcp_srv_tool", .arguments_json = "{}" }, .{
+        .server = try arena.dupe(u8, "srv"),
+        .tool = try arena.dupe(u8, hostile),
+    });
+    try expectNoControlBytes(untitled.title);
+    try std.testing.expect(std.mem.find(u8, untitled.title, "\\x1b]2;T\\x07") != null);
+
+    // Plain text reads as before.
+    try std.testing.expectEqualStrings("plain_tool", (try describeToolCall(registry, arena, .{ .id = "plain", .name = "plain_tool", .arguments_json = "{}" }, null)).title);
+    try std.testing.expectEqualStrings("Plain Title", (try describeToolCall(registry, arena, .{ .id = "mcp", .name = "mcp_srv_tool", .arguments_json = "{}" }, .{
+        .server = try arena.dupe(u8, "srv"),
+        .tool = try arena.dupe(u8, "tool"),
+        .title = try arena.dupe(u8, "Plain Title"),
+    })).title);
+}
+
 fn expectShellUpdateContent(expected: ?[]const u8, tool_name: []const u8, output: []const u8) !void {
     const actual = try shellUpdateContentText(std.testing.allocator, tool_name, output);
     defer if (actual) |text| std.testing.allocator.free(text);
