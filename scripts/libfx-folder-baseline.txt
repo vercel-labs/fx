@@ -69,9 +69,7 @@ src/libfx/agent/runtime/tests/support.zig -> src/tools/filesystem/edit_file.zig
 src/libfx/agent/runtime/tests/support.zig -> src/tools/filesystem/write_file.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/file_mutation.zig
-src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/tools/agent/ask_user_question.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/auth/secret.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_capabilities.zig
