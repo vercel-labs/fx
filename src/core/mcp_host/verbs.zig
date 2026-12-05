@@ -103,7 +103,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         if (std.mem.eql(u8, old, "resource") or std.mem.eql(u8, old, "prompt"))
             return moved(arena, "{} {} is gone: fx doesn't support MCP resources and prompts yet.", &.{ p, old });
         const command = surface.progWithArticle();
-        const shown_old = (try text_utils.encodeTerminalSafeInline(arena, old, std.math.maxInt(usize))).bytes;
+        const shown_old = (try text_utils.encodeTerminalSafe(arena, old, std.math.maxInt(usize))).bytes;
         if (settings_messages.closest(old, &verb_names)) |near|
             return usage(arena, null, "'{}' isn't {} command; did you mean {}?", &.{ shown_old, command, near });
         return usage(arena, null, "'{}' isn't {} command.", &.{ shown_old, command });
@@ -2248,6 +2248,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     try testing.expectEqualStrings("fx mcp list --connect is now fx mcp show NAME.", (try parse(a, .cli, &.{ "list", "--connect" })).moved);
     try testing.expectEqualStrings("fx mcp add needs a NAME.", (try parse(a, .cli, &.{"add"})).usage.message);
     try testing.expectEqualStrings("--env needs KEY=VALUE.", (try parse(a, .cli, &.{ "add", "--env", "NOEQ", "a", "--", "x" })).usage.message);
+    try testing.expectEqualStrings("'  bad\\x09cmd  ' isn't an fx mcp command.", (try parse(a, .cli, &.{"  bad\tcmd  "})).usage.message);
 
     // 5. writeUsage across both surfaces + all verbs
     var u_out: Writer.Allocating = .init(a);
