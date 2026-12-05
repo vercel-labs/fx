@@ -119,7 +119,7 @@ pub const settingsErrorText = setup_host.settingsErrorText;
 pub const runningBinaryPath = setup_host.runningBinaryPath;
 
 const consent = @import("consent.zig");
-pub const writeConsentForTest = consent.write;
+pub const writeConsentForTest = consent.writeLegacy;
 
 test {
     _ = @import("vercel/vercel.zig");
@@ -130,6 +130,8 @@ test {
     _ = @import("remote_slot.zig");
     _ = @import("consent.zig");
     _ = @import("setup_host.zig");
+    _ = @import("project.zig");
+    _ = @import("project_layer.zig");
 }
 
 test "setupPrompt includes fx path, settings, last destination, and no-guess rule" {

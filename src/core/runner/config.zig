@@ -24,11 +24,16 @@ pub const Diagnostic = struct {
 
 pub const ParseError = error{ InvalidSandboxConfig, OutOfMemory };
 
-const Rule = struct {
+/// Which file a rule comes from. A project rule's reason line names the
+/// project file, so the person sees that the repository chose the place.
+pub const RuleOrigin = enum { profile, project };
+
+pub const Rule = struct {
     /// The command pattern with surrounding whitespace removed. `decide.zig`
     /// matches it against the trimmed command.
     pattern: []const u8,
     target: Target,
+    origin: RuleOrigin = .profile,
 };
 
 const Workspace = struct {
@@ -383,6 +388,58 @@ fn parseRule(
         .pattern = pattern,
         .target = try parseTarget(arena, diagnostic, profiles, runner_text, runner_label),
     };
+}
+
+/// The `rules` of a project file, in the profile's shape. A rule may name
+/// `isolated:<profile>` only for a profile that `profile` defines.
+pub fn parseProjectRules(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    profile: *const Config,
+    value: std.json.Value,
+) ParseError![]const Rule {
+    const parsed = try parseRules(arena, diagnostic, profile.profiles, value);
+    const rules = try arena.dupe(Rule, parsed);
+    for (rules) |*rule| rule.origin = .project;
+    return rules;
+}
+
+/// A list of repo paths, checked as `bring_back` checks each folder's list.
+pub fn parseRepoPaths(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    value: std.json.Value,
+    label: []const u8,
+) ParseError![]const []const u8 {
+    return parsePaths(arena, diagnostic, value, label);
+}
+
+/// The config with `project_rules` after the profile's own rules, so a
+/// profile rule always wins, and an isolated folder floor still holds
+/// (`decide.zig` D2). The rule list lives in `arena`.
+pub fn withProjectRules(arena: std.mem.Allocator, cfg: Config, project_rules: []const Rule) std.mem.Allocator.Error!Config {
+    if (project_rules.len == 0) return cfg;
+    var merged = cfg;
+    merged.rules = try std.mem.concat(arena, Rule, &.{ cfg.rules, project_rules });
+    return merged;
+}
+
+/// The `bring_back` paths for a workspace root, with a project's paths added
+/// after the profile's, each path once. The list lives in `arena`.
+pub fn bringBackWith(
+    arena: std.mem.Allocator,
+    cfg: *const Config,
+    workspace_root: []const u8,
+    project_paths: []const []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    const profile_paths = bringBackFor(cfg, workspace_root);
+    if (project_paths.len == 0) return profile_paths;
+    var paths: std.ArrayList([]const u8) = .empty;
+    try paths.appendSlice(arena, profile_paths);
+    for (project_paths) |path| {
+        if (!contains(paths.items, path)) try paths.append(arena, path);
+    }
+    return paths.items;
 }
 
 fn parseWorkspaces(
@@ -1102,4 +1159,24 @@ test "dot-prefixed names and plain nested paths stay valid" {
     try std.testing.expectEqualStrings(".env", paths[1]);
     try std.testing.expectEqualStrings("a/b.c", paths[2]);
     try std.testing.expectEqualStrings(".github/workflows", paths[3]);
+}
+
+test "a project's bring_back paths join the profile's for the root, each once, and project rules follow the profile's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: Diagnostic = .{};
+    const cfg = try parse(arena, "{\"rules\":[{\"command\":\"ls\",\"runner\":\"local\"}],\"bring_back\":{\"/w/repo\":[\"out/a\",\"out/b\"]}}", "/Users/example", &diagnostic);
+    const paths = try bringBackWith(arena, &cfg, "/w/repo", &.{ "out/b", "zig-out/bin/fx" });
+    try std.testing.expectEqual(@as(usize, 3), paths.len);
+    try std.testing.expectEqualStrings("out/a", paths[0]);
+    try std.testing.expectEqualStrings("out/b", paths[1]);
+    try std.testing.expectEqualStrings("zig-out/bin/fx", paths[2]);
+    try std.testing.expectEqual(@as(usize, 1), (try bringBackWith(arena, &cfg, "/w/other", &.{"zig-out/bin/fx"})).len);
+
+    const project_rules = [_]Rule{.{ .pattern = "zig *", .target = .{ .placement = .remote }, .origin = .project }};
+    const merged = try withProjectRules(arena, cfg, &project_rules);
+    try std.testing.expectEqual(@as(usize, 2), merged.rules.len);
+    try std.testing.expectEqual(RuleOrigin.profile, merged.rules[0].origin);
+    try std.testing.expectEqual(RuleOrigin.project, merged.rules[1].origin);
 }

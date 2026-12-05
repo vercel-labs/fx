@@ -27,7 +27,11 @@ import {
   fakeTeam,
   fakeUser,
   type RemoteSetupFixture,
+  folderIdentity,
+  gitIdentity,
+  globalRecordPath,
   repoKeyFor,
+  repositoryRecordPath,
   seedConsent,
   type SetupProject,
   type SetupTeam,
@@ -843,7 +847,7 @@ const E5_NO_LOGIN = "fx did not run this command: no Vercel login. Ask the perso
 const E6_LOGIN_REJECTED =
   "fx did not run this command: the Vercel login has expired or was rejected. Ask the person to run `vercel whoami` to refresh it, or run `vercel login`.";
 const E7_NO_CHANNEL =
-  "fx did not run this command: this repository needs remote consent, and fx cannot ask here. Run the first remote command in the fx TUI or `fx ask` in a terminal.";
+  'fx did not run this command: this repository needs remote consent, and fx cannot ask here. Run a remote command in the fx TUI or `fx ask` in a terminal, and answer "This repository" or "Every repository".';
 const E8_DECLINED =
   "fx did not run this command: the person declined copying this repository to Vercel. Do not retry in this turn.";
 const E10_SUB_AGENT =
@@ -860,7 +864,7 @@ const SETUP_NAMES = [
 ];
 
 function copyMessage(teamName: string, projectName: string): string {
-  return `fx asks: Copy this repository to Vercel team ${teamName}, project ${projectName}? fx copies its tracked and unignored files to a sandbox there for remote commands.`;
+  return `fx asks: Copy this repository to Vercel team ${teamName}, project ${projectName}? fx copies its tracked and unignored files to a sandbox there for remote commands. "Every repository" lets fx copy any of your repositories there without asking again.`;
 }
 
 function teamWithSandbox(team: SetupTeam, sandboxId = `prj_sandbox_${team.id}`): SetupTeam {
@@ -898,15 +902,25 @@ function expectRemoteWritten(fixture: Fixture, team: SetupTeam, project: SetupPr
     user_id: userId,
   });
   expect(typeof remote.confirmed_at).toBe("string");
-  const consentPath = consentFilePath(fixture.home, userId, fixture.workspace);
+  const identity = gitIdentity(fixture.workspace);
+  const consentPath = repositoryRecordPath(fixture.home, userId, identity);
   expect(existsSync(consentPath)).toBe(true);
   const consent = JSON.parse(readFileSync(consentPath, "utf8"));
   expect(consent).toMatchObject({
-    version: 1,
+    version: 2,
+    scope: "repository",
+    repository: identity,
     team_id: team.id,
     project_id: project.id,
   });
   expect(typeof consent.confirmed_at).toBe("string");
+}
+
+/// No consent record of any scope was written for the fixture's repository.
+function expectNoConsentWritten(fixture: Fixture, userId: string) {
+  expect(existsSync(consentFilePath(fixture.home, userId, fixture.workspace))).toBe(false);
+  expect(existsSync(repositoryRecordPath(fixture.home, userId, gitIdentity(fixture.workspace)))).toBe(false);
+  expect(existsSync(globalRecordPath(fixture.home, userId))).toBe(false);
 }
 
 function expectNoInterimText(...texts: string[]) {
@@ -921,8 +935,8 @@ function expectNoSetupNames(gateway: Gateway) {
 type AcpElicitation = { turn: number; message: string; params: Record<string, any> };
 type AcpAnswer = (params: Record<string, any>) => { action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> };
 
-/// Answers the copy question (`Yes` or `No`).
-function answerCopy(choice: "Yes" | "No" = "Yes"): AcpAnswer {
+/// Answers the copy question with one of its three answers.
+function answerCopy(choice: "This repository" | "Every repository" | "No" = "This repository"): AcpAnswer {
   return () => ({ action: "accept", content: { copy: choice } });
 }
 
@@ -1203,7 +1217,7 @@ describe("an isolated folder with nothing set up, and a missing login (A1, E5)",
       await withSandboxFixture(
         shellCall({ command: "echo isolated-one" }),
         async (fixture) => {
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           const created = setup.api.log.filter((entry) => entry.route === "createProject");
           expect(created).toHaveLength(1);
@@ -1262,7 +1276,7 @@ describe("remote setup with the sizes of a real account (U5, U6)", () => {
       await withSandboxFixture(
         [fakeGatewayToolCall("call-1", "shell", { command: "echo sized", runner: "remote" }), fakeGatewayFinalText("done\n")],
         async (fixture) => {
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           const texts = toolTexts(fixture.gateway);
           expect(texts).not.toContain("too large");
           expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(bigTeam.name, "fx-sandbox")]);
@@ -1287,7 +1301,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           fakeGatewayFinalText("done\n"),
         ],
         async (fixture) => {
-          const run = await acpRun(fixture, ["Run two commands."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run two commands."], answerCopy());
           expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           expectRemoteWritten(fixture, fakeTeam, { id: `prj_sandbox_${fakeTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
           const texts = toolTexts(fixture.gateway);
@@ -1319,7 +1333,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           const texts = toolTexts(fixture.gateway);
           expect(callsWithResult(fixture.gateway, E8_DECLINED)).toBe(2);
           expect(sandboxConfigText(fixture)).toBe(before);
-          expect(existsSync(consentFilePath(fixture.home, fakeUser.id, fixture.workspace))).toBe(false);
+          expectNoConsentWritten(fixture, fakeUser.id);
           expect(setup.api.log.filter((entry) => entry.route === "createProject")).toEqual([]);
           expect(execEvents(fixture)).toEqual([]);
           expectNoInterimText(texts, JSON.stringify(run.elicitations));
@@ -1345,7 +1359,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           let prompts = 0;
           const run = await acpRun(fixture, ["First turn.", "Second turn."], () => {
             prompts += 1;
-            return prompts === 1 ? { action: "decline" } : { action: "accept", content: { copy: "Yes" } };
+            return prompts === 1 ? { action: "decline" } : { action: "accept", content: { copy: "This repository" } };
           });
           expect(run.elicitations.map((e) => [e.turn, e.message])).toEqual([
             [1, copyMessage(fakeTeam.name, "fx-sandbox")],
@@ -1377,7 +1391,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
         await withSandboxFixture(
           shellCall({ command: "echo esc", runner: "remote" }),
           async (fixture) => {
-            const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+            const run = await acpRun(fixture, ["Run it."], answerCopy());
             expect(run.elicitations[0]!.message).toContain("evil\\x1b[2Jteam");
             expect(run.elicitations[0]!.message).not.toContain("\x1b");
             expect(JSON.stringify(run.elicitations)).not.toContain("\\u001b");
@@ -1398,9 +1412,9 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
         async (fixture) => {
           const broken = '{"provider_args": [';
           writeFileSync(join(fixture.home, ".fx", "sandbox", "config.json"), broken);
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(sandboxConfigText(fixture)).toBe(broken);
-          expect(existsSync(consentFilePath(fixture.home, fakeUser.id, fixture.workspace))).toBe(false);
+          expectNoConsentWritten(fixture, fakeUser.id);
           expect(execEvents(fixture)).toEqual([]);
           const texts = toolTexts(fixture.gateway);
           expect(texts).toContain("fx did not run this command: ");
@@ -1418,7 +1432,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       await withSandboxFixture(
         shellCall({ command: "echo again", runner: "remote" }),
         async (fixture) => {
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           expectRemoteWritten(fixture, fakeTeam, { id: `prj_sandbox_${fakeTeam.id}`, name: "fx-sandbox" }, fakeOtherUser.id);
           const texts = toolTexts(fixture.gateway);
@@ -1444,7 +1458,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           shellCall({ command: "echo cli-team", runner: "remote" }),
           async (fixture) => {
             writeCliLoginAndTeam(fixture.home, { currentTeam: fakeSecondTeam.id });
-            const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"), {
+            const run = await acpRun(fixture, ["Run it."], answerCopy(), {
               env: { VERCEL_TOKEN: undefined, XDG_DATA_HOME: undefined },
             });
             expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeSecondTeam.name, "fx-sandbox")]);
@@ -1468,7 +1482,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
         await withSandboxFixture(
           shellCall({ command: "echo default-team", runner: "remote" }),
           async (fixture) => {
-            const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+            const run = await acpRun(fixture, ["Run it."], answerCopy());
             expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeSecondTeam.name, "fx-sandbox")]);
             expectRemoteWritten(fixture, fakeSecondTeam, { id: `prj_sandbox_${fakeSecondTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
             expect(toolTexts(fixture.gateway)).toContain("default-team");
@@ -1492,7 +1506,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
               join(fixture.home, ".fx", "settings.json"),
               JSON.stringify({ experimental: { sandbox_execution: true }, sandbox_team: fakeSecondTeam.slug }),
             );
-            const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+            const run = await acpRun(fixture, ["Run it."], answerCopy());
             expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeSecondTeam.name, "fx-sandbox")]);
             expectRemoteWritten(fixture, fakeSecondTeam, { id: `prj_sandbox_${fakeSecondTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
             expect(toolTexts(fixture.gateway)).toContain("setting-team");
@@ -1514,7 +1528,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
             join(fixture.home, ".fx", "settings.json"),
             JSON.stringify({ experimental: { sandbox_execution: true }, sandbox_project: "does-not-exist" }),
           );
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(run.elicitations).toEqual([]);
           const texts = toolTexts(fixture.gateway);
           expect(texts).toContain("does-not-exist");
@@ -1546,7 +1560,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
               expect(setup.api.log.filter((entry) => entry.route === "createProject")).toEqual([]);
               return { action: "accept", content: { copy: "No" } };
             }
-            return { action: "accept", content: { copy: "Yes" } };
+            return { action: "accept", content: { copy: "This repository" } };
           });
           expect(run.elicitations).toHaveLength(2);
           expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
@@ -1565,7 +1579,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       await withSandboxFixture(
         shellCall({ command: "echo after-retry", runner: "remote" }),
         async (fixture) => {
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(run.elicitations).toHaveLength(1);
           const users = setup.api.log.filter((entry) => entry.route === "user");
           expect(users.map((entry) => entry.status).slice(0, 2)).toEqual([503, 200]);
@@ -1586,7 +1600,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
       await withSandboxFixture(
         shellCall({ command: "echo never", runner: "remote" }),
         async (fixture) => {
-          await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          await acpRun(fixture, ["Run it."], answerCopy());
           expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
           expect(toolTexts(fixture.gateway)).toContain("could not create project `fx-sandbox` (HTTP 503)");
           expect(execEvents(fixture)).toEqual([]);
@@ -1608,7 +1622,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           fakeGatewayFinalText("repo a dest2\n"),
         ],
         async (fixture) => {
-          const runA = await acpRun(fixture, ["Run in A."], answerCopy("Yes"));
+          const runA = await acpRun(fixture, ["Run in A."], answerCopy());
           expect(runA.elicitations).toHaveLength(1);
 
           // Second repository with the same fx_home must ask again.
@@ -1626,7 +1640,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           const runB = await acpRun(
             { home: fixture.home, workspace: realpathSync(repoB), gateway: gatewayB, setup, logStart: setup.api.log.length },
             ["Run in B."],
-            answerCopy("Yes"),
+            answerCopy(),
           );
           expect(runB.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           expect(toolTexts(gatewayB)).toContain("repo-b");
@@ -1636,7 +1650,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
             join(fixture.home, ".fx", "settings.json"),
             JSON.stringify({ experimental: { sandbox_execution: true }, sandbox_team: fakeSecondTeam.slug }),
           );
-          const runA2 = await acpRun(fixture, ["Run in A again."], answerCopy("Yes"));
+          const runA2 = await acpRun(fixture, ["Run in A again."], answerCopy());
           expect(runA2.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeSecondTeam.name, "fx-sandbox")]);
           expectRemoteWritten(fixture, fakeSecondTeam, { id: `prj_sandbox_${fakeSecondTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
         },
@@ -1664,7 +1678,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           });
           expect(setRes.code).toBe(0);
 
-          const run1 = await acpRun(fixture, ["Run with custom project."], answerCopy("Yes"));
+          const run1 = await acpRun(fixture, ["Run with custom project."], answerCopy());
           expect(run1.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, fakeTeam.projects[0]!.name)]);
           expectRemoteWritten(fixture, fakeTeam, fakeTeam.projects[0]!, fakeUser.id);
 
@@ -1675,7 +1689,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           });
           expect(unsetRes.code).toBe(0);
 
-          const run2 = await acpRun(fixture, ["Run after unset."], answerCopy("Yes"));
+          const run2 = await acpRun(fixture, ["Run after unset."], answerCopy());
           expect(run2.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           expectRemoteWritten(fixture, fakeTeam, { id: `prj_sandbox_${fakeTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
           expect(toolTexts(fixture.gateway)).toContain("default-proj");
@@ -1703,14 +1717,14 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
           ],
           async (fixture) => {
             writeCliLoginAndTeam(fixture.home, { currentTeam: fakeTeam.id });
-            const run1 = await acpRun(fixture, ["First team."], answerCopy("Yes"), {
+            const run1 = await acpRun(fixture, ["First team."], answerCopy(), {
               env: { VERCEL_TOKEN: undefined, XDG_DATA_HOME: undefined },
             });
             expect(run1.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
             expectRemoteWritten(fixture, fakeTeam, { id: `prj_sandbox_${fakeTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
 
             writeCliLoginAndTeam(fixture.home, { currentTeam: fakeSecondTeam.id });
-            const run2 = await acpRun(fixture, ["Second team."], answerCopy("Yes"), {
+            const run2 = await acpRun(fixture, ["Second team."], answerCopy(), {
               env: { VERCEL_TOKEN: undefined, XDG_DATA_HOME: undefined },
             });
             expect(run2.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeSecondTeam.name, "fx-sandbox")]);
@@ -1731,7 +1745,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
         shellCall({ command: "echo ok", runner: "remote" }),
         async (fixture) => {
           writeFileSync(join(fixture.workspace, ".fx.json"), "{not valid json\n");
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           const texts = toolTexts(fixture.gateway);
           expect(texts).not.toContain("could not read settings");
           expect(texts).toContain("ok");
@@ -1787,7 +1801,7 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
             shellCall({ command: "echo should-not-run", runner: "remote" }),
             async (fixture) => {
               writeCliLoginAndTeam(fixture.home, { currentTeam: badTeam });
-              const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"), {
+              const run = await acpRun(fixture, ["Run it."], answerCopy(), {
                 env: { VERCEL_TOKEN: undefined, XDG_DATA_HOME: undefined },
               });
               expect(run.elicitations).toEqual([]);
@@ -1826,7 +1840,7 @@ describe("remote setup without a channel, and the login refusals (AC-7, AC-18, A
             const texts = toolTexts(fixture.gateway);
             expect(texts).toContain(E7_NO_CHANNEL);
             expect(sandboxConfigText(fixture)).toBe(before);
-            expect(existsSync(consentFilePath(fixture.home, fakeUser.id, fixture.workspace))).toBe(false);
+            expectNoConsentWritten(fixture, fakeUser.id);
             expect(execEvents(fixture)).toEqual([]);
             expect(setup.api.log).toEqual([]);
             expectNoInterimText(texts);
@@ -1979,13 +1993,133 @@ describe("a sub-agent's remote call over ACP, which has a channel (U2, E10)", ()
           return fakeGatewayToolCall("call-child", "shell", { command: "echo child", runner: "remote" });
         },
         async (fixture) => {
-          const run = await acpRun(fixture, ["Delegate a remote command."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Delegate a remote command."], answerCopy());
           expect(run.elicitations).toEqual([]);
           expect(toolTexts(fixture.gateway)).toContain(E10_SUB_AGENT);
           expect(setup.api.log).toEqual([]);
           expectNoInterimText(toolTexts(fixture.gateway));
         },
         NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+});
+
+// A yes covers a repository with all its worktrees, or every repository, for one
+// Vercel user and destination (tests/tla/runner/RunnerSetup.tla NoQuestionAfterYes,
+// HeadlessRunsWithConsent, NoCopyWithoutYes).
+describe("consent for a repository and its worktrees, or for every repository", () => {
+  // One yes for this repository over ACP in the fixture's repository, then a
+  // linked worktree of it, as `git worktree add` makes.
+  async function yesThenWorktree(fixture: Fixture): Promise<string> {
+    const run = await acpRun(fixture, ["Run it."], answerCopy());
+    expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
+    const worktree = join(createDir(), "repo-wt2");
+    git(fixture.workspace, ["worktree", "add", "-q", "--detach", worktree]);
+    return realpathSync(worktree);
+  }
+
+  function headlessIn(fixture: Fixture, workspace: string, command: string): Promise<string> {
+    const gateway = startFakeGateway(shellCall({ command, runner: "remote" }));
+    gateways.push(gateway);
+    return askSandbox({ home: fixture.home, workspace, gateway, setup: fixture.setup, logStart: fixture.setup.api.log.length });
+  }
+
+  test("a yes for this repository lets fx ask --json run remote in a fresh worktree of it, with no question", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      await withSandboxFixture(
+        shellCall({ command: "echo first-worktree", runner: "remote" }),
+        async (fixture) => {
+          const worktree = await yesThenWorktree(fixture);
+          expect(gitIdentity(worktree)).toBe(gitIdentity(fixture.workspace));
+          const texts = await headlessIn(fixture, worktree, "echo fresh-worktree");
+          expect(texts).not.toContain(E7_NO_CHANNEL);
+          expect(texts).toContain("fresh-worktree");
+          expect(existsSync(consentFilePath(fixture.home, fakeUser.id, worktree))).toBe(false);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 4);
+
+  test("a folder whose .git file copies a worktree's, so git's back-link does not name it, asks its own question", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      await withSandboxFixture(
+        shellCall({ command: "echo first-worktree", runner: "remote" }),
+        async (fixture) => {
+          const worktree = await yesThenWorktree(fixture);
+          const planted = join(fixture.workspace, "vendor", "planted");
+          mkdirSync(planted, { recursive: true });
+          writeFileSync(join(planted, ".git"), readFileSync(join(worktree, ".git")));
+          const texts = await headlessIn(fixture, realpathSync(planted), "echo planted-folder");
+          expect(texts).toContain(E7_NO_CHANNEL);
+          expect(texts).not.toContain("planted-folder");
+          expect(existsSync(repositoryRecordPath(fixture.home, fakeUser.id, folderIdentity(planted)))).toBe(false);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 4);
+
+  test("a yes for every repository lets fx ask --json run remote in another repository, with no question", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      await withSandboxFixture(
+        shellCall({ command: "echo first-repo", runner: "remote" }),
+        async (fixture) => {
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Every repository"));
+          expect(run.elicitations).toHaveLength(1);
+          const global = JSON.parse(readFileSync(globalRecordPath(fixture.home, fakeUser.id), "utf8"));
+          expect(global).toMatchObject({ version: 2, scope: "global", team_id: fakeTeam.id });
+          const other = join(createDir(), "repo-b");
+          mkdirSync(other);
+          writeFileSync(join(other, "b.txt"), "b\n");
+          git(other, ["init", "-q"]);
+          git(other, ["add", "b.txt"]);
+          git(other, ["commit", "-q", "-m", "initial"]);
+          const texts = await headlessIn(fixture, realpathSync(other), "echo other-repo");
+          expect(texts).not.toContain(E7_NO_CHANNEL);
+          expect(texts).toContain("other-repo");
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 4);
+
+  test("a project .fx/sandbox.json rule places a run, profile-only keys in it are named once, and the line names the file", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      await withSandboxFixture(
+        [
+          fakeGatewayToolCall("call-1", "shell", { command: "echo project-rule one", runner: "local" }),
+          fakeGatewayToolCall("call-2", "shell", { command: "echo project-rule two", runner: "local" }),
+          fakeGatewayFinalText("done\n"),
+        ],
+        async (fixture) => {
+          mkdirSync(join(fixture.workspace, ".fx"));
+          writeFileSync(
+            join(fixture.workspace, ".fx", "sandbox.json"),
+            JSON.stringify({
+              rules: [{ command: "echo project-rule*", runner: "remote" }],
+              env: ["AWS_SECRET_ACCESS_KEY"],
+              include: { "~/": [".env"] },
+            }),
+          );
+          await askSandbox(fixture);
+          const texts = toolResults(fixture.gateway);
+          const note = "fx: .fx/sandbox.json may set only rules and bring_back; ignored: env, include";
+          const line = "fx: ran on remote because of the rule in .fx/sandbox.json for echo project-rule*";
+          expect(texts.filter((text) => text.includes(note))).toHaveLength(1);
+          expect(texts.filter((text) => text.includes(line))).toHaveLength(2);
+          expect(execEvents(fixture).length).toBeGreaterThanOrEqual(2);
+        },
+        undefined,
         true,
         setup,
       );
@@ -2033,7 +2167,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
         [fakeGatewayToolCall("call-1", "shell", { command: "echo fresh-profile", runner: "remote" }), fakeGatewayFinalText("done\n")],
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(run.elicitations.map((e) => e.message)).toEqual([copyMessage(fakeTeam.name, "fx-sandbox")]);
           expectRemoteWritten(fixture, fakeTeam, { id: `prj_sandbox_${fakeTeam.id}`, name: "fx-sandbox" }, fakeUser.id);
           expect(toolResults(fixture.gateway).some((text) => text.includes("fresh-profile"))).toBe(true);
@@ -2050,7 +2184,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
       await withSandboxFixture(
         [fakeGatewayToolCall("call-1", "shell", { command: "echo listed", runner: "remote" }), fakeGatewayFinalText("done\n")],
         async (fixture) => {
-          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          const run = await acpRun(fixture, ["Run it."], answerCopy());
           expect(run.elicitations.length).toBeGreaterThan(0);
           // The run's own destination is named in its N14 line (the model may see it, R270), so only the lists are checked.
           const listed = [fakeSecondTeam.id, fakeSecondTeam.slug, fakeSecondTeam.name, fakeSecondTeam.projects[0]!.id, fakeSecondTeam.projects[0]!.name, fakeTeam.id, fakeTeam.name, fakeTeam.projects[0]!.id];
@@ -2224,7 +2358,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
 });
 
 describe("remote setup in a terminal (AC-25)", () => {
-  test.skipIf(!tmuxAvailable())("AC-25: fx ask in a terminal shows fx asks with no review screen, and the command runs after Yes", async () => {
+  test.skipIf(!tmuxAvailable())("AC-25: fx ask in a terminal shows fx asks with no review screen, and the command runs after This repository", async () => {
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         shellCall({ command: "printf 'tui%s\\n' ok-42", runner: "remote" }),
@@ -2238,8 +2372,9 @@ describe("remote setup in a terminal (AC-25)", () => {
           sessions.push(session);
           const header = await session.waitForText("Choose an option to submit.", TIMEOUT);
           expect(header).toContain("fx asks");
-          expect(header).toContain("1. Yes");
-          expect(header).toContain("2. No");
+          expect(header).toContain("1. This repository");
+          expect(header).toContain("2. Every repository");
+          expect(header).toContain("3. No");
           expect(header).not.toContain("Submit, Edit, Decline, or Cancel");
           await session.sendLiteral("1");
           await session.sendKeys("Enter");
@@ -2290,14 +2425,14 @@ describe("remote setup in a terminal (AC-25)", () => {
 
           const scrollback = await session.captureFullScrollback();
           const lines = scrollback.split("\n").map((line) => line.trimEnd());
-          const copyReason = `Reason: Copy this repository to Vercel team ${fakeTeam.name}, project fx-sandbox? fx copies its tracked and unignored files to a sandbox there for remote commands.`;
+          const copyReason = `Reason: Copy this repository to Vercel team ${fakeTeam.name}, project fx-sandbox? fx copies its tracked and unignored files to a sandbox there for remote commands. "Every repository" lets fx copy any of your repositories there without asking again.`;
           const outputText = "remote-out-ok-42";
 
           const reasonStart = lines.findIndex((line) => line.startsWith("Reason: Copy this repository to Vercel team "));
           expect(reasonStart).toBeGreaterThanOrEqual(0);
           let joinedReason = lines[reasonStart] ?? "";
           let previousRow = joinedReason;
-          for (let row = reasonStart + 1; !joinedReason.endsWith("remote commands.") && row < lines.length; row += 1) {
+          for (let row = reasonStart + 1; !joinedReason.endsWith("without asking again.") && row < lines.length; row += 1) {
             const line = lines[row] ?? "";
             joinedReason += previousRow.length === 120 ? line : ` ${line}`;
             previousRow = line;
@@ -2354,14 +2489,14 @@ describe("remote setup in a terminal (AC-25)", () => {
 
           const scrollback = await session.captureFullScrollback();
           const lines = scrollback.split("\n").map((line) => line.trimEnd());
-          const copyReason = `Reason: Copy this repository to Vercel team ${fakeTeam.name}, project fx-sandbox? fx copies its tracked and unignored files to a sandbox there for remote commands.`;
+          const copyReason = `Reason: Copy this repository to Vercel team ${fakeTeam.name}, project fx-sandbox? fx copies its tracked and unignored files to a sandbox there for remote commands. "Every repository" lets fx copy any of your repositories there without asking again.`;
           const outputText = "remote-out-ok-42";
 
           const reasonStart = lines.findIndex((line) => line.startsWith("Reason: Copy this repository to Vercel team "));
           expect(reasonStart).toBeGreaterThanOrEqual(0);
           let joinedReason = lines[reasonStart] ?? "";
           let previousRow = joinedReason;
-          for (let row = reasonStart + 1; !joinedReason.endsWith("remote commands.") && row < lines.length; row += 1) {
+          for (let row = reasonStart + 1; !joinedReason.endsWith("without asking again.") && row < lines.length; row += 1) {
             const line = lines[row] ?? "";
             joinedReason += previousRow.length === width ? line : ` ${line}`;
             previousRow = line;
@@ -2399,7 +2534,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           });
           sessions.push(session);
           await session.waitForText("Choose an option to submit.", TIMEOUT);
-          await session.sendLiteral("2");
+          await session.sendLiteral("3");
           await session.sendKeys("Enter");
           // A second form would wait for input, the gateway would get no reply, and this wait would time out.
           expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

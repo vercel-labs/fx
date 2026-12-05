@@ -6,8 +6,13 @@
 # These model the code in src/core/runner/. The driver in
 # ../drivers/runner/ runs the built fx along them only with --next.
 #
-# runner-setup-one-call.cfg, runner-setup.cfg, runner-setup-sub.cfg and
-# remote-run.cfg are the design and must pass. The one-call config takes every
+# runner-setup-one-call.cfg, runner-setup.cfg, runner-setup-sub.cfg, the
+# runner-setup-scopes-* configs and remote-run.cfg are the design and must
+# pass. The scopes configs put the two calls in two worktrees of one
+# repository, in a repository and a folder that claims it without git's
+# back-link, or in two repositories, with answers for this repository and for
+# every repository. The runner-setup-current-* configs are fx before consent
+# scopes, which keyed consent by the folder, and must break the rule they name. The one-call config takes every
 # runner request, rule, floor, login, record and destination state. The
 # two-call configs take one remote request per call in two repositories, and
 # every login, consent record, remote slot and sandbox state, so each call can
@@ -19,6 +24,8 @@
 #   runner-setup-mutation-request-beats-rule      RuleWins
 #   runner-setup-mutation-fallback-local          NoLocalFallback
 #   runner-setup-mutation-launch-without-consent  NoCopyWithoutConsent
+#   runner-setup-mutation-no-backlink             NoCopyWithoutYes
+#   runner-setup-mutation-scope-swap              NoCopyWithoutYes
 #   runner-setup-mutation-create-before-yes       NoVercelWriteBeforeYes
 #   runner-setup-mutation-consent-on-decline      ConsentOnlyByPerson
 #   runner-setup-mutation-headless-prompt         NoPromptWithoutChannel
@@ -78,6 +85,13 @@ tlc_verdicts "$@" <<'VERDICTS'
 RunnerSetup runner-setup-one-call -
 RunnerSetup runner-setup -
 RunnerSetup runner-setup-sub -
+RunnerSetup runner-setup-scopes-one-repo -
+RunnerSetup runner-setup-scopes-planted -
+RunnerSetup runner-setup-scopes-two-repos -
+RunnerSetup runner-setup-current-worktree-key NoQuestionAfterYes
+RunnerSetup runner-setup-current-worktree-key-sub-agent HeadlessRunsWithConsent
+RunnerSetup runner-setup-mutation-no-backlink NoCopyWithoutYes
+RunnerSetup runner-setup-mutation-scope-swap NoCopyWithoutYes
 RunnerSetup runner-setup-mutation-request-beats-floor IsolatedFloor
 RunnerSetup runner-setup-mutation-request-beats-rule RuleWins
 RunnerSetup runner-setup-mutation-fallback-local NoLocalFallback

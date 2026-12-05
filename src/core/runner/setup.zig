@@ -77,12 +77,14 @@ pub const CopyPrompt = struct {
 pub const Creating = struct {
     owner: Owner,
     team: vercel.Team,
+    scope: Scope,
 };
 
 pub const Chosen = struct {
     owner: Owner,
     team: vercel.Team,
     project: vercel.Project,
+    scope: Scope,
 };
 
 pub const State = union(enum) {
@@ -100,8 +102,12 @@ pub const State = union(enum) {
     writing_canceled: Chosen,
 };
 
+/// What a yes to the copy question covers (`consent.Scope`).
+pub const Scope = @import("consent.zig").Scope;
+
 pub const Answer = union(enum) {
-    yes,
+    /// A yes for this repository and its worktrees, or for every repository.
+    yes: Scope,
     no,
     /// A dismissed or canceled form (E8).
     dismissed,
@@ -143,6 +149,8 @@ pub const Destination = struct {
     team: vercel.Team,
     project: vercel.Project,
     user_id: []const u8,
+    /// What the yes covers: the consent record the write makes.
+    scope: Scope,
 };
 
 pub const Reason = union(enum) {
@@ -336,11 +344,11 @@ fn discovering(owner: Owner, event: Event) Transition {
 fn copyPrompt(prompt: CopyPrompt, event: Event) Transition {
     return switch (event) {
         .answered => |answer| switch (answer) {
-            .yes => if (prompt.project) |proj|
-                startWrite(prompt.owner, prompt.team, proj)
+            .yes => |scope| if (prompt.project) |proj|
+                startWrite(prompt.owner, prompt.team, proj, scope)
             else
                 .{
-                    .state = .{ .creating = .{ .owner = prompt.owner, .team = prompt.team } },
+                    .state = .{ .creating = .{ .owner = prompt.owner, .team = prompt.team, .scope = scope } },
                     .decision = .{ .create_project = prompt.team },
                 },
             .no, .dismissed => declined(),
@@ -359,7 +367,7 @@ fn copyPrompt(prompt: CopyPrompt, event: Event) Transition {
 
 fn creating(state_creating: Creating, event: Event) Transition {
     return switch (event) {
-        .project_created => |proj| startWrite(state_creating.owner, state_creating.team, proj),
+        .project_created => |proj| startWrite(state_creating.owner, state_creating.team, proj, state_creating.scope),
         .rest_failed => |failure| end(.{ .project_create_failed = failure }),
         .rest_rejected => end(.login_expired),
         .owner_canceled => cancelSetup(),
@@ -367,10 +375,10 @@ fn creating(state_creating: Creating, event: Event) Transition {
     };
 }
 
-fn startWrite(owner: Owner, team: vercel.Team, project: vercel.Project) Transition {
+fn startWrite(owner: Owner, team: vercel.Team, project: vercel.Project, scope: Scope) Transition {
     return .{
-        .state = .{ .writing = .{ .owner = owner, .team = team, .project = project } },
-        .decision = .{ .write = .{ .team = team, .project = project, .user_id = owner.user_id } },
+        .state = .{ .writing = .{ .owner = owner, .team = team, .project = project, .scope = scope } },
+        .decision = .{ .write = .{ .team = team, .project = project, .user_id = owner.user_id, .scope = scope } },
     };
 }
 
@@ -564,7 +572,7 @@ test "RunnerSetup.tla SinglePrompt: a second call waits during discovery, copy p
     const asking = step(disc_t.state, .{ .discovered = .{ .team = team_one, .project = null, .now_ms = 0 } });
     try expectTag(Decision, .wait, step(asking.state, arrivalOf(.{ .user = user_bob }, .absent)).decision);
 
-    const create_t = step(asking.state, .{ .answered = .yes });
+    const create_t = step(asking.state, .{ .answered = .{ .yes = .repository } });
     try expectTag(State, .creating, create_t.state);
     try expectTag(Decision, .wait, step(create_t.state, arrivalOf(.{ .user = user_bob }, .absent)).decision);
 
@@ -575,13 +583,13 @@ test "RunnerSetup.tla SinglePrompt: a second call waits during discovery, copy p
 
 test "RunnerSetup.tla NoVercelWriteBeforeYes: yes creates missing fx-sandbox or writes existing project" {
     const with_existing = copyPromptWith(web, 0);
-    const write_existing = step(with_existing.state, .{ .answered = .yes });
+    const write_existing = step(with_existing.state, .{ .answered = .{ .yes = .repository } });
     try expectTag(State, .writing, write_existing.state);
     try expectTag(Decision, .write, write_existing.decision);
     try std.testing.expectEqualStrings(web.id, write_existing.decision.write.project.id);
 
     const with_missing = copyPromptWith(null, 0);
-    const create_missing = step(with_missing.state, .{ .answered = .yes });
+    const create_missing = step(with_missing.state, .{ .answered = .{ .yes = .repository } });
     try expectTag(State, .creating, create_missing.state);
     try expectTag(Decision, .create_project, create_missing.decision);
 
@@ -645,7 +653,7 @@ test "RunnerSetup.tla NoWriteAfterEarlyCancel and NoPromptAfterCancel: cancel en
     try expectTag(Decision, .canceled, canceled_ask.decision);
     try expectIdle(canceled_ask.state, .none);
 
-    const create_t = step(asking.state, .{ .answered = .yes });
+    const create_t = step(asking.state, .{ .answered = .{ .yes = .repository } });
     const canceled_create = step(create_t.state, .owner_canceled);
     try expectTag(Decision, .canceled, canceled_create.decision);
     try expectIdle(canceled_create.state, .none);
@@ -666,6 +674,16 @@ test "RunnerSetup.tla NoWriteAfterEarlyCancel and NoPromptAfterCancel: cancel en
     try expectTag(State, .discovering, waiter_canceled.state);
 }
 
+test "RunnerSetup.tla WriteDone: the scope of a yes reaches the write, also through the create step" {
+    for ([_]Scope{ .repository, .global }) |scope| {
+        const direct = step(copyPromptWith(web, 0).state, .{ .answered = .{ .yes = scope } });
+        try std.testing.expectEqual(scope, direct.decision.write.scope);
+        const creating_t = step(copyPromptWith(null, 0).state, .{ .answered = .{ .yes = scope } });
+        const created = step(creating_t.state, .{ .project_created = sandbox });
+        try std.testing.expectEqual(scope, created.decision.write.scope);
+    }
+}
+
 test "U1/U9: prompt failure and write outcomes map cleanly" {
     const asking = copyPromptWith(web, 0);
     const bad = step(asking.state, .{ .answered = .invalid });
@@ -676,7 +694,7 @@ test "U1/U9: prompt failure and write outcomes map cleanly" {
     try expectSetupFailed(failed, step_copy, .prompt_failed);
     try expectIdle(failed.state, .none);
 
-    const write_t = step(asking.state, .{ .answered = .yes });
+    const write_t = step(asking.state, .{ .answered = .{ .yes = .repository } });
     try expectTag(Decision, .ready, step(write_t.state, .{ .write_done = .written }).decision);
     try expectTag(Decision, .ready, step(write_t.state, .{ .write_done = .kept }).decision);
     try expectRefusal(step(write_t.state, .{ .write_done = .config_changed }), .config_changed);

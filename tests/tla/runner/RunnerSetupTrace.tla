@@ -18,9 +18,10 @@
 (*                   found, or a set project missing: FALSE)               *)
 (*   ObsSandbox      TRUE when fx-sandbox exists at the start              *)
 (*   ObsSandboxEnd   TRUE when fx-sandbox exists at the end                 *)
-(*   ObsRecords      repository -> its consent record at the start: "none", *)
+(*   ObsRecords      folder -> its consent record at the start: "none",     *)
 (*                   "dest" (this destination), or "other"                 *)
-(*   ObsRecordsEnd  repository -> its consent record at the end            *)
+(*   ObsRecordsEnd  folder -> "dest" at the end when a record for this     *)
+(*                   destination covers it, else its own record            *)
 (*   ObsAnswers      the user's answers to copy questions, in order: "accept" *)
 (*                   (yes), "decline" (no or dismissed), "no_answer"       *)
 (*   ObsCancels      call -> how often the user cancelled it while it      *)
@@ -128,7 +129,7 @@ AllMatched ==
     /\ opened = ObsPrompts
     /\ writes = ObsWrites
     /\ sandboxExists = ObsSandboxEnd
-    /\ rec = ObsRecordsEnd
+    /\ [p \in Repos |-> RecordView(p)] = ObsRecordsEnd
 
 \* Sentinel: violated exactly when every observation matched.
 NotAllMatched == ~AllMatched

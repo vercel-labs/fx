@@ -432,6 +432,8 @@ test {
     _ = @import("core/runner/decide.zig");
     _ = @import("core/runner/launch.zig");
     _ = @import("core/runner/policy.zig");
+    _ = @import("core/runner/project.zig");
+    _ = @import("core/runner/project_layer.zig");
     _ = @import("core/runner/remote_slot.zig");
     _ = @import("core/runner/runner.zig");
     _ = @import("core/runner/runner_main.zig");

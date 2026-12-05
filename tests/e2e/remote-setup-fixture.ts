@@ -1,4 +1,5 @@
 import { expect } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -64,7 +65,43 @@ export function repoKeyFor(userId: string, repoRoot: string): string {
   return createHash("sha256").update(`${userId}\n${canonical}`).digest("hex").slice(0, 16);
 }
 
-/** Writes `{home}/.fx/sandbox/state/{repoKey}/consent.json` for a repository and destination. */
+/** The identity `repo_root.identity` gives a git repository or one of its worktrees: `git:` and the realpath of its common git directory. */
+export function gitIdentity(worktree: string): string {
+  const common = execFileSync("git", ["-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8" }).trim();
+  return `git:${realpathSync(common)}`;
+}
+
+/** Makes `main` a git repository with one commit and `worktree` a linked worktree of it. `worktree` may be an empty folder. */
+export function makeRepoWithWorktree(main: string, worktree: string): void {
+  const git = (cwd: string, args: string[]) =>
+    execFileSync("git", ["-c", "commit.gpgsign=false", "-c", "user.name=fx test", "-c", "user.email=test@example.com", ...args], { cwd, stdio: "ignore" });
+  mkdirSync(main, { recursive: true });
+  writeFileSync(join(main, "a.txt"), "hello\n");
+  git(main, ["init", "-q"]);
+  git(main, ["add", "a.txt"]);
+  git(main, ["commit", "-q", "-m", "initial"]);
+  rmSync(worktree, { recursive: true, force: true });
+  git(main, ["worktree", "add", "-q", "--detach", worktree]);
+}
+
+/** The identity of a folder that is its own repository for consent: `folder:` and its realpath. */
+export function folderIdentity(folder: string): string {
+  return `folder:${realpathSync(folder)}`;
+}
+
+/** The version 2 record a yes for one repository writes, matching `consent.writeScoped`. */
+export function repositoryRecordPath(home: string, userId: string, identity: string): string {
+  const key = createHash("sha256").update(`${userId}\n${identity}`).digest("hex").slice(0, 16);
+  return join(realpathSync(home), ".fx", "sandbox", "consent", `repo-${key}.json`);
+}
+
+/** The version 2 record a yes for every repository writes. */
+export function globalRecordPath(home: string, userId: string): string {
+  const key = createHash("sha256").update(`${userId}\n*`).digest("hex").slice(0, 16);
+  return join(realpathSync(home), ".fx", "sandbox", "consent", `global-${key}.json`);
+}
+
+/** Writes `{home}/.fx/sandbox/state/{repoKey}/consent.json`, the version 1 record an fx before scopes wrote for one folder and destination. */
 export function seedConsent(
   home: string,
   userId: string,

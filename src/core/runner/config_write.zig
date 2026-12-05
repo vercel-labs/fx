@@ -306,6 +306,7 @@ fn testDestination() setup.Destination {
         .team = .{ .id = "team_1", .slug = "acme", .name = "Acme" },
         .project = .{ .id = "prj_1", .name = "repo" },
         .user_id = "usr_1",
+        .scope = .repository,
     };
 }
 

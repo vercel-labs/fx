@@ -884,7 +884,7 @@ fn callRun(
     };
     const placed_ctx = approved_run.ctx;
     // A run never places away from this machine on WASM (A4), so it has no reason line there.
-    const reason_line = if (comptime host_target.is_wasm) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
+    const reason_line = if (comptime host_target.is_wasm) null else try placementNotice(ctx, request_arena, approved_run.reason, @tagName(placed_ctx.placement));
     const timeout_ms = if (input.timeout_ms) |value|
         std.math.cast(usize, value) orelse return unavailable(ctx)
     else
@@ -1020,6 +1020,21 @@ fn attachResultField(
 
 /// The one notice a shell result carries: each present line, in order, joined by
 /// a newline. Null when no line exists.
+/// The lines a run adds about its place: the note of the workspace's
+/// `.fx/sandbox.json`, on the first run there, and why the request did not
+/// decide the place. The text lives in `arena`.
+fn placementNotice(
+    ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
+    reason: ?sandbox_runner.Reason,
+    placement: []const u8,
+) Allocator.Error!?[]const u8 {
+    const reason_line = try sandbox_runner.reasonLine(arena, reason, placement);
+    const policy = ctx.sandbox_policy orelse return reason_line;
+    const note = try policy.takeProjectNote(arena, ctx.workspace_root);
+    return joinedNotice(arena, &.{ note, reason_line });
+}
+
 fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1832,7 +1847,7 @@ fn remoteSetupRefusal(
 ) tool_dispatch.DispatchError!?[]const u8 {
     if (comptime host_target.is_wasm) return null;
     const policy = ctx.sandbox_policy orelse return null;
-    if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
+    if (!try policy.needsVercelDestination(arena, ctx.workspace_root, command, runner)) return null;
     const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
         .ok => |found| found,
         .refused => |texts| return try recordSetupRefusal(ctx, texts),
@@ -1926,7 +1941,7 @@ fn callTtyRun(
         runner,
         &refusal,
     ) catch |err| return placementFailure(ctx, err, refusal);
-    const reason_line = try sandbox_runner.reasonLine(shell_arena_state.allocator(), placed.reason, @tagName(placed.placement));
+    const reason_line = try placementNotice(ctx, shell_arena_state.allocator(), placed.reason, @tagName(placed.placement));
     var login_shell_buffer: [4096]u8 = undefined;
     const configured = shell_resolver.configuredLoginShellInto(&login_shell_buffer);
     const shell = ttyShell(shell_arena_state.allocator(), input, configured) catch |err|

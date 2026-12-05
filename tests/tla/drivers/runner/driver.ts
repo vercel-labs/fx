@@ -58,8 +58,11 @@ const CONSENTS = ["none", "dest", "other"] as const;
 const OUTCOMES = ["local", "remote", "isolated", "refused"] as const;
 // The answers that set the decline mark (RunnerSetup.tla FormDecline).
 const MARKING_ANSWERS: readonly string[] = ["decline", "no_answer"];
-// Each repository is one folder, and each folder is one ACP session.
+// Each folder is one ACP session. With the two_repos layout each folder is its
+// own repository; with one_repo, B is a linked worktree of A (`git worktree add`),
+// so a yes for A's repository covers B (RunnerSetup.tla Layout).
 const REPOS = ["A", "B"] as const;
+const LAYOUTS = ["two_repos", "one_repo"] as const;
 const EVENTS = [
   "push_ok", "push_failed", "stop_before_send", "send_ran", "send_not_run", "send_failed", "send_gone", "resumed",
   "id_arrives", "no_id", "cmd_edits", "cmd_deletes", "cmd_exits", "stream_end", "idle_close",
@@ -70,7 +73,7 @@ const EVENTS = [
 // The scenarios --self-check must cover, by a fixture's `covers`.
 const REQUIRED_COVERAGE = [
   "AC-2", "AC-3", "AC-4", "AC-5", "AC-6", "AC-7", "AC-8", "AC-9", "AC-10", "AC-11", "AC-12",
-  "sub-agent", "login-change",
+  "sub-agent", "login-change", "repository-consent",
 ];
 
 type Request = (typeof REQUESTS)[number];
@@ -86,7 +89,11 @@ type RunEvent = (typeof EVENTS)[number];
 
 type CallInput = { req: Request; rule: Rule; floor: Floor; sub: boolean; repo: Repo };
 
+type Layout = (typeof LAYOUTS)[number];
+
 type SetupObs = {
+  // how the folders relate: two repositories, or two worktrees of one (default two_repos).
+  layout: Layout;
   calls: Record<string, CallInput>;
   surface: Surface;
   login: Login;
@@ -191,7 +198,7 @@ function parseSetup(value: unknown, where: string): SetupObs {
     "calls", "surface", "login", "configured", "configValid", "destOk", "sandbox", "records",
     "answers", "cancels", "retries", "newTurns", "loginChange", "outcomes", "prompts", "writes",
     "sandboxAfter", "recordsAfter",
-  ], where);
+  ], where, ["layout"]);
   const callsIn = keysExactly(s.calls, [], `${where}.calls`, Object.keys(s.calls ?? {}));
   const names = Object.keys(callsIn).sort();
   expect(names.length >= 1 && names.length <= 2, `${where}.calls`, "one or two calls");
@@ -241,6 +248,7 @@ function parseSetup(value: unknown, where: string): SetupObs {
   expect(s.sandbox || !s.sandboxAfter || answers.includes("accept"), `${where}.sandboxAfter`,
     "fx-sandbox is made only after a yes");
   return {
+    layout: s.layout === undefined ? "two_repos" : oneOf(LAYOUTS, s.layout, `${where}.layout`),
     calls,
     surface: oneOf(SURFACES, s.surface, `${where}.surface`),
     login: oneOf(LOGINS, s.login, `${where}.login`),
@@ -485,6 +493,7 @@ function setupCfg(s: SetupObs): string {
     `    SubCalls = {${subs.map(str).join(", ")}}`,
     `    GetFailureCalls = {}`,
     `    Repos = {${repos.map(str).join(", ")}}`,
+    `    Layout = ${str(s.layout)}`,
     `    Requests = ${set(calls.map((c) => s.calls[c]!.req))}`,
     `    RuleChoices = ${set(calls.map((c) => s.calls[c]!.rule))}`,
     `    FloorChoices = ${set(calls.map((c) => s.calls[c]!.floor))}`,
@@ -495,6 +504,11 @@ function setupCfg(s: SetupObs): string {
     `    DestChoices = {${bool(s.destOk)}}`,
     `    SandboxChoices = {${bool(s.sandbox)}}`,
     `    RecordChoices = ${set(repos.map((r) => s.records[r]!))}`,
+    // A yes in --next is the form's first answer, "This repository"; fx writes no
+    // record of the other scopes before a run, so they start empty.
+    `    RepoRecordChoices = {"none"}`,
+    `    GlobalRecordChoices = {"none"}`,
+    `    AnswerScopes = {"repository"}`,
     `    MaxAttempts = ${Math.max(0, ...Object.values(s.retries))}`,
     `    MaxTurns = ${s.newTurns + 1}`,
     `    Bug = "none"`,
@@ -891,6 +905,7 @@ type NextObservation = { setup?: SetupObs; run?: RunObs; problems: string[] };
 function worldOf(f: Fixture): SetupObs {
   if (f.setup) return f.setup;
   return {
+    layout: "two_repos",
     calls: { c1: { req: "remote", rule: "none", floor: "none", sub: false, repo: "A" } },
     surface: "interactive",
     login: "valid",
@@ -928,6 +943,9 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     // No folder name is a prefix of another: the fake API rewrites Mac paths with a plain string replace.
     const paths = Object.fromEntries(REPOS.map((repo) => [repo, join(home, "work", repo === "A" ? "repo" : "second-repo")])) as Record<Repo, string>;
     for (const repo of repos) mkdirSync(paths[repo], { recursive: true });
+    if (world.layout === "one_repo") remoteSetup.makeRepoWithWorktree(paths.A, paths.B);
+    const identityOf = (repo: Repo): string =>
+      world.layout === "one_repo" ? remoteSetup.gitIdentity(paths[repo]) : remoteSetup.folderIdentity(paths[repo]);
     mkdirSync(join(home, ".fx", "sandbox"), { recursive: true, mode: 0o700 });
     const problems: string[] = [];
     const file = f.drive.file ? join(paths.A, f.drive.file) : null;
@@ -1152,7 +1170,7 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
             else acp.send({ id: m.id, result: { action: "accept", content: { copy: "No" } } });
             return;
           }
-          acp.send({ id: m.id, result: { action: "accept", content: { copy: "Yes" } } });
+          acp.send({ id: m.id, result: { action: "accept", content: { copy: "This repository" } } });
         };
         try {
           for (const repo of repos) {
@@ -1228,17 +1246,27 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
       return null;
     };
 
-    // The consent record of each repository at the end: "dest" when it is the
-    // record of the destination now in the sandbox config, "other" for any other.
+    // The consent of each folder at the end, as RunnerSetup.tla RecordView reads it:
+    // "dest" when a record for the destination now in the sandbox config covers it
+    // (the folder's version 1 record, its repository's, or the one for every
+    // repository), else its own version 1 record: "other" or "none".
     const consentsAfter = (): Record<string, Consent> => {
       const config = existsSync(configPath) ? parseJson(readFileSync(configPath, "utf8")) : null;
       const slot = config?.remote ?? null;
-      return Object.fromEntries(repos.map((repo): [string, Consent] => {
-        const file = join(home, ".fx", "sandbox", "state", remoteSetup.repoKeyFor(loginUser.id, paths[repo]), "consent.json");
-        if (!existsSync(file)) return [repo, "none"];
+      const forSlot = (file: string, repository?: string): boolean => {
+        if (slot === null || !existsSync(file)) return false;
         const record = parseJson(readFileSync(file, "utf8"));
-        const same = slot !== null && record?.team_id === slot.team_id && record?.project_id === slot.project_id;
-        return [repo, same ? "dest" : "other"];
+        if (repository !== undefined && record?.repository !== repository) return false;
+        return record?.team_id === slot.team_id && record?.project_id === slot.project_id;
+      };
+      return Object.fromEntries(repos.map((repo): [string, Consent] => {
+        const legacy = join(home, ".fx", "sandbox", "state", remoteSetup.repoKeyFor(loginUser.id, paths[repo]), "consent.json");
+        const identity = identityOf(repo);
+        const covered = forSlot(legacy)
+          || forSlot(remoteSetup.repositoryRecordPath(home, loginUser.id, identity), identity)
+          || forSlot(remoteSetup.globalRecordPath(home, loginUser.id));
+        if (covered) return [repo, "dest"];
+        return [repo, existsSync(legacy) ? "other" : "none"];
       })) as Record<string, Consent>;
     };
 

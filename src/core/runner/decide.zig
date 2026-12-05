@@ -7,6 +7,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const config = @import("config.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const wildcard = @import("../shared/wildcard.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const parse = config.parse;
 const Diagnostic = config.Diagnostic;
@@ -16,11 +17,13 @@ const home_folder = "/Users/example";
 pub const Request = enum { local, remote };
 
 /// Why the target is not the one the request named. `floor` is the `workspaces`
-/// folder that forces isolation. `rule` is the pattern of the rule that chose
-/// the target. Both borrow from the config.
+/// folder that forces isolation. `rule` is the pattern of the profile's rule
+/// that chose the target, and `project_rule` the pattern of the project file's
+/// rule. Each borrows from the config.
 pub const Reason = union(enum) {
     floor: []const u8,
     rule: []const u8,
+    project_rule: []const u8,
 };
 
 pub const Decision = struct {
@@ -36,6 +39,7 @@ pub fn reasonLine(arena: std.mem.Allocator, reason: ?Reason, placement: []const 
     return switch (value) {
         .floor => |folder| try fmt_rt.allocPrint(arena, "fx: ran isolated because of your folder rule for {s}", .{folder}),
         .rule => |pattern| try fmt_rt.allocPrint(arena, "fx: ran on {s} because of your rule for {s}", .{ placement, pattern }),
+        .project_rule => |pattern| try arena.print("fx: ran on {s} because of the rule in .fx/sandbox.json for {f}", .{ placement, text_utils.terminalSafe(pattern) }),
     };
 }
 
@@ -78,6 +82,10 @@ test "reasonLine gives the floor and rule lines, and nothing without a reason" {
         "fx: ran on remote because of your rule for npm *",
         (try reasonLine(arena, .{ .rule = "npm *" }, "remote")).?,
     );
+    try std.testing.expectEqualStrings(
+        "fx: ran on local because of the rule in .fx/sandbox.json for git *",
+        (try reasonLine(arena, .{ .project_rule = "git *" }, "local")).?,
+    );
     try std.testing.expect((try reasonLine(arena, null, "local")) == null);
 }
 
@@ -99,7 +107,7 @@ pub fn decide(cfg: *const config.Config, workspace_root: []const u8, command: []
     }
     if (firstMatch(cfg, trimmed, false)) |index| {
         const rule = cfg.rules[index];
-        return .{ .target = rule.target, .reason = ruleReason(request, rule.pattern, rule.target) };
+        return .{ .target = rule.target, .reason = ruleReason(request, rule) };
     }
     if (request) |asked| return .{ .target = requested(asked) };
     if (folder) |index| return .{ .target = cfg.workspaces[index].target };
@@ -133,10 +141,13 @@ fn firstMatch(cfg: *const config.Config, trimmed: []const u8, isolated_only: boo
 }
 
 /// D3: the rule's reason, given only when the model asked for another place.
-fn ruleReason(request: ?Request, pattern: []const u8, target: config.Target) ?Reason {
+fn ruleReason(request: ?Request, rule: config.Rule) ?Reason {
     const asked = request orelse return null;
-    if (!differs(asked, target)) return null;
-    return Reason{ .rule = pattern };
+    if (!differs(asked, rule.target)) return null;
+    return switch (rule.origin) {
+        .profile => Reason{ .rule = rule.pattern },
+        .project => Reason{ .project_rule = rule.pattern },
+    };
 }
 
 /// D4: the request as a target. A request never names isolated.
@@ -269,6 +280,7 @@ fn describeReason(arena: std.mem.Allocator, reason: ?Reason) std.mem.Allocator.E
     return switch (value) {
         .floor => |folder| arena.print("floor {s}", .{folder}),
         .rule => |pattern| arena.print("rule {s}", .{pattern}),
+        .project_rule => |pattern| arena.print("project rule {s}", .{pattern}),
     };
 }
 
@@ -366,6 +378,27 @@ test "the first matching rule wins" {
         command_environment.Placement.local,
         decide(&cfg, "/Users/example/repo", "git status", null).target.placement,
     );
+}
+
+test "project rules come after the profile's rules, and an isolated folder floor still wins over them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: Diagnostic = .{};
+    const profile = try parse(arena, "{\"rules\":[{\"command\":\"git *\",\"runner\":\"local\"}],\"workspaces\":{\"/w/untrusted\":\"isolated\"}}", home_folder, &diagnostic);
+    const project_rules = [_]config.Rule{
+        .{ .pattern = "git *", .target = .{ .placement = .remote }, .origin = .project },
+        .{ .pattern = "zig *", .target = .{ .placement = .local }, .origin = .project },
+    };
+    const cfg = try config.withProjectRules(arena, profile, &project_rules);
+
+    const git = decide(&cfg, "/w/repo", "git status", .remote);
+    try std.testing.expectEqual(command_environment.Placement.local, git.target.placement);
+    try std.testing.expectEqualStrings("git *", git.reason.?.rule);
+    const zig = decide(&cfg, "/w/repo", "zig build", .remote);
+    try std.testing.expectEqual(command_environment.Placement.local, zig.target.placement);
+    try std.testing.expectEqualStrings("zig *", zig.reason.?.project_rule);
+    try std.testing.expectEqual(command_environment.Placement.isolated, decide(&cfg, "/w/untrusted/x", "zig build", .local).target.placement);
 }
 
 test "an isolated default ignores local and remote rules but takes an isolated rule" {

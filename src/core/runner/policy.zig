@@ -20,6 +20,7 @@ const sha256 = @import("sha256.zig");
 const setup_host = @import("setup_host.zig");
 const vercel = @import("vercel/vercel.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const project_layer = @import("project_layer.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -133,6 +134,9 @@ pub const Policy = struct {
     /// The built-in provider, behind a pointer so `provisionBuiltin` can
     /// prepare it through a `*const Policy`. Freed by `destroy`.
     provider: *Provider,
+    /// The project file of each workspace root, read at its first placement.
+    /// Behind a pointer for the same reason as `remote`. Freed by `destroy`.
+    projects: *project_layer.Layer,
     /// The fx home and PATH this policy loaded with, to prepare the provider later.
     fx_home: []const u8 = "",
     path_env: ?[]const u8 = null,
@@ -141,6 +145,7 @@ pub const Policy = struct {
     pub fn destroy(self: *Policy) void {
         const gpa = self.gpa;
         gpa.destroy(self.remote_host);
+        self.projects.destroy();
         self.remote.destroy();
         self.provider.arena.deinit();
         gpa.destroy(self.provider);
@@ -159,16 +164,19 @@ pub const Policy = struct {
         runner: ?decide.Request,
         refusal: ?*Refusal,
     ) PlaceError!Placed {
-        const cfg: config.Config = switch (self.loaded) {
+        const profile: config.Config = switch (self.loaded) {
             .missing => .{},
             .valid => |value| value,
             .invalid => return error.SandboxConfigInvalid,
         };
+        const found = try self.projects.projectFor(arena, workspace_root, &profile);
+        const cfg = try config.withProjectRules(arena, profile, found.rules);
         const decision = decide.decide(&cfg, workspace_root, command, runner);
         const target = decision.target;
         const reason: ?decide.Reason = if (decision.reason) |value| switch (value) {
             .floor => |folder| .{ .floor = try arena.dupe(u8, folder) },
             .rule => |pattern| .{ .rule = try arena.dupe(u8, pattern) },
+            .project_rule => |pattern| .{ .project_rule = try arena.dupe(u8, pattern) },
         } else null;
         if (target.placement == .local) return .{ .placement = .local, .reason = reason };
         const provider = self.provider.snapshot();
@@ -196,7 +204,7 @@ pub const Policy = struct {
             .grace_ms = cfg.grace_ms,
         };
         if (cfg.provider == null) {
-            switch (try self.builtinRun(arena, workspace_root, &cfg, provider.state_dir, refusal)) {
+            switch (try self.builtinRun(arena, workspace_root, &cfg, found.bring_back, provider.state_dir, refusal)) {
                 .ready => |ready| {
                     run.state_dir = ready.state_dir;
                     run.builtin = ready.builtin;
@@ -233,6 +241,7 @@ pub const Policy = struct {
         arena: Allocator,
         workspace_root: []const u8,
         cfg: *const config.Config,
+        project_bring_back: []const []const u8,
         state_root: []const u8,
         refusal: ?*Refusal,
     ) PlaceError!BuiltinRun {
@@ -256,7 +265,7 @@ pub const Policy = struct {
                 .user_id = destination.user_id,
                 .token_sha256 = token_sha256,
                 .include = config.includeFor(cfg, workspace_root),
-                .bring_back = config.bringBackFor(cfg, workspace_root),
+                .bring_back = try config.bringBackWith(arena, cfg, workspace_root, project_bring_back),
                 .vcpus = cfg.vcpus,
             },
         } };
@@ -267,17 +276,27 @@ pub const Policy = struct {
     /// (A1). A third-party provider never runs setup.
     pub fn needsVercelDestination(
         self: *const Policy,
+        arena: Allocator,
         workspace_root: []const u8,
         command: []const u8,
         runner: ?decide.Request,
-    ) bool {
-        const cfg: config.Config = switch (self.loaded) {
+    ) Allocator.Error!bool {
+        const profile: config.Config = switch (self.loaded) {
             .missing => .{},
             .valid => |value| value,
             .invalid => return false,
         };
-        if (cfg.provider != null) return false;
+        if (profile.provider != null) return false;
+        const found = try self.projects.projectFor(arena, workspace_root, &profile);
+        const cfg = try config.withProjectRules(arena, profile, found.rules);
         return decide.decide(&cfg, workspace_root, command, runner).target.placement != .local;
+    }
+
+    /// The note of `workspace_root`'s `.fx/sandbox.json`, once per process, for
+    /// the first run there to show: what fx ignored in it, and why. The text
+    /// lives in `arena`.
+    pub fn takeProjectNote(self: *const Policy, arena: Allocator, workspace_root: []const u8) Allocator.Error!?[]const u8 {
+        return self.projects.takeNote(arena, workspace_root);
     }
 
     /// Runs remote setup for one call on the built-in runner (spec R4 to R5,
@@ -324,6 +343,7 @@ pub fn load(alloc: Allocator, fx_home: []const u8, home: []const u8, path_env: ?
         .remote = undefined,
         .remote_host = undefined,
         .provider = undefined,
+        .projects = undefined,
     };
     errdefer self.arena.deinit();
     const owned = self.arena.allocator();
@@ -331,6 +351,8 @@ pub fn load(alloc: Allocator, fx_home: []const u8, home: []const u8, path_env: ?
     self.path_env = if (path_env) |value| try owned.dupe(u8, value) else null;
     self.remote = try remote_slot.Slot.create(alloc);
     errdefer self.remote.destroy();
+    self.projects = try project_layer.Layer.create(alloc);
+    errdefer self.projects.destroy();
     self.provider = try alloc.create(Provider);
     errdefer alloc.destroy(self.provider);
     self.provider.* = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
@@ -893,6 +915,45 @@ test "a placed command's launch carries the root, state folder, env, profile arg
     try testing.expect(remote.launch != null);
 }
 
+test "a project .fx/sandbox.json rule places a command after the profile's rules, and its run takes the note once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "fxhome/fake-cli",
+        .data = "#!/bin/sh\n",
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const provider_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "fake-cli" });
+    try writeConfigFile(tmp.dir, try arena.print(
+        "{{\"provider\":[\"{s}\"],\"rules\":[{{\"command\":\"git *\",\"runner\":\"local\"}}]}}",
+        .{provider_path},
+    ));
+    const repo = try makeRepo(arena, tmp.dir);
+    try tmp.dir.createDirPath(testing.io, "repo/.fx");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.fx/sandbox.json",
+        .data = "{\"rules\":[{\"command\":\"git *\",\"runner\":\"remote\"},{\"command\":\"zig *\",\"runner\":\"remote\"}],\"env\":[\"SECRET\"]}",
+    });
+
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    const git = try policy.place(arena, repo, "git status", .remote, null);
+    try testing.expectEqual(command_environment.Placement.local, git.placement);
+    try testing.expectEqualStrings("git *", git.reason.?.rule);
+    const zig_run = try policy.place(arena, repo, "zig build", .local, null);
+    try testing.expectEqual(command_environment.Placement.remote, zig_run.placement);
+    try testing.expectEqualStrings("zig *", zig_run.reason.?.project_rule);
+    try testing.expectEqualStrings("fx: .fx/sandbox.json may set only rules and bring_back; ignored: env", (try policy.takeProjectNote(arena, repo)).?);
+    try testing.expect(try policy.takeProjectNote(arena, repo) == null);
+}
+
 const remote_config_text = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
 
 test "a built-in remote run with no config needs setup, and places no launch" {
@@ -1074,7 +1135,10 @@ test "a third-party provider never runs remote setup" {
 
     const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer policy.destroy();
-    try testing.expect(!policy.needsVercelDestination("/Users/example/work", "zig build test", null));
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(!try policy.needsVercelDestination(arena, "/Users/example/work", "zig build test", null));
 }
 
 test "only a built-in remote run needs remote setup, and a local run never does" {
@@ -1087,8 +1151,11 @@ test "only a built-in remote run needs remote setup, and a local run never does"
 
     const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer policy.destroy();
-    try testing.expect(policy.needsVercelDestination("/Users/example/work", "zig build test", null));
-    try testing.expect(!policy.needsVercelDestination("/Users/example/work", "ls", null));
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(try policy.needsVercelDestination(arena, "/Users/example/work", "zig build test", null));
+    try testing.expect(!try policy.needsVercelDestination(arena, "/Users/example/work", "ls", null));
 }
 
 test "a built-in run in a workspace folder that does not exist refuses with E16, naming the folder and the error" {
@@ -1170,12 +1237,15 @@ test "an isolated run on the built-in runner needs remote setup too, and a third
     try writeConfigFile(tmp.dir, "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"isolated\"}]}");
     const on_builtin = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer on_builtin.destroy();
-    try testing.expect(on_builtin.needsVercelDestination("/Users/example/work", "zig build test", null));
-    try testing.expect(!on_builtin.needsVercelDestination("/Users/example/work", "ls", null));
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(try on_builtin.needsVercelDestination(arena, "/Users/example/work", "zig build test", null));
+    try testing.expect(!try on_builtin.needsVercelDestination(arena, "/Users/example/work", "ls", null));
     try writeConfigFile(tmp.dir, "{\"provider\":[\"/usr/bin/true\"],\"rules\":[{\"command\":\"zig build*\",\"runner\":\"isolated\"}]}");
     const third_party = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
     defer third_party.destroy();
-    try testing.expect(!third_party.needsVercelDestination("/Users/example/work", "zig build test", null));
+    try testing.expect(!try third_party.needsVercelDestination(arena, "/Users/example/work", "zig build test", null));
 }
 
 test "the remote setup host shares the policy's slot and the fingerprint this load read" {
@@ -1225,7 +1295,7 @@ test "ensureRemote is ready from the config's remote with no request, and then p
     const repo = try makeRepo(alloc, tmp.dir);
     defer alloc.free(repo);
     const key = try repoKey(arena, "usr_1", repo);
-    try consent.write(arena, fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    try consent.writeLegacy(arena, fx_home, key, "team_1", "prj_1", 1_800_000_000);
 
     var cancel = std.atomic.Value(bool).init(false);
     const result = try policy.ensureRemote(setup_host.callFor(arena, repo, .{}, true, "session-a", 5, null, &cancel));
@@ -1266,14 +1336,14 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
 
     const repo = try makeRepo(alloc, tmp.dir);
     defer alloc.free(repo);
-    try testing.expect(policy.needsVercelDestination(repo, "zig build test", null));
+    try testing.expect(try policy.needsVercelDestination(arena, repo, "zig build test", null));
     var cancel = std.atomic.Value(bool).init(false);
     const without_consent = try policy.ensureRemote(setup_host.callFor(arena, repo, .{}, true, "session-a", 5, null, &cancel));
     try testing.expectEqual(std.meta.Tag(setup_host.Result).refused, std.meta.activeTag(without_consent));
     try testing.expectEqualStrings(setup_host.e7_text, without_consent.refused.model);
 
     const key = try repoKey(arena, "usr_1", repo);
-    try consent.write(arena, fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    try consent.writeLegacy(arena, fx_home, key, "team_1", "prj_1", 1_800_000_000);
     const with_consent = try policy.ensureRemote(setup_host.callFor(arena, repo, .{}, true, "session-a", 5, null, &cancel));
     try testing.expectEqual(std.meta.Tag(setup_host.Result).ready, std.meta.activeTag(with_consent));
     const isolated = try policy.place(arena, repo, "zig build test", null, null);

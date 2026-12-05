@@ -6,7 +6,7 @@
 (* This models the code in src/core/runner/ (decide, setup) and the        *)
 (* built-in runner's login check. Its driver runs only with --next.        *)
 (*                                                                         *)
-(* Each call has fixed inputs: its repository, the model's `runner`        *)
+(* Each call has fixed inputs: its folder, the model's `runner`            *)
 (* request, and the first matching rule and folder default. fx decides a   *)
 (* target: an isolated folder wins, then a rule, then the request, then    *)
 (* the folder default, then local. A local target runs at once. A remote   *)
@@ -23,11 +23,17 @@
 (*      discovery GET stands for every setup GET: the user check and the   *)
 (*      team and project lookups share one plan                           *)
 (*      (src/core/runner/vercel/setup_retry.zig).                          *)
-(*   3. The consent record of the repository, for this destination. A      *)
-(*      record for another destination does not count.                     *)
-(* When 1 and 2 hold and the record is missing, fx asks the copy question, *)
-(* once per repository and destination. A yes makes fx-sandbox if it is   *)
-(* missing, writes the remote slot and the consent record, then runs. The  *)
+(*   3. A consent record for this destination that covers the folder: its   *)
+(*      own record from before scopes, the record of its repository, which *)
+(*      every worktree of the repository shares, or the record for every   *)
+(*      repository. A record for another destination does not count.       *)
+(* A folder's repository is its git common dir when git's back-link names  *)
+(* the folder's worktree; a folder whose .git claims a repository that     *)
+(* does not link back is its own (Layout "planted").                       *)
+(* When 1 and 2 hold and no record covers the folder, fx asks the copy     *)
+(* question, once per repository and destination. A yes, for this         *)
+(* repository or for every repository, makes fx-sandbox if it is missing,  *)
+(* writes the remote slot and the record of that scope, then runs. The     *)
 (* create POST is never sent again, because it may have made the project. A *)
 (* no, a dismissal, or no answer (timeout) sets the decline mark and       *)
 (* writes nothing. A failed create or write refuses. A cancel stops a      *)
@@ -57,7 +63,11 @@ CONSTANTS
     SubCalls,          \* the calls a sub-agent makes: no prompt channel (E10)
     GetFailureCalls,   \* the calls whose setup GET may fail for a temporary or
                        \* sign-in reason; a subset keeps the state space small
-    Repos,             \* the repositories the calls run in
+    Repos,             \* the folders the calls run in: worktrees, or a planted folder
+    Layout,            \* "two_repos": each folder is its own repository;
+                       \* "one_repo": every folder is a worktree of one repository;
+                       \* "planted": the other folders claim the first one's
+                       \* repository without git's back-link
     Requests,          \* the `runner` requests a call may carry
     RuleChoices,       \* the rules a call may match; "none" means no rule
     FloorChoices,      \* the folder defaults a call may have
@@ -67,7 +77,10 @@ CONSTANTS
     ValidChoices,      \* TRUE, FALSE, or both: ~/.fx/sandbox/config.json parses
     DestChoices,       \* TRUE, FALSE, or both: the destination resolves
     SandboxChoices,    \* TRUE, FALSE, or both: fx-sandbox exists at the start
-    RecordChoices,     \* the consent record each repository starts with
+    RecordChoices,     \* the record from before scopes each folder starts with
+    RepoRecordChoices, \* the record each repository identity starts with
+    GlobalRecordChoices, \* the record for every repository at the start
+    AnswerScopes,      \* what a yes may cover: "repository", "global", or both
     MaxAttempts,       \* how often the model may repeat one refused call
     MaxTurns,          \* user turns
     Bug
@@ -85,6 +98,38 @@ Targets  == {"local", "remote", "isolated"}
 \* The consent record of a repository: "none", "dest" (for this destination),
 \* or "other" (for another destination).
 Records  == {"none", "dest", "other"}
+Scopes   == {"repository", "global"}
+
+\* The repository a folder really belongs to, as the person sees it. In
+\* "two_repos" each folder is its own repository, in "one_repo" every folder is
+\* a worktree of one repository, "shared", and in "planted" the first folder's
+\* repository is real and every other folder is another one, "evil".
+Real == CHOOSE p \in Repos : TRUE
+TrueRepo(p) == CASE Layout = "one_repo" -> "shared"
+                 [] Layout = "planted" /\ p # Real -> "evil"
+                 [] OTHER -> p
+
+\* The repository a folder's .git names: a planted folder claims the real one's.
+Claim(p) == CASE Layout = "one_repo" -> "shared"
+              [] Layout = "planted" -> Real
+              [] OTHER -> p
+
+\* The identity fx keys a folder's repository record by. Without git's
+\* back-link a planted folder is its own. The planted defect no_backlink
+\* trusts the claim; worktree_key is fx before scopes, which keys by folder.
+Identity(p) == CASE Bug = "worktree_key" -> p
+                 [] Layout = "planted" /\ p # Real /\ Bug # "no_backlink" -> p
+                 [] OTHER -> Claim(p)
+
+Ids == {Identity(p) : p \in Repos}
+
+\* What a yes for a repository identity means to the person.
+RepoOfId(i) == IF i = "shared" THEN "shared" ELSE TrueRepo(i)
+
+\* What the person said yes to: a folder (a record from before scopes), a
+\* repository, or every repository.
+Grants == ({"folder"} \X Repos) \cup ({"repo"} \X (Repos \cup {"shared", "evil"}))
+              \cup {<<"global", "*">>}
 Statuses == {"new", "local", "check", "discover", "ask", "waiting",
              "create", "writing", "launch", "ran", "refused", "hung_up"}
 Terminal == {"ran", "refused", "hung_up"}
@@ -95,6 +140,7 @@ SetupPhases == {"discover", "ask", "create", "writing"}
 SetupGetResends == 1
 GetAnswers == {"none", "temporary", "rejected"}
 BadKinds == {"resend_after_rejected", "launch_unready", "launch_without_consent", "create_before_yes",
+             "copy_without_yes", "question_after_yes", "headless_refused",
              "consent_without_yes", "prompt_after_decline",
              "prompt_after_cancel", "prompt_without_channel",
              "write_after_cancel", "prompt_after_hangup",
@@ -113,7 +159,11 @@ VARIABLES
     configValid,    \* ~/.fx/sandbox/config.json parses
     destOk,         \* the destination resolves: a team and a project
     sandboxExists,  \* fx-sandbox exists
-    rec,            \* repository -> its consent record
+    rec,            \* folder -> its consent record from before scopes, which fx only reads
+    repoRec,        \* repository identity -> its consent record
+    globalRec,      \* the consent record for every repository
+    said,           \* what the person said yes to that fx recorded, for this destination (Grants)
+    scope,          \* call -> what its yes covers, or "none" before a yes
     st,             \* call -> status
     attempts,       \* call -> repeats used
     prompts,        \* the calls whose copy question is open
@@ -139,8 +189,10 @@ VARIABLES
     createSends     \* call -> how often fx sent the create POST, in this attempt
 
 inputs == <<req, rule, floor, repo, surface, configValid, destOk>>
+scoped == <<repoRec, globalRec, said, scope>>
 vars == <<req, rule, floor, repo, surface, login, loginChanged, configured,
-          configValid, destOk, sandboxExists, rec, st, attempts, prompts,
+          configValid, destOk, sandboxExists, rec, repoRec, globalRec, said, scope,
+          st, attempts, prompts,
           declined, turn, accepts, writes, ran, bad, canceled,
           stopAfterWrite, consented, userDeclined, priorDeclined,
           getRetries, getAnswer, createSends>>
@@ -165,7 +217,23 @@ Relaxed(c) ==
     \/ Bug = "headless_prompt" /\ surface = "headless"
     \/ Bug = "sub_agent_prompt" /\ c \in SubCalls
 
-HasConsent(c) == rec[repo[c]] = "dest"
+HasConsent(c) ==
+    IF Bug = "worktree_key" THEN rec[repo[c]] = "dest"
+    ELSE \/ rec[repo[c]] = "dest"
+         \/ repoRec[Identity(repo[c])] = "dest"
+         \/ globalRec = "dest"
+
+\* The person's own yes covers the call's folder.
+SaidYes(c) ==
+    \/ <<"folder", repo[c]>> \in said
+    \/ <<"repo", TrueRepo(repo[c])>> \in said
+    \/ <<"global", "*">> \in said
+
+\* fx may start the copy question's setup, or refuse a call that cannot ask,
+\* only when the person's yes does not already cover the call for the login and
+\* destination that are set up when it checks.
+CoveredAndReady(c) == SaidYes(c) /\ configured /\ login = "valid"
+QuestionBad(c) == IF CoveredAndReady(c) THEN {"question_after_yes"} ELSE {}
 
 TrulyReady == configured /\ login = "valid"
 
@@ -208,6 +276,7 @@ ConsentBad(c) == IF c \in consented THEN {} ELSE {"consent_without_yes"}
 LaunchBad(c) ==
     (IF TrulyReady THEN {} ELSE {"launch_unready"})
         \cup (IF HasConsent(c) THEN {} ELSE {"launch_without_consent"})
+        \cup (IF SaidYes(c) THEN {} ELSE {"copy_without_yes"})
 
 CancelIgnored(c) ==
     \/ (Bug = "cancel_discover_ignored" /\ st[c] = "discover")
@@ -226,6 +295,13 @@ Init ==
     /\ destOk \in DestChoices
     /\ sandboxExists \in SandboxChoices
     /\ rec \in [Repos -> RecordChoices]
+    /\ repoRec \in [Ids -> RepoRecordChoices]
+    /\ globalRec \in GlobalRecordChoices
+    \* The records at the start stand for the yes answers that wrote them.
+    /\ said = {<<"folder", p>> : p \in {q \in Repos : rec[q] = "dest"}}
+              \cup {<<"repo", RepoOfId(i)>> : i \in {j \in Ids : repoRec[j] = "dest"}}
+              \cup (IF globalRec = "dest" THEN {<<"global", "*">>} ELSE {})
+    /\ scope = [c \in Calls |-> "none"]
     /\ st = [c \in Calls |-> "new"]
     /\ attempts = [c \in Calls |-> 0]
     /\ prompts = {}
@@ -251,7 +327,7 @@ Admit(c) ==
     /\ IF ~configValid THEN SetSt(c, "refused")
        ELSE IF Decide(c) = "local" THEN SetSt(c, "local")
        ELSE SetSt(c, "check")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -260,7 +336,7 @@ RunLocal(c) ==
     /\ st[c] = "local"
     /\ SetSt(c, "ran")
     /\ ran' = [ran EXCEPT ![c] = "local"]
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -277,21 +353,23 @@ Check(c) ==
                 /\ UNCHANGED <<prompts, bad, priorDeclined>>
          [] ~Channel(c) /\ ~Relaxed(c) ->
                 /\ SetSt(c, "refused")
-                /\ UNCHANGED <<prompts, bad, priorDeclined>>
+                /\ bad' = bad \cup (IF CoveredAndReady(c) THEN {"headless_refused"} ELSE {})
+                /\ UNCHANGED <<prompts, priorDeclined>>
          [] declined /\ Bug # "reprompt_after_decline" ->
                 /\ SetSt(c, "refused")
                 /\ UNCHANGED <<prompts, bad, priorDeclined>>
          [] ~Busy ->
                 /\ SetSt(c, "discover")
-                /\ UNCHANGED <<prompts, bad, priorDeclined>>
+                /\ bad' = bad \cup QuestionBad(c)
+                /\ UNCHANGED <<prompts, priorDeclined>>
          [] Bug = "double_prompt" ->
                 /\ prompts' = prompts \cup {c}
                 /\ SetSt(c, "ask")
-                /\ bad' = bad \cup Violations(c) \cup PromptChannelBad(c)
+                /\ bad' = bad \cup Violations(c) \cup PromptChannelBad(c) \cup QuestionBad(c)
          [] OTHER ->
                 /\ SetSt(c, "waiting")
                 /\ UNCHANGED <<prompts, bad, priorDeclined>>
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, declined, turn, accepts, writes, ran, canceled,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -314,7 +392,7 @@ DiscoverDone(c) ==
             /\ bad' = bad \cup Violations(c) \cup PromptChannelBad(c)
                           \cup (IF ~sandboxExists /\ sandboxExists'
                                  THEN CreateBad(c) ELSE {})
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, rec, scoped,
                    attempts, declined, turn, accepts, writes, ran, canceled,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -326,7 +404,7 @@ DiscoverFail(c) ==
     /\ st[c] = "discover"
     /\ getAnswer[c] = "none"
     /\ SetSt(c, "refused")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -339,7 +417,7 @@ DiscoverFailed(c) ==
     /\ getAnswer[c] = "none"
     /\ \E answer \in {"temporary", "rejected"} :
            getAnswer' = [getAnswer EXCEPT ![c] = answer]
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    st, attempts, prompts, declined, turn, accepts, writes, ran,
                    bad, canceled, stopAfterWrite, consented, userDeclined,
                    priorDeclined, getRetries, createSends>>
@@ -359,7 +437,7 @@ DiscoverResend(c) ==
     /\ getAnswer' = [getAnswer EXCEPT ![c] = "none"]
     /\ bad' = bad \cup (IF getAnswer[c] = "rejected"
                         THEN {"resend_after_rejected"} ELSE {})
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    st, attempts, prompts, declined, turn, accepts, writes, ran,
                    canceled, stopAfterWrite, consented, userDeclined,
                    priorDeclined, createSends>>
@@ -370,16 +448,17 @@ DiscoverGiveUp(c) ==
     /\ st[c] = "discover"
     /\ getAnswer[c] # "none"
     /\ SetSt(c, "refused")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
 
-\* The user says yes. The yes is the consent. The create step follows if
-\* fx-sandbox is missing, then the write.
+\* The user says yes, for this repository or for every repository. The yes is
+\* the consent. The create step follows if fx-sandbox is missing, then the write.
 ProjectAccept(c) ==
     /\ c \in prompts
     /\ st[c] = "ask"
+    /\ \E s \in AnswerScopes : scope' = [scope EXCEPT ![c] = s]
     /\ prompts' = prompts \ {c}
     /\ accepts' = accepts + 1
     /\ consented' = consented \cup {c}
@@ -388,8 +467,8 @@ ProjectAccept(c) ==
     /\ createSends' = IF sandboxExists THEN createSends
                       ELSE [createSends EXCEPT ![c] = @ + 1]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
-                   attempts, declined, turn, writes, ran, bad, canceled,
-                   stopAfterWrite, userDeclined, priorDeclined,
+                   repoRec, globalRec, said, attempts, declined, turn, writes, ran, bad,
+                   canceled, stopAfterWrite, userDeclined, priorDeclined,
                    getRetries, getAnswer>>
 
 \* The user says no, dismisses the question, or does not answer it in time.
@@ -409,7 +488,7 @@ FormDecline(c) ==
                         THEN ConsentBad(c) ELSE {})
                         \cup (IF TurnHungUp THEN {"mark_after_hangup"} ELSE {})
     /\ SetSt(c, "refused")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, scoped,
                    attempts, turn, accepts, writes, ran, canceled,
                    stopAfterWrite, consented, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -423,7 +502,7 @@ CreateDone(c) ==
     /\ bad' = bad \cup (IF ~sandboxExists /\ sandboxExists' THEN CreateBad(c)
                         ELSE {})
     /\ SetSt(c, "writing")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, rec, attempts,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, rec, scoped, attempts,
                    prompts, declined, turn, accepts, writes, ran, canceled,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -438,13 +517,16 @@ CreateFail(c) ==
             /\ UNCHANGED st
        ELSE /\ SetSt(c, "refused")
             /\ UNCHANGED createSends
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer>>
 
 \* The write is one atomic step. It sets the remote slot for the login that
-\* confirmed it, and the consent record of the repository. Setup never creates
+\* confirmed it, and the consent record of the yes's scope: the repository's,
+\* keyed by its identity, or the one for every repository. fx before scopes
+\* (worktree_key) wrote the folder's record; the planted defect scope_swap
+\* writes a yes for this repository as one for every repository. Setup never creates
 \* a login: one that went missing or expired stays so. A cancel that arrived
 \* meanwhile only sets stopAfterWrite, so the call ends canceled after the
 \* write, and does not run.
@@ -452,13 +534,25 @@ WriteDone(c) ==
     /\ st[c] = "writing"
     /\ configured' = TRUE
     /\ login' = IF login = "other_user" THEN "valid" ELSE login
-    /\ rec' = [rec EXCEPT ![repo[c]] = "dest"]
+    /\ LET written == IF Bug = "scope_swap" THEN "global" ELSE scope[c] IN
+       CASE Bug = "worktree_key" ->
+                /\ rec' = [rec EXCEPT ![repo[c]] = "dest"]
+                /\ UNCHANGED <<repoRec, globalRec>>
+         [] written = "global" ->
+                /\ globalRec' = "dest"
+                /\ UNCHANGED <<rec, repoRec>>
+         [] OTHER ->
+                /\ repoRec' = [repoRec EXCEPT ![Identity(repo[c])] = "dest"]
+                /\ UNCHANGED <<rec, globalRec>>
+    \* The yes counts once fx recorded it: a failed create or write asks again.
+    /\ said' = said \cup {IF scope[c] = "global" THEN <<"global", "*">>
+                           ELSE <<"repo", TrueRepo(repo[c])>>}
     /\ writes' = writes + 1
     /\ bad' = bad \cup (IF c \in canceled THEN {"write_after_cancel"} ELSE {})
                   \cup ConsentBad(c)
                   \cup (IF TurnHungUp THEN {"write_after_hangup"} ELSE {})
     /\ SetSt(c, IF c \in stopAfterWrite THEN "refused" ELSE "launch")
-    /\ UNCHANGED <<inputs, loginChanged, sandboxExists, attempts, prompts,
+    /\ UNCHANGED <<inputs, loginChanged, sandboxExists, scope, attempts, prompts,
                    declined, turn, accepts, ran, canceled, stopAfterWrite,
                    consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -467,7 +561,7 @@ WriteDone(c) ==
 WriteFail(c) ==
     /\ st[c] = "writing"
     /\ SetSt(c, "refused")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -478,7 +572,7 @@ Wake(c) ==
     /\ ~Busy
     /\ (Bug = "lost_wakeup") => ~declined
     /\ SetSt(c, IF Bug = "stale_wake" THEN "launch" ELSE "check")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -500,7 +594,7 @@ Launch(c) ==
                      /\ ran' = IF Bug = "fallback_local"
                                THEN [ran EXCEPT ![c] = "local"]
                                ELSE ran
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, canceled,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -514,7 +608,7 @@ Cancel(c) ==
     /\ canceled' = canceled \cup {c}
     /\ prompts' = prompts \ {c}
     /\ IF CancelIgnored(c) THEN UNCHANGED st ELSE SetSt(c, "refused")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, declined, turn, accepts, writes, ran, bad,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -523,7 +617,7 @@ Cancel(c) ==
 CancelDuringWrite(c) ==
     /\ st[c] = "writing"
     /\ stopAfterWrite' = stopAfterWrite \cup {c}
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    st, attempts, prompts, declined, turn, accepts, writes, ran,
                    bad, canceled, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -538,7 +632,7 @@ HangUp(c) ==
     /\ ~TurnHungUp
     /\ prompts' = prompts \ {c}
     /\ SetSt(c, "hung_up")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, declined, turn, accepts, writes, ran, bad, canceled,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -549,7 +643,7 @@ HangUpStop(c) ==
     /\ TurnHungUp
     /\ st[c] \in {"new", "local", "check", "discover", "waiting", "launch"}
     /\ SetSt(c, "hung_up")
-    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+    /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec, scoped,
                    attempts, prompts, declined, turn, accepts, writes, ran, bad,
                    canceled, stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -559,7 +653,7 @@ ChangeLogin ==
     /\ ~loginChanged
     /\ login' \in Logins \ {login}
     /\ loginChanged' = TRUE
-    /\ UNCHANGED <<inputs, configured, sandboxExists, rec, st, attempts, prompts,
+    /\ UNCHANGED <<inputs, configured, sandboxExists, rec, scoped, st, attempts, prompts,
                    declined, turn, accepts, writes, ran, bad, canceled,
                    stopAfterWrite, consented, userDeclined, priorDeclined,
                    getRetries, getAnswer, createSends>>
@@ -578,7 +672,9 @@ Retry(c) ==
     /\ getRetries' = [getRetries EXCEPT ![c] = 0]
     /\ getAnswer' = [getAnswer EXCEPT ![c] = "none"]
     /\ createSends' = [createSends EXCEPT ![c] = 0]
+    /\ scope' = [scope EXCEPT ![c] = "none"]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   repoRec, globalRec, said,
                    prompts, declined, turn, accepts, writes, ran, bad,
                    userDeclined, priorDeclined>>
 
@@ -600,7 +696,9 @@ NewTurn ==
     /\ getRetries' = [c \in Calls |-> 0]
     /\ getAnswer' = [c \in Calls |-> "none"]
     /\ createSends' = [c \in Calls |-> 0]
+    /\ scope' = [c \in Calls |-> "none"]
     /\ UNCHANGED <<inputs, login, loginChanged, configured, sandboxExists, rec,
+                   repoRec, globalRec, said,
                    attempts, prompts, accepts, writes, bad>>
 
 \* The steps fx takes on its own.
@@ -652,6 +750,10 @@ TypeOK ==
     /\ destOk \in BOOLEAN
     /\ sandboxExists \in BOOLEAN
     /\ rec \in [Repos -> Records]
+    /\ repoRec \in [Ids -> Records]
+    /\ globalRec \in Records
+    /\ said \subseteq Grants
+    /\ scope \in [Calls -> Scopes \cup {"none"}]
     /\ st \in [Calls -> Statuses]
     /\ attempts \in [Calls -> 0..MaxAttempts]
     /\ prompts \subseteq Calls
@@ -686,6 +788,29 @@ NoLocalFallback ==
 \* A remote or isolated run needs the consent record of its repository for this
 \* destination. Only a yes writes it.
 NoCopyWithoutConsent == "launch_without_consent" \notin bad
+
+\* The consent of a folder as the driver reads it from the record files: "dest"
+\* when a record for this destination covers it, else its own record from before
+\* scopes (tests/tla/runner/RunnerSetupTrace.tla AllMatched).
+RecordView(p) ==
+    IF \/ rec[p] = "dest"
+       \/ repoRec[Identity(p)] = "dest"
+       \/ globalRec = "dest"
+    THEN "dest" ELSE rec[p]
+
+\* A remote or isolated run copies only what the person said yes to: its folder
+\* before scopes, its repository, or every repository. A planted folder that
+\* claims a repository is not that repository.
+NoCopyWithoutYes == "copy_without_yes" \notin bad
+
+\* Once the person said yes for a repository, or every repository, a call in any
+\* worktree of it, a fresh one too, asks no question for the same login and
+\* destination ...
+NoQuestionAfterYes == "question_after_yes" \notin bad
+
+\* ... and a call that cannot ask (fx ask without a terminal, ACP without
+\* forms, a sub-agent) runs instead of being refused.
+HeadlessRunsWithConsent == "headless_refused" \notin bad
 
 \* fx-sandbox is made only after a yes.
 NoVercelWriteBeforeYes == "create_before_yes" \notin bad

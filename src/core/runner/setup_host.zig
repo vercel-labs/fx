@@ -19,6 +19,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+const repo_root = @import("../workspace/repo_root.zig");
 
 const testing = std.testing;
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -33,14 +34,16 @@ pub const team_setting_key = settings_keys.sandbox_team_key;
 pub const project_setting_key = settings_keys.sandbox_project_key;
 
 const copy_key = "copy";
-const choice_yes = "Yes";
+/// The copy question's answers, in the order the form shows them.
+const choice_repository = "This repository";
+const choice_global = "Every repository";
 const choice_no = "No";
 
 const e4_prefix = "fx did not run this command: ";
 const e4_suffix = " Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.";
 pub const e5_text = "fx did not run this command: no Vercel login. Ask the person to run `vercel login` or set VERCEL_TOKEN.";
 pub const e6_text = "fx did not run this command: the Vercel login has expired or was rejected. Ask the person to run `vercel whoami` to refresh it, or run `vercel login`.";
-pub const e7_text = "fx did not run this command: this repository needs remote consent, and fx cannot ask here. Run the first remote command in the fx TUI or `fx ask` in a terminal.";
+pub const e7_text = "fx did not run this command: this repository needs remote consent, and fx cannot ask here. Run a remote command in the fx TUI or `fx ask` in a terminal, and answer \"This repository\" or \"Every repository\".";
 pub const e8_text = "fx did not run this command: the person declined copying this repository to Vercel. Do not retry in this turn.";
 const e9_prefix = "fx did not run this command: remote setup failed: ";
 pub const e10_text = "fx did not run this command: this repository is not set up for remote commands. Set it up from the main conversation first.";
@@ -361,12 +364,13 @@ fn configOf(host: *Host, call: Call, login: HostLogin) std.mem.Allocator.Error!C
     const consent_state: setup.Consent = switch (login.state) {
         .user => |user_id| blk: {
             if (!std.mem.eql(u8, destination.user_id, user_id) or !matches_effective) break :blk .missing;
-            const root = io_mod.realpathAlloc(call.arena, call.workspace_root) catch |err| {
-                return .{ .done = .{ .refused = try workspaceRefusalText(call.arena, call.workspace_root, err) } };
+            const place = consentPlace(call.arena, user_id, call.workspace_root) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .done = .{ .refused = try workspaceRefusalText(call.arena, call.workspace_root, err) } },
             };
-            const key = try consent.repoKey(call.arena, user_id, root);
-            const ok = try consent.hasForDestination(call.arena, host.fx_home, key, destination.team_id, destination.project_id);
-            break :blk if (ok) .matches else .missing;
+            const cover = try consent.covers(call.arena, host.fx_home, user_id, place, destination.team_id, destination.project_id);
+            trace(host, "consent cover={s}", .{@tagName(cover)});
+            break :blk if (cover == .none) .missing else .matches;
         },
         else => .missing,
     };
@@ -375,6 +379,14 @@ fn configOf(host: *Host, call: Call, login: HostLogin) std.mem.Allocator.Error!C
         .matches_intent = matches_effective,
         .consent = consent_state,
     } } };
+}
+
+/// Where the call runs, as the consent records name it: the key of the
+/// folder's version 1 record and the identity of its repository.
+fn consentPlace(arena: std.mem.Allocator, user_id: []const u8, workspace_root: []const u8) !consent.Place {
+    const root = try io_mod.realpathAlloc(arena, workspace_root);
+    const identity = try repo_root.identity(arena, root);
+    return .{ .folder_key = try consent.repoKey(arena, user_id, root), .repository = try identity.text(arena) };
 }
 
 fn channelOf(call: Call) setup.Channel {
@@ -565,9 +577,20 @@ fn lockedWrite(host: *Host, call: Call, destination: setup.Destination) std.mem.
                 .project_name = destination.project.name,
                 .user_id = destination.user_id,
             });
-            const root = io_mod.realpathAlloc(call.arena, call.workspace_root) catch return .{ .failed = .write_failed };
-            const key = try consent.repoKey(call.arena, destination.user_id, root);
-            consent.write(call.arena, host.fx_home, key, destination.team.id, destination.project.id, now_s) catch |err| switch (err) {
+            const place = consentPlace(call.arena, destination.user_id, call.workspace_root) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .failed = .write_failed },
+            };
+            consent.writeScoped(
+                call.arena,
+                host.fx_home,
+                destination.user_id,
+                destination.scope,
+                place.repository,
+                destination.team.id,
+                destination.project.id,
+                now_s,
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.WriteFailed => return .{ .failed = .write_failed },
             };
@@ -583,7 +606,7 @@ fn askCopy(call: Call, state: setup.State, ask: setup.CopyAsk) std.mem.Allocator
         else => return .prompt_failed,
     };
     const message = try call.arena.print(
-        "Copy this repository to Vercel team {f}, project {f}? fx copies its tracked and unignored files to a sandbox there for remote commands.",
+        "Copy this repository to Vercel team {f}, project {f}? fx copies its tracked and unignored files to a sandbox there for remote commands. \"Every repository\" lets fx copy any of your repositories there without asking again.",
         .{ text_utils.terminalSafe(ask.team.name), text_utils.terminalSafe(ask.project_name) },
     );
     const schema = try copySchema(call.arena);
@@ -677,7 +700,8 @@ fn copyAnswer(parsed: Parsed) setup.Answer {
         .string => |s| s,
         else => return .invalid,
     };
-    if (std.mem.eql(u8, text, choice_yes)) return .yes;
+    if (std.mem.eql(u8, text, choice_repository)) return .{ .yes = .repository };
+    if (std.mem.eql(u8, text, choice_global)) return .{ .yes = .global };
     if (std.mem.eql(u8, text, choice_no)) return .no;
     return .invalid;
 }
@@ -711,7 +735,7 @@ fn copySchema(arena: std.mem.Allocator) std.mem.Allocator.Error!std.json.Value {
             .key = copy_key,
             .value = try objectOf(arena, &.{
                 .{ .key = "type", .value = str("string") },
-                .{ .key = "enum", .value = try arrayOf(arena, &.{ str(choice_yes), str(choice_no) }) },
+                .{ .key = "enum", .value = try arrayOf(arena, &.{ str(choice_repository), str(choice_global), str(choice_no) }) },
             }),
         }}) },
     });
@@ -905,7 +929,9 @@ const not_found_reply: test_server.Reply = .{ .status = "404 Not Found", .body =
 const status_500: test_server.Reply = .{ .status = "500 Internal Server Error", .body = "" };
 const status_401: test_server.Reply = .{ .status = "401 Unauthorized", .body = "{}" };
 
-const accept_yes = "{\"action\":\"accept\",\"content\":{\"copy\":\"Yes\"}}";
+const accept_yes = "{\"action\":\"accept\",\"content\":{\"copy\":\"This repository\"}}";
+const accept_global = "{\"action\":\"accept\",\"content\":{\"copy\":\"Every repository\"}}";
+const accept_old_yes = "{\"action\":\"accept\",\"content\":{\"copy\":\"Yes\"}}";
 const accept_no = "{\"action\":\"accept\",\"content\":{\"copy\":\"No\"}}";
 const decline_reply = "{\"action\":\"decline\"}";
 
@@ -957,11 +983,16 @@ const Scripted = struct {
     wrong_origin: bool = false,
     last_message: [512]u8 = undefined,
     last_message_len: usize = 0,
+    last_request: [4096]u8 = undefined,
+    last_request_len: usize = 0,
 
     fn respond(context: *anyopaque, alloc: std.mem.Allocator, origin: tool_mcp_runtime.InputOrigin, required: tool_mcp_runtime.InputRequired) anyerror![]const u8 {
         const self: *Scripted = @ptrCast(@alignCast(context));
         self.prompts += 1;
         const json = required.input_requests_json;
+        const request_len = @min(self.last_request.len, json.len);
+        @memcpy(self.last_request[0..request_len], json[0..request_len]);
+        self.last_request_len = request_len;
         if (origin.kind != .host) self.wrong_origin = true;
         if (std.mem.find(u8, json, self.token) != null) self.saw_token = true;
         if (std.mem.find(u8, json, "\\u001b") != null) self.saw_escape = true;
@@ -993,6 +1024,10 @@ const Scripted = struct {
 
     fn lastMessage(self: *const Scripted) []const u8 {
         return self.last_message[0..self.last_message_len];
+    }
+
+    fn lastRequest(self: *const Scripted) []const u8 {
+        return self.last_request[0..self.last_request_len];
     }
 };
 
@@ -1029,8 +1064,9 @@ const TestEnv = struct {
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         try self.tmp.dir.createDirPath(testing.io, "fxhome/sandbox");
-        try self.tmp.dir.createDirPath(testing.io, "repo-a");
-        try self.tmp.dir.createDirPath(testing.io, "repo-b");
+        // Each is its own repository, wherever the test folder sits.
+        try self.tmp.dir.createDirPath(testing.io, "repo-a/.git");
+        try self.tmp.dir.createDirPath(testing.io, "repo-b/.git");
         self.fx_home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "fxhome");
         errdefer alloc.free(self.fx_home);
         self.home_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
@@ -1083,6 +1119,29 @@ const TestEnv = struct {
         self.alloc.destroy(self);
     }
 
+    /// Makes `name` a linked worktree of repo-a, as `git worktree add` does,
+    /// and returns its realpath in `arena`.
+    fn addWorktree(self: *TestEnv, arena: std.mem.Allocator, name: []const u8) ![]u8 {
+        const git_dir = try arena.print("repo-a/.git/worktrees/{s}", .{name});
+        try self.tmp.dir.createDirPath(testing.io, git_dir);
+        try self.tmp.dir.createDirPath(testing.io, name);
+        const root = try io_mod.dirRealpathAlloc(arena, self.tmp.dir, name);
+        const git_dir_real = try io_mod.dirRealpathAlloc(arena, self.tmp.dir, git_dir);
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = try arena.print("{s}/.git", .{name}), .data = try arena.print("gitdir: {s}\n", .{git_dir_real}) });
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = try arena.print("{s}/gitdir", .{git_dir}), .data = try arena.print("{s}/.git\n", .{root}) });
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = try arena.print("{s}/commondir", .{git_dir}), .data = "../..\n" });
+        return root;
+    }
+
+    /// Makes `name` a folder whose `.git` file is a copy of `worktree`'s, so
+    /// it claims repo-a while git's back-link names `worktree`.
+    fn addPlanted(self: *TestEnv, arena: std.mem.Allocator, name: []const u8, worktree: []const u8) ![]u8 {
+        try self.tmp.dir.createDirPath(testing.io, name);
+        const git_line = try self.tmp.dir.readFileAlloc(testing.io, try arena.print("{s}/.git", .{worktree}), arena, .limited(4096));
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = try arena.print("{s}/.git", .{name}), .data = git_line });
+        return io_mod.dirRealpathAlloc(arena, self.tmp.dir, name);
+    }
+
     fn writeCliLogin(self: *TestEnv, current_team: ?[]const u8) !void {
         try self.tmp.dir.createDirPath(testing.io, ".local/share/com.vercel.cli");
         try self.tmp.dir.writeFile(testing.io, .{
@@ -1119,8 +1178,8 @@ fn readConfig(arena: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
 }
 
 fn consentExists(arena: std.mem.Allocator, env: *TestEnv, user_id: []const u8, repo: []const u8, team_id: []const u8, project_id: []const u8) !bool {
-    const key = try consent.repoKey(arena, user_id, repo);
-    return consent.hasForDestination(arena, env.fx_home, key, team_id, project_id);
+    const place = try consentPlace(arena, user_id, repo);
+    return try consent.covers(arena, env.fx_home, user_id, place, team_id, project_id) != .none;
 }
 
 const Runner = struct {
@@ -1376,6 +1435,90 @@ test "consent in repo A asks again in repo B, asks once for same repo and destin
     // Destination change in Repo A: asks again.
     try expectReady(try env.runWithIntent(a, env.repo_a, .{ .team = "explicit-slug" }, "session-a", 8), "team_exp", "prj_sandbox");
     try testing.expectEqual(@as(usize, 3), env.scripted.prompts);
+}
+
+test "the copy question offers this repository, every repository, and no, and an old Yes is not an answer" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_old_yes } }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    switch (try env.run(a, env.repo_a, "session-a", 5)) {
+        .refused => |texts| try testing.expect(std.mem.find(u8, texts.model, e9_prefix ++ "copy: the answer did not fit the question") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(std.mem.find(u8, env.scripted.lastRequest(), "\"enum\":[\"This repository\",\"Every repository\",\"No\"]") != null);
+    try testing.expect(!try consentExists(a, env, "usr_1", env.repo_a, "team_def", "prj_sandbox"));
+}
+
+test "a yes for this repository covers a headless call in a fresh worktree of it, and asks again in another repository" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectReady(try env.run(a, env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+
+    const fresh = try env.addWorktree(a, "repo-a-wt2");
+    const headless = try ensureReady(&env.host, env.call(a, fresh, .{}, "session-b", 6, true, false));
+    try expectReady(headless, "team_def", "prj_sandbox");
+    const sub_agent = try ensureReady(&env.host, env.call(a, fresh, .{}, "session-b", 7, false, true));
+    try expectReady(sub_agent, "team_def", "prj_sandbox");
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+
+    try expectRefused(try ensureReady(&env.host, env.call(a, env.repo_b, .{}, "session-c", 8, true, false)), e7_text);
+}
+
+test "a yes for every repository covers a headless call in another repository" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_global } }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectReady(try env.run(a, env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    try expectReady(try ensureReady(&env.host, env.call(a, env.repo_b, .{}, "session-b", 6, true, false)), "team_def", "prj_sandbox");
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+}
+
+test "a folder whose .git file claims a consented repository without git's back-link asks its own question" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectReady(try env.run(a, env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    const worktree = try env.addWorktree(a, "repo-a-wt2");
+    const planted = try env.addPlanted(a, "repo-a/vendor/planted", "repo-a-wt2");
+    try expectReady(try ensureReady(&env.host, env.call(a, worktree, .{}, "session-b", 6, true, false)), "team_def", "prj_sandbox");
+    try expectRefused(try ensureReady(&env.host, env.call(a, planted, .{}, "session-b", 7, true, false)), e7_text);
+}
+
+test "a yes writes only the repository's record, never a folder record" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectReady(try env.run(a, env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    const place = try consentPlace(a, "usr_1", env.repo_a);
+    try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, try a.print("fxhome/sandbox/state/{s}/consent.json", .{place.folder_key}), .{}));
+    try testing.expectEqual(consent.Cover.repository, try consent.covers(a, env.fx_home, "usr_1", place, "team_def", "prj_sandbox"));
 }
 
 test "concurrent calls in the same repo ask once" {
