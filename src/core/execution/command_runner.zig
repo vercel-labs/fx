@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("command_contract.zig");
@@ -228,17 +229,17 @@ fn formatForegroundSessionControl(
     at_deadline: ForegroundSessionTerminationRequest,
 ) ![]const u8 {
     const deadline_text = if (deadline_ms) |value|
-        try scratch.print("{d}", .{value})
+        try fmt_rt.allocPrint(scratch, "{d}", .{value})
     else
         "none";
     if (at_deadline == .graceful) {
         const grace = termination_grace_ms orelse foreground_target_termination_grace_ms;
         if (grace <= 0) return error.InvalidTerminationGrace;
-        return scratch.print("{s}:{d}:graceful", .{ deadline_text, grace });
+        return fmt_rt.allocPrint(scratch, "{s}:{d}:graceful", .{ deadline_text, grace });
     }
     const grace = termination_grace_ms orelse return deadline_text;
     if (grace <= 0) return error.InvalidTerminationGrace;
-    return scratch.print("{s}:{d}", .{ deadline_text, grace });
+    return fmt_rt.allocPrint(scratch, "{s}:{d}", .{ deadline_text, grace });
 }
 
 /// The request a deadline makes: a graceful stop for a runner launch (spec L3),
@@ -2220,18 +2221,18 @@ fn artifactName(
     stem: []const u8,
     suffix: []const u8,
 ) ![]u8 {
-    return alloc.print("{s}{s}", .{ stem, suffix });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
 }
 
 fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []const u8) ![]u8 {
-    const name = try alloc.print("{s}{s}", .{ stem, suffix });
+    const name = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
     defer alloc.free(name);
     return std.Io.Dir.path.join(alloc, &.{ dir, name });
 }
 
 fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
     const temp_root = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const pid_text = try alloc.print("{d}", .{currentProcessId()});
+    const pid_text = try fmt_rt.allocPrint(alloc, "{d}", .{currentProcessId()});
     defer alloc.free(pid_text);
     return std.Io.Dir.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 
@@ -489,12 +490,12 @@ pub fn canonicalizeForegroundResult(
     for ([_]Stream{ .stdout, .stderr }) |stream| {
         const label = @tagName(stream);
         var open_buf: [16]u8 = undefined;
-        const open = std.mem.print(&open_buf, "<{s}>\n", .{label}) catch
+        const open = fmt_rt.bufPrint(&open_buf, "<{s}>\n", .{label}) catch
             unreachable;
         if (!std.mem.startsWith(u8, remaining, open)) continue;
 
         var close_buf: [20]u8 = undefined;
-        const close = std.mem.print(&close_buf, "\n</{s}>\n", .{label}) catch
+        const close = fmt_rt.bufPrint(&close_buf, "\n</{s}>\n", .{label}) catch
             unreachable;
         const body_and_tail = remaining[open.len..];
         const close_start = std.mem.find(u8, body_and_tail, close) orelse {

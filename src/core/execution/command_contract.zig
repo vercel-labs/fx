@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 
@@ -96,8 +97,8 @@ pub fn formatCommandResult(
 
 pub fn writeStatusLine(writer: *std.Io.Writer, status: CommandStatus) !void {
     switch (status) {
-        .exit_code => |code| try writer.print("exit_code={d}\n", .{code}),
-        .signal => |signal| try writer.print("signal={d}\n", .{signal}),
+        .exit_code => |code| try fmt_rt.print(writer, "exit_code={d}\n", .{code}),
+        .signal => |signal| try fmt_rt.print(writer, "signal={d}\n", .{signal}),
         .finished => try writer.writeAll("process finished\n"),
         .indeterminate => try writer.writeAll(
             "termination_indeterminate=true\n" ++
@@ -193,13 +194,13 @@ fn writeBoolField(writer: *std.Io.Writer, comptime name: []const u8, value: bool
 
 fn writeIntField(writer: *std.Io.Writer, comptime name: []const u8, value: anytype) !void {
     try writer.writeAll(",\"" ++ name ++ "\":");
-    try writer.print("{d}", .{value});
+    try fmt_rt.print(writer, "{d}", .{value});
 }
 
 fn writeOptionalIntField(writer: *std.Io.Writer, comptime name: []const u8, value: anytype) !void {
     try writer.writeAll(",\"" ++ name ++ "\":");
     if (value) |number| {
-        try writer.print("{d}", .{number});
+        try fmt_rt.print(writer, "{d}", .{number});
     } else {
         try writer.writeAll("null");
     }
