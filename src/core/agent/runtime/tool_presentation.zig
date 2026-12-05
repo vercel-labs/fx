@@ -2016,6 +2016,35 @@ test "the leader's start target differs from the card's target only where a secr
     try std.testing.expectEqual(secret.len - "[redacted]".len, target.len - masked_local.len);
 }
 
+// Where a call has a display target, the card's `target` is that display
+// target with its secrets masked for every tool but one: a file change's
+// display path and a terminal session's command are terminal-safe already,
+// so `target` holds them as they are. A subagent call that concerns every
+// subagent names no target, while its display target is the roster the host
+// lists, so only there does a masked display target differ from `target`.
+test "a masked display target differs from the card's target only for a call that names the roster" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const same = [_]StartTargetCase{
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "src/a.txt" },
+        .{ .name = "edit_file", .arguments = "{\"path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}", .display_target = "src/\\x1b[31ma.txt" },
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "keys/" ++ secret ++ ".txt" },
+        .{ .name = "shell", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .display_target = "npm run dev" },
+        .{ .name = "shell", .arguments = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}", .display_target = "deploy --token " ++ secret },
+    };
+    for (same) |case| {
+        const targets = try startTargets(&capture, arena, case);
+        try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, case.display_target.?), targets.target orelse "");
+    }
+    const roster = try startTargets(&capture, arena, .{ .name = "subagent", .arguments = "{\"action\":\"wait\"}", .display_target = "reviewer, builder" });
+    try std.testing.expect(roster.target == null);
+}
+
 // The leader TUI encodes a streamed row's label itself, at each use: the
 // 240-byte cut of the row, and the 4 KiB cut of a row a cancel or a cut ends.
 // Core hands it the label as the call has it, cut only where neither use can
