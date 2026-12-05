@@ -546,6 +546,7 @@ test {
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/wildcard.zig");
+    _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
