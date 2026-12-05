@@ -15,11 +15,11 @@
 //! every server it still runs.
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const child_wait = @import("../shared/child_wait.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const tls_roots = @import("../shared/tls_roots.zig");
-const net_proxy = @import("../shared/net_proxy.zig");
+const io_mod = @import("shared").io;
+const child_wait = @import("shared").child_wait;
+const debug_trace = @import("shared").debug_trace;
+const tls_roots = @import("shared").tls_roots;
+const net_proxy = @import("shared").net_proxy;
 const mcp = @import("../../mcp/mcp.zig");
 const core = @import("owner_core.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
@@ -2785,7 +2785,7 @@ test "a spawned owner writes the ready byte when stdout is a FIFO, then points s
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
-    const exe = try @import("../shared/self_exe.zig").pathForPeerReexec(alloc);
+    const exe = try @import("shared").self_exe.pathForPeerReexec(alloc);
     defer alloc.free(exe);
 
     var argv = [_][]const u8{ exe, mode, home };
@@ -2888,7 +2888,7 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     const sig_path = try std.Io.Dir.path.join(alloc, &.{ home, "sigign.txt" });
     defer alloc.free(sig_path);
 
-    const exe = try @import("../shared/self_exe.zig").pathForPeerReexec(alloc);
+    const exe = try @import("shared").self_exe.pathForPeerReexec(alloc);
     defer alloc.free(exe);
     var argv = [_][]const u8{ exe, mode, home };
     const child = try std.process.spawn(testing.io, .{

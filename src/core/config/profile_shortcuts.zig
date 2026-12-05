@@ -4,7 +4,7 @@
 //! turn that left the profile alone costs no read.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const settings_store = @import("settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 

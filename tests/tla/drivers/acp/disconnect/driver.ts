@@ -81,7 +81,7 @@ const EXIT_LIMIT_MS = 20_000;
 /// outcome. Plain plans do not pause; they wait for prompt 1's response instead.
 const PACING_MS = 500;
 /// The notices fx writes for an interrupted turn, as its replay sends them
-/// (`interruptedTurnNotice` in src/core/session/session.zig).
+/// (`interruptedTurnNotice` in src/libfx/session/session.zig).
 const REPLAY_NOTICES = new Set(["Cancelled", "Failed", "fx stopped before this turn finished"]);
 
 type Hold = { n: number; promise: Promise<Response>; resolve: (value: Response) => void };

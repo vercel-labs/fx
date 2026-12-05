@@ -1,11 +1,11 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const clipboard_read = @import("clipboard_read.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("image_attachments.zig");
-const types = @import("../shared/types.zig");
-const entity_spans = @import("../shared/entity_spans.zig");
+const types = @import("shared").types;
+const entity_spans = @import("shared").entity_spans;
 const render_request = @import("../../ui/render_request.zig");
 const composer_insertion = @import("../input/composer_insertion.zig");
 const composer_stash = @import("../input/composer_stash.zig");
@@ -17,9 +17,9 @@ const registered_entities = @import("../input/registered_entities.zig");
 const vertical_navigation = @import("../input/vertical_navigation.zig");
 
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const builtin = @import("builtin");
-const terminal_env = @import("../shared/terminal_env.zig");
+const terminal_env = @import("shared").terminal_env;
 
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
@@ -334,7 +334,7 @@ pub fn Commands(comptime App: type) type {
             if (comptime @hasField(@TypeOf(composer.*), "entities")) {
                 try composer.entities.image_tokens.ensureUnusedCapacity(app.alloc, 1);
             }
-            switch (try image_attachments.captureImageAttachmentForAdmission(A, app, &attached)) {
+            switch (try image_attachments.captureImageAttachmentForAdmission(A, app, agents.screenAgentOf(app), &attached)) {
                 .captured => {},
                 .rejected => return .rejected,
             }
@@ -571,7 +571,7 @@ fn writeTestImage(tmp: *std.testing.TmpDir, name: []const u8) !void {
 }
 
 fn realTmpPath(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
-    return @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, name);
+    return @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, name);
 }
 
 fn ownedTestAttachment(alloc: std.mem.Allocator, path: []const u8) !types.ImageAttachment {
@@ -1430,7 +1430,7 @@ const HeldClipboard = struct {
         while (!self.release.load(.seq_cst)) : (waited_ms += 1) {
             try budget.check();
             if (waited_ms > 10_000) return error.TestClipboardNotReleased;
-            @import("../shared/io.zig").sleep(std.time.ns_per_ms);
+            @import("shared").io.sleep(std.time.ns_per_ms);
         }
         const dir = try image_attachments.createTempSnapshotDir(alloc);
         errdefer {
@@ -1452,7 +1452,7 @@ fn takeClipboardRead(app: *FakeApp) !clipboard_read.Finished {
     while (true) : (waited_ms += 1) {
         if (app.clipboard_read.take()) |finished| return finished;
         if (waited_ms > 10_000) return error.TestTimedOut;
-        @import("../shared/io.zig").sleep(std.time.ns_per_ms);
+        @import("shared").io.sleep(std.time.ns_per_ms);
     }
 }
 

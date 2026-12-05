@@ -17,7 +17,7 @@
 # approval and once it is committed. AcpFollow: following a session on several
 # connections and catching up by log position, which hasn't landed in
 # src/acp/ yet. AcpSessionState: session state, session/status, and list
-# change hints, likewise not landed. AcpSharedSession: what the clients of
+# change hints, which fx acp follows. AcpSharedSession: what the clients of
 # one session see of each other's prompts, approvals, cancels, presence, and the
 # list of connected clients,
 # likewise not landed. AcpSubagents: child sessions in the shape of ACP's
@@ -41,7 +41,8 @@
 # and both write a record and a folder. A crash leaves them for the next holder to
 # take over, a TUI listens before it locks and clears its record on a normal exit,
 # and a connection that joins a TUI-led session gets AcpJoin's rules. Its Today config
-# shows a TUI that writes no record. Each planted bug has a config that must violate
+# shows a TUI that writes no record, and AcpTuiLeaderJoinToday a TUI that refuses a
+# join. Each planted bug has a config that must violate
 # the rule it names, and an -others config where every other rule holds. The witness
 # configs must be violated, so the model reaches the states it describes.
 #
@@ -336,6 +337,7 @@ MCAcpLeader MCAcpLeader -
 MCAcpLeader AcpLeaderToday temporal
 MCAcpTuiLeader MCAcpTuiLeader -
 MCAcpTuiLeader AcpTuiLeaderToday temporal
+MCAcpTuiLeader AcpTuiLeaderJoinToday -
 MCAcpTuiLeader AcpTuiLeader-mixed -
 MCAcpTuiLeader AcpTuiLeader-acp-only -
 MCAcpTuiLeader AcpTuiLeader-tui-lock-before-listen ListenFirst
@@ -348,6 +350,8 @@ MCAcpTuiLeader AcpTuiLeader-takeover-own-folder LiveFolderKept
 MCAcpTuiLeader AcpTuiLeader-takeover-own-folder-others -
 MCAcpTuiLeader AcpTuiLeader-joiner-dup LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-joiner-dup-others -
+MCAcpTuiLeader AcpTuiLeader-copy-outside-lock LoadSeesAll
+MCAcpTuiLeader AcpTuiLeader-copy-outside-lock-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop

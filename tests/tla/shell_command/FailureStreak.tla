@@ -1,9 +1,9 @@
 ---------------------------- MODULE FailureStreak ----------------------------
 (***************************************************************************)
 (* The repeated shell failure guard of one agent turn: ShellExecution-     *)
-(* FailureRetryState in src/core/agent/runtime/tool_admission.zig, driven  *)
+(* FailureRetryState in src/libfx/agent/runtime/tool_admission.zig, driven  *)
 (* once per model step by processQueuedPromptLoop in                      *)
-(* src/core/agent/runtime/orchestrator.zig.                                *)
+(* src/libfx/agent/runtime/orchestrator.zig.                                *)
 (*                                                                         *)
 (* In each step the model runs some shell commands, each identified by its *)
 (* exact arguments, and may write or edit a file. A command either fails   *)

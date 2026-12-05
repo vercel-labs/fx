@@ -1,7 +1,7 @@
 //! Bounded, always-on renderer breadcrumbs for the user-initiated /trace report.
 //! Callers supply internal state and counters, never transcript or input payloads.
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 pub const ring_capacity = 256;
 const max_detail_bytes = 512;

@@ -489,15 +489,17 @@ function buildKeychainProbe(): string {
   const link = join(dir, "src");
   if (!existsSync(link)) symlinkSync(join(REPO_ROOT, "src"), link);
   writeFileSync(join(dir, "probe.zig"), 'test {\n    _ = @import("src/core/hosts/native_keychain_reply_tests.zig");\n}\n');
-  // The read's debug trace imports the build_options module that build.zig
-  // makes for fx; the probe gets the one option it reads, as fx sets it.
+  // The read's debug trace, in the shared module, imports the build_options
+  // module that build.zig makes for fx; the probe gets the one option it
+  // reads, as fx sets it.
   writeFileSync(join(dir, "build_options.zig"), "pub const trace_log: bool = true;\n");
   const exe = join(dir, "keychain-probe");
   const built = Bun.spawnSync(
     [
       "zig", "test", "-lc", "-O", "ReleaseSafe", "--cache-dir", join(dir, "zig-cache"),
       "--test-filter", "Keychain reads over libc", "--test-no-exec", `-femit-bin=${exe}`,
-      "--dep", "build_options", "-Mroot=probe.zig", "-Mbuild_options=build_options.zig",
+      "--dep", "build_options", "--dep", "shared", "-Mroot=probe.zig",
+      "--dep", "build_options", "-Mshared=src/core/shared/shared.zig", "-Mbuild_options=build_options.zig",
     ],
     { cwd: dir, stdout: "pipe", stderr: "pipe" },
   );

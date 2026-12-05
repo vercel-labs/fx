@@ -17,7 +17,7 @@ const text_utils = @import("../../libfx/lib.zig").text_utils;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const agent_tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
-const diff = @import("../output/diff.zig");
+const diff = @import("shared").diff;
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;

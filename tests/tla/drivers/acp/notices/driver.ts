@@ -157,7 +157,7 @@ export function classify(raw: string): string {
   if (/^Agent step limit reached|^Repeated malformed tool arguments/.test(text)) return "turn_failure";
   if (text === "Done.") return "saved_reply";
   // The reply fx saves when a cut reply ends the turn (outputLimitEndNotice in
-  // src/core/agent/runtime/orchestrator.zig). It comes before the rule for the
+  // src/libfx/agent/runtime/orchestrator.zig). It comes before the rule for the
   // notes that fx goes on, which start the same way.
   if (/^The reply reached (its output limit|the output limit of \d+ tokens)( \d+ times in a row)? before (it was complete, so fx stopped the turn|its tool calls were complete, so fx did not run them)\./.test(text)) return "saved_reply";
   if (/Restarted the answer$|^Response interrupted\. Restarting\.$/.test(text)) return "restarted";

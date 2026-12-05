@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -17,19 +18,19 @@ const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const sandbox_policy = @import("../runner/runner.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const record_tape = @import("../workspace/record_tape.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
-const shared_io = @import("../shared/io.zig");
+const shared_io = @import("shared").io;
 const mcp_host = @import("../mcp_host/host.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const permissions = @import("../../libfx/lib.zig").permissions;
 const skill_contract = @import("../../libfx/lib.zig").skill_contract;
 const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -236,6 +237,10 @@ pub fn Runtime(comptime App: type) type {
                 &app.main_agent,
                 required,
             );
+            // The leader starts once the store is open, before the first session takes its lock.
+            if (comptime @hasField(App, "session_leader")) {
+                if (app.main_agent.session_persistence.v2_store) |store| app.session_leader.start(store);
+            }
         }
 
         fn configureSessionPreferencesDefault(
@@ -891,6 +896,7 @@ const TestApp = struct {
     rex_resume_rule_enabled: bool = true,
     upgrader: auto_upgrade.AutoUpgrade = .{},
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     instances: struct {
         seed: app_instances_runtime.Seed = .{},
     } = .{},

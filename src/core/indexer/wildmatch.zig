@@ -4,7 +4,7 @@
 //! than tidiness here.
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 
 pub const Flags = struct {
     /// `WM_PATHNAME`: `*`, `?` and bracket expressions never match `/`, and

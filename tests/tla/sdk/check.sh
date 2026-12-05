@@ -116,7 +116,7 @@ done
 # DurableSteer.tla: where each message a user sends ends up. The ideal graph
 # has no faults, and the faults graph adds cancels, deadline handoffs and
 # client retries.
-for graph in ideal faults; do
+for graph in ideal faults host-faults; do
     echo "== DurableSteer ($graph)"
     if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
         -metadir "$work/steer-$graph" -dump dot,actionlabels "graphs/steer-$graph" \
@@ -127,11 +127,12 @@ for graph in ideal faults; do
 done
 # Each witness turns one rule off and must break the property it protects:
 # without Interrupt a steer waits on a streaming reply, without HandBack a
-# cancel loses a steer that never reached the model, without JoinBeforeStart
+# cancel loses a steer that never reached the model, with no host to run what
+# a cancel withdraws (NoHandBack-others runs the other invariants on it), without JoinBeforeStart
 # a steer sent before the first turn starts runs as a turn of its own, and
 # without Dedupe a retried steer reaches the model twice.
-for pair in NoInterrupt:NoSteerWaitsOnReply NoHandBack:NothingLost \
-    NoJoinBeforeStart:PreStartJoins NoDedupe:AtMostOnce; do
+for pair in NoInterrupt:NoSteerWaitsOnReply NoHandBack:WithdrawOnlyToHost \
+    NoJoinBeforeStart:PreStartJoins NoDedupe:AtMostOnce RefuseLate:NothingLost; do
     witness="${pair%%:*}" invariant="${pair#*:}"
     if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-$witness" \
         -config "SteerWitness-$witness.cfg" DurableSteer.tla 2>&1 | grep -q -E "Invariant $invariant is violated"; then
@@ -141,13 +142,28 @@ for pair in NoInterrupt:NoSteerWaitsOnReply NoHandBack:NothingLost \
     fi
 done
 
+# The same planted withdraw, with the other invariants checked: a withdraw
+# that nothing runs breaks NothingLost only, so this run must pass.
+echo "== steer witness NoHandBack-others"
+if ! "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-others" \
+    -config SteerWitness-NoHandBack-others.cfg DurableSteer.tla > "$work/sw-others.log" 2>&1; then
+    cat "$work/sw-others.log"; status=1
+fi
+# A core that refuses a steer that came after the cancel breaks NothingLost
+# only: the -others run holds the other invariants.
+echo "== steer witness RefuseLate-others"
+if ! "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-refuse-others" \
+    -config SteerWitness-RefuseLate-others.cfg DurableSteer.tla > "$work/sw-refuse-others.log" 2>&1; then
+    cat "$work/sw-refuse-others.log"; status=1
+fi
 # PromptIntake.tla: how a session object takes prompts in. Deadlock checking
 # stays on, since a prompt left waiting forever is a failure there; the
 # drive graph is the one drive-intake.mjs walks.
-for config in PromptIntake PromptIntake-drive; do
+for config in PromptIntake PromptIntake-drive PromptIntake-drive-today PromptIntake-NoCutOff-others; do
     echo "== $config"
     dump=""
     [ "$config" = PromptIntake-drive ] && dump="-dump dot,actionlabels graphs/intake"
+    [ "$config" = PromptIntake-drive-today ] && dump="-dump dot,actionlabels graphs/intake-today"
     # shellcheck disable=SC2086 # $dump is two words or none
     if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -cleanup \
         -metadir "$work/$config" $dump -config "$config.cfg" PromptIntake.tla > "$work/$config.log" 2>&1; then
@@ -162,8 +178,12 @@ done
 # lets the prompts behind it go leaves them waiting forever. NoWithdraw
 # breaks CancelOnlyWhenSent: a prompt that goes on after an abort before
 # its send began has its cancel go out before it does.
+# NoCutOff breaks ClosedLeavesNothingPending: a close that does not cut its
+# open prompts off leaves their results pending; NoCutOff-others above shows
+# that it breaks no other rule.
 for pair in NoGate:"Invariant ImageOrder is violated" NoCloseCheck:"Invariant ClosedStopsPreparing is violated" \
-    GateHeldOnFailure:"Deadlock reached" NoWithdraw:"Invariant CancelOnlyWhenSent is violated"; do
+    GateHeldOnFailure:"Deadlock reached" NoWithdraw:"Invariant CancelOnlyWhenSent is violated" \
+    NoCutOff:"Invariant ClosedLeavesNothingPending is violated"; do
     witness="${pair%%:*}" expected="${pair#*:}"
     if "$java" -cp "$jar" tlc2.TLC -workers auto -cleanup -metadir "$work/intake-$witness" \
         -config "PromptIntake-$witness.cfg" PromptIntake.tla 2>&1 | grep -q -F "$expected"; then
@@ -312,6 +332,7 @@ VERDICTS
 # rules still hold under that bug. The witness shows an unsure state is
 # reachable, so the rule is not vacuous.
 echo "== RetryOutcome"
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 RetryOutcome RetryOutcome -
 RetryOutcome RetryOutcome-mutant-unsure-fresh UnsureRule
@@ -325,6 +346,7 @@ VERDICTS
 # the -others config checks StuckRule still holds under it. The witnesses show
 # a halted and a stuck state are reachable.
 echo "== DurableStops"
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 DurableStops DurableStops -
 DurableStops DurableStops-mutant-halt-late HaltedRule
@@ -342,6 +364,7 @@ VERDICTS
 # CloseWaitsForTurn. Each -others run holds the hand-off invariants. The witness
 # reaches a closed state.
 echo "== DurableClose"
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 DurableClose DurableClose -
 DurableClose DurableClose-early CloseWaitsForTurn

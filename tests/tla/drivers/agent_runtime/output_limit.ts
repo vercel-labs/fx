@@ -69,7 +69,7 @@ const MODEL = "google/gemini-4-carbon";
 // a cut reply raises it to (src/core/config/model_capabilities.zig).
 const BOUND = 32768;
 const RAISED = 65536;
-// What fx sends back and shows (src/core/agent/runtime/orchestrator.zig).
+// What fx sends back and shows (src/libfx/agent/runtime/orchestrator.zig).
 const NOTE = "Your last reply reached";
 const RAN = "fx ran its";
 const AGAIN = " again";

@@ -1,7 +1,7 @@
 const std = @import("std");
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const command_specs = @import("../slash_commands/command_specs.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const std_builtin = @import("builtin");
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
@@ -9,9 +9,9 @@ const libfx = @import("../../libfx/lib.zig");
 const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const startup_state = @import("../config/startup_state.zig");
-const shared_theme = @import("../shared/theme.zig");
+const shared_theme = @import("shared").theme;
 const ui_render = @import("../../ui/render.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const terminal_hangup = @import("shared").terminal_hangup;
 const skill_loading = @import("../../libfx/lib.zig").skill_loading;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_auth = @import("../auth/command_auth.zig");
@@ -26,32 +26,32 @@ const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const process_provider = @import("../execution/process_provider.zig");
-const host = @import("../hosts/host.zig");
+const host = @import("../../libfx/lib.zig").host;
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const process_group = @import("../shared/process_group.zig");
-const diff_mod = @import("../output/diff.zig");
+const debug_trace = @import("shared").debug_trace;
+const process_group = @import("shared").process_group;
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("../../host/tools/file_mutation.zig");
-const gateway_error_format = @import("../shared/gateway_error_format.zig");
-const http_pool = @import("../shared/http_pool.zig");
+const gateway_error_format = @import("shared").gateway_error_format;
+const http_pool = @import("shared").http_pool;
 const gateway_client = @import("../../gateway/client.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../../libfx/hooks/hooks.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const select_watch = @import("../shared/select_watch.zig");
+const select_watch = @import("shared").select_watch;
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../../libfx/lib.zig").session_title_generation;
 const compactor = @import("../../libfx/lib.zig").compactor;
 const config_runtime = @import("../config/config_runtime.zig");
-const terminal_env = @import("../shared/terminal_env.zig");
+const terminal_env = @import("shared").terminal_env;
 const cli_config = @import("cli_config.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
@@ -63,7 +63,7 @@ const mcp_access_policy = @import("../../libfx/lib.zig").mcp_access_policy;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
-const mode_registry = @import("../modes/mode_registry.zig");
+const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const auto_classifier_context = @import("../../host/permissions/auto_classifier_context.zig");
@@ -89,7 +89,7 @@ const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
 const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
 const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
 const subagent_usage = @import("../../libfx/lib.zig").subagent_usage_ledger;
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -107,13 +107,14 @@ const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const sandbox_policy = @import("../runner/runner.zig");
-const host_target = @import("../hosts/target.zig");
+const host_target = @import("shared").target;
 const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
 const tool_specs = @import("../../libfx/lib.zig").tool_specs;
 const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
 const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
-const types = @import("../shared/types.zig");
-const history_range = @import("../shared/history_range.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
+const history_range = @import("shared").history_range;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const ask_presentation = @import("../../ui/ask_presentation.zig");
 const url_opener = @import("../hosts/url_opener.zig");
@@ -352,6 +353,22 @@ fn runAskChild(
     }, turn, message, admission, cancel);
 }
 
+/// `subagent_tool_host.DetachedCommandStop.stop_fn`: stops what a closed
+/// child's ended turn `turn_id` left in the background, as a parent's stop
+/// of a running turn does (`tool_runtime.stop_steering_detached_commands`),
+/// with the tool context the child's turn started from (`runAskChild`).
+fn stopAskClosedChildCommands(raw: ?*anyopaque, turn_id: u64) void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
+    const tool_context = blk: {
+        ctx.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.credential_mutex.unlock(io_mod.getIo());
+        break :blk ctx.toolContext();
+    };
+    tool_runtime.stop_steering_detached_commands(tool_context, turn_id) catch |err| {
+        debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+    };
+}
+
 /// One notice a run showed on stderr, kept for `fx ask --json`. `topic` and
 /// `tone` are static strings; `text` is owned.
 const JsonNotice = struct {
@@ -448,7 +465,7 @@ pub const PromptRunResult = struct {
     served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
-    recovery: ?types.RouteRecoveryStatus = null,
+    recovery: ?route_recovery_status.RouteRecoveryStatus = null,
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
     /// each first ran; empty when none did. Not part of `usage`, which is
@@ -897,11 +914,11 @@ const AskContext = struct {
     user_turn_id: u64 = 0,
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
-    last_recovery_status: ?types.RouteRecoveryStatus = null,
+    last_recovery_status: ?route_recovery_status.RouteRecoveryStatus = null,
     /// The recovery status kind and attempt last printed as a notice. fx
     /// ask cannot redraw a line, so it prints a module status only when its
     /// kind or attempt changes, not on every one-second refresh.
-    last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
+    last_recovery_notice_kind: ?route_recovery_status.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
     retry_budget_exhausted: bool = false,
 
@@ -1224,6 +1241,8 @@ const AskContext = struct {
         self.subagent_host.?.authority_resolver.toolbox_behind = &self.toolbox_behind;
         self.v2_children = children;
         self.subagent_host.?.report_sink = .{ .context = self, .post_fn = postAskReport };
+        // A close stops what its child's ended turns left in the background, as the TUI's close does.
+        self.subagent_host.?.detached_command_stop = .{ .context = self, .stop_fn = stopAskClosedChildCommands };
         // The result lists what each subagent that works in this run uses.
         self.subagent_host.?.trackUsage();
         // What a restart left owed runs as this run's next turns.
@@ -3800,7 +3819,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
 /// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.session_write_mutex.unlock(io_mod.getIo());
@@ -4466,7 +4485,7 @@ fn beginRouteRecoveryRequest(raw_ctx: *anyopaque) void {
     ctx.last_recovery_notice_kind = null;
 }
 
-fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.last_recovery_status = status;
     const notice = switch (status.kind) {
@@ -4487,7 +4506,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
     if (!notice) return;
-    var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }
 
@@ -5370,7 +5389,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         try failure.writeJson(writer);
     }
     if (result.recovery) |recovery| {
-        var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+        var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         try writer.writeAll(",\"recovery\":");
         try recovery.report(&label_buf).writeJson(writer);
     }
@@ -5753,7 +5772,7 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     try testPushAssistantText(deps, "assistant text");
 }
 
-const testRecoveryText = types.testRecoveryText;
+const testRecoveryText = route_recovery_status.testRecoveryText;
 
 fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
@@ -7218,7 +7237,7 @@ test "stdin prompt reader propagates allocation failure" {
 }
 
 test "a prompt read on a revoked terminal is a hang-up, not a failed read" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -7233,7 +7252,7 @@ test "a prompt read on a revoked terminal is a hang-up, not a failed read" {
 }
 
 test "an MCP question line read on a revoked terminal is a hang-up, not an empty answer" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -8369,7 +8388,7 @@ test "fx ask permission prompt policy requires explicit captured-mode opt in and
 }
 
 test "a permission prompt that stdin would allow is a hang-up only when stdin hung up" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -11853,7 +11872,7 @@ test "a hang-up closes the subagent tree and traces whether a queued prompt was 
 }
 
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     try std.testing.expectEqual(@as(anyerror, error.OutputReaderGone), classifyRealOutputError(-1, error.BrokenPipe, error.OutputWriteFailed));
 
     var tmp = std.testing.tmpDir(.{});

@@ -3,8 +3,8 @@
 //! it. Pure formatting; the screen places the lines.
 
 const std = @import("std");
-const local_time = @import("../shared/local_time.zig");
-const types = @import("../shared/types.zig");
+const local_time = @import("shared").local_time;
+const types = @import("shared").types;
 
 /// The topic of the full-only notice that carries one model call record,
 /// live and when a saved session is replayed.

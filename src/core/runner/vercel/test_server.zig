@@ -4,8 +4,8 @@
 //! `close` stops it whether or not a client connected, so no test can hang.
 
 const std = @import("std");
-const testing_listener = @import("../../shared/testing_listener.zig");
-const io_mod = @import("../../shared/io.zig");
+const testing_listener = @import("shared").testing_listener;
+const io_mod = @import("shared").io;
 
 pub const max_recorded: usize = 8;
 pub const max_head: usize = 2048;

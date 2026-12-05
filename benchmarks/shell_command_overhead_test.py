@@ -257,7 +257,7 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "src/tools/shell/shell.zig",
             "src/core/execution/run.zig",
             "src/core/shell_command/command_effect.zig",
-            "src/core/tooling/tool_dispatch.zig",
+            "src/libfx/tools/tool_dispatch.zig",
             "src/host/tools/tool_runtime.zig",
             "src/core/mcp_host/mcp_call_wire.zig",
             "benchmarks/shell_command_overhead.py",

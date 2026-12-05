@@ -51,7 +51,7 @@ const CALLERS = [
   { file: "src/core/app/session_commands.zig", uses: ["fuzzy_match.Ranking("], gone: ["fuzzyModelScore(id, query)"] },
   { file: "src/core/slash_commands/command_specs.zig", uses: ["fuzzy_match.Ranking(", "fuzzy_match.Filter("], gone: ["fn completionCommandMatchRank(", "fn bestCompletionCommandMatch(", "fn containsIgnoreCase(", "fn helpCatalogSpecMatches(", "fn runtimeArgMatches("] },
   { file: "src/libfx/skills/skill_runtime.zig", uses: ["fuzzy_match.Ranking("], gone: ["fn skillMatchRank(", "fn asciiContainsIgnoreCase("] },
-  { file: "src/core/session/session_catalog.zig", uses: ["fuzzy_match.Filter("], gone: ["containsIgnoreCase(displayTitle(summary)", "fn pickerLists(", "fn sessionMatchesQuery("] },
+  { file: "src/libfx/session/session_catalog.zig", uses: ["fuzzy_match.Filter("], gone: ["containsIgnoreCase(displayTitle(summary)", "fn pickerLists(", "fn sessionMatchesQuery("] },
   { file: "src/core/mcp_host/menu.zig", uses: ["fuzzy_match.Filter("], gone: ["pub fn matches(name: []const u8, filter: []const u8) bool", "std.ascii.findIgnoreCase(name, filter)", "fn serverMatches(", "fn toolMatches("] },
   { file: "src/core/config/settings_catalog.zig", uses: ["fuzzy_match.Filter("], gone: ["fn tokenMatches(", "std.ascii.findIgnoreCase(spec.label", "fn matchesQuery("] },
   { file: "src/core/input/picker_state.zig", uses: ["fuzzy_match.Filter("], gone: ["text_utils.containsIgnoreCase(option", "text_utils.containsIgnoreCase(labels[i]", "fn labelMatches("] },

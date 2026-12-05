@@ -1,21 +1,19 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const hooks_host = @import("../../core/hooks_host/hooks_host.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const wildcard = @import("../../core/shared/wildcard.zig");
+const text_utils = @import("shared").text_utils;
+const wildcard = @import("shared").wildcard;
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
-const vision_contracts = @import("../../core/agent/runtime/vision_contracts.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const vision_contracts = @import("../agent/agent.zig").runtime_vision_contracts;
+const tool_args = @import("../tools/tools.zig").tool_args;
 const output_contracts = @import("../../core/output/output_contracts.zig");
-const types = @import("../../core/shared/types.zig");
-pub const approval_amendment = @import("approval_amendment.zig");
-pub const approval_decision = @import("approval_decision.zig");
+const types = @import("shared").types;
 pub const command_admission = @import("command_admission.zig");
 pub const direct_command = @import("direct_command.zig");
 pub const permission_gate = @import("permission_gate.zig");
@@ -2320,7 +2318,7 @@ test "permissionTargetForCall covers active target kinds" {
         try file.writeStreamingAll(std.testing.io, "pub fn main() void {}\n");
     }
 
-    const workspace = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    const workspace = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
     const src_dir = try std.Io.Dir.path.join(alloc, &.{ workspace, "src" });
     defer alloc.free(src_dir);
@@ -2381,9 +2379,9 @@ test "permissionTargetForCall resolves external absolute file tool targets" {
         try file.writeStreamingAll(std.testing.io, "pub fn main() void {}\n");
     }
 
-    const workspace = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    const workspace = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    const external_file = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "external/app.zig");
+    const external_file = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, "external/app.zig");
     defer alloc.free(external_file);
     const external_new_file = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(external_file).?, "new.zig" });
     defer alloc.free(external_new_file);

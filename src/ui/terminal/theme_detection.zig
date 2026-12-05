@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const shell_runtime = @import("../shell_runtime.zig");
 const terminal_sequences = @import("terminal.zig");
 const theme_protocol = @import("theme_protocol.zig");

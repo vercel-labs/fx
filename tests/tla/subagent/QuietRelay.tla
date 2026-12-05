@@ -6,7 +6,7 @@
 (* under it (quiet_notice.zig, tests/tla/managed_execution/QuietWait.tla)  *)
 (* carries the crossing on its result. fx then posts one note from that    *)
 (* subagent to its parent's mailbox (noteChildQuiet in                     *)
-(* src/core/subagent/tool_host.zig, raised by                              *)
+(* src/host/subagent/tool_host.zig, raised by                              *)
 (* agent_adapter.zig for fx ask and ACP, and by app_worker_runtime.zig for *)
 (* the interactive app), and the note wakes the parent's subagent wait     *)
 (* (waitForMail).                                                          *)

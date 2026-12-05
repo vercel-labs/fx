@@ -281,7 +281,7 @@ test "collect frees its keys when it runs out of memory" {
     );
     defer profile.deinit();
     try std.testing.checkAllAllocationFailures(
-        @import("../shared/testing_allocator.zig").no_resize,
+        @import("shared").testing_allocator.no_resize,
         struct {
             fn run(alloc: Allocator, value: std.json.Value) !void {
                 var entries = try collect(alloc, .{ .profile = value, .workspace_root = "/w" }, .all);
