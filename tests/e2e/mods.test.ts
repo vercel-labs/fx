@@ -2755,9 +2755,9 @@ describe("mod connections in fx models and fx provider", () => {
       f.settings.providers.local.base_url = `${f.settings.providers.local.base_url}/moved`;
       f.save();
 
-      await session.sendLiteral("/provider ");
+      // The filter leaves the connection's row alone, whatever the other rows.
+      await session.sendLiteral("/provider loc");
       await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
-      for (let i = 0; i < 4; i += 1) await session.sendKeys("Down");
       await session.sendKeys("Enter");
       const pane = await session.waitForText("custom connection changed", TIMEOUT_MS);
       expect(pane).toContain("after fx started");
