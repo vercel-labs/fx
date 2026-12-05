@@ -289,6 +289,21 @@ function snapshotTree(root: string): string[] {
   return entries;
 }
 
+/** Each file under `home`'s `.fx` with its text, to show that a run changed nothing in the profile. */
+function profileFiles(home: string): Record<string, string> {
+  const root = join(home, ".fx");
+  const files: Record<string, string> = {};
+  const visit = (dir: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (lstatSync(path).isDirectory()) visit(path);
+      else files[path.slice(root.length + 1)] = readFileSync(path, "utf8");
+    }
+  };
+  if (existsSync(root)) visit(root);
+  return files;
+}
+
 // Resolves once `ready()` holds, checking again on each change in `dir`, and
 // rejects after `timeoutMs` with what it waited for.
 function untilChangeWithin(dir: string, ready: () => boolean, timeoutMs: number, waitedFor: string): Promise<void> {
@@ -1496,6 +1511,181 @@ describe("cli: closed terminal", () => {
         release();
         codex.stop(true);
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  /** Points every Vercel and AI Gateway address fx can use at the local fake `base`. */
+  function localVercelEnv(home: string, base: string): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_TEST_OAUTH_ISSUER_URL: base,
+      FX_GATEWAY_BASE_URL: base,
+      FX_TEST_GATEWAY_CHAT_URL: `${base}/chat`,
+      FX_TEST_GATEWAY_MODELS_URL: `${base}/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: `${base}/credits`,
+    };
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx models whose terminal closes while its model list hangs exits 129 quietly",
+    async () => {
+      const home = createIsolatedTestHome();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let modelsAsked!: () => void;
+      const asked = new Promise<void>((resolve) => { modelsAsked = resolve; });
+      const gateway = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (new URL(request.url).pathname === "/models") {
+            // The model list waits while the terminal closes.
+            modelsAsked();
+            await held;
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const before = profileFiles(home);
+        // A needle fx never prints: the helper closes the terminal at its
+        // 8 s deadline, while the model list still waits.
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["models"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "models-fake-key" },
+        });
+        const first = await Promise.race([asked.then(() => "models"), run.then(() => "exit")]);
+        expect(first).toBe("models");
+        const result = await run;
+        expect(result).toEqual({ status: 129, stderr: "" });
+        expect(profileFiles(home)).toEqual(before);
+      } finally {
+        release();
+        gateway.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx credits whose terminal closes while its credits lookup hangs exits 129 quietly",
+    async () => {
+      const home = createIsolatedTestHome();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let creditsAsked!: () => void;
+      const asked = new Promise<void>((resolve) => { creditsAsked = resolve; });
+      const gateway = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          if (new URL(request.url).pathname === "/credits") {
+            // The credits lookup waits while the terminal closes.
+            creditsAsked();
+            await held;
+            return Response.json({ balance: "12.50", total_used: "4.50" });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const before = profileFiles(home);
+        // A needle fx never prints: the helper closes the terminal at its
+        // 8 s deadline, while the credits lookup still waits.
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["credits"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          env: { ...localVercelEnv(home, `http://127.0.0.1:${gateway.port}`), AI_GATEWAY_API_KEY: "credits-fake-key" },
+        });
+        const first = await Promise.race([asked.then(() => "credits"), run.then(() => "exit")]);
+        expect(first).toBe("credits");
+        const result = await run;
+        expect(result).toEqual({ status: 129, stderr: "" });
+        expect(profileFiles(home)).toEqual(before);
+      } finally {
+        release();
+        gateway.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes while the picked team's check hangs exits 129 and keeps the old team",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-check-hangup-")));
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let pickChecked!: () => void;
+      const asked = new Promise<void>((resolve) => { pickChecked = resolve; });
+      let modelRequests = 0;
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v2/teams") {
+            // One team, so fx picks it without asking.
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          if (url.pathname === "/models") {
+            modelRequests += 1;
+            // The first request is the list's check of each team; the second
+            // is the pick's own check, which waits while the terminal closes.
+            if (modelRequests > 1) {
+              pickChecked();
+              await held;
+            }
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        // A needle fx never prints: the helper closes the terminal at its
+        // 8 s deadline, while the pick's check still waits.
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([asked.then(() => "pick check"), run.then(() => "exit")]);
+        expect(first).toBe("pick check");
+        const result = await run;
+        expect(result).toEqual({ status: 129, stderr: "" });
+        expect(modelRequests).toBe(2);
+        // No new team is saved: auth.json still names team_old. The lock file
+        // is the one every fx teams run takes on the login.
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        release();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
       }
     },
     TIMEOUT,

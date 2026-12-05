@@ -1251,15 +1251,20 @@ const OwnOutput = struct {
     }
 };
 
-test "the catalog hang-up watch ends as soon as its request returns, and leaves a live request alone" {
+test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // The test runner's stdout is a pipe, never a terminal that hung up.
-    var watch: CatalogHangupWatch = .{};
-    var future = try io_mod.getIo().concurrent(CatalogHangupWatch.watchStdout, .{&watch});
-    watch.done.set(io_mod.getIo());
-    future.await(io_mod.getIo());
+    var watch: StdoutHangupWatch = .{};
+    watch.start();
+    try std.testing.expect(watch.task != null);
+    watch.stop();
+    try std.testing.expect(watch.task == null);
     try std.testing.expect(!watch.hung_up.load(.seq_cst));
     try std.testing.expect(!watch.cancel.load(.seq_cst));
+    // A second stop, or a stop of a watch that never started, does nothing.
+    watch.stop();
+    var never_started: StdoutHangupWatch = .{};
+    never_started.stop();
 }
 
 test "a command that ends because fx couldn't write its output reports that write" {
@@ -1344,6 +1349,10 @@ const CliTeamValidationContext = struct {
     /// What AI Gateway answered when it did not serve the pick: the HTTP
     /// status, or 0 for no connection, and the team's slug. Owns `slug`.
     unanswered: ?struct { status: u16, slug: []u8 } = null,
+    /// The terminal hung up while the pick's check waited, so the check
+    /// stopped, the pick was refused with nothing saved, and `fx teams` ends
+    /// quietly.
+    terminal_hung_up: bool = false,
 
     fn deinit(self: *CliTeamValidationContext) void {
         if (self.unanswered) |value| self.alloc.free(value.slug);
@@ -1370,17 +1379,28 @@ fn validateCliTeamCredential(
     const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
     if (access.authorizationCredential() == null) return .rejected;
     const provider = context.cfg.provider_set.gateway.model_catalog orelse return .rejected;
-    const fetched = try provider.fetch(context.alloc, .{
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    const fetch_result = provider.fetch(context.alloc, .{
         .access = access,
         .endpoint = context.cfg.models_path,
+        .cancel_flag = &hangup_watch.cancel,
         .view = .picker,
     });
+    hangup_watch.stop();
+    const fetched = try fetch_result;
     return switch (fetched) {
         .failure => |failure| failed: {
             // The same line as the TUI team pick's check
             // (`app_auth_runtime.zig` `validateTeamCatalog`), so a trace shows
             // why `fx teams` kept or refused the picked team.
             debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+            // The terminal hung up while the check waited: a refused pick
+            // saves nothing, and `fx teams` then exits quietly.
+            if (hangup_watch.hung_up.load(.seq_cst)) {
+                context.terminal_hung_up = true;
+                break :failed .rejected;
+            }
             // The pick's request is the team's last try: only a lasting answer
             // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
             break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
@@ -1582,21 +1602,45 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
     });
 }
 
-/// Watches the terminal while `fx login` or `fx provider` waits for the
-/// target's model list, and stops that request when the terminal hangs up, so
-/// the command exits 129 quietly instead of waiting out a request that hangs
+/// Watches stdout while a CLI command waits on one request: the model list of
+/// `fx login`, `fx provider`, and `fx models`, the picked team's check in
+/// `fx teams`, or the `fx credits` lookup. When the terminal hangs up, it sets
+/// `cancel`, which the request watches, so the command exits 129 quietly
+/// instead of waiting out a request that hangs
 /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). It checks stdout, as
 /// a sign-in wait does: a stdin that hung up while the output still works
-/// keeps the command going, as before. `done` ends it as soon as the request
-/// returns.
-const CatalogHangupWatch = struct {
+/// keeps the command going, as before. Its task holds a pointer to it, so it
+/// stays in place from `start` to `stop`.
+const StdoutHangupWatch = struct {
     cancel: std.atomic.Value(bool) = .init(false),
     hung_up: std.atomic.Value(bool) = .init(false),
     done: std.Io.Event = .unset,
+    task: ?std.Io.Future(void) = null,
 
     const check_interval_ms = 50;
 
-    fn watchStdout(self: *CatalogHangupWatch) void {
+    /// Starts the watch on its own task. Without a thread to spare, such as in
+    /// a single-threaded build, nothing watches and the request waits as it
+    /// did before.
+    fn start(self: *StdoutHangupWatch) void {
+        if (comptime builtin.single_threaded) return;
+        self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
+            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// Ends the watch once its request has returned. It does nothing when the
+    /// watch never started.
+    fn stop(self: *StdoutHangupWatch) void {
+        if (self.task) |*task| {
+            self.done.set(io_mod.getIo());
+            task.await(io_mod.getIo());
+            self.task = null;
+        }
+    }
+
+    fn watchStdout(self: *StdoutHangupWatch) void {
         const io = io_mod.getIo();
         while (true) {
             login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
@@ -1769,11 +1813,8 @@ fn activateProviderSelectionFallible(
         credits_task.snapshot.deinit(alloc);
     };
 
-    var hangup_watch: CatalogHangupWatch = .{};
-    var hangup_future: ?std.Io.Future(void) = null;
-    if (comptime !builtin.single_threaded) {
-        hangup_future = io_mod.getIo().concurrent(CatalogHangupWatch.watchStdout, .{&hangup_watch}) catch null;
-    }
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
     const fetch_result = model_catalog.fetchWithPublicFallback(catalog_provider, alloc, .{
         .access = if (cfg.auth_mode == .host_managed)
             .host_managed
@@ -1786,10 +1827,7 @@ fn activateProviderSelectionFallible(
         .cancel_flag = &hangup_watch.cancel,
         .view = .picker,
     });
-    if (hangup_future) |*future| {
-        hangup_watch.done.set(io_mod.getIo());
-        future.await(io_mod.getIo());
-    }
+    hangup_watch.stop();
     var loaded = switch (fetch_result) {
         .loaded => |loaded| blk: {
             if (loaded.provenance.access.level != .authenticated or
@@ -2323,6 +2361,7 @@ fn runNonInteractiveWithDeps(
                 },
                 if (team_check) |*check| check.checker() else null,
             ) catch |err| {
+                if (validation_context.terminal_hung_up) return error.TerminalHungUp;
                 if (isTerminalOrOutputGone(err)) return err;
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
@@ -2553,12 +2592,19 @@ fn runNonInteractiveWithDeps(
                 });
                 return .handled_failure;
             };
-            const loaded = switch (catalog_provider.fetch(alloc, .{
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            const fetch_result = catalog_provider.fetch(alloc, .{
                 .access = catalog_access,
                 .endpoint = cfg.models_path,
-            })) {
+                .cancel_flag = &hangup_watch.cancel,
+            });
+            hangup_watch.stop();
+            const loaded = switch (fetch_result) {
                 .loaded => |loaded| loaded,
                 .failure => |failure| {
+                    // The terminal hung up while the list loaded: fx exits quietly.
+                    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
                     const error_name = @errorName(failure.failure.asError());
                     const message = try modelListFailureMessage(alloc, failure.failure, startup.provider);
                     defer alloc.free(message);
@@ -2773,6 +2819,8 @@ fn runNonInteractiveWithDeps(
 
             const credits = cfg.provider_set.select(startup.provider).credits orelse
                 gateway_provider.unavailable_credits_provider;
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
             var snapshot = credits.fetch(alloc, .{
                 .credential = startup.apiKey(),
                 .credential_source = if (startup.auth_mode == .host_managed)
@@ -2782,8 +2830,12 @@ fn runNonInteractiveWithDeps(
                 else
                     null,
                 .tenant = startup.gatewayTeam(),
+                .cancel_flag = &hangup_watch.cancel,
             });
+            hangup_watch.stop();
             defer snapshot.deinit(alloc);
+            // The terminal hung up while the lookup waited: fx exits quietly.
+            if (snapshot.err_message != null and hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             const text = try snapshot.render(alloc, opts.format);
             defer alloc.free(text);
             if (snapshot.err_message != null) {
@@ -9617,7 +9669,8 @@ const ModelFetchProbe = struct {
             !std.mem.eql(u8, input.access.teamContext() orelse "", "team_123") or
             input.access.credentialSource() != .ai_gateway_api_key or
             !std.mem.eql(u8, input.endpoint, "/v1/models") or
-            input.cancel_flag != null)
+            // The stdout hang-up watch's flag, unset while stdout stays.
+            input.cancel_flag == null or input.cancel_flag.?.load(.seq_cst))
         {
             return failure(input, .runtime);
         }
