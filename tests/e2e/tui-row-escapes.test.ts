@@ -117,18 +117,17 @@ test.skipIf(!tmuxAvailable())(
     // The rows the turn ends with.
     const rows = pane.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes("FXPWNED") || line.includes("FXRED"));
     expect(rows).toEqual([
-      "├ Couldn't read a]2;FXPWNEDb.txt",
-      "└ Couldn't read cFXREDd.txt · Path not found: c\\x1b[31mFXRED\\x1b[0md.txt",
+      "├ Couldn't read a\\x1b]2;FXPWNED\\x07b.txt",
+      "└ Couldn't read c\\x1b[31mFXRED\\x1b[0md.txt · Path not found: c\\x1b[31mFXRED\\x1b[0md.txt",
     ]);
-    // Each form in which fx drew each path, as it draws them today: the
-    // streaming row writes the control bytes as visible text, and the failed
-    // call's row drops them and its reason writes them as visible text.
+    // Each form in which fx drew each path: the streaming row writes the
+    // control bytes as JSON escapes, and the failed call's row and its reason
+    // write them as visible text.
     expect(drawnPaths(bytes, "FXPWNED")).toEqual([
       "a\\u001b]2;FXPWNED\\u0007b.txt",
-      "a]2;FXPWNEDb.txt",
+      "a\\x1b]2;FXPWNED\\x07b.txt",
     ]);
     expect(drawnPaths(bytes, "FXRED")).toEqual([
-      "cFXREDd.txt",
       "c\\u001b[31mFXRED\\u001b[0md.txt",
       "c\\x1b[31mFXRED\\x1b[0md.txt",
     ]);
