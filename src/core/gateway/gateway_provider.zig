@@ -684,6 +684,8 @@ pub const catalog_connect_wait_ms: i64 = 2_000;
 /// wait while a load runs.
 const load_poll_ns = 2 * std.time.ns_per_ms;
 var test_load_poll_ns: ?u64 = null;
+/// Makes `CatalogLoad.start` fail as a thread that cannot start does (tests only).
+pub var test_load_spawn_fails: bool = false;
 /// Waits `CapabilityResolver.completeRefresh` began while its load still ran.
 var test_load_waits_while_running: std.atomic.Value(u32) = .init(0);
 /// Set when a wait in `CapabilityResolver.waitLoadPoll` returned `Canceled`.
@@ -767,6 +769,7 @@ const CatalogLoad = struct {
             },
             .started_ms = model_catalog.clockMs(),
         };
+        if (builtin.is_test and test_load_spawn_fails) return error.SystemResources;
         load.thread = try std.Thread.spawn(.{}, run, .{ load, alloc });
         return load;
     }

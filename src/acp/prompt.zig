@@ -7603,6 +7603,275 @@ test "an unrelated request on another connection does not wait for a catalog loa
     if (first_new.failed.load(.seq_cst) or unrelated.failed.load(.seq_cst)) return error.SessionNewFailed;
 }
 
+/// Runs `ProviderProfileFixture.connect`, which sends `initialize`, on its own thread.
+const ConnectForCatalogTest = struct {
+    fixture: *ProviderProfileFixture,
+    state: *server.ServerState,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConnectForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        self.fixture.connect(std.testing.allocator, self.state) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// A session/set_config_option for any config id, as the catalog-wait tests drive it.
+const ConfigForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    config_id: []const u8,
+    value: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConfigForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"{s}\",\"value\":\"{s}\"}}", .{ self.session_id, self.config_id, self.value }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// A turn's model capability lookup, as the turn makes it, on its own thread.
+const TurnCapabilitiesForCatalogTest = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *TurnCapabilitiesForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var turn_settings = TurnSettings.capture(alloc, self.session) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer turn_settings.deinit(alloc);
+        var ctx = AcpContext{
+            .alloc = alloc,
+            .host = self.host,
+            .session = self.session,
+            .turn = &turn_settings,
+            .session_id = "session_1",
+            .updates = turnUpdates(alloc, self.session, "session_1"),
+        };
+        defer ctx.deinitPublishedToolCalls();
+        _ = resolveModelCapabilities(&ctx, alloc, "openai/gpt-5.5") catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "a catalog load whose thread cannot start is fetched by its own request, and an unrelated request answers during that fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The first connection's load is the first load, and its thread cannot start.
+    gateway_provider.test_load_spawn_fails = true;
+    defer gateway_provider.test_load_spawn_fails = false;
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_fetch = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_fetch) return error.UnrelatedRequestWaitedForFetch;
+    if (first_new.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const entries = fixture.host.capability_resolver.catalogEntries() orelse return error.ListNotLoaded;
+    if (entries.len != 1 or !std.mem.eql(u8, entries[0].id, "openai/gpt-5.5")) return error.ListNotLoaded;
+}
+
+test "a config change joins a cold catalog load in flight and lists its models" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold: its list is dropped, so the first connection's load is the first load.
+    fixture.host.capability_resolver.state = .idle;
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+    var config = ConfigForCatalogTest{ .state = &second, .session_id = second_session.session_id, .config_id = "mode", .value = "auto" };
+    const config_thread = try std.Thread.spawn(.{}, ConfigForCatalogTest.run, .{&config});
+    const answered_during_load = awaitFlagForCatalogTest(&config.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(config_thread, &config.done, 5_000);
+    if (answered_during_load) return error.ConfigChangeDidNotJoinColdLoad;
+    if (config.failed.load(.seq_cst)) return error.ConfigChangeFailed;
+    if (std.mem.indexOf(u8, reply.buf.items, "openai/gpt-5.5") == null) return error.ConfigReplyMissingModels;
+}
+
+test "an unrelated request answers while initialize waits for the first catalog load" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold, and the start override makes initialize read it, so initialize waits for the first load.
+    fixture.host.capability_resolver.state = .idle;
+    fixture.host.cfg.effort_override = "high";
+    gated.armed.store(true, .seq_cst);
+    var first: server.ServerState = undefined;
+    var connect = ConnectForCatalogTest{ .fixture = &fixture, .state = &first };
+    const connect_thread = try std.Thread.spawn(.{}, ConnectForCatalogTest.run, .{&connect});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(connect_thread, &connect.done, 5_000);
+        return error.InitializeNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_wait = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    const initialize_still_waiting = !connect.done.load(.seq_cst);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(connect_thread, &connect.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!initialize_still_waiting) return error.InitializeDidNotWait;
+    if (!answered_during_wait) return error.UnrelatedRequestWaitedForInitialize;
+    first.deinit();
+}
+
+test "an unrelated request answers while a turn waits for its model capabilities from a cold catalog" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const first_session = server.firstSession(&first) orelse return error.SessionNewFailed;
+    var second_opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const second_opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&second_opened});
+    joinCatalogThreadWithin(second_opened_thread, &second_opened.done, 5_000);
+    if (second_opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold: the turn's lookup makes the first load, and it waits for it.
+    fixture.host.capability_resolver.state = .idle;
+    gated.armed.store(true, .seq_cst);
+    var turn = TurnCapabilitiesForCatalogTest{ .host = &fixture.host, .session = first_session };
+    const turn_thread = try std.Thread.spawn(.{}, TurnCapabilitiesForCatalogTest.run, .{&turn});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(turn_thread, &turn.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_wait = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(turn_thread, &turn.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_wait) return error.UnrelatedRequestWaitedForTurn;
+    if (turn.failed.load(.seq_cst)) return error.TurnCapabilitiesFailed;
+}
+
 test "a provider switch during a catalog load neither waits for the load nor is overwritten by it" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
