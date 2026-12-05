@@ -10223,9 +10223,11 @@ test "a client that joins between a file change's parts gets every part in order
     var between = JoinBetweenParts{ .inner = ctx.updates.sink, .alloc = alloc, .session = session, .joiner = &joiner, .joiner_wire = &joiner_wire };
     ctx.updates.sink = between.sink();
 
-    // Under the row limit and the turn's copy bound, and more than one update's budget.
+    // Under the row limit and the turn's copy bound, and more than one update's budget. Each
+    // side is more than ACP's diff content takes (`max_tool_diff_side_bytes`), so the completed
+    // update carries only its text.
     const control_line: [120]u8 = @splat(0x01);
-    var change = try ChangedLines.init(alloc, &control_line, 8_000);
+    var change = try ChangedLines.init(alloc, &control_line, 9_000);
     defer change.deinit();
     try completeTestWrite(&ctx, "call_parts", change.old.written(), change.new.written());
 
@@ -10238,7 +10240,7 @@ test "a client that joins between a file change's parts gets every part in order
     defer joined.frames.deinit(alloc);
     try std.testing.expect(live.frames.items.len >= 2);
     try std.testing.expect(live.ended and live.omitted == null);
-    try std.testing.expectEqual(@as(usize, 2 * 8_000), live.rows);
+    try std.testing.expectEqual(@as(usize, 2 * 9_000), live.rows);
     try std.testing.expectEqual(live.frames.items.len, joined.frames.items.len);
     for (live.frames.items, joined.frames.items) |sent, got| try std.testing.expectEqualStrings(sent, got);
     try std.testing.expect(session.turn.running_copy.dropped == 0);
