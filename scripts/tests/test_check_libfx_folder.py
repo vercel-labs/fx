@@ -43,14 +43,16 @@ def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 
 class CheckLibfxFolderTests(unittest.TestCase):
-    def run_check(self, files: dict[str, str], *args: str) -> tuple[int, str, pathlib.Path]:
+    def run_check(
+        self, files: dict[str, str], *args: str, still_allowed: dict[str, str] | None = None
+    ) -> tuple[int, str, pathlib.Path]:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = pathlib.Path(tmp.name)
         write_tree(root, {**BASE, **files})
         err = io.StringIO()
         with redirect_stderr(err):
-            code = check_libfx_folder.main(["--repo", str(root), *args])
+            code = check_libfx_folder.main(["--repo", str(root), *args], still_allowed=still_allowed or {})
         return code, err.getvalue(), root
 
     def test_imports_of_libfx_and_of_engine_folders_not_moved_yet_pass(self) -> None:
@@ -111,7 +113,7 @@ class CheckLibfxFolderTests(unittest.TestCase):
         self.assertEqual(["src/libfx/socket.zig -> src/core/config/config.zig"], lines)
         err_buffer = io.StringIO()
         with redirect_stderr(err_buffer):
-            self.assertEqual(0, check_libfx_folder.main(["--repo", str(root)]))
+            self.assertEqual(0, check_libfx_folder.main(["--repo", str(root)], still_allowed={}))
 
     def test_a_planted_product_import_of_fx_s_pack_fails_even_with_a_baseline_line(self) -> None:
         code, err, _ = self.run_check(
@@ -147,6 +149,33 @@ class CheckLibfxFolderTests(unittest.TestCase):
         )
         self.assertEqual(1, code)
         self.assertIn("src/libfx/socket.zig:2 imports src/core/workspace/pathing.zig", err)
+
+    def test_a_still_allowed_pair_of_the_workspace_folder_passes(self) -> None:
+        pair = "src/libfx/socket.zig -> src/core/workspace/pathing.zig"
+        code, err, _ = self.run_check(
+            {
+                "src/core/workspace/pathing.zig": "",
+                "src/libfx/socket.zig": 'const pathing = @import("../core/workspace/pathing.zig");\n',
+                "scripts/libfx-folder-baseline.txt": f"{pair}\n",
+            },
+            still_allowed={pair: "L18c-2"},
+        )
+        self.assertEqual(0, code, err)
+
+    def test_a_still_allowed_pair_whose_import_is_gone_fails(self) -> None:
+        pair = "src/libfx/socket.zig -> src/core/workspace/pathing.zig"
+        code, err, _ = self.run_check({"src/core/workspace/pathing.zig": ""}, still_allowed={pair: "L18c-2"})
+        self.assertEqual(1, code)
+        self.assertIn("CLOSED_STILL_ALLOWED", err)
+        self.assertIn(pair, err)
+
+    def test_the_workspace_folder_s_allow_list_only_shrinks(self) -> None:
+        # Three pairs stayed when L18c closed the folder; adding one changes this test.
+        self.assertLessEqual(len(check_libfx_folder.CLOSED_STILL_ALLOWED), 3)
+        for pair, removed_by in check_libfx_folder.CLOSED_STILL_ALLOWED.items():
+            self.assertIn(removed_by, {"L18c-2", "L18d"}, pair)
+            self.assertTrue(pair.startswith(check_libfx_folder.LIBFX), pair)
+            self.assertIn(f" -> {check_libfx_folder.CLOSED}", pair)
 
     def test_a_product_import_of_fx_s_pack_after_a_test_block_fails(self) -> None:
         code, err, _ = self.run_check(
