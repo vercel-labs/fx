@@ -11163,6 +11163,78 @@ test "a file change says created only for a file that did not exist before" {
     , diffs.items);
 }
 
+// A file outside the project, named by a path through a folder link, resolves
+// to the folder's real name, and that name can hold a byte that is not UTF-8.
+// Every frame stays valid UTF-8: such a byte is the text `\xNN`, as fx's
+// terminal shows it, and a client that lists sh.fx/toolPresentation also gets
+// the path's bytes in base64, so it can open and group the file as fx's
+// terminal does (R-S14c2-draw X180).
+test "a file change and an outcome whose path is not UTF-8 send valid UTF-8 and the path's bytes in base64" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var plain_wire = WireCapture{ .alloc = alloc };
+    defer plain_wire.deinit();
+    var plain: server.ServerState = .{ .alloc = alloc, .host = &test_host, .writer = frame_writer.Writer.initCallback(&plain_wire, WireCapture.write), .connection_id = 2 };
+    defer plain.deinit();
+    try server.joinMemberForTest(session, &plain);
+    session.members.items[session.members.items.len - 1].extensions = sh_fx.Set.initMany(&.{});
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const real = "/tmp/o/d\xffr/x.txt";
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "edit_file",
+        .activity_kind = .edit,
+        .arguments_json = "{\"path\":\"/tmp/o/away/x.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}",
+        .target = "/tmp/o/away/x.txt",
+    } } } });
+    try std.testing.expect(turn_messages.keepCommittedDiff(&ctx.updates, "call_1", .{ .path = real, .old_text = "old\n", .new_text = "new\n" }, real));
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .outcome = .{ .kind = .completed, .summary = "Edited x.txt" },
+        .resolved_path = real,
+    } } } });
+    try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_1", .content_text = "Edited x.txt" }));
+
+    for ([_][]const u8{ owner_wire.bytes.items, plain_wire.bytes.items }) |wire| {
+        var frames = std.mem.splitScalar(u8, wire, '\n');
+        while (frames.next()) |frame| try std.testing.expect(std.unicode.utf8ValidateSlice(frame));
+    }
+    var owner: std.ArrayList(u8) = .empty;
+    defer owner.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    while (lines.next()) |line| {
+        const start = std.mem.find(u8, line, "\"diff\":{") orelse std.mem.find(u8, line, "{\"outcome\":") orelse std.mem.find(u8, line, "\"content\":[") orelse continue;
+        try owner.appendSlice(alloc, line[start..]);
+        try owner.append(alloc, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        \\"diff":{"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA==","displayPath":"/tmp/o/d\\xffr/x.txt","displayPathBase64":"L3RtcC9vL2T/ci94LnR4dA==","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"remove","oldLine":1,"text":"old"},{"op":"add","newLine":1,"text":"new"}],"review":[{"op":"remove","oldLine":1,"text":"old"},{"op":"add","newLine":1,"text":"new"}]}}}}}}
+        \\{"outcome":{"kind":"completed"},"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA=="}}}}}}
+        \\"content":[{"type":"diff","path":"/tmp/o/d\\xffr/x.txt","oldText":"old\n","newText":"new\n"},{"type":"content","content":{"type":"text","text":"Edited x.txt"}}]}}}
+        \\
+    , owner.items);
+    // A client that lists nothing gets the text form of ACP's own diff path, and no copy.
+    try std.testing.expect(std.mem.find(u8, plain_wire.bytes.items, "\"path\":\"/tmp/o/d\\\\xffr/x.txt\",\"oldText\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, plain_wire.bytes.items, "Base64"));
+}
+
 // ACP's own `diff` content takes each side of an edit up to 1 MiB, but JSON
 // writes a control byte six times longer, so two such sides would make the
 // completed update about 12 MiB, past the 8 MiB of fx's own reader
