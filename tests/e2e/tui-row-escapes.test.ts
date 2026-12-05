@@ -6,10 +6,10 @@
 // this safe whatever text core hands it.
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createStoryRoot, type StoryRoot } from "./fixtures/story-model";
-import { FAKE_GATEWAY_MODEL, startDynamicFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT = 90_000;
 const PROMPT = "Read the two files.";
@@ -130,6 +130,79 @@ test.skipIf(!tmuxAvailable())(
     expect(drawnPaths(bytes, "FXRED")).toEqual([
       "c\\u001b[31mFXRED\\u001b[0md.txt",
       "c\\x1b[31mFXRED\\x1b[0md.txt",
+    ]);
+  },
+  TIMEOUT,
+);
+
+// A path outside the project through a folder link resolves to the folder's
+// real name, which can hold a byte that is not UTF-8. The TUI draws the edit
+// and the new file there as it always has: their rows, the turn's count of
+// changed files, and each file name's link to the file core resolved, whose
+// bytes the link writes as %FF (R-S14c2-draw X180).
+test.skipIf(!tmuxAvailable())(
+  "an edit and a new file in a folder whose real name is not UTF-8 draw their rows and links",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    const outside = join(root.root, "outside");
+    const real = Buffer.concat([Buffer.from(join(outside, "d")), Buffer.from([0xff]), Buffer.from("r")]);
+    mkdirSync(real, { recursive: true });
+    writeFileSync(Buffer.concat([real, Buffer.from("/x.txt")]), "old\n");
+    symlinkSync(real, join(outside, "away"));
+    writeFileSync(join(root.workspace, "plain.txt"), "old\n");
+    const finished = "The three files are written.";
+    const replies = [
+      fakeGatewayToolCall("plain_edit", "edit_file", { path: "plain.txt", old_string: "old", new_string: "new" }),
+      fakeGatewayToolCall("outside_edit", "edit_file", { path: join(outside, "away", "x.txt"), old_string: "old", new_string: "new" }),
+      fakeGatewayToolCall("outside_write", "write_file", { path: join(outside, "away", "new.txt"), content: "" }),
+      fakeGatewayFinalText(finished),
+    ];
+    const gateway = await startDynamicFakeGateway(async () => replies.shift() ?? new Response("unexpected request", { status: 500 }));
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: {
+        HOME: root.home,
+        AI_GATEWAY_API_KEY: "fake-row-escapes-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "full-access",
+        NO_COLOR: "1",
+      },
+      width: 110,
+      height: 40,
+    });
+    sessions.push(session);
+    const log = join(root.root, "pty.log");
+    execFileSync("tmux", (session as any).tmuxArgs(["pipe-pane", "-o", "-t", session.name, `cat >> '${log}'`]), { stdio: "pipe" });
+    await session.waitForComposer();
+    await session.sendText("Write the three files.");
+    await session.waitForReplyAndTurnEnd(finished, TIMEOUT);
+    const pane = await session.waitForComposer(TIMEOUT);
+    await session.kill();
+    expect(existsSync(log)).toBe(true);
+    const bytes = readFileSync(log).toString("latin1");
+
+    const lines = pane.split("\n").map((line) => line.trimEnd());
+    const start = lines.findIndex((line) => line.startsWith("● Edited"));
+    expect(lines.slice(start, start + 4)).toEqual([
+      "● Edited files",
+      "├ Edited plain.txt +1/-1",
+      "├ Edited x.txt +1/-1",
+      "└ Wrote new.txt",
+    ]);
+    expect(lines.some((line) => line.includes("3 files changed +2 -2"))).toBe(true);
+    expect(pane).not.toContain("not reported");
+    // Each file name's link, once each, in the order fx first drew it.
+    const links = [...new Set([...bytes.matchAll(/\u001b\]8;;(file:\/\/[^\u001b]*)\u001b\\/g)].map((match) => match[1].replaceAll(root.root, "<root>")))];
+    expect(links).toEqual([
+      "file://<root>/workspace/plain.txt",
+      "file://<root>/outside/d%FFr/x.txt",
+      "file://<root>/outside/d%FFr/new.txt",
     ]);
   },
   TIMEOUT,
