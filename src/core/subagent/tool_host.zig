@@ -4483,6 +4483,13 @@ test "creation defaults keep parent values unless the request overrides them" {
 
 /// A host whose children run until released, and whose reports and
 /// messages are recorded, for the mailbox tests below.
+/// A held fixture run that saw neither its release nor its cancel in time
+/// fails its turn, and says so.
+fn heldRunFailed(err: anyerror) error{ProviderFailed} {
+    std.debug.print("MailboxFixture: a held run ended without its release or its cancel: {s}\n", .{@errorName(err)});
+    return error.ProviderFailed;
+}
+
 /// `MailboxFixture.release`: an event with `std.Io.Event`'s calls, which a
 /// held run waits on together with its cancel. The host's cancel reaches a
 /// run through its worker (`stopTurn`, then `WorkerRuntime.requestCancel`
@@ -4748,10 +4755,7 @@ const MailboxFixture = struct {
         }
         const run_number = self.noteRun();
         self.ask(worker, message.content);
-        if (self.hold) self.release.awaitOrCancel(worker, cancel) catch |err| {
-            std.debug.print("MailboxFixture: a held run ended without its release or its cancel: {s}\n", .{@errorName(err)});
-            return error.ProviderFailed;
-        };
+        if (self.hold) self.release.awaitOrCancel(worker, cancel) catch |err| return heldRunFailed(err);
         if (self.linger and cancel.load(.seq_cst)) {
             self.release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {
                 self.linger_timed_out.store(true, .seq_cst);
@@ -4915,7 +4919,7 @@ test "waitQuiet waits while a child works and returns once its work ends" {
     // Another thread ends the work while this one waits; the end wakes it.
     const releaser = try std.Thread.spawn(.{}, FixtureRelease.set, .{ &fixture.release, io_mod.getIo() });
     defer releaser.join();
-    try runtime.waitQuiet(test_wait_limit);
+    try waitUntilQuiet(runtime);
     try std.testing.expect(runtime.quiet());
     try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
 }
@@ -8996,8 +9000,14 @@ test "wait waits for a report its runtime still holds after the subagent went id
         fixture.release.set(io_mod.getIo());
         // The subagent is idle and its report is in the hand-off, not yet
         // on the worker: the window a slow main loop leaves open.
-        try runtime.waitQuiet(test_wait_limit);
-        try hand_off.posted.waitTimeout(io_mod.getIo(), test_wait_limit);
+        runtime.waitQuiet(test_wait_limit) catch |err| {
+            std.debug.print("runtime did not go quiet in time\n", .{});
+            return err;
+        };
+        hand_off.posted.waitTimeout(io_mod.getIo(), test_wait_limit) catch |err| {
+            std.debug.print("the hand-off was not posted in time\n", .{});
+            return err;
+        };
         try std.testing.expect(hand_off.held.load(.seq_cst));
         hand_off.posted.reset();
         fixture.release.reset();
