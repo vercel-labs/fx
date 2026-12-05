@@ -201,6 +201,20 @@ class CheckCliShapeTests(unittest.TestCase):
             with self.subTest(space=repr(space)):
                 self.assertEqual([[], [], [], [], []], found(space))
                 self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
+        # The function header that `function_body` looks for, with the space
+        # in each place it can be.
+        headers = ("{s}pub fn collect() void {{", "pub{s}fn collect() void {{", "pub fn{s}collect() void {{", "pub fn collect{s}() void {{")
+        for space in ("\t", " "):
+            for header in headers:
+                with self.subTest(space=repr(space), header=header):
+                    lines = check_cli_shape.non_test_lines("a.zig", header.format(s=space) + "\n}\n")
+                    self.assertEqual(2, len(check_cli_shape.function_body(lines, "collect")))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            for header in headers:
+                with self.subTest(space=repr(space), header=header):
+                    lines = check_cli_shape.non_test_lines("a.zig", header.format(s=space) + "\n}\n")
+                    with self.assertRaises(check_cli_shape.ShapeSourceError):
+                        check_cli_shape.function_body(lines, "collect")
 
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
         # One line of 20,000 unclosed quote pairs. A closed-only pattern
