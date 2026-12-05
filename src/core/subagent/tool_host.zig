@@ -4481,13 +4481,48 @@ test "creation defaults keep parent values unless the request overrides them" {
     try std.testing.expectEqualStrings("parent-model", no_override.model);
 }
 
-/// A host whose children run until released, and whose reports and
-/// messages are recorded, for the mailbox tests below.
-/// A held fixture run that saw neither its release nor its cancel in time
-/// fails its turn, and says so.
-fn heldRunFailed(err: anyerror) error{ProviderFailed} {
-    std.debug.print("MailboxFixture: a held run ended without its release or its cancel: {s}\n", .{@errorName(err)});
+/// Why a held fixture run ended without its release or its cancel.
+const HoldError = error{
+    OutOfMemory,
+    /// Neither the release nor the cancel came within `FixtureRelease.hold_limit`.
+    Timeout,
+    /// The release was set, and the wait still ran out: `FixtureRelease.set`
+    /// did not wake the run.
+    ReleaseDidNotWake,
+    /// An earlier held run's release did not wake it, so this one fails at once.
+    ReleaseBroken,
+};
+
+/// A held fixture run that saw neither its release nor its cancel fails its
+/// turn, and says which state it was in.
+fn heldRunFailed(err: HoldError) error{ProviderFailed} {
+    const state = switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.Timeout => "neither the release nor the cancel came in time",
+        error.ReleaseDidNotWake => "the release was set but did not wake the run, so the fixture's release is broken; every later held run fails at once",
+        error.ReleaseBroken => "it failed at once, because an earlier held run's release did not wake it (see the first failure)",
+    };
+    std.debug.print("MailboxFixture: a held run ended without its release or its cancel: {s}\n", .{state});
     return error.ProviderFailed;
+}
+
+/// Set once a held run's release was set and did not wake it. That is a bug
+/// in the fixture, not in one test, so it holds for every test in this
+/// binary: each later hold fails at once, and a broken release costs the run
+/// one wait, not one per held run.
+var release_wake_missed: std.atomic.Value(bool) = .init(false);
+
+/// Holds a slot thread at a test control until the test sets `go`, for at
+/// most `FixtureRelease.hold_limit`, and names `hold` when the test did not.
+/// Once a release is known broken it does not hold: each held run fails at
+/// once, so the slot can reach the control before the test sends what it
+/// meant to send into the gap, and the test would wait on the slot while the
+/// slot waits on the test.
+fn holdForTest(go: *std.Io.Event, hold: []const u8) void {
+    if (release_wake_missed.load(.seq_cst)) return;
+    go.waitTimeout(io_mod.getIo(), FixtureRelease.hold_limit) catch {
+        std.debug.print("{s}: the test did not let the held slot go in time\n", .{hold});
+    };
 }
 
 /// `MailboxFixture.release`: an event with `std.Io.Event`'s calls, which a
@@ -4500,6 +4535,8 @@ const FixtureRelease = struct {
     mutex: std.Io.Mutex = .init,
     /// The workers of the runs waiting in `awaitOrCancel`.
     holding: std.ArrayList(*worker_runtime.WorkerRuntime) = .empty,
+    /// Signaled as each run leaves `holding`.
+    left: std.Io.Condition = .init,
 
     /// How long a held run waits before it fails.
     const hold_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
@@ -4519,6 +4556,19 @@ const FixtureRelease = struct {
             defer worker.worker_mutex.unlock(io);
             worker.worker_cond.broadcast(io);
         }
+        // Each woken run leaves at once, so one that stays did not get the
+        // wake: the release is broken, and the test's next wait would only
+        // say that its host did not go quiet.
+        const deadline = test_wait_limit.toDeadline(io);
+        while (self.holding.items.len > 0) {
+            self.left.waitTimeout(io, &self.mutex, deadline) catch {
+                if (!release_wake_missed.swap(true, .seq_cst)) std.debug.print(
+                    "MailboxFixture: the release did not wake {d} held run(s), so the fixture's release is broken; every later held run fails at once\n",
+                    .{self.holding.items.len},
+                );
+                return;
+            };
+        }
     }
 
     fn reset(self: *FixtureRelease) void {
@@ -4535,7 +4585,8 @@ const FixtureRelease = struct {
 
     /// Blocks a run on `worker` until `set` or until `cancel` is set, for at
     /// most `hold_limit`.
-    fn awaitOrCancel(self: *FixtureRelease, worker: *worker_runtime.WorkerRuntime, cancel: *const std.atomic.Value(bool)) error{ OutOfMemory, Timeout }!void {
+    fn awaitOrCancel(self: *FixtureRelease, worker: *worker_runtime.WorkerRuntime, cancel: *const std.atomic.Value(bool)) HoldError!void {
+        if (release_wake_missed.load(.seq_cst)) return error.ReleaseBroken;
         const io = io_mod.getIo();
         {
             self.mutex.lockUncancelable(io);
@@ -4549,16 +4600,23 @@ const FixtureRelease = struct {
                 _ = self.holding.swapRemove(index);
                 break;
             };
+            self.left.broadcast(io);
         }
         const deadline = hold_limit.toDeadline(io);
         worker.worker_mutex.lockUncancelable(io);
         defer worker.worker_mutex.unlock(io);
         while (!self.event.isSet() and !cancel.load(.seq_cst)) {
-            worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch return error.Timeout;
+            worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {
+                if (!self.event.isSet()) return error.Timeout;
+                release_wake_missed.store(true, .seq_cst);
+                return error.ReleaseDidNotWake;
+            };
         }
     }
 };
 
+/// A host whose children run until released, and whose reports and
+/// messages are recorded, for the mailbox tests below.
 const MailboxFixture = struct {
     /// While set, a run waits for `release` or its cancel.
     hold: bool = false,
@@ -8491,11 +8549,12 @@ const PublishHold = struct {
         publish_test_controls.test_hold = null;
     }
 
-    /// Holds the first end; a later one goes straight on.
+    /// Holds the first end, for at most `FixtureRelease.hold_limit`; a later
+    /// one goes straight on.
     fn hold(_: []const u8) void {
         if (holds.fetchAdd(1, .seq_cst) != 0) return;
         reached.set(io_mod.getIo());
-        go.waitUncancelable(io_mod.getIo());
+        holdForTest(&go, "PublishHold");
     }
 };
 
@@ -12001,7 +12060,7 @@ const TestHold = struct {
     fn once(self: *TestHold) void {
         if (self.calls.fetchAdd(1, .seq_cst) != 0) return;
         self.held.set(io_mod.getIo());
-        self.go.waitUncancelable(io_mod.getIo());
+        holdForTest(&self.go, "TestHold");
     }
 
     fn release(self: *TestHold) void {
