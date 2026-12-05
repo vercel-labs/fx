@@ -446,6 +446,16 @@ const packed_data = blk: {
     var extra_arr: [extra_count]PackedExtra = undefined;
     var extra_idx: usize = 0;
 
+    // Intern every key name first so `find()` stays inside one contiguous hot block
+    // instead of paging through descriptions and child help strings.
+    var name_spans: [key_specs.len]Span = undefined;
+    for (key_specs, 0..) |spec, i| {
+        if (i > 0 and std.mem.order(u8, key_specs[i - 1].name, spec.name) != .lt) {
+            @compileError("settings_keys.key_specs must stay strictly sorted for binary search");
+        }
+        name_spans[i] = helper.intern(&blob_buf, &blob_len, spec.name);
+    }
+
     for (key_specs, 0..) |spec, i| {
         const idx: u8 = if (spec.extra) |e| eblk: {
             const cur = extra_idx;
@@ -467,7 +477,7 @@ const packed_data = blk: {
         } else no_extra;
 
         key_arr[i] = .{
-            .name_span = helper.intern(&blob_buf, &blob_len, spec.name),
+            .name_span = name_spans[i],
             .description_span = helper.intern(&blob_buf, &blob_len, spec.description),
             .extra_index = idx,
             .where = spec.where,
@@ -504,8 +514,16 @@ pub const keys = packed_data.keys;
 const packed_names: []const u8 = &packed_data.names;
 
 pub fn find(target: []const u8) ?Key {
-    for (keys) |key| {
-        if (std.mem.eql(u8, key.name(), target)) return key;
+    var lo: usize = 0;
+    var hi: usize = keys.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const key = keys[mid];
+        switch (std.mem.order(u8, key.name(), target)) {
+            .eq => return key,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
     }
     return null;
 }
