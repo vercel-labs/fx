@@ -3526,6 +3526,10 @@ const App = struct {
             self.auth.apiKeyEntryActive() or
             !self.shell.has_committed_frame or
             !self.shell.footer_viewport.has_frame or
+            // After a frame a busy terminal cut, its cursor is not where the
+            // footer says until the recovery commits, so a probe would see a
+            // clear that never happened.
+            !self.shell.terminalHoldsCommittedFrame() or
             self.shell.footer_viewport.cursor.row == 0 or
             self.shell.layout.cols < cursor_probe.confirmation_tag_column or
             !shell_runtime.resizeLifecycleIdle(&self.shell) or
@@ -3659,11 +3663,14 @@ const App = struct {
             .pending => {},
             .position => |position| {
                 const expected_row = self.terminal_input_runtime.native_clear_probe.expectedRow();
-                const reset_visual_epoch = position.row != expected_row;
+                // A frame cut while the probe waited leaves the cursor away
+                // from the footer: the report says nothing about a clear.
+                const holds_frame = self.shell.terminalHoldsCommittedFrame();
+                const reset_visual_epoch = position.row != expected_row and holds_frame;
                 debug_trace.logf(
                     "native_clear",
                     "native_clear_probe {s} expected_row={d} observed_row={d}",
-                    .{ if (reset_visual_epoch) "mismatch" else "match", expected_row, position.row },
+                    .{ if (reset_visual_epoch) "mismatch" else if (position.row != expected_row) "ignored_after_cut" else "match", expected_row, position.row },
                 );
                 try self.finishNativeClearProbe(reset_visual_epoch);
             },
