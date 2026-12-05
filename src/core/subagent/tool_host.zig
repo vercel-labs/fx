@@ -4512,6 +4512,11 @@ fn heldRunFailed(err: HoldError) error{ProviderFailed} {
 /// one wait, not one per held run.
 var release_wake_missed: std.atomic.Value(bool) = .init(false);
 
+/// Says that a release did not wake `held` held runs.
+fn reportReleaseBroken(held: usize) void {
+    std.debug.print("MailboxFixture: the release did not wake {d} held run(s), so the fixture's release is broken; every later held run fails at once\n", .{held});
+}
+
 /// Holds a slot thread at a test control until the test sets `go`, for at
 /// most `FixtureRelease.hold_limit`, and names `hold` when the test did not.
 /// Once a release is known broken it does not hold: each held run fails at
@@ -4562,10 +4567,7 @@ const FixtureRelease = struct {
         const deadline = test_wait_limit.toDeadline(io);
         while (self.holding.items.len > 0) {
             self.left.waitTimeout(io, &self.mutex, deadline) catch {
-                if (!release_wake_missed.swap(true, .seq_cst)) std.debug.print(
-                    "MailboxFixture: the release did not wake {d} held run(s), so the fixture's release is broken; every later held run fails at once\n",
-                    .{self.holding.items.len},
-                );
+                if (!release_wake_missed.swap(true, .seq_cst)) reportReleaseBroken(self.holding.items.len);
                 return;
             };
         }
