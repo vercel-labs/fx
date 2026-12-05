@@ -2056,8 +2056,9 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
 // `endPending(set)` must come right after a `.stop(true)`, on its line or the
 // nearest code line above, and it belongs to the nearest server of that set
 // above it, or to the first one when it comes before them all, as an
-// `afterAll` can. Every server must own one. A call whose set this cannot
-// read fails, so an unusual form never passes unchecked.
+// `afterAll` can. Every server must own one. An `untilStopped(` call whose
+// set this cannot read fails; a call it does not see at all, such as one
+// through an aliased import, is not checked.
 test("every test server that holds replies through untilStopped ends them after its stop", () => {
   const testsRoot = join(REPO_ROOT, "tests");
   const skip = new Set([
