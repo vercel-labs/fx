@@ -432,6 +432,7 @@ test {
     _ = @import("host/permissions/auto_classifier_context.zig");
     _ = @import("host/session/prompt_history_store.zig");
     _ = @import("host/subagent/agent_adapter.zig");
+    _ = @import("host/subagent/child_capture.zig");
     _ = @import("host/subagent/delivery_test_controls.zig");
     _ = @import("host/subagent/tool_host.zig");
     _ = @import("host/theme/theme_loading.zig");

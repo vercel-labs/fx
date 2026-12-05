@@ -248,7 +248,6 @@ src/libfx/subagent/domain.zig -> src/core/config/model_provider.zig
 src/libfx/subagent/execution.zig -> src/core/config/model_provider.zig
 src/libfx/subagent/execution.zig -> src/core/execution/managed_execution.zig
 src/libfx/subagent/execution.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/subagent/execution.zig -> src/core/workspace/turn_capture.zig
 src/libfx/subagent/model_contract.zig -> src/core/profiles/profiles.zig
 src/libfx/subagent/refusal.zig -> src/core/profiles/profiles.zig
 src/libfx/tools/command_policy.zig -> src/core/shell_command/command_classification.zig

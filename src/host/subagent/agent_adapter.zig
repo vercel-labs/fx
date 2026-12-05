@@ -39,6 +39,7 @@ const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_host = @import("tool_host.zig");
 const child_state = @import("../../libfx/subagent/subagent.zig").child_state;
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
+const ChildCapture = @import("child_capture.zig").ChildCapture;
 const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 const libfx = @import("../../libfx/lib.zig");
 
@@ -228,8 +229,7 @@ pub fn run(
         .subagent_id = trace_context.subagent_id,
     };
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
-    turn.workspace_capture = config.workspace_capture;
-    turn.capture_cancel = cancel;
+    try ChildCapture.attach(turn, config.workspace_capture, cancel);
     turn.beginTurn() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         turn.setFailureDiagnostic("turn_open_failed", @errorName(err));
@@ -514,7 +514,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
 }
 
 fn childSocketCore(context: *Context) libfx.socket.Core {
-    const captures_workspace = context.turn.capturesWorkspace();
+    const captures_workspace = ChildCapture.capturesWorkspace(context.turn);
     return .{
         .ctx = context,
         .finalize_turn = finalizeTurn,
@@ -597,12 +597,12 @@ fn childModelCatalogFailure(raw: *anyopaque) ?model_capabilities.CatalogFailureC
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.startWorkspaceCapture(fresh, step);
+    ChildCapture.startWorkspaceCapture(context.turn, fresh, step);
 }
 
 fn reachWorkspace(raw: *anyopaque, dir: []const u8, tool_name: []const u8) void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.reachWorkspace(dir, tool_name);
+    ChildCapture.reachWorkspace(context.turn, dir, tool_name);
 }
 
 fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -776,8 +776,8 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
-        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
-        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
+        .start_workspace_capture = if (ChildCapture.capturesWorkspace(context.turn)) startWorkspaceCapture else null,
+        .reach_workspace = if (ChildCapture.capturesWorkspace(context.turn)) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .propagate_grant = discardGrant,
         .emit_event = emitLiveEvent,
@@ -896,7 +896,7 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
     const context = &fixture.context;
 
     // A turn that does not capture the workspace.
-    try std.testing.expect(!turn.capturesWorkspace());
+    try std.testing.expect(!ChildCapture.capturesWorkspace(turn));
     try expectChildSocketIsBuilders(context);
     const without_capture = runtimeDeps(context);
     // A child's turn reports its tool calls to its parent and saves only its
@@ -918,9 +918,10 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
 
     // A turn that captures the workspace.
     if (comptime turn_capture.supported) {
-        turn.workspace_capture = .{ .home = root, .path = root };
-        defer turn.workspace_capture = null;
-        try std.testing.expect(turn.capturesWorkspace());
+        try ChildCapture.attach(turn, .{ .home = root, .path = root }, null);
+        // A null target never allocates, so it cannot fail.
+        defer ChildCapture.attach(turn, null, null) catch unreachable;
+        try std.testing.expect(ChildCapture.capturesWorkspace(turn));
         try expectChildSocketIsBuilders(context);
         try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, runtimeDeps(context)));
     }

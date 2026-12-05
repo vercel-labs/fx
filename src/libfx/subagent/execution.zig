@@ -14,7 +14,6 @@ const debug_trace = @import("shared").debug_trace;
 const io_mod = @import("shared").io;
 const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session.zig").session_adapter;
-const turn_capture = @import("../../core/workspace/turn_capture.zig");
 const session_child_store = @import("../session/session.zig").session_child_store;
 const session_codec = @import("../session/session.zig").session_codec;
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
@@ -258,6 +257,72 @@ pub const HostedRelease = struct {
     }
 };
 
+test "a child's turn ends its workspace captures before its commit and marks the commit's token after it (D98)" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const child = try parent.openChild("child-capture-hook", &.{});
+    defer child.close();
+    const Host = struct {
+        store: *session_adapter.Store,
+        steps: std.ArrayList([]const u8) = .empty,
+        saved_at_end: usize = std.math.maxInt(usize),
+        saved_at_committed: usize = std.math.maxInt(usize),
+        used: ?session_adapter.Session.CaptureTurn = null,
+        freed: bool = false,
+
+        fn savedTurns(self: *@This()) usize {
+            const history = self.store.childHistory(std.testing.allocator, "child-capture-hook") catch return std.math.maxInt(usize);
+            defer types.freeHistoryTurnSlice(std.testing.allocator, history);
+            return history.len;
+        }
+        fn end(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.steps.append(std.testing.allocator, "end") catch {};
+            self.saved_at_end = self.savedTurns();
+        }
+        fn takeToken(raw: *anyopaque) ?session_adapter.Session.CaptureTurn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.steps.append(std.testing.allocator, "token") catch {};
+            return null;
+        }
+        fn committed(raw: *anyopaque, used: ?session_adapter.Session.CaptureTurn) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.steps.append(std.testing.allocator, "committed") catch {};
+            self.saved_at_committed = self.savedTurns();
+            self.used = used;
+        }
+        fn deinit(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.freed = true;
+        }
+    };
+    var host: Host = .{ .store = &parent.store };
+    defer host.steps.deinit(alloc);
+    {
+        var turn = try TurnContext.init(alloc, child, 0);
+        defer turn.deinit();
+        turn.workspace_captures = .{ .ctx = &host, .end_fn = Host.end, .token_fn = Host.takeToken, .committed_fn = Host.committed, .deinit_fn = Host.deinit };
+        try turn.beginTurn();
+        try turn.commit("work-hook", .{ .assistant = .{
+            .user = .{ .text = @constCast("child request"), .work_id = @constCast("work-hook") },
+            .assistant = @constCast("child done"),
+        } });
+        try std.testing.expect(!host.freed);
+    }
+    // The steps the host saw, in order, and where the commit fell between them.
+    try std.testing.expectEqual(@as(usize, 3), host.steps.items.len);
+    try std.testing.expectEqualStrings("end", host.steps.items[0]);
+    try std.testing.expectEqualStrings("token", host.steps.items[1]);
+    try std.testing.expectEqualStrings("committed", host.steps.items[2]);
+    try std.testing.expectEqual(@as(usize, 0), host.saved_at_end);
+    try std.testing.expectEqual(@as(usize, 1), host.saved_at_committed);
+    try std.testing.expect(host.used == null);
+    // The turn context frees the host's captures as it goes.
+    try std.testing.expect(host.freed);
+}
+
 test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     var hosted: HostedRelease = .{};
     try std.testing.expect(hosted.waitReleased(0));
@@ -332,17 +397,24 @@ pub const TurnContext = struct {
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
     committed: bool = false,
-    /// Where the child's workspace captures go while
-    /// `experimental.workspace_capture` is on; null when it is off. A hosted
-    /// run's own agent captures instead (D98).
-    workspace_capture: ?turn_capture.Target = null,
-    /// The run's cancel flag, which ends the child's capture in flight;
-    /// borrowed for the turn.
-    capture_cancel: ?*const std.atomic.Value(bool) = null,
-    turn_capture: turn_capture.TurnCapture = .{},
-    /// Orders capture saves with each other; the child's commits run on the
-    /// turn's own thread.
-    capture_lock: std.Io.Mutex = .init,
+    /// The child's workspace captures, which its host runs while
+    /// `experimental.workspace_capture` is on; null when nothing set them. A
+    /// hosted run's own agent captures instead (D98).
+    workspace_captures: ?WorkspaceCaptures = null,
+
+    /// The host's side of a child's workspace captures (D98). The turn
+    /// starts its captures through the socket (`start_workspace_capture`,
+    /// `reach_workspace`). As the turn is saved, the engine ends them before
+    /// the commit, commits the turn with `token`, and then tells the host the
+    /// token's captures are written (`committed`). `deinit` runs once, when
+    /// the turn context goes.
+    pub const WorkspaceCaptures = struct {
+        ctx: *anyopaque,
+        end_fn: *const fn (ctx: *anyopaque) void,
+        token_fn: *const fn (ctx: *anyopaque) ?session_adapter.Session.CaptureTurn,
+        committed_fn: *const fn (ctx: *anyopaque, used: ?session_adapter.Session.CaptureTurn) void,
+        deinit_fn: *const fn (ctx: *anyopaque) void,
+    };
 
     /// A turn over a child, restored from its log.
     pub fn init(
@@ -380,36 +452,6 @@ pub const TurnContext = struct {
         };
     }
 
-    fn workspaceCaptureContext(self: *TurnContext) ?turn_capture.Context {
-        if (comptime !turn_capture.supported) return null;
-        const target = self.workspace_capture orelse return null;
-        return target.context(self.child orelse return null, self.capture_cancel);
-    }
-
-    /// Whether the child's turns capture its workspace.
-    pub fn capturesWorkspace(self: *TurnContext) bool {
-        return self.workspaceCaptureContext() != null;
-    }
-
-    /// The child's turn starts: its start capture (D98).
-    pub fn startWorkspaceCapture(self: *TurnContext, fresh: bool, step: runtime_deps.AgentRuntimeDeps.WorkspaceCaptureStep) void {
-        if (comptime !turn_capture.supported) return;
-        if (step == .settle) return self.turn_capture.settle();
-        const context = self.workspaceCaptureContext() orelse return;
-        switch (step) {
-            .begin => self.turn_capture.begin(context, fresh),
-            .capture => self.turn_capture.start(context, &self.capture_lock),
-            .settle => unreachable,
-        }
-    }
-
-    /// A child's tool is about to act in `dir` (D98).
-    pub fn reachWorkspace(self: *TurnContext, dir: []const u8, tool_name: []const u8) void {
-        if (comptime !turn_capture.supported) return;
-        const context = self.workspaceCaptureContext() orelse return;
-        self.turn_capture.reach(context, dir, tool_name, &self.capture_lock);
-    }
-
     /// True when the child's own agent holds the session.
     pub fn isHosted(self: *const TurnContext) bool {
         return self.child == null;
@@ -426,7 +468,7 @@ pub const TurnContext = struct {
         self.managed_executions.deinit();
         self.worker.deinit(self.alloc);
         self.runtime.deinit(self.alloc);
-        self.turn_capture.deinit();
+        if (self.workspace_captures) |captures| captures.deinit_fn(captures.ctx);
         self.* = undefined;
     }
 
@@ -703,17 +745,15 @@ pub const TurnContext = struct {
         const child = self.child orelse return error.SessionCommitFailed;
         // The repository as the child's turn left it, saved with the commit
         // that uses the turn's token.
-        if (comptime turn_capture.supported) {
-            if (self.workspaceCaptureContext()) |context| _ = self.turn_capture.end(context, &self.capture_lock);
-        }
+        if (self.workspace_captures) |captures| captures.end_fn(captures.ctx);
         child.prepareTurn(&prepared) catch |err| return commitFailed(child, work_id, "prepare", err);
-        const capture_token = self.turn_capture.token();
+        const capture_token = if (self.workspace_captures) |captures| captures.token_fn(captures.ctx) else null;
         const committed = if (capture_token) |token|
             child.commitTurnWithCaptures(prepared, self.runtime.languageSnapshot(), token)
         else
             child.commitTurn(prepared, self.runtime.languageSnapshot());
         committed catch |err| return commitFailed(child, work_id, "commit", err);
-        self.turn_capture.committed(capture_token);
+        if (self.workspace_captures) |captures| captures.committed_fn(captures.ctx, capture_token);
         self.runtime.commitPreparedHistoryEntry(self.alloc, prepared);
         prepared_owned = false;
     }
