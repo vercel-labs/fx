@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const observation = @import("../../core/agent/runtime/observation.zig");
 const question_answer = @import("../../core/agent/question_answer.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
@@ -125,7 +126,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .request = request,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try ctx.allocator.print("ask_user_question failed: {s}", .{@errorName(err)}) },
+        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}) },
     };
     return .{ .success = output };
 }
@@ -176,10 +177,10 @@ fn parentQuestionText(arena: Allocator, entries: []const core_types.QuestionBatc
 fn writeParentQuestion(writer: *std.Io.Writer, entries: []const core_types.QuestionBatchEntry) std.Io.Writer.Error!void {
     try writer.writeAll(if (entries.len == 1) "I have a question for you. fx sends it to you instead of the user.\n" else "I have questions for you. fx sends them to you instead of the user.\n");
     for (entries, 1..) |entry, number| {
-        try writer.print("\n{d}. {s}\n", .{ number, entry.question });
+        try fmt_rt.print(writer, "\n{d}. {s}\n", .{ number, entry.question });
         for (entry.options) |option| {
-            try writer.print("   - {s}", .{option.label});
-            if (option.description) |description| try writer.print(": {s}", .{description});
+            try fmt_rt.print(writer, "   - {s}", .{option.label});
+            if (option.description) |description| try fmt_rt.print(writer, ": {s}", .{description});
             try writer.writeAll("\n");
         }
     }
