@@ -4206,7 +4206,7 @@ fn publishLegacyUrlCompletion(member: *Member, id: []u8) void {
     var params: std.Io.Writer.Allocating = .init(member.alloc);
     defer params.deinit();
     params.writer.writeAll("{\"elicitationId\":") catch return;
-    std.json.Stringify.value(id, .{}, &params.writer) catch return;
+    jsonrpc.writeJsonStr(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
     member.legacy_url_mutex.lockUncancelable(io_mod.getIo());
     defer member.legacy_url_mutex.unlock(io_mod.getIo());
