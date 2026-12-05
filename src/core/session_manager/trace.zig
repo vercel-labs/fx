@@ -337,6 +337,7 @@ pub const TurnTraces = struct {
                     if (std.mem.eql(u8, k, "start")) per.fresh = false;
                     t.emit(per, "Write", k, w.seq);
                 },
+                .end_open_turn => t.emit(per, "EndOpenTurn", null, w.seq),
                 .snapshot, .close, .interrupt_repair, .child_repair => {},
             },
             .reopened => {
