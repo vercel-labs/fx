@@ -450,6 +450,10 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
   return {
     home,
     baseUrl,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     events,
     tokenRequests,
     syncDiskState,

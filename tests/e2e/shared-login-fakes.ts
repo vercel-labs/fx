@@ -314,6 +314,10 @@ export function startSharedLoginWorld(opts: {
     home,
     provider,
     issuerUrl,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     gateway,
     events,
     tokenRequests,
