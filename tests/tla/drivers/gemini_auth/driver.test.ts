@@ -89,36 +89,32 @@ async function withWorld(
   fn: (world: FakeGoogleWorld) => Promise<void>,
 ): Promise<RunResult> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-gemini-auth-${name}-`));
-  let world: FakeGoogleWorld;
+  // The home goes on every path: a start that throws, a body that throws or
+  // times out, a stop that throws, and the trace check.
   try {
-    world = startFakeGoogleWorld({ home, ...opts });
-  } catch (error) {
-    cleanupHome(home);
-    throw error;
-  }
-  let authExistsAtEnd = false;
-  let diskAtEnd: ReturnType<typeof readGoogleAuthDisk> = null;
-  try {
-    await fn(world);
-    authExistsAtEnd = existsSync(googleAuthPath(home));
-    diskAtEnd = readGoogleAuthDisk(home);
-  } finally {
-    world.stop();
-  }
-  const seed: SeedLoginOptions = opts.seed ?? {};
-  const initAccess = seed.accessGen ?? 0;
-  const initRefresh = seed.refreshGen ?? 0;
-  const initNonce = seed.nonce === undefined ? 0 : (seed.nonce ?? -1);
-  const fullConfig: TraceConfig = {
-    ...traceConfig,
-    rotatesRefresh: opts.rotatesRefresh ?? true,
-    initAccess,
-    initRefresh,
-    initNonce,
-    serverNonce: opts.initialServerNonce ?? initNonce,
-  };
-  const events = [...world.events];
-  try {
+    const world = startFakeGoogleWorld({ home, ...opts });
+    let authExistsAtEnd = false;
+    let diskAtEnd: ReturnType<typeof readGoogleAuthDisk> = null;
+    try {
+      await fn(world);
+      authExistsAtEnd = existsSync(googleAuthPath(home));
+      diskAtEnd = readGoogleAuthDisk(home);
+    } finally {
+      world.stop();
+    }
+    const seed: SeedLoginOptions = opts.seed ?? {};
+    const initAccess = seed.accessGen ?? 0;
+    const initRefresh = seed.refreshGen ?? 0;
+    const initNonce = seed.nonce === undefined ? 0 : (seed.nonce ?? -1);
+    const fullConfig: TraceConfig = {
+      ...traceConfig,
+      rotatesRefresh: opts.rotatesRefresh ?? true,
+      initAccess,
+      initRefresh,
+      initNonce,
+      serverNonce: opts.initialServerNonce ?? initNonce,
+    };
+    const events = [...world.events];
     const verdict = await checkTrace(events, fullConfig, join(artifacts, name));
     runs.set(name, { events, config: fullConfig, verdict });
     return { events, verdict, world, authExistsAtEnd, diskAtEnd };
