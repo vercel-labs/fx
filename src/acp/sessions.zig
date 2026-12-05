@@ -4540,7 +4540,12 @@ fn joinTestState(alloc: Allocator, proc: *server.Host, frames: *JoinFrames, root
 
 /// Opens the owner's session `session_joined`, with no history and no turn.
 fn openJoinSession(owner: *server.ServerState) !*server.ActiveSessionState {
-    const session_id = try owner.alloc.dupe(u8, "session_joined");
+    return openJoinSessionNamed(owner, "session_joined");
+}
+
+/// Opens the owner's session `id`, with no history and no turn.
+fn openJoinSessionNamed(owner: *server.ServerState, id: []const u8) !*server.ActiveSessionState {
+    const session_id = try owner.alloc.dupe(u8, id);
     const model = try owner.alloc.dupe(u8, "test/model");
     return server.openSession(owner, .{
         .session_id = session_id,
@@ -4811,6 +4816,81 @@ fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: frame_writer.Wr
         .writer = writer,
         .launch = .{ .root = try alloc.dupe(u8, root) },
     };
+}
+
+/// A joiner's writer that holds its first frame until the test releases it, as a client that stops
+/// reading holds a join's write once its connection's queue is full.
+const ParkedJoinWriter = struct {
+    gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{},
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        _ = frame;
+        const self: *ParkedJoinWriter = @ptrCast(@alignCast(raw.?));
+        self.gate.parkFirst();
+    }
+};
+
+/// How long the test waits for a request on another session while a join is held.
+const other_session_wait_ms: u64 = 5_000;
+
+// A join whose write waits for its client holds no lock the whole process shares, so a follower's
+// request on another session of the same fx acp goes on while it waits.
+test "a joiner whose write waits on one session does not hold up a follower's request on another session" {
+    if (comptime !server.follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    _ = try openJoinSessionNamed(&owner, "session_slow");
+    _ = try openJoinSessionNamed(&owner, "session_other");
+
+    var other_frames = JoinFrames{ .alloc = alloc };
+    defer other_frames.deinit();
+    var other = try joinTestState(alloc, &test_host, &other_frames, "/tmp/elsewhere");
+    other.connection_id = 3;
+    other.initialized = true;
+    defer other.deinit();
+    var load_other = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/load", .params_raw = "{\"sessionId\":\"session_other\",\"mcpServers\":[]}" };
+    try handleLoadSession(&other, alloc, &load_other);
+
+    var parked: ParkedJoinWriter = .{};
+    var slow = try joinTestStateOn(alloc, &test_host, frame_writer.Writer.initCallback(&parked, ParkedJoinWriter.write), "/tmp/elsewhere");
+    slow.connection_id = 2;
+    defer slow.deinit();
+    const SlowJoin = struct {
+        fn run(state: *server.ServerState) void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/load", .params_raw = "{\"sessionId\":\"session_slow\",\"mcpServers\":[]}" };
+            // The join ends after the release; the test checks only what ran while it waited.
+            handleLoadSession(state, std.testing.allocator, &msg) catch {};
+        }
+    };
+    const slow_join = try std.Thread.spawn(.{}, SlowJoin.run, .{&slow});
+    parked.gate.awaitReached();
+
+    // A follower's cancel request takes the session from the process's table as its prompt does
+    // (`SharedSessions.retain`), and asks no model.
+    var answered = std.atomic.Value(bool).init(false);
+    const OtherRequest = struct {
+        fn run(state: *server.ServerState, done: *std.atomic.Value(bool)) void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/cancel", .params_raw = "{\"sessionId\":\"session_other\"}" };
+            // A failed answer leaves it out of the frames, which the test reports.
+            server.dispatch(state, std.testing.allocator, &msg) catch {};
+            done.store(true, .release);
+        }
+    };
+    const request = try std.Thread.spawn(.{}, OtherRequest.run, .{ &other, &answered });
+    var waited: u64 = 0;
+    while (!answered.load(.acquire) and waited < other_session_wait_ms) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
+    const answered_while_held = answered.load(.acquire);
+    parked.gate.release();
+    request.join();
+    slow_join.join();
+    if (!answered_while_held) return error.RequestWaitedForTheOtherSessionsJoin;
+    try std.testing.expect(std.mem.find(u8, other_frames.bytes.items, "\"id\":2,\"result\":null") != null);
 }
 
 /// The number of times `needle` occurs in `bytes`.
