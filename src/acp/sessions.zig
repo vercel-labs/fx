@@ -26,6 +26,7 @@ const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
 const js_host_session_store = @import("../core/session/js_host_session_store.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -506,7 +507,7 @@ fn startV2Session(
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
     try server.awaitTokenPassForNewSession(state);
-    const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
+    const sink: session_sink.SessionSink = .{ .v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
             .model = state.configured_model,
@@ -517,11 +518,11 @@ fn startV2Session(
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
     }) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" });
-    var v2_owned = true;
-    defer if (v2_owned) v2.close();
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" }) };
+    var sink_owned = true;
+    defer if (sink_owned) sink.close();
     if (start.client_system_prompt.*) |text| {
-        v2.setClientPrompt(text) catch |err| {
+        sink.clientSystemPrompt(text) catch |err| {
             debug_trace.logf("acp", "failed to persist client system prompt err={s}", .{@errorName(err)});
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.internal_error,
@@ -529,7 +530,7 @@ fn startV2Session(
             });
         };
     }
-    const session_id = try alloc.dupe(u8, v2.id());
+    const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
     const model_copy = try alloc.dupe(u8, state.selected_model);
@@ -538,10 +539,10 @@ fn startV2Session(
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
-    session_rt.configureWebFetchArtifactBlobs(alloc, try v2.childCapability(), v2.id());
+    session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
     activateSession(state, .{
         .session_id = session_id,
-        .v2 = v2,
+        .sink = sink,
         .model = model_copy,
         .provider = state.provider,
         .fast_mode = state.fast_mode,
@@ -557,7 +558,7 @@ fn startV2Session(
             .message = "Failed to save active session",
         });
     start.client_system_prompt.* = null;
-    v2_owned = false;
+    sink_owned = false;
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -875,9 +876,9 @@ fn handleRestoreSession(
         }
     }
 
-    var v2: ?*session_adapter.Session = null;
-    var v2_owned = true;
-    defer if (v2_owned) if (v2) |value| value.close();
+    var sink: session_sink.SessionSink = .none;
+    var sink_owned = true;
+    defer if (sink_owned) sink.close();
     var v2_resumed: ?session_adapter.Resumed = null;
     defer if (v2_resumed) |*value| value.deinit(alloc);
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
@@ -889,9 +890,13 @@ fn handleRestoreSession(
         var notice: ConversionNotice = .{ .state = state, .alloc = alloc, .session_id = session_id };
         v2_store.notice = .{ .context = &notice, .emit = ConversionNotice.emit };
         defer v2_store.notice = null;
-        v2 = session_adapter.Session.resumeSession(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
+        // The log opens before the sink takes it: a sink written in place
+        // would hold the log's case before the open, and a failed open would
+        // then close a log that never opened.
+        const log = session_adapter.Session.resumeSession(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
             return handleLoadFailure(state, alloc, msg, err);
-        v2_resumed = v2.?.durableState(alloc, workspace_root) catch |err|
+        sink = .{ .v2 = log };
+        v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
             return handleLoadFailure(state, alloc, msg, err);
     }
     const durable: *const session_codec.DurableSessionState = &v2_resumed.?.state;
@@ -943,7 +948,7 @@ fn handleRestoreSession(
     // Read before the active session is released, so an unreadable prompt
     // fails this restore without replacing a different active session. A
     // same-session `cwd` rebind has already released it above.
-    var client_system_prompt: ?[]u8 = restoredClientSystemPrompt(state.alloc, v2.?) catch |err| switch (err) {
+    var client_system_prompt: ?[]u8 = restoredClientSystemPrompt(state.alloc, sink) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ClientSystemPromptUnreadable => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -952,11 +957,11 @@ fn handleRestoreSession(
     };
     defer if (client_system_prompt) |text| state.alloc.free(text);
     // The session's downloads are its blobs (D44).
-    session_rt.configureWebFetchArtifactBlobs(alloc, try v2.?.childCapability(), v2.?.id());
+    session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
     server.cancelAndReapActivePrompt(state);
     activateSession(state, .{
         .session_id = sid_copy,
-        .v2 = v2.?,
+        .sink = sink,
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
@@ -973,7 +978,7 @@ fn handleRestoreSession(
             .message = "Failed to save active session",
         });
     client_system_prompt = null;
-    v2_owned = false;
+    sink_owned = false;
     sid_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -1329,7 +1334,7 @@ fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) boo
 
 const SessionActivation = struct {
     session_id: []u8,
-    v2: *session_adapter.Session,
+    sink: session_sink.SessionSink,
     model: []u8,
     provider: model_provider.ProviderId,
     credential: ?*credentials.Credential = null,
@@ -1352,29 +1357,20 @@ const SessionActivation = struct {
 /// instructions.
 fn restoredClientSystemPrompt(
     alloc: Allocator,
-    session: *session_adapter.Session,
+    sink: session_sink.SessionSink,
 ) error{ OutOfMemory, ClientSystemPromptUnreadable }![]u8 {
-    const text = session.clientPrompt(alloc) catch |err| switch (err) {
+    const text = sink.savedClientPrompt(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf(
                 "acp",
                 "client system prompt unreadable session={s} err={s}",
-                .{ session.id(), @errorName(err) },
+                .{ sink.id() orelse "", @errorName(err) },
             );
             return error.ClientSystemPromptUnreadable;
         },
     };
     return text orelse &.{};
-}
-
-/// Returns the tool identity record of a restored session
-/// (`tool_call_identities.restore`).
-fn restoredToolIdentities(
-    alloc: Allocator,
-    session: *session_adapter.Session,
-) Allocator.Error!tool_call_identities.Record {
-    return tool_call_identities.restore(alloc, session);
 }
 
 fn activateSession(state: *server.ServerState, activation: SessionActivation) !void {
@@ -1385,10 +1381,10 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     if (activation.credential) |credential| server.adoptServerCredential(state, credential);
     const start = server.loadStartingMode(state, state.alloc);
     // Nothing after this load can fail before the session takes ownership.
-    const tool_identities = try restoredToolIdentities(state.alloc, activation.v2);
+    const tool_identities = try activation.sink.restoreToolIdentities(state.alloc);
     state.active_session = .{
         .session_id = activation.session_id,
-        .v2 = activation.v2,
+        .sink = activation.sink,
         .client_system_prompt = client_system_prompt,
         .tool_identities = tool_identities,
         .model = activation.model,
@@ -1413,8 +1409,8 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .pending_prompt_id = null,
     };
     // The session lives in `state.active_session` until the next switch,
-    // which closes its v2 session first (`releaseActiveSession`).
-    if (state.active_session.?.v2) |v2| v2.watchCancel(&state.active_session.?.cancel_intent);
+    // which closes its store first (`releaseActiveSession`).
+    state.active_session.?.sink.watchCancel(&state.active_session.?.cancel_intent);
     server.enableSubagentHost(state);
 }
 
@@ -1735,7 +1731,7 @@ fn sendActiveHistoryUpdates(
 ) !void {
     const active = &state.active_session.?;
     // Every saved turn, not only those in memory.
-    if (active.v2) |v2| {
+    if (active.sink.keeps(.turns)) {
         const Visitor = struct {
             state: *server.ServerState,
             alloc: Allocator,
@@ -1747,7 +1743,7 @@ fn sendActiveHistoryUpdates(
             }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
-        return v2.visitHistory(alloc, &visitor);
+        return active.sink.visitHistory(alloc, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
         try sendHistoryTurnAsUpdates(state, alloc, session_id, sources, turn);
@@ -2185,8 +2181,7 @@ fn notifyPendingAcceptedInputs(
 ) !void {
     if (comptime !server.has_v2_session_store) return;
     const active = if (state.active_session) |*value| value else return;
-    const v2 = active.v2 orelse return;
-    var reader = v2.pendingInputsReader();
+    var reader = active.sink.pendingInputsReader() orelse return;
     defer reader.deinit();
     // In-place ACP reloads reuse the open handle after prior withdrawals at higher seqs.
     reader.up_to_seq = null;
@@ -2219,12 +2214,12 @@ fn notifyPendingAcceptedInputs(
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
     if (pending.ids.len > 0) {
-        v2.recordInputsWithdrawn(pending.ids) catch |err| {
+        active.sink.inputsWithdrawn(pending.ids) catch |err| {
             debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ pending.ids.len, @errorName(err) });
         };
     }
     if (pending.unreadable_ids.len > 0) {
-        v2.recordInputsWithdrawn(pending.unreadable_ids) catch |err| {
+        active.sink.inputsWithdrawn(pending.unreadable_ids) catch |err| {
             debug_trace.logf("session", "event=input_withdrawn_unreadable_failed surface=acp count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
         };
     }
@@ -2267,7 +2262,7 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         active.session_rt.agent.history.items,
     );
     defer metadata.deinit(alloc);
-    const v2_info: ?session_adapter.Session.Info = if (active.v2) |v2| try v2.info(alloc) else null;
+    const v2_info: ?session_adapter.Session.Info = try active.sink.info(alloc);
     if (v2_info) |info| if (info.title) |title| {
         metadata.deinit(alloc);
         metadata = .{ .present = true, .title = title };
@@ -2802,7 +2797,7 @@ test "ACP load of the active session keeps its subagent host and the session it 
     _ = server.applySessionMode(state.cfg.mode_registry, active, "review");
     const subagents = state.subagent_host.?;
     const children = state.subagent_v2_children.?;
-    const parent = active.v2.?;
+    const parent = active.sink.v2;
 
     for ([_]struct { method: []const u8, handler: *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void }{
         .{ .method = "session/load", .handler = handleLoadSession },
@@ -2823,7 +2818,7 @@ test "ACP load of the active session keeps its subagent host and the session it 
         // The host, its children, and the session they append to are the ones that were there.
         try std.testing.expect(state.subagent_host.? == subagents);
         try std.testing.expect(state.subagent_v2_children.? == children);
-        try std.testing.expect(state.active_session.?.v2.? == parent);
+        try std.testing.expect(state.active_session.?.sink.v2 == parent);
         // What a reload always did still happens: the mode starts over.
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
@@ -2849,7 +2844,7 @@ test "ACP load of the active session keeps its subagent host and the session it 
     try handleLoadSession(&state, arena, &again);
     const rebuilt = state.subagent_host orelse return error.TestUnexpectedResult;
     try std.testing.expect(state.subagent_v2_children != null);
-    try std.testing.expect(state.active_session.?.v2.? == parent);
+    try std.testing.expect(state.active_session.?.sink.v2 == parent);
     // It is wired to the live server: a report a child posts reaches this session's queue.
     try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
 }
@@ -3620,7 +3615,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             try handleNewSession(&state, arena, &msg);
             const active = &state.active_session.?;
             try std.testing.expectEqual(process orelse baseline, active.ultrafast_mode);
-            const v2 = active.v2.?;
+            const v2 = active.sink.v2;
             const preferences = try v2.currentPreferences(arena);
             try std.testing.expectEqual(baseline, preferences.ultrafast_mode);
             try v2.commitTurn(.{ .assistant = .{
@@ -3634,7 +3629,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
                 try restore(&state, arena, &msg);
                 const resumed = &state.active_session.?;
                 try std.testing.expectEqual(process orelse baseline, resumed.ultrafast_mode);
-                const saved = (try resumed.v2.?.currentPreferences(arena)).ultrafast_mode;
+                const saved = (try resumed.sink.v2.currentPreferences(arena)).ultrafast_mode;
                 try std.testing.expectEqual(baseline, saved);
             }
         }
@@ -3813,7 +3808,7 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         try handleNewSession(&state, arena, &new_msg);
 
         const new_active = &state.active_session.?;
-        const new_v2 = new_active.v2.?;
+        const new_v2 = new_active.sink.v2;
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
             new_active.mode,
@@ -3849,7 +3844,7 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         try handleLoadSession(&state, arena, &load_msg);
 
         const loaded_active = &state.active_session.?;
-        try std.testing.expect(loaded_active.v2 != null);
+        try std.testing.expect(loaded_active.sink == .v2);
         try std.testing.expectEqual(@as(usize, 1), loaded_active.session_rt.historyLen());
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
@@ -4312,7 +4307,7 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
             .params_raw = "{\"mcpServers\":[]}",
         };
         try handleNewSession(&state, arena, &new_msg);
-        const v2 = state.active_session.?.v2.?;
+        const v2 = state.active_session.?.sink.v2;
         try v2.commitTurn(.{ .assistant = .{
             .user = .{ .text = @constCast("initial turn") },
             .assistant = @constCast("initial reply"),
@@ -4390,7 +4385,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const v2 = state.active_session.?.v2.?;
+    const v2 = state.active_session.?.sink.v2;
     try v2.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
@@ -4409,7 +4404,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
     state.active_session = .{
         .session_id = try alloc.dupe(u8, sid),
-        .v2 = reopened,
+        .sink = .{ .v2 = reopened },
         .model = try alloc.dupe(u8, "m"),
         .mode = "default",
         .workspace_root = workspace_path,
@@ -4429,7 +4424,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         state.active_session.?.session_rt.deinit(alloc);
         alloc.free(state.active_session.?.session_id);
         alloc.free(state.active_session.?.model);
-        if (state.active_session.?.v2) |s| s.close();
+        state.active_session.?.sink.close();
         state.active_session = null;
     }
 
@@ -4482,7 +4477,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const v2 = state.active_session.?.v2.?;
+    const v2 = state.active_session.?.sink.v2;
     try v2.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
@@ -4521,7 +4516,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
 
     state.active_session = .{
         .session_id = try alloc.dupe(u8, sid),
-        .v2 = reopened,
+        .sink = .{ .v2 = reopened },
         .model = try alloc.dupe(u8, "m"),
         .mode = "default",
         .workspace_root = workspace_path,
@@ -4541,7 +4536,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         state.active_session.?.session_rt.deinit(alloc);
         alloc.free(state.active_session.?.session_id);
         alloc.free(state.active_session.?.model);
-        if (state.active_session.?.v2) |s| s.close();
+        state.active_session.?.sink.close();
         state.active_session = null;
     }
 
@@ -4592,7 +4587,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const v2 = state.active_session.?.v2.?;
+    const v2 = state.active_session.?.sink.v2;
     try v2.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
@@ -4608,7 +4603,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
     state.active_session = .{
         .session_id = try alloc.dupe(u8, sid),
-        .v2 = reopened,
+        .sink = .{ .v2 = reopened },
         .model = try alloc.dupe(u8, "m"),
         .mode = "default",
         .workspace_root = workspace_path,
@@ -4628,7 +4623,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         state.active_session.?.session_rt.deinit(alloc);
         alloc.free(state.active_session.?.session_id);
         alloc.free(state.active_session.?.model);
-        if (state.active_session.?.v2) |s| s.close();
+        state.active_session.?.sink.close();
         state.active_session = null;
     };
 
@@ -4654,7 +4649,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     state.active_session.?.session_rt.deinit(alloc);
     alloc.free(state.active_session.?.session_id);
     alloc.free(state.active_session.?.model);
-    if (state.active_session.?.v2) |s| s.close();
+    state.active_session.?.sink.close();
     state.active_session = null;
 
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = log_rel, .data = saved_log });
