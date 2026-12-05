@@ -1057,7 +1057,7 @@ pub const Session = struct {
                 var bodies_buffer: [2]schema.Body = undefined;
                 var n: usize = 0;
                 if (session.state.open_turn) |turn| {
-                    bodies_buffer[n] = .{ .turn_interrupted = .{ .turn = turn, .reason = .closed } };
+                    bodies_buffer[n] = .{ .turn_interrupted = .{ .turn = turn, .reason = endReason(&session.state, .closed) } };
                     n += 1;
                 }
                 bodies_buffer[n] = .closed;
@@ -1231,7 +1231,7 @@ fn isActivity(body: schema.Body) bool {
 /// `isActivity` for every kind but `turn_interrupted`, which needs its reason.
 fn isActivityKind(kind: schema.Kind) bool {
     return switch (kind) {
-        .turn_started, .item, .turn_committed => true,
+        .turn_started, .item, .turn_committed, .turn_cancelling => true,
         else => false,
     };
 }
@@ -1268,7 +1268,8 @@ fn hasTurnStart(bodies: []const schema.Body) bool {
 /// Durability points (`tests/tla/session_manager/system-design.md` "Durable State And Schema").
 fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
-        .turn_committed, .turn_interrupted, .child_spawned, .child_finished => return true,
+        // A cancel mark is synced before fx says the turn is cancelled (D108).
+        .turn_committed, .turn_interrupted, .turn_cancelling, .child_spawned, .child_finished => return true,
         // Usage is durable before fx clears its usage-recovery marker
         // (`tests/tla/session_manager/Wiring.tla` UsageNeverSilent).
         // fx removes the side folder only once the move is durable (D47).
@@ -1593,6 +1594,14 @@ fn mapRead(err: log_mod.ReadError) OpenError {
     };
 }
 
+/// The reason the manager ends the open turn with at a close or a reopen:
+/// `cancel` for a turn the person cancelled, so no later launch continues
+/// it, and `otherwise` for the rest (D108,
+/// `tests/tla/session_manager/TurnLifecycle.tla` MarkedTurnEndsCancelled).
+fn endReason(state: *const fold.State, otherwise: schema.Reason) schema.Reason {
+    return if (state.open_turn_cancelling) .cancel else otherwise;
+}
+
 /// Crash repair at the end of `openResume` (D1, `tests/tla/session_manager/Subagents.tla`).
 fn repair(session: *Session, workspace: []const u8) AppendError!void {
     const gpa = session.env.gpa;
@@ -1600,7 +1609,7 @@ fn repair(session: *Session, workspace: []const u8) AppendError!void {
     const ts = session.timestamp();
     // An open turn from the previous owner is interrupted (D1).
     if (session.state.open_turn) |turn| {
-        try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = .crash } }}, ts, .interrupt_repair);
+        try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = endReason(&session.state, .crash) } }}, ts, .interrupt_repair);
     }
     session.observe(.reopened);
     // Every unfinished work item gets a known outcome (tests/tla/session_manager/Subagents.tla).
@@ -3027,6 +3036,69 @@ const session_tests = struct {
         try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_interrupted, .turn_started, .item, .turn_committed, .closed });
     }
 
+    test "a turn the person cancelled stays cancelled through a crash: resume ends it as a cancel (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        const marked_seq = try s.append(&.{.turn_cancelling});
+        // The mark returns only after its own sync, so fx may then say the
+        // turn is cancelled.
+        s.sync_mutex.lockUncancelable(io);
+        const synced = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(synced >= marked_seq);
+        // The turn stays open and keeps taking its pieces.
+        _ = try s.append(&.{item});
+        var open = try s.stateCopy(gpa);
+        defer open.deinit(gpa);
+        try testing.expectEqual(@as(?u64, 1), open.open_turn);
+        try testing.expect(open.open_turn_cancelling);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        const r = try resumeRoot(&t, id);
+        var state = try r.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), state.open_turn);
+        try testing.expect(!state.open_turn_cancelling);
+        try testing.expectEqual(schema.Reason.cancel, state.last_interrupted.?.reason);
+        try closeAndDestroy(r);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_cancelling, .item, .turn_interrupted, .closed });
+    }
+
+    test "close ends a turn the person cancelled as a cancel, not as closed (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_cancelling });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_cancelling, .turn_interrupted, .closed });
+        const r = try resumeRoot(&t, id);
+        var state = try r.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(schema.Reason.cancel, state.last_interrupted.?.reason);
+        try closeAndDestroy(r);
+    }
+
+    test "a cancel mark needs an open turn, once per turn (D108)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, .turn_committed });
+        try testing.expectError(error.InvalidTransition, s.append(&.{.turn_cancelling}));
+        _ = try s.append(&.{ .turn_started, .turn_cancelling });
+        try testing.expectError(error.InvalidTransition, s.append(&.{.turn_cancelling}));
+        _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
+        try closeAndDestroy(s);
+    }
+
     /// Returns once the wall clock shows a later millisecond than when called.
     fn nextMillisecond() !void {
         const start = std.Io.Timestamp.now(io, .real).toMilliseconds();
@@ -3455,12 +3527,13 @@ const session_tests = struct {
         t.fault.fail_next_sync = true;
         try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
         // The failed sync's bytes stay unknown, so the close neither adds a
-        // line after them nor syncs them again.
-        const closed = s.close();
+        // line after them nor syncs them again, and it reports the session
+        // as not live.
+        const was_live = s.closeReport();
         s.destroy();
         const unsynced = t.fault.closed_unsynced;
         t.fault.closed_unsynced = 0;
-        try closed;
+        try testing.expect(!(try was_live));
         try testing.expectEqual(@as(usize, 1), unsynced);
         try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed });
     }
@@ -3487,6 +3560,12 @@ const session_tests = struct {
         // cleared, but the bytes the failed sync left stay unknown, so it
         // reports that sync's cause and does not sync them again.
         try testing.expectError(error.ReadOnlyFileSystem, s.syncThrough(s.state.last_seq));
+        // A sequence the log already holds needs no sync, so it still
+        // returns at once.
+        try s.syncThrough(s.synced_seq);
+        // The close then leaves the failed sync's bytes unsynced.
+        try testing.expect(!(try s.closeReport()));
+        try testing.expectEqual(@as(usize, 1), t.fault.closed_unsynced);
     }
 
     test "a blob stored after a failed sync reports the sync's cause and writes nothing (D40)" {

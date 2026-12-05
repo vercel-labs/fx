@@ -5,6 +5,7 @@
 //! its fields.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const Allocator = std.mem.Allocator;
 const display_width = @import("../shared/display_width.zig");
 const local_time = @import("../shared/local_time.zig");
@@ -178,7 +179,7 @@ fn age(arena: Allocator, updated_ms: i64, now_ms: i64) ![]const u8 {
         return arena.dupe(u8, session_catalog.relativeActivityAge(&buf, updated_ms, now_ms));
     }
     const reading = local_time.local(updated_ms) orelse return "unknown";
-    return arena.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ reading.year, reading.month.numeric(), reading.day });
+    return fmt_rt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}", .{ reading.year, reading.month.numeric(), reading.day });
 }
 
 /// The session's workspace, with the home folder shown as `~`.
@@ -260,14 +261,14 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, sessions: []const ses
     } else false;
 
     try writePainted(writer, style.color, .bold, &.{
-        try arena.print("{d} live session{s}", .{ sessions.len, plural(sessions.len) }),
+        try fmt_rt.allocPrint(arena, "{d} live session{s}", .{ sessions.len, plural(sessions.len) }),
         if (all_workspaces) " in all workspaces" else "",
     });
     for ([_]session_store.LiveState{ .working, .idle, .unknown }) |state| {
         const count = counts.get(state);
         if (count == 0) continue;
         try writer.writeAll("  ·  ");
-        try writePainted(writer, style.color, stateCell(state).paint, &.{try arena.print("{d} {s}", .{ count, @tagName(state) })});
+        try writePainted(writer, style.color, stateCell(state).paint, &.{try fmt_rt.allocPrint(arena, "{d} {s}", .{ count, @tagName(state) })});
     }
     try writer.writeByte('\n');
     if (common) |model| {
@@ -342,11 +343,11 @@ pub fn writeSaved(writer: *std.Io.Writer, alloc: Allocator, list: Saved, style: 
     const where = if (list.all_workspaces) "in all workspaces" else "in this workspace";
 
     if (list.sessions.len == 0) {
-        try writer.print("No {s}saved sessions {s}.\n", .{ if (list.skipped_invalid > 0) "readable " else "", where });
+        try fmt_rt.print(writer, "No {s}saved sessions {s}.\n", .{ if (list.skipped_invalid > 0) "readable " else "", where });
         return writeSkipped(writer, arena, style.color, list.skipped_invalid);
     }
 
-    const count = try arena.print("{d} saved session{s} {s}", .{ list.sessions.len, plural(list.sessions.len), where });
+    const count = try fmt_rt.allocPrint(arena, "{d} saved session{s} {s}", .{ list.sessions.len, plural(list.sessions.len), where });
     if (list.has_more) {
         try writePainted(writer, style.color, .bold, &.{ "Newest ", count });
     } else {
@@ -363,7 +364,7 @@ pub fn writeSaved(writer: *std.Io.Writer, alloc: Allocator, list: Saved, style: 
     for (list.sessions, rows) |entry, *row| {
         const cells = try arena.alloc(Cell, columns.items.len);
         cells[0] = .{ .text = try safe(arena, entry.title orelse session_display_metadata.fallback_title) };
-        cells[1] = .{ .text = try arena.print("{d}", .{entry.history_len}) };
+        cells[1] = .{ .text = try fmt_rt.allocPrint(arena, "{d}", .{entry.history_len}) };
         cells[2] = .{ .text = try age(arena, entry.updated_at_ms, style.now_ms), .paint = .dim };
         cells[3] = .{ .text = try safe(arena, entry.id) };
         if (list.all_workspaces) cells[4] = .{ .text = try workspace(arena, entry, style.home), .paint = .dim };
@@ -373,7 +374,7 @@ pub fn writeSaved(writer: *std.Io.Writer, alloc: Allocator, list: Saved, style: 
 
     try writer.writeByte('\n');
     if (list.has_more) if (list.next_cursor) |cursor| {
-        try writeHint(writer, arena, style.color, "More", try arena.print("fx sessions {s}--cursor {s}", .{ if (list.all_workspaces) "--all " else "", cursor }));
+        try writeHint(writer, arena, style.color, "More", try fmt_rt.allocPrint(arena, "fx sessions {s}--cursor {s}", .{ if (list.all_workspaces) "--all " else "", cursor }));
     };
     try writeHint(writer, arena, style.color, "Read a session", "fx session <session id> --tail 5");
     try writeHint(writer, arena, style.color, "Running now", "fx sessions --live");
@@ -382,7 +383,8 @@ pub fn writeSaved(writer: *std.Io.Writer, alloc: Allocator, list: Saved, style: 
 
 fn writeSkipped(writer: *std.Io.Writer, arena: Allocator, color: bool, skipped: usize) !void {
     if (skipped == 0) return;
-    try writePainted(writer, color, .yellow, &.{try arena.print(
+    try writePainted(writer, color, .yellow, &.{try fmt_rt.allocPrint(
+        arena,
         "Skipped {d} unreadable saved session{s}; run `fx doctor` for recovery guidance",
         .{ skipped, plural(skipped) },
     )});

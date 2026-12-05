@@ -258,20 +258,24 @@ PromptRuns == promptPhase \in {"running", "decided_to_ask", "checked_unlocked", 
 \* of input while a prompt runs closes fx: the closer saves the turn's request
 \* marked clean and fx ends at once, so the turn stays open for the next
 \* launch (server.zig endOfInput, tests/tla/recovery/HeadlessClose.tla
-\* CloseResumes). A prompt the client already cancelled ends cancelled, so
-\* nothing continues it. Inside libfx, whose process is the host's, and with no
-\* prompt running, the end of input cancels and reaps as before. Mutant
+\* CloseResumes). A prompt the client already cancelled closes the same way,
+\* but the close writes its cancel mark, so it ends cancelled and nothing
+\* continues it (D108, HeadlessClose.tla CloseKeepsCancel); fx no longer
+\* waits for that prompt's own end, which can take as long as its slowest
+\* tool. Inside libfx, whose process is the host's, and with no prompt
+\* running, the end of input cancels and reaps as before. Mutant
 \* eof-cancels: `fx acp` cancels too, as fx before the close did. Mutant
-\* eof-closes-cancelled: the close also keeps a prompt the client cancelled.
+\* eof-closes-cancelled: the close keeps a prompt the client cancelled open,
+\* with no mark.
 EofReadLoop ==
     /\ Class /= "ideal"
     /\ readerPhase = "reading"
     /\ clientAlive' = FALSE
     /\ eofDuringTurn' = (PromptRuns /\ ~cancelFlag)
-    /\ IF /\ Host = "fx_acp" /\ PromptRuns /\ Mutant # "eof-cancels"
-          /\ (~cancelFlag \/ Mutant = "eof-closes-cancelled")
+    /\ IF Host = "fx_acp" /\ PromptRuns /\ Mutant # "eof-cancels"
        THEN /\ readerPhase' = "exited"
-            /\ savedOutcome' = "open"
+            /\ savedOutcome' = IF cancelFlag /\ Mutant # "eof-closes-cancelled"
+                                THEN "cancelled" ELSE "open"
        ELSE /\ readerPhase' = "eof_cancelling"
             /\ UNCHANGED savedOutcome
     /\ UNCHANGED <<promptPhase, reqKind, reqStatus, cancelFlag, outboundClosed,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -481,7 +482,8 @@ fn renderCursor(
     request_hash: u64,
     offset: usize,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "c1:{c}:{x}:{x}:{d}",
         .{
             if (domain == .skill) @as(u8, 's') else @as(u8, 'm'),

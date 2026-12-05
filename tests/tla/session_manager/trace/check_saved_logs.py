@@ -38,6 +38,7 @@ TURN_KINDS = {
     "compacted": "compacted",
     "turn_committed": "commit",
     "turn_interrupted": "interrupt",
+    "turn_cancelling": "mark",
     "closed": "closed",
 }
 CHILD_KINDS = {"child_spawned", "child_finished"}
@@ -268,7 +269,10 @@ def selftest():
         ("turns: a committed turn, then close", "turns", ["created", "set", "start", "item", "commit", "closed"], "ACCEPTED"),
         ("turns: crash, reopen interrupts, next turn", "turns", ["created", "start", "item", "interrupt", "start", "commit"], "ACCEPTED"),
         ("turns: close interrupts the open turn", "turns", ["created", "start", "interrupt", "closed", "start", "commit"], "ACCEPTED"),
+        ("turns: a cancel mark, more of the turn, then its end (D108)", "turns", ["created", "start", "mark", "item", "interrupt", "start", "commit"], "ACCEPTED"),
         ("planted: item outside a turn", "turns", ["created", "item"], "REJECTED"),
+        ("planted: a cancel mark outside a turn", "turns", ["created", "start", "commit", "mark"], "REJECTED"),
+        ("planted: two cancel marks in one turn", "turns", ["created", "start", "mark", "mark"], "REJECTED"),
         ("planted: two open turns", "turns", ["created", "start", "start"], "REJECTED"),
         ("planted: closed inside a turn", "turns", ["created", "start", "closed"], "REJECTED"),
         ("planted: commit without a start", "turns", ["created", "set", "commit"], "REJECTED"),

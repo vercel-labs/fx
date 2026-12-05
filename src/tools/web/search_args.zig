@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
@@ -133,7 +134,7 @@ const DecodeOwned = struct {
 fn decodeOptionalStrings(ctx: tool_dispatch.DispatchContext, object: std.json.ObjectMap, field: []const u8) tool_dispatch.DispatchError!OptionalStringsDecodeResult {
     const value = object.get(field) orelse return .{ .strings = null };
     if (value != .array) {
-        return .{ .failure = try ctx.allocator.print("web_search field \"{s}\" must be an array of strings", .{field}) };
+        return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "web_search field \"{s}\" must be an array of strings", .{field}) };
     }
 
     const strings = try ctx.allocator.alloc([]u8, value.array.items.len);
@@ -148,7 +149,7 @@ fn decodeOptionalStrings(ctx: tool_dispatch.DispatchContext, object: std.json.Ob
 
     for (value.array.items, 0..) |item, index| {
         if (item != .string) {
-            return .{ .failure = try ctx.allocator.print("web_search field \"{s}\" item {d} must be a string", .{ field, index }) };
+            return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "web_search field \"{s}\" item {d} must be a string", .{ field, index }) };
         }
         strings[index] = try ctx.allocator.dupe(u8, item.string);
         initialized += 1;

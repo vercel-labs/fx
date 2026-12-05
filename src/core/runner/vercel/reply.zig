@@ -3,6 +3,7 @@
 //! text. `api.zig` and `sandbox.zig` import it; code outside this folder does not.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const transport = @import("transport.zig");
 
 const Allocator = std.mem.Allocator;
@@ -50,14 +51,14 @@ pub const Problem = struct {
     pub fn describe(self: Problem, alloc: Allocator) Allocator.Error![]u8 {
         return switch (self.reason) {
             .not_json => alloc.dupe(u8, "the body is not JSON"),
-            .not_object => alloc.print("{s} is not an object", .{self.field}),
-            .missing => alloc.print("{s} is missing", .{self.field}),
-            .not_integer => alloc.print("{s} is not an integer", .{self.field}),
-            .not_text => alloc.print("{s} is not a string", .{self.field}),
-            .empty => alloc.print("{s} is empty", .{self.field}),
-            .too_long => alloc.print("{s} is too long", .{self.field}),
-            .out_of_range => alloc.print("{s} is out of range", .{self.field}),
-            .dot_segment => alloc.print("{s} is . or ..", .{self.field}),
+            .not_object => fmt_rt.allocPrint(alloc, "{s} is not an object", .{self.field}),
+            .missing => fmt_rt.allocPrint(alloc, "{s} is missing", .{self.field}),
+            .not_integer => fmt_rt.allocPrint(alloc, "{s} is not an integer", .{self.field}),
+            .not_text => fmt_rt.allocPrint(alloc, "{s} is not a string", .{self.field}),
+            .empty => fmt_rt.allocPrint(alloc, "{s} is empty", .{self.field}),
+            .too_long => fmt_rt.allocPrint(alloc, "{s} is too long", .{self.field}),
+            .out_of_range => fmt_rt.allocPrint(alloc, "{s} is out of range", .{self.field}),
+            .dot_segment => fmt_rt.allocPrint(alloc, "{s} is . or ..", .{self.field}),
             .shape => alloc.dupe(u8, "the body does not have the expected shape"),
         };
     }

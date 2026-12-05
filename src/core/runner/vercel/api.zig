@@ -6,6 +6,7 @@
 //! sees it. The arena a call is given owns everything it returns.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
@@ -103,9 +104,9 @@ pub fn listTeams(arena: Allocator, link: Link) Allocator.Error!Outcome([]const T
     var pages: usize = 0;
     while (pages < max_team_pages) : (pages += 1) {
         const path = if (cursor) |value|
-            try arena.print("/v2/teams?limit={d}&until={s}", .{ team_page_limit, try escapeComponent(arena, value) })
+            try fmt_rt.allocPrint(arena, "/v2/teams?limit={d}&until={s}", .{ team_page_limit, try escapeComponent(arena, value) })
         else
-            try arena.print("/v2/teams?limit={d}", .{team_page_limit});
+            try fmt_rt.allocPrint(arena, "/v2/teams?limit={d}", .{team_page_limit});
         const fetched = try fetch(arena, link, "teams", .GET, path, null);
         const page = switch (try settle(TeamsPage, arena, "teams", fetched, parseTeamsPage)) {
             .ok => |value| value,
@@ -131,7 +132,7 @@ pub fn listTeams(arena: Allocator, link: Link) Allocator.Error!Outcome([]const T
 
 /// First page of teams for a login, capped at `max_team_hints`.
 pub fn listTeamsFirstPage(arena: Allocator, link: Link) Allocator.Error!Outcome([]const Team) {
-    const path = try arena.print("/v2/teams?limit={d}", .{max_team_hints});
+    const path = try fmt_rt.allocPrint(arena, "/v2/teams?limit={d}", .{max_team_hints});
     const fetched = try fetch(arena, link, "teams", .GET, path, null);
     const page = switch (try settle(TeamsPage, arena, "teams", fetched, parseTeamsPage)) {
         .ok => |value| value,
@@ -187,7 +188,7 @@ pub fn idField(arena: Allocator, value: ?std.json.Value, field: []const u8, max:
 /// One team by its slug. A slug is path text, so it is escaped.
 pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
     const segment = pathSegment(arena, slug) catch |err| return segmentRefused(Team, "team", err);
-    const path = try arena.print("/v2/teams/{s}", .{segment});
+    const path = try fmt_rt.allocPrint(arena, "/v2/teams/{s}", .{segment});
     const fetched = try fetch(arena, link, "team", .GET, path, null);
     return settle(Team, arena, "team", fetched, parseTeamReply);
 }
@@ -195,7 +196,7 @@ pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.E
 /// The first `project_page_limit` projects of a team, newest first.
 pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator.Error!Outcome([]const Project) {
     if (team_id.len == 0) return failedAs([]const Project, "projects", .bad_reply);
-    const path = try arena.print("/v10/projects?teamId={s}&limit={d}", .{ try escapeComponent(arena, team_id), project_page_limit });
+    const path = try fmt_rt.allocPrint(arena, "/v10/projects?teamId={s}&limit={d}", .{ try escapeComponent(arena, team_id), project_page_limit });
     const fetched = try fetch(arena, link, "projects", .GET, path, null);
     return settle([]const Project, arena, "projects", fetched, parseProjectsPage);
 }
@@ -204,7 +205,7 @@ pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator
 pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name: []const u8) Allocator.Error!Outcome(Project) {
     if (!isSafePathSegment(team_id)) return failedAs(Project, "project", .bad_reply);
     const segment = pathSegment(arena, name) catch |err| return segmentRefused(Project, "project", err);
-    const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ segment, try escapeComponent(arena, team_id) });
+    const path = try fmt_rt.allocPrint(arena, "/v9/projects/{s}?teamId={s}", .{ segment, try escapeComponent(arena, team_id) });
     const fetched = try fetch(arena, link, "project", .GET, path, null);
     return settle(Project, arena, "project", fetched, parseProjectReply);
 }
@@ -213,7 +214,7 @@ pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name:
 /// `sandbox_project_name` project is read and returned.
 pub fn createProject(arena: Allocator, link: Link, team_id: []const u8) Allocator.Error!Outcome(Project) {
     if (team_id.len == 0) return failedAs(Project, "create project", .bad_reply);
-    const path = try arena.print("/v11/projects?teamId={s}", .{try escapeComponent(arena, team_id)});
+    const path = try fmt_rt.allocPrint(arena, "/v11/projects?teamId={s}", .{try escapeComponent(arena, team_id)});
     const fetched = try fetch(arena, link, "create project", .POST, path, "{\"name\":\"" ++ sandbox_project_name ++ "\"}");
     switch (fetched) {
         .conflict => return getProjectByName(arena, link, team_id, sandbox_project_name),
@@ -224,11 +225,11 @@ pub fn createProject(arena: Allocator, link: Link, team_id: []const u8) Allocato
 /// The E9 reason text: `{step}: {reason}`. The caller adds the rest of the line.
 pub fn describe(buffer: []u8, failure: Failure) []const u8 {
     const text = switch (failure.reason) {
-        .status => |code| std.mem.print(buffer, "{s}: HTTP {d}", .{ failure.step, code }),
-        .timeout => std.mem.print(buffer, "{s}: timed out", .{failure.step}),
-        .transport => std.mem.print(buffer, "{s}: the request failed", .{failure.step}),
-        .too_large => std.mem.print(buffer, "{s}: the reply was too large", .{failure.step}),
-        .bad_reply => std.mem.print(buffer, "{s}: unexpected reply", .{failure.step}),
+        .status => |code| fmt_rt.bufPrint(buffer, "{s}: HTTP {d}", .{ failure.step, code }),
+        .timeout => fmt_rt.bufPrint(buffer, "{s}: timed out", .{failure.step}),
+        .transport => fmt_rt.bufPrint(buffer, "{s}: the request failed", .{failure.step}),
+        .too_large => fmt_rt.bufPrint(buffer, "{s}: the reply was too large", .{failure.step}),
+        .bad_reply => fmt_rt.bufPrint(buffer, "{s}: unexpected reply", .{failure.step}),
     };
     return text catch failure.step;
 }
@@ -307,8 +308,8 @@ fn fetch(
         switch (next) {
             .done => return fetchedOf(step, sent),
             .send_again => |again| {
-                traceSendAgain(link.trace, step, sends + 1);
                 if (!waitUnlessCanceled(link.cancel_flag, again.wait_ms)) return .canceled;
+                traceSendAgain(link.trace, step, sends + 1);
                 deadline_ms = again.deadline_ms;
             },
         }
@@ -332,7 +333,7 @@ fn waitUnlessCanceled(cancel_flag: *std.atomic.Value(bool), wait_ms: i64) bool {
 /// One trace line per extra send: the step and the send's number only (R4.8).
 fn traceSendAgain(trace: credentials.Trace, step: []const u8, send_number: u8) void {
     var buffer: [256]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel request: step {s}, send {d}", .{ step, send_number }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel request: step {s}, send {d}", .{ step, send_number }) catch return;
     trace.write(text);
 }
 
@@ -486,7 +487,7 @@ fn cursorOf(arena: Allocator, pagination: ?std.json.Value) ParseError!?[]const u
         .null => return null,
         .integer => |number| {
             if (number < 0) return error.BadReply;
-            return try arena.print("{d}", .{number});
+            return try fmt_rt.allocPrint(arena, "{d}", .{number});
         },
         .string => return try requiredText(arena, next, max_cursor_bytes),
         else => return error.BadReply,
@@ -1019,9 +1020,11 @@ test "a sign-in failure is never sent again, even when the next answer would pas
 /// and before the wait for the next one.
 const CancelOn503 = struct {
     cancel: *std.atomic.Value(bool),
+    capture: *credentials.CaptureTrace,
 
     fn line(context: ?*anyopaque, text: []const u8) void {
         const self: *CancelOn503 = @ptrCast(@alignCast(context.?));
+        self.capture.trace().write(text);
         if (std.mem.endsWith(u8, text, "status 503")) self.cancel.store(true, .seq_cst);
     }
 
@@ -1039,7 +1042,7 @@ test "a cancel after a temporary failure ends the call canceled, and nothing mor
     var cancel = std.atomic.Value(bool).init(false);
     var capture: credentials.CaptureTrace = .{};
     var link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
-    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel };
+    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel, .capture = &capture };
     link.trace = cancel_on_503.trace();
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
@@ -1047,6 +1050,24 @@ test "a cancel after a temporary failure ends the call canceled, and nothing mor
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < setup_retry.retry_wait_ms);
     server.close();
     try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "a cancel during the pause traces no second send, because none goes out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ status_503, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel, .capture = &capture };
+    link.trace = cancel_on_503.trace();
+    try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, status 503") != null);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "send 2") == null);
 }
 
 test "only a lost connection or a timeout counts as no answer" {

@@ -99,7 +99,10 @@ pub const LocalDisconnect = struct {
     local_deleted: bool,
     /// Owned by caller; release with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
-    kept: bool = false,
+    /// The lease this fx holds on `refresh_token`, kept to revoke later
+    /// (`pending_revocation`), while it sends the revocation; null when it was
+    /// not kept.
+    kept: ?pending_revocation.Lease = null,
 };
 
 const ClientCredentials = struct {
@@ -1294,12 +1297,12 @@ fn removeLocalAccount(alloc: Allocator, subject: ?[]const u8, keep_refresh_token
 
     var refresh_token: ?[]u8 = null;
     errdefer if (refresh_token) |rt| secret.zeroAndFree(alloc, rt);
-    var kept = false;
+    var kept: ?pending_revocation.Lease = null;
     if (keep_refresh_token) {
         refresh_token = try alloc.dupe(u8, account.refresh_token);
         kept = pending_revocation.keep(alloc, .google, .{ .refresh_token = refresh_token.? });
     }
-    errdefer if (kept) pending_revocation.forget(alloc, .google, refresh_token.?);
+    errdefer if (kept != null) pending_revocation.forget(alloc, .google, refresh_token.?);
 
     _ = try removeAccountAndPersist(alloc, &mutation, record, account.subject);
 
@@ -1331,12 +1334,12 @@ pub fn disconnectAccount(
 
     var retry_kept = false;
     const remote_revoked = if (revokeToken(alloc, transport, token)) |_| blk: {
-        if (local.kept) pending_revocation.forget(alloc, .google, token);
+        if (local.kept != null) pending_revocation.forget(alloc, .google, token);
         break :blk true;
     } else |err| blk: {
         debug_trace.logf("auth", "Google remote revoke failed err={s}", .{@errorName(err)});
-        retry_kept = local.kept and pending_revocation.retryable(err);
-        if (local.kept and !retry_kept) pending_revocation.forget(alloc, .google, token);
+        retry_kept = local.kept != null and pending_revocation.retryable(err);
+        if (local.kept != null and !retry_kept) pending_revocation.forget(alloc, .google, token);
         break :blk false;
     };
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
@@ -96,7 +97,8 @@ pub fn execute(input: Input) Error!ToolExecutionResult {
         }
         return .{
             .status = .success,
-            .model_output = try input.result_allocator.print(
+            .model_output = try fmt_rt.allocPrint(
+                input.result_allocator,
                 "No changes to {s}; it already contains the requested content",
                 .{prepared.display_path},
             ),

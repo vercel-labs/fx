@@ -423,10 +423,20 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
 
         files = unit_test_shards.test_files(repo / "src")
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text({"alpha/a": 1}))
-        with self.assertRaisesRegex(PgsoError, "out of date"):
+        with self.assertRaisesRegex(PgsoError, "leaves out"):
             unit_tests.shard_filters(repo, (1, 2))
 
-        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+        generated = unit_test_shards.imports_text(files)
+        reordered = generated.replace(
+            '    _ = @import("alpha/a.zig");\n    _ = @import("beta/b.zig");\n',
+            '    _ = @import("beta/b.zig");\n    _ = @import("alpha/a.zig");\n',
+        )
+        self.assertNotEqual(generated, reordered)
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(reordered)
+        with self.assertRaisesRegex(PgsoError, "is out of date"):
+            unit_tests.shard_filters(repo, (1, 2))
+
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(generated)
 
         first = unit_tests.shard_filters(repo, (1, 2))
         second = unit_tests.shard_filters(repo, (2, 2))
