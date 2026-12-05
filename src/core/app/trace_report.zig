@@ -9068,8 +9068,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     // 15. writeEnd.
     try writeEnd(r);
 
-    const expected = try std.fmt.allocPrint(
-        std.testing.allocator,
+    const expected = try std.testing.allocator.print(
         "{{\"type\":\"fx_trace\",\"format_version\":1,\"fx_version\":\"9.9.9\",\"git_commit\":\"{s}\",\"update_channel\":\"{s}\",\"written_at\":\"2023-11-14T22:13:20.123Z\",\"written_at_ms\":1700000000123,\"notice\":\"{s}\"}}\n" ++
             "{{\"type\":\"proc_probe\",\"memory\":{{\"pid\":123,\"ppid\":1,\"rss_kib\":4096,\"vsz_kib\":16384,\"elapsed\":\"01:23\",\"stat\":\"S+\"}}}}\n" ++
             "{{\"type\":\"proc_lines\",\"memory_lines\":[\"unexpected line 1\",\"unexpected line 2\"]}}\n" ++
