@@ -391,47 +391,16 @@ pub fn writeToolPresentationUpdate(w: *std.Io.Writer, tool_call_id: []const u8, 
 /// `context`, `add`, `remove`, or `elision`, and an elision's `count` says how many lines it
 /// leaves out, when fx knows.
 /// Writes `"<name>":` and a text from the system, such as a resolved path, which can hold
-/// bytes that are not UTF-8. The text stays valid UTF-8 (`writeSystemText`), and when the
-/// bytes are not UTF-8, `"<name>Base64":` also carries the bytes themselves, so a client
-/// can open or group the file as fx's terminal does (R-S14c2-draw X180).
+/// bytes that are not UTF-8. `writeJsonStr` keeps the text valid UTF-8, and when the bytes are
+/// not UTF-8, `"<name>Base64":` also carries the bytes themselves, so a client can open or
+/// group the file as fx's terminal does (R-S14c2-draw X180).
 pub fn writeSystemTextField(w: *std.Io.Writer, comptime name: []const u8, bytes: []const u8) !void {
     try w.writeAll("\"" ++ name ++ "\":");
-    try writeSystemText(w, bytes);
+    try writeJsonStr(bytes, w);
     if (std.unicode.utf8ValidateSlice(bytes)) return;
     try w.writeAll(",\"" ++ name ++ "Base64\":\"");
     try std.base64.standard.Encoder.encodeWriter(w, bytes);
     try w.writeByte('"');
-}
-
-/// Writes `bytes` as one JSON string that is valid UTF-8: each byte that does not start a
-/// valid UTF-8 sequence becomes the text `\xNN`, in lowercase hex, as fx's terminal shows it,
-/// and the rest is written as `writeJsonStr` writes it.
-pub fn writeSystemText(w: *std.Io.Writer, bytes: []const u8) !void {
-    if (std.unicode.utf8ValidateSlice(bytes)) return writeJsonStr(bytes, w);
-    try w.writeByte('"');
-    var index: usize = 0;
-    while (index < bytes.len) {
-        const len = validSequenceLen(bytes, index);
-        if (len == 0) {
-            try w.print("\\\\x{x:0>2}", .{bytes[index]});
-            index += 1;
-            continue;
-        }
-        // `writeJsonStr`'s own escape for the sequence, without its quotes.
-        var buf: [8]u8 = undefined;
-        var one: std.Io.Writer = .fixed(&buf);
-        try writeJsonStr(bytes[index..][0..len], &one);
-        try w.writeAll(one.buffered()[1 .. one.buffered().len - 1]);
-        index += len;
-    }
-    try w.writeByte('"');
-}
-
-/// The length of the valid UTF-8 sequence at `index`, or 0 when none starts there.
-fn validSequenceLen(bytes: []const u8, index: usize) usize {
-    const len = std.unicode.utf8ByteSequenceLength(bytes[index]) catch return 0;
-    if (index + len > bytes.len) return 0;
-    return if (std.unicode.utf8ValidateSlice(bytes[index..][0..len])) len else 0;
 }
 
 test "a system text is valid UTF-8 JSON, and only bytes that are not UTF-8 get a copy" {
@@ -873,7 +842,7 @@ pub fn toolDiffFits(diff: ToolDiff) bool {
 
 pub fn writeDiffContent(w: *std.Io.Writer, diff: ToolDiff) !void {
     try w.writeAll("{\"type\":\"diff\",\"path\":");
-    try writeSystemText(w, diff.path);
+    try writeJsonStr(diff.path, w);
     try w.writeAll(",\"oldText\":");
     if (diff.old_text) |text| try writeJsonStr(text, w) else try w.writeAll("null");
     try w.writeAll(",\"newText\":");
