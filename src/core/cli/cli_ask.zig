@@ -790,8 +790,9 @@ const AskContext = struct {
     context_limits: config_runtime.context_limits.Values = .{},
     /// The built-in tools offered through toolbox, fixed for the run.
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
-    /// Profile preference used only when creating a new durable session.
-    /// Process and CLI overrides remain per-run and never rewrite this value.
+    /// The profile's Ultrafast, which a new session saves before the run's
+    /// flags apply. An environment value never rewrites it; a flag is saved
+    /// as the run's choice (`saveRunChoices`).
     persisted_ultrafast_mode: bool = false,
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
@@ -1705,6 +1706,14 @@ fn runWithParsedOptions(
             }
             return 1;
         }
+        if (err == error.UnavailableReasoningEffort) {
+            // The reason is on stderr already (`chosenEffortRejection`).
+            const code = output_contracts.usage_exit_code;
+            if (options.json_output or options.stream_events) {
+                try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), code);
+            }
+            return code;
+        }
         if (err == error.UnknownConfiguredProvider) {
             // Named by --provider, it's a bad argument; from FX_PROVIDER or a
             // settings file, it's a failure to run.
@@ -2079,38 +2088,50 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }
-        // Environment precedence survives resume without rewriting the saved
-        // profile preference. CLI flags below remain the final per-run layer.
+        // An environment value wins on a resume without rewriting the saved
+        // preference. CLI flags below are the final layer, and are saved.
         if (startup.ultrafast_process_override) |ultrafast| ctx.turn_settings.ultrafast_mode = ultrafast;
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
 
-    // Ask flags are per-run overrides: they win over startup and resumed
-    // session preferences but are never persisted into session preferences.
+    // Ask flags win over startup and over a resumed session's preferences,
+    // and are the person's choices for the session from this run on, so they
+    // are saved below (`session_codec.RunChoices`).
+    var run_choices: session_codec.RunChoices = .{};
+    if (options.provider_override != null) {
+        run_choices.provider = ctx.provider;
+        run_choices.model = ctx.model;
+    }
     if (options.model_override) |model| {
         ctx.model = model;
+        run_choices.model = model;
     }
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
+        run_choices.effort = effort;
     }
     if (options.fast_override) |fast| {
         ctx.turn_settings.fast_mode = fast;
         if (fast) ctx.turn_settings.ultrafast_mode = false;
+        run_choices.fast_mode = fast;
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.fast_mode_source == .compiled_default)
     {
         // Default fast mode applies to the compiled default model only; an
         // explicit model override drops it unless --fast restores it.
         ctx.turn_settings.fast_mode = false;
+        run_choices.fast_mode = false;
     }
     if (options.ultrafast_override) |ultrafast| {
         ctx.turn_settings.ultrafast_mode = ultrafast;
         if (ultrafast) ctx.turn_settings.fast_mode = false;
+        run_choices.ultrafast_mode = ultrafast;
     } else if (options.model_override != null and ctx.requested_resume == null and
         startup.ultrafast_mode_source == .compiled_default)
     {
         // Ultrafast mode must never follow an explicit model override by default.
         ctx.turn_settings.ultrafast_mode = false;
+        run_choices.ultrafast_mode = false;
     }
     if (options.provider_order_override) |order| {
         ctx.turn_settings.provider_order = order;
@@ -2118,6 +2139,22 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
+    if (options.effort_override) |effort| {
+        if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
+            defer alloc.free(message);
+            if (options.output_mode != .json) {
+                try ctx.writeStderr("fx ask: ");
+                try ctx.writeStderr(message);
+                try ctx.writeStderr("\n");
+            }
+            return error.UnavailableReasoningEffort;
+        }
+    }
+    if (run_choices.any()) if (ctx.v2) |v2| {
+        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.session_write_mutex.unlock(io_mod.getIo());
+        try saveRunChoices(alloc, v2, run_choices);
+    };
 
     if (options.output_mode.isTerminal()) {
         presenter = try ask_presentation.Runtime.init(alloc, .{
@@ -2885,6 +2922,27 @@ fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8
         bundle.fallbackModelCapabilities(model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Saves what a run's flags chose into its session's preferences, so a later
+/// run with no flag goes on with it (`session_codec.RunChoices`).
+fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: session_codec.RunChoices) !void {
+    var current = try v2.currentPreferences(alloc);
+    defer current.deinit(alloc);
+    try v2.setPreferences(current.withRunChoices(choices));
+}
+
+/// Why `--effort` names a level the run's model does not list, or null. It
+/// runs before any request, after the model is known, as fx acp checks its
+/// own `--effort` (`model_capabilities.chosenEffortRejection`). A catalog that
+/// cannot be read cannot name the levels, so the flag stands, and the turn
+/// fits it as it fits a saved effort. Caller owns the returned text.
+fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.ReasoningEffort) !?[]u8 {
+    if (effort.isDefault()) return null;
+    // A cancelled resolve ends the run before its first request anyway.
+    const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
+    if (ctx.capability_resolver.state == .failed) return null;
+    return try model_capabilities.chosenEffortRejection(alloc, capabilities, effort, ctx.model);
 }
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {

@@ -897,6 +897,14 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Whether a catalog has loaded, so it names each listed model's levels.
+    pub fn isReady(self: *Self) bool {
+        self.finishThreadIfDone();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return self.state == .ready;
+    }
+
     pub fn isFailed(self: *Self) bool {
         self.finishThreadIfDone();
         self.mutex.lockUncancelable(io_mod.getIo());

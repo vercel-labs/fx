@@ -4320,7 +4320,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     // capability check remains the backstop.
     if (state.capability_resolver.state == .failed) return true;
 
-    const rejection = effortOverrideRejection(alloc, capabilities, effort, state.selected_model) catch {
+    const rejection = model_capabilities.chosenEffortRejection(alloc, capabilities, effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -4346,62 +4346,6 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// Pure decision for a host-supplied effort override: returns an owned
 /// rejection message naming the model's advertised efforts, or null when the
 /// effort is usable. Caller frees the returned slice.
-fn effortOverrideRejection(
-    alloc: Allocator,
-    capabilities: model_capabilities.Capabilities,
-    effort: types.ReasoningEffort,
-    model: []const u8,
-) Allocator.Error!?[]u8 {
-    if (model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
-    if (capabilities.reasoning_efforts.len == 0) {
-        return try alloc.dupe(u8, "Reasoning effort is unavailable for the active model");
-    }
-    var set: std.ArrayList(u8) = .empty;
-    defer set.deinit(alloc);
-    for (capabilities.reasoning_efforts.slice(), 0..) |option, index| {
-        if (index > 0) try set.appendSlice(alloc, ", ");
-        try set.appendSlice(alloc, option.label());
-    }
-    return try alloc.print(
-        "Reasoning effort \"{s}\" is not available for model \"{s}\" (available: {s})",
-        .{ effort.label(), model, set.items },
-    );
-}
-
-test "effortOverrideRejection accepts default and advertised efforts" {
-    const alloc = std.testing.allocator;
-    const capabilities = model_capabilities.Capabilities{
-        .reasoning_efforts = .fromSlice(&.{
-            types.ReasoningEffort.literal("low"),
-            types.ReasoningEffort.literal("high"),
-        }),
-    };
-    try std.testing.expectEqual(@as(?[]u8, null), try effortOverrideRejection(alloc, capabilities, .auto, "provider/model"));
-    try std.testing.expectEqual(@as(?[]u8, null), try effortOverrideRejection(alloc, capabilities, .literal("high"), "provider/model"));
-}
-
-test "effortOverrideRejection names the advertised set" {
-    const alloc = std.testing.allocator;
-    const capabilities = model_capabilities.Capabilities{
-        .reasoning_efforts = .fromSlice(&.{
-            types.ReasoningEffort.literal("low"),
-            types.ReasoningEffort.literal("high"),
-        }),
-    };
-    const rejection = (try effortOverrideRejection(alloc, capabilities, .literal("max"), "provider/model")).?;
-    defer alloc.free(rejection);
-    try std.testing.expect(std.mem.find(u8, rejection, "\"max\"") != null);
-    try std.testing.expect(std.mem.find(u8, rejection, "provider/model") != null);
-    try std.testing.expect(std.mem.find(u8, rejection, "low, high") != null);
-}
-
-test "effortOverrideRejection reports models without advertised efforts" {
-    const alloc = std.testing.allocator;
-    const rejection = (try effortOverrideRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
-    defer alloc.free(rejection);
-    try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
-}
-
 /// Applies a host-supplied fast-lane override to sessions created after
 /// initialize. Enabling fast mode requires the selected model to offer a fast
 /// path whenever the catalog resolves; a catalog outage leaves the override in
