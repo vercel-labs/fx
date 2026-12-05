@@ -451,6 +451,7 @@ test {
     _ = @import("core/runner/vercel/sync.zig");
     _ = @import("core/runner/vercel/transport.zig");
     _ = @import("core/session/artifact_digest.zig");
+    _ = @import("core/session/cancel_marker.zig");
     _ = @import("core/session/command_replay_store.zig");
     _ = @import("core/session/history_snapshot.zig");
     _ = @import("core/session/js_host_prompt_history.zig");

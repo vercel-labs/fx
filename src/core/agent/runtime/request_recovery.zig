@@ -370,6 +370,14 @@ pub const RequestRecovery = struct {
         }
         defer self.mutex.unlock(io);
         if (self.closed) return false;
+        // The person cancelled this turn: its cancel mark, which the close
+        // writes next, decides the next launch, and a clean record would say
+        // fx closed it instead (D108).
+        if (self.deps.cancel_intent) |flag| if (flag.load(.seq_cst)) {
+            self.closed = true;
+            debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=false reason=cancelled", .{});
+            return false;
+        };
         _ = self.stepLocked(.closing) catch |err| {
             debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
         };
@@ -1965,6 +1973,28 @@ test "closing saves a clean record that resumes without a death, and nothing rep
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = fake.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
+}
+
+test "closing a request of a turn the person cancelled saves no clean record, and nothing after it does (D108)" {
+    defer RequestRecovery.resetClosingForTest();
+    var fake = recordingFake();
+    defer fake.deinit();
+    var deps = fake.deps();
+    var cancelled = std.atomic.Value(bool).init(true);
+    deps.cancel_intent = &cancelled;
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        // `tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel.
+        try std.testing.expectEqual(@as(usize, 0), RequestRecovery.closeActive());
+        try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
+        _ = try request.failed(.{ .kind = .dropped });
+        try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
+        try std.testing.expect(request.sendRecord() == .keep);
+    }
 }
 
 test "a yield saves a clean record that resumes without a death" {
