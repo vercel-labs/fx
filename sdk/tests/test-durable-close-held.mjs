@@ -199,14 +199,50 @@ const cases = [
       const session = first.session();
       const { turn, sessionId } = await holdPrompt(first, session, "hand off to another process");
       await first.handOff({ within: 0 });
-      modelGate = null;
-      const closing = closeWithin(first, "the first agent");
       const second = createFxAgent(agentOptions(durability));
+      const secondGate = newGate();
+      modelGate = secondGate;
+      const before = requests;
       const resumed = second.session(sessionId).resume();
       assert.ok(resumed, "the handed-off turn is in the log and resumes");
+      // The second process has taken the turn once its model request arrives. Close starts
+      // only then, so the budget covers the rest of that turn and not how fast the
+      // second process starts.
+      await untilRequest(before);
+      const closing = closeWithin(first, "the first agent");
+      modelGate = null;
+      secondGate.open();
       assert.equal((await settled(resumed)).stopReason, "end_turn", "the other process ended the turn");
       await closing;
       assert.equal((await settled(turn)).stopReason, "end_turn", "the first view shows the other process's outcome");
+      await closeWithin(second, "the second agent");
+    },
+  },
+  {
+    // close() in sdk/durable.js: "The turns this process has open get `defaultHandOffMs` to
+    // end, here or in another process; then the ones still pending are cut off as handOff()
+    // cuts them". DurableClose.tla CutAtBudget is that step.
+    name: "a turn another process still runs when close's budget passes is cut off in the closing process",
+    async run(durability) {
+      const first = createFxAgent(agentOptions(durability));
+      const session = first.session();
+      const { turn, sessionId } = await holdPrompt(first, session, "hand off to a slow process");
+      await first.handOff({ within: 0 });
+      const secondGate = newGate();
+      modelGate = secondGate;
+      const closing = closeWithin(first, "the first agent");
+      const second = createFxAgent(agentOptions(durability));
+      const before = requests;
+      const resumed = second.session(sessionId).resume();
+      assert.ok(resumed, "the handed-off turn is in the log and resumes");
+      await untilRequest(before);
+      // The second process holds the turn past the budget: its model answers only after close returns.
+      const elapsed = await closing;
+      assert.ok(elapsed >= defaultHandOffMs - 50, `close waited the budget (${elapsed} ms)`);
+      modelGate = null;
+      secondGate.open();
+      assert.equal((await settled(resumed)).stopReason, "end_turn", "the other process ended the turn");
+      assert.equal((await settled(turn)).stopReason, "cancelled", "close cut off the first view of a turn still pending at the budget");
       await closeWithin(second, "the second agent");
     },
   },
