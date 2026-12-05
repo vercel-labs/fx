@@ -11,6 +11,7 @@ const model_provider = @import("../../core/config/model_provider.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const permission_targets = @import("../permissions/permission_targets.zig");
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const file_mutation = @import("../tools/file_mutation.zig");
@@ -529,6 +530,7 @@ fn childSocketCore(context: *Context) libfx.socket.Core {
         .request_tool_permission = requestToolPermission,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -773,6 +775,7 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolAction,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,

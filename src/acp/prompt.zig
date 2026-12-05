@@ -66,6 +66,7 @@ const mrtr = @import("../libfx/mcp/mcp.zig").mrtr;
 const mcp_tools = @import("../libfx/mcp/mcp.zig").features_tools;
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("../host/permissions/auto_classifier_context.zig");
+const permission_targets = @import("../host/permissions/permission_targets.zig");
 const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const permission_request = @import("../libfx/permissions/permissions.zig").permission_request;
@@ -2824,6 +2825,7 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -8455,6 +8457,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
         .execute_tool_call = executeToolCall,

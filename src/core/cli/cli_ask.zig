@@ -67,6 +67,7 @@ const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const auto_classifier_context = @import("../../host/permissions/auto_classifier_context.zig");
+const permission_targets = @import("../../host/permissions/permission_targets.zig");
 const permission_gate = @import("../../libfx/lib.zig").permission_gate;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const permissions = @import("../../libfx/lib.zig").permissions;
@@ -2705,6 +2706,7 @@ fn askSocketCore(ctx: *AskContext) libfx.socket.Core {
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -11203,6 +11205,7 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,

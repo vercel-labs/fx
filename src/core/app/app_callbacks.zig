@@ -9,6 +9,7 @@ const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
+const permission_targets = @import("../../host/permissions/permission_targets.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -368,6 +369,7 @@ pub fn Bindings(comptime App: type) type {
                 .request_tool_permission = agentRequestToolPermission,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .permission_target_for_call = agentPermissionTargetForCall,
+                .resolve_call_targets = permission_targets.resolveCallTargets,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
@@ -3821,6 +3823,7 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .describe_tool_action_denied = B.agentDescribeToolActionDenied,
         .subagent_status_renderer = B.subagentStatusRenderer(agent),
         .permission_target_for_call = B.agentPermissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
         .execute_tool_call = B.agentExecuteToolCall,
         .publish_committed_file_handoff = B.agentPublishCommittedFileHandoff,
         .propagate_history_turn = B.agentPropagateHistoryTurn,

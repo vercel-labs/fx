@@ -16,6 +16,7 @@ const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
 const tool_admission = @import("../../../host/tools/tool_admission.zig");
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
+const tool_preparation = @import("../tool_preparation.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const context_contract = @import("../../workspace/workspace.zig").context_contract;
 const compaction_activity = @import("../../../core/output/compaction_activity.zig");
@@ -327,6 +328,12 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// Resolves on disk the paths a ready call acts on: a captured command's
+    /// working folder, or a builtin file tool's paths. The engine reads only
+    /// the canonical paths it gets back, to choose the folder rules the call
+    /// brings (D93). Null makes every such call a legacy candidate, as a
+    /// failed resolution does.
+    resolve_call_targets: ?tool_preparation.ResolveCallTargetsFn = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,

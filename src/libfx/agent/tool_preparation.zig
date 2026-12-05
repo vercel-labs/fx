@@ -44,6 +44,26 @@ pub const Classifiers = struct {
     deferred_dynamic: ?CandidateClassifierFn = null,
 };
 
+/// What the engine asks the host to resolve for one call: a captured
+/// command's working folder, or the paths a builtin tool acts on for its
+/// permission target kind.
+pub const CallTargets = union(enum) {
+    command_cwd,
+    paths: permissions.PermissionTargetKind,
+};
+
+/// The host's resolution of a call's paths on disk
+/// (`Socket.resolve_call_targets`). The result is canonical; for
+/// `.command_cwd` it holds the one working folder. Any error but
+/// `OutOfMemory` means the call's targets do not resolve now.
+pub const ResolveCallTargetsFn = *const fn (
+    ctx: *anyopaque,
+    alloc: Allocator,
+    scope: workspace_access.AccessScope,
+    call: ToolCall,
+    want: CallTargets,
+) anyerror!permissions.PermissionCallTargets;
+
 pub const Config = struct {
     tool_registry: tool_dispatch.Registry,
     workspace_root: []const u8,
