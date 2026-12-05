@@ -877,7 +877,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     // The capture runs an interactive login shell. Without its own session
     // it would share fx's controlling terminal, stop on job control, and its
     // startup files could write over the fx interface.
-    var child = command_runner.spawnDetachedSession(
+    var session = command_runner.spawnDetachedSession(
         scratch,
         invocation.argv(),
         request.cwd,
@@ -886,10 +886,11 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
         debug_trace.logf("core", "shell snapshot capture spawn failed err={s}", .{@errorName(err)});
         return .{ .failed = .spawn_failed };
     };
+    const child = &session.child;
     const supervisor_pid: std.posix.pid_t = child.id orelse return .{ .failed = .spawn_failed };
     // The supervisor, not fx, stops the shell and anything its startup files
     // left running, then exits on its own.
-    defer if (command_runner.finishDetachedSession(&child)) |term| {
+    defer if (command_runner.finishDetachedSession(&session)) |term| {
         traceSupervisorExit(supervisor_pid, term);
     } else |err| {
         debug_trace.logf("core", "shell snapshot capture wait failed err={s}", .{@errorName(err)});

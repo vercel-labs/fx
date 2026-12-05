@@ -7,9 +7,10 @@
 //! it without first inspecting it.
 //!
 //! The call meets the same permission rules, prompt, and review as a direct
-//! call of the tool by the agent that ran the command. It works while that
-//! command runs. When the shell call that started the command returns first,
-//! a call waits until a shell call follows the command with `interact`.
+//! call of the tool by the agent that ran the command, at the moment of the
+//! call. It works while that command runs, whether or not a shell call checks
+//! on it. A call that needs a person when no one can be asked waits up to 2
+//! minutes for a turn of that agent.
 //!
 //! `fx mcp call list SERVER`, `search QUERY`, and `help TOOL` print plain
 //! text about the tools that agent may use, so a command can find a tool and
@@ -37,7 +38,8 @@ pub const exit = struct {
     /// A usage mistake, as for every `fx mcp` verb.
     pub const usage: u8 = 2;
     /// No running fx shell command to reach: outside fx, after the command
-    /// ended, no shell call followed within 2 minutes, or another fx version.
+    /// ended, no turn of its agent within 2 minutes to ask a person, or
+    /// another fx version.
     pub const unavailable: u8 = 3;
     /// fx had no room for the call within its wait; nothing ran.
     pub const busy: u8 = 4;
@@ -478,7 +480,7 @@ fn repeatedValues(items: []const std.json.Value, key: []const u8, out: *[max_hin
 }
 
 fn unavailable(err: *Writer) !u8 {
-    try err.writeAll("fx mcp call: no running fx shell call to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
+    try err.writeAll("fx mcp call: no running fx shell command to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
     return exit.unavailable;
 }
 
@@ -512,7 +514,7 @@ fn isJsonObject(arena: Allocator, text: []const u8) Allocator.Error!bool {
     return value == .object;
 }
 
-test "fx mcp call outside a shell call reports it is unavailable" {
+test "fx mcp call outside a shell command reports it is unavailable" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
@@ -520,9 +522,9 @@ test "fx mcp call outside a shell call reports it is unavailable" {
     if (io_mod.getenv(wire.socket_env) != null) return error.SkipZigTest;
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = null } }));
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
-    try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell call") != null);
+    try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell command") != null);
     try std.testing.expectEqual(exit.usage, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = "[1]" } }));
-    // A lookup outside a shell call is unavailable too.
+    // A lookup outside a shell command is unavailable too.
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .list = "linear" }));
 }
 

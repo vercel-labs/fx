@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -244,7 +245,7 @@ pub fn repairArgumentTypes(arena: Allocator, input_schema_json: []const u8, argu
     const properties = schema.object.get("properties") orelse return null;
     if (properties != .object) return null;
 
-    var fields: std.ArrayList(RepairedField) = .empty;
+    var fields: collections.List(RepairedField) = .empty;
     var entries = arguments.object.iterator();
     while (entries.next()) |entry| {
         if (entry.value_ptr.* != .string) continue;

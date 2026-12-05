@@ -3,8 +3,9 @@
 Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
-variables, std.mem.eql calls, and, when asked, every call and the file with
-its comments and strings blanked (see that file for the exact facts). The first use builds the tool
+variables, std.mem.eql calls, the calls that start a process, and, when
+asked, every call and the file with its comments and strings blanked (see
+that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
 source and the Zig version, so every checkout shares the build; later uses
 run that binary.
@@ -26,6 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts import zig_text
 from scripts.zig_imports import string_value
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -60,6 +62,20 @@ class Call:
 
 
 @dataclass(frozen=True)
+class StartCall:
+    """One call that starts a process: its line, whether it is in a top-level
+    test, the innermost function it is in (None at container level), whether
+    an argument names something in std.testing, and the std path it calls,
+    such as ("std", "process", "spawn")."""
+
+    line: int
+    in_test: bool
+    function: str | None
+    testing: bool
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Facts:
     """What Zig reads in one file. `error` is set when Zig cannot parse it or
     rejects an @import path in it, and the other facts are then empty."""
@@ -67,20 +83,22 @@ class Facts:
     path: str
     error: str | None
     imports: tuple[tuple[int, str], ...] = ()
-    # The first and last lines of each top-level test, and the byte the
-    # first one starts at.
-    tests: tuple[tuple[int, int], ...] = ()
+    # The first and last lines of each top-level test and its name as Zig
+    # names it, a string's text with its escapes decoded or an identifier's
+    # name, or None for an unnamed test; and the byte the first test starts at.
+    tests: tuple[tuple[int, int, str | None], ...] = ()
     tests_start: int | None = None
     # Each container-level var: its line, and the byte its declaration
     # starts at.
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
+    starts: tuple[StartCall, ...] = ()
     calls: tuple[Call, ...] | None = None
     code: str | None = None
 
 
 def text(hex_bytes: str) -> str:
-    return bytes.fromhex(hex_bytes).decode("utf-8", "surrogateescape")
+    return zig_text.decode(bytes.fromhex(hex_bytes))
 
 
 _tool: Path | None = None
@@ -200,12 +218,16 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             path,
             None,
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
-            tests=tuple((first, last) for first, last in entry["tests"]),
+            tests=tuple((first, last, None if name is None else text(name)) for first, last, name in entry["tests"]),
             tests_start=entry["tests_start"],
             globals=tuple(map(tuple, entry["globals"])),
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
                 for number, in_test, values in entry["eql"]
+            ),
+            starts=tuple(
+                StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
+                for number, in_test, function, testing, parts in entry["starts"]
             ),
             calls=tuple(
                 Call(number, text(function), text(callee), tuple(text(arg) for arg in args))

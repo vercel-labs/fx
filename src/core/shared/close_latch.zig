@@ -6,6 +6,9 @@
 //! (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). The closer ends
 //! the process after its save, so outside tests a hold lasts until then.
 //!
+//! A tool that returns once the close began to stop fx's processes holds
+//! too (`holdToolEnd`), so a stopped command's or server's end is not saved.
+//!
 //! Only `RequestRecovery.closeActive` sets the latch. The thread that runs
 //! the close (`closer.saveAndStop`) must never hold: it would wait for its
 //! own end, and fx would never end.
@@ -17,6 +20,8 @@ const debug_trace = @import("debug_trace.zig");
 
 var closing: std.atomic.Value(bool) = .init(false);
 var marking: std.atomic.Value(bool) = .init(false);
+/// The close began to stop every process fx started, after its save.
+var processes_stopped: std.atomic.Value(bool) = .init(false);
 
 /// Set on the thread that runs the close: the closer thread, or the thread
 /// that closes on a hang-up or the end of input.
@@ -61,6 +66,21 @@ pub fn marksBegan() bool {
     return marking.load(.seq_cst);
 }
 
+/// Set by the closer, after its save, as it begins to stop every process fx
+/// started.
+pub fn stopProcesses() void {
+    processes_stopped.store(true, .seq_cst);
+}
+
+/// Holds a tool that returns once the close began to stop fx's processes:
+/// the process it waited on, a command or a server, may be one the stop
+/// ended, so its end is not saved, and the log keeps the call running for
+/// the next launch to report (`tests/tla/recovery/HeadlessClose.tla`
+/// StoppedToolUnsaved).
+pub fn holdToolEnd() void {
+    if (processes_stopped.load(.seq_cst)) holdWhileClosing("tool_end");
+}
+
 /// Holds the calling thread once a close set the latch, until the closer
 /// ends fx. `what` names the step that holds, for the trace.
 pub fn holdWhileClosing(what: []const u8) void {
@@ -81,6 +101,7 @@ pub fn resetForTest() void {
     runs_close = false;
     closing.store(false, .seq_cst);
     marking.store(false, .seq_cst);
+    processes_stopped.store(false, .seq_cst);
     held_for_test.store(0, .seq_cst);
 }
 

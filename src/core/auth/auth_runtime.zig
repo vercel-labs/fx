@@ -1408,11 +1408,21 @@ const RemoteRevocationTask = struct {
 
 /// Revokes, on a worker, the sign-outs that earlier logouts kept because their
 /// provider did not confirm them (`pending_revocation`). The TUI starts one at
-/// launch, and shutdown cancels it: what it did not revoke stays kept.
+/// launch, and shutdown cancels it: what it did not revoke stays kept, and so
+/// does what it found dropped and the TUI did not tell yet.
 const KeptSignOutRetryTask = struct {
     transport: oauth_transport.Provider,
     future: std.Io.Future(void) = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
+    /// Sign-outs of every source that were dropped before fx could revoke
+    /// them, set by the worker when it ends and taken once by the main
+    /// thread (`takeDropped`).
+    dropped: std.atomic.Value(u32) = .init(0),
+    /// Each source's outcome, in `sources` order. The worker writes them
+    /// before it ends, and `stop` reads them after it joins the worker.
+    outcomes: [sources.len]pending_revocation.RetryOutcome = @splat(.{}),
+
+    const sources = [_]pending_revocation.Source{ .codex, .grok, .google, .fx_login, .mcp };
 
     fn start(transport: oauth_transport.Provider) !*KeptSignOutRetryTask {
         const alloc = std.heap.c_allocator;
@@ -1426,26 +1436,64 @@ const KeptSignOutRetryTask = struct {
     fn workerMain(self: *KeptSignOutRetryTask) void {
         const alloc = std.heap.c_allocator;
         var transport: oauth_transport.Cancellable = .{ .inner = self.transport, .cancel_flag = &self.cancel };
-        const codex = chatgpt_oauth.retryKeptSignOuts(alloc, transport.provider(), null);
-        const grok = grok_oauth.retryKeptSignOuts(alloc, transport.provider(), null);
-        const google = google_oauth.retryKeptSignOuts(alloc, transport.provider(), null);
-        const fx_login = login_flow.retryKeptSignOuts(alloc, transport.provider(), null);
-        const mcp: pending_revocation.RetryOutcome = if (io_mod.homeDir()) |home| mcp_kept_sign_outs.retry(alloc, home, transport.provider(), null) else .{};
-        const failed = codex.failed or grok.failed or google.failed or fx_login.failed or mcp.failed;
-        if (codex.revoked + grok.revoked + google.revoked + fx_login.revoked + mcp.revoked == 0 and !failed) return;
-        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={}", .{
-            codex.revoked,
-            grok.revoked,
-            google.revoked,
-            fx_login.revoked,
-            mcp.revoked,
+        for (sources, &self.outcomes) |source, *outcome| {
+            // A quit ends the retry here: the sources it did not reach keep
+            // their records, with what they dropped, for the next start.
+            if (self.cancel.load(.seq_cst)) break;
+            outcome.* = retrySource(alloc, source, transport.provider());
+        }
+        var revoked: usize = 0;
+        var failed = false;
+        var dropped: u32 = 0;
+        for (self.outcomes) |outcome| {
+            revoked += outcome.revoked;
+            failed = failed or outcome.failed;
+            dropped +|= outcome.dropped;
+        }
+        self.dropped.store(dropped, .release);
+        if (revoked == 0 and !failed and dropped == 0) return;
+        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={} dropped={d}", .{
+            self.outcomes[0].revoked,
+            self.outcomes[1].revoked,
+            self.outcomes[2].revoked,
+            self.outcomes[3].revoked,
+            self.outcomes[4].revoked,
             failed,
+            dropped,
         });
+    }
+
+    fn retrySource(alloc: Allocator, source: pending_revocation.Source, transport: oauth_transport.Provider) pending_revocation.RetryOutcome {
+        return switch (source) {
+            .codex => chatgpt_oauth.retryKeptSignOuts(alloc, transport, null),
+            .grok => grok_oauth.retryKeptSignOuts(alloc, transport, null),
+            .google => google_oauth.retryKeptSignOuts(alloc, transport, null),
+            .fx_login => login_flow.retryKeptSignOuts(alloc, transport, null),
+            .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.retry(alloc, home, transport, null) else .{},
+        };
+    }
+
+    /// The sign-outs the worker found dropped, once: 0 before it ends and
+    /// after the first call.
+    fn takeDropped(self: *KeptSignOutRetryTask) u32 {
+        return self.dropped.swap(0, .acq_rel);
     }
 
     fn stop(self: *KeptSignOutRetryTask) void {
         self.cancel.store(true, .seq_cst);
         self.future.await(io_mod.getIo());
+        // The retry took these counts from their records; the TUI quit
+        // before it told them, so they go back for the next retry to tell.
+        if (self.takeDropped() != 0) {
+            const alloc = std.heap.c_allocator;
+            for (sources, self.outcomes) |source, outcome| {
+                if (outcome.dropped == 0) continue;
+                switch (source) {
+                    .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.restoreDropped(alloc, home, outcome.dropped),
+                    else => pending_revocation.restoreDropped(alloc, source, outcome.dropped),
+                }
+            }
+        }
         std.heap.c_allocator.destroy(self);
     }
 };
@@ -4215,8 +4263,9 @@ pub const Runtime = struct {
         return cancelled;
     }
 
-    /// Revokes the tokens of a sign-in that a cancel dropped after its
-    /// provider granted them, quietly, since the person did not ask for it.
+    /// Revokes the tokens of a sign-in that a cancel or a failed completion
+    /// dropped after its provider granted them, quietly, since the person did
+    /// not ask for it.
     /// The tokens are kept first (`pending_revocation`), so a revocation
     /// that does not finish now runs again at the next start.
     fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: enum { now, keep_only }) void {
@@ -4225,7 +4274,7 @@ pub const Runtime = struct {
         if (comptime host_target.is_wasm) return;
         const source = self.sign_in_source;
         const target = (RemoteRevocation.ofDiscardedSignIn(source, discarded) catch null) orelse {
-            debug_trace.logf("auth", "cancelled sign-in tokens not revoked source={t} reason=unrevocable", .{source});
+            debug_trace.logf("auth", "dropped sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
         };
         // Only a revocation that starts now holds the kept tokens with a lease.
@@ -4233,7 +4282,7 @@ pub const Runtime = struct {
             .now => pending_revocation.keep(alloc, target.keptSource(), target.keptTokens()),
             .keep_only => pending_revocation.keepUnleased(alloc, target.keptSource(), target.keptTokens()),
         };
-        debug_trace.logf("auth", "cancelled sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
+        debug_trace.logf("auth", "dropped sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
         switch (when) {
             // Releases `target` itself when the worker cannot start.
             .now => _ = self.startRemoteRevocation(target, kept, true),
@@ -4471,6 +4520,13 @@ pub const Runtime = struct {
             debug_trace.logf("auth", "kept sign-out retry unavailable err={s}", .{@errorName(err)});
             break :blk null;
         };
+    }
+
+    /// How many kept sign-outs the start retry found dropped before fx could
+    /// revoke them, once; 0 until that retry ends.
+    pub fn takeKeptSignOutsDropped(self: *Self) u32 {
+        const task = self.kept_sign_out_retry_task orelse return 0;
+        return task.takeDropped();
     }
 
     /// Returns one finished revocation's outcome, or null when none finished.
@@ -7569,4 +7625,13 @@ test "auth provider stage lists Vercel, Google, Codex, then Grok" {
     for (expected, 0..) |id, index| {
         try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
     }
+}
+
+test "the start retry hands its dropped sign-out count to the main thread once" {
+    // Never started: the worker would retry the real profile's sign-outs.
+    var task: KeptSignOutRetryTask = .{ .transport = undefined };
+    try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
+    task.dropped.store(3, .release);
+    try std.testing.expectEqual(@as(u32, 3), task.takeDropped());
+    try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
 }

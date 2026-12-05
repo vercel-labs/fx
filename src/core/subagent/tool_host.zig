@@ -3218,13 +3218,6 @@ pub const Runtime = struct {
             const child = registry.findPersistent(agent) orelse break :blk null;
             break :blk try a.dupe(u8, child.id);
         } orelse return self.refuseNotOpen(alloc, agent);
-        // Refuse the request the child waits on before the stop takes
-        // admission: the stopper holds admission and the owner's mutex while it
-        // waits for the child's worker, and `refuseChild` takes neither (it
-        // releases the registry mutex before it answers the worker), so the
-        // note path's worker -> registry order and this registry -> owner ->
-        // worker order cannot cycle (the E1 rule).
-        _ = self.approvals.refuseChild(child_id, stopped_approval_feedback);
         const dropped, const stopped = blk: {
             self.admission_mutex.lockUncancelable(io_mod.getIo());
             defer self.admission_mutex.unlock(io_mod.getIo());
@@ -3240,6 +3233,7 @@ pub const Runtime = struct {
             if (unread) |count| break :blk .{ waiting + count, true };
             break :blk .{ waiting + self.managed.takeDropped(child_id), self.stopTurnWorkLocked(child_id) };
         };
+        self.refuseAfterCancel(child_id, stopped_approval_feedback);
         debug_trace.eventf("mailbox", "stop", .{}, "target={s} by=parent running={} dropped={d}", .{ child_id, stopped, dropped });
         const dropped_text = switch (dropped) {
             0 => "",
@@ -3377,6 +3371,20 @@ pub const Runtime = struct {
         return self.encodeManaged(alloc, .{ .ok = true, .result = text });
     }
 
+    /// Refuses the request `child_id` waits on, with the reason it reads, once a
+    /// stop or close has cancelled its turn. The cancel must come first: the
+    /// refusal wakes the child, and a child that woke before its turn's cancel
+    /// would save the call as refused, not cancelled
+    /// (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled). A turn on
+    /// the child's own agent is already declined by its cancel, so this only
+    /// drops its request then. Call with no lock held: `refuseChild` takes only
+    /// the registry's mutex and releases it before it answers the worker, so
+    /// it cannot cycle with the note path (worker, then registry) or a stop
+    /// (admission, then owner, then worker).
+    fn refuseAfterCancel(self: *Runtime, child_id: []const u8, feedback: []const u8) void {
+        _ = self.approvals.refuseChild(child_id, feedback);
+    }
+
     /// Ends the turn of a work the parent didn't start, as its `stop`
     /// ends one it did: the work owes no report.
     fn stopTurnWorkLocked(self: *Runtime, child_id: []const u8) bool {
@@ -3414,10 +3422,6 @@ pub const Runtime = struct {
             @memcpy(name_buf[0..value.len], value);
             break :blk name_buf[0..value.len];
         };
-        // As a stop does, refuse the request this child waits on before the
-        // close takes admission, so the call is refused with the reason and
-        // nothing runs. `refuseChild` holds no lock across its wait (see it).
-        _ = self.approvals.refuseChild(child_id, if (by == .user) user_closed_approval_feedback else parent_closed_approval_feedback);
         const result: Closed, const settle_now = blk: {
             self.admission_mutex.lockUncancelable(io_mod.getIo());
             defer self.admission_mutex.unlock(io_mod.getIo());
@@ -3467,6 +3471,7 @@ pub const Runtime = struct {
             debug_trace.eventf("mailbox", "close", .{}, "target={s} by={s} running={} dropped={d}", .{ child_id, @tagName(by), stopped, dropped + unread });
             break :blk .{ .{ .stopped = stopped, .dropped = dropped + unread }, !self.isBusyLocked(child_id) and !self.inTurnWorkLocked(child_id) };
         };
+        self.refuseAfterCancel(child_id, if (by == .user) user_closed_approval_feedback else parent_closed_approval_feedback);
         if (settle_now and !self.settleClose(child_id)) return error.CloseNotSaved;
         return result;
     }
@@ -4696,8 +4701,15 @@ const MailboxFixture = struct {
     refuse_reports: bool = false,
     /// What each run waits on the user for, through its worker, before it
     /// goes on: a permission request or a question, as a child's tool call
-    /// does in the app.
-    asks: enum { nothing, permission, question } = .nothing,
+    /// does in the app, or a request to its parent through the turn's own
+    /// prompter, as a child's tool call does in fx ask and ACP.
+    asks: enum { nothing, permission, question, parent_approval } = .nothing,
+    /// Set once a `parent_approval` request is answered.
+    approval_answered: std.Io.Event = .unset,
+    /// Whether the run's cancel was set when its `parent_approval` request was
+    /// answered: the agent loop saves a call answered after its turn's cancel
+    /// as cancelled (`src/core/agent/runtime/orchestrator.zig`).
+    approval_answered_cancelled: std.atomic.Value(bool) = .init(false),
     /// The worker of the child agent that runs each turn, as the app's does:
     /// set, the runs are hosted (`bind`), and a hosted run saves nothing.
     hosted: ?*worker_runtime.WorkerRuntime = null,
@@ -4786,12 +4798,19 @@ const MailboxFixture = struct {
 
     /// Blocks on the user as `asks` says, until the answer, or until the
     /// turn is cancelled or the worker stops.
-    fn ask(self: *const MailboxFixture, worker: *worker_runtime.WorkerRuntime, content: []const u8) void {
+    fn ask(self: *MailboxFixture, turn: *execution.TurnContext, content: []const u8, cancel: *std.atomic.Value(bool)) void {
         const alloc = std.testing.allocator;
+        const worker = turn.workerRuntime();
         // Only a message that starts with "ask" does.
         if (!std.mem.startsWith(u8, content, "ask")) return;
         switch (self.asks) {
             .nothing => {},
+            .parent_approval => {
+                var response = turn.permissionPrompter().request(alloc, .{ .label = "Run it?" }, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }, null, null) catch return;
+                response.deinit();
+                self.approval_answered_cancelled.store(cancel.load(.seq_cst), .seq_cst);
+                self.approval_answered.set(io_mod.getIo());
+            },
             .permission => {
                 var response = worker.requestPermissionBlocking(alloc, .{ .label = "Run it?" }) catch return;
                 response.deinit();
@@ -4850,7 +4869,7 @@ const MailboxFixture = struct {
             _ = worker.takeSteeringBoundaryInto(std.testing.allocator, boundary.allocator(), turn_id, .finalizing) catch return error.ProviderFailed;
         }
         const run_number = self.noteRun();
-        self.ask(worker, message.content);
+        self.ask(turn, message.content, cancel);
         if (self.hold) self.release.awaitOrCancel(worker, cancel) catch |err| return heldRunFailed(err);
         if (self.linger and cancel.load(.seq_cst)) {
             self.release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {
@@ -4887,8 +4906,12 @@ const MailboxFixture = struct {
 
     fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
+        // A `parent_approval` request's note to the parent is not a report.
+        const report = switch (delivery) {
+            .report => |value| value,
+            .message => return,
+        };
         if (self.refuse_reports) return error.AgentGone;
-        const report = delivery.report;
         const line = if (report.dropped > 0)
             try std.testing.allocator.print("{s} {s} {s} {s} {s} dropped={d}", .{ report.agent, report.call_id, report.work_id, @tagName(report.outcome), report.output, report.dropped })
         else
@@ -14667,6 +14690,79 @@ test "a stop or close with nothing waiting refuses nothing" {
     // The close's own result is not what this test reads.
     _ = try t.runtime.closeChild("child-1", .parent);
     try std.testing.expect(t.worker.decision == null);
+}
+
+/// Reads, inside a parent's stop or close once the owner cancelled the child's
+/// turn, whether the child's approval request still waits there.
+const CancelFirstProbe = struct {
+    var runtime: ?*Runtime = null;
+    var waiting_in_stop: ?bool = null;
+
+    fn inStop(child_id: []const u8) void {
+        const rt = runtime orelse return;
+        // A registry that cannot be read leaves `waiting_in_stop` null, which
+        // fails the test.
+        var pending = rt.approvals.firstPendingForChild(std.testing.allocator, child_id) catch return;
+        waiting_in_stop = pending != null;
+        if (pending) |*value| value.deinit(std.testing.allocator);
+    }
+
+    fn arm(rt: *Runtime) void {
+        runtime = rt;
+        waiting_in_stop = null;
+        end_test_controls.test_hold_stop = inStop;
+    }
+
+    fn clear() void {
+        end_test_controls.test_hold_stop = null;
+        runtime = null;
+    }
+};
+
+/// A plain child, as fx ask and ACP run one, waits on its parent's approval,
+/// and the parent's `end` ends it. The request must still wait once the turn
+/// is cancelled, and be answered only after, so the child wakes to a cancelled
+/// turn and its call is saved as cancelled, never as refused
+/// (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled).
+fn expectCancelBeforeRefusal(end: enum { stop, close }) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .asks = .parent_approval };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "ask" } }, "call-1", null);
+    const child_id = try reviewerId(runtime, arena);
+    for (0..5000) |_| {
+        if (try runtime.approvals.firstPendingForChild(arena, child_id) != null) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    } else return error.Timeout;
+
+    CancelFirstProbe.arm(runtime);
+    defer CancelFirstProbe.clear();
+    switch (end) {
+        .stop => try expectHas(try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null), "Stopped reviewer: its turn ended"),
+        .close => try expectHas(try callTool(runtime, arena, .{ .close = .{ .agent = "reviewer" } }, "call-2", null), "Closed reviewer"),
+    }
+    try std.testing.expectEqual(@as(?bool, true), CancelFirstProbe.waiting_in_stop);
+    try std.testing.expect(testing_event.setInTime(&fixture.approval_answered));
+    try std.testing.expect(fixture.approval_answered_cancelled.load(.seq_cst));
+    try std.testing.expect((try runtime.approvals.firstPendingForChild(arena, child_id)) == null);
+    try waitUntilQuiet(runtime);
+}
+
+test "a stop cancels the child's turn before it refuses the request the child waits on" {
+    try expectCancelBeforeRefusal(.stop);
+}
+
+test "a close cancels the child's turn before it refuses the request the child waits on" {
+    try expectCancelBeforeRefusal(.close);
 }
 
 test "askUnansweredApprovals resolves each noted approval through the check and logs it" {

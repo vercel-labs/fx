@@ -1,7 +1,8 @@
 """Checks how every repository script reads Zig imports: Zig's own parser
 (scripts/zig_facts.py) finds exactly the imports Zig compiles, with their
-paths decoded, and scripts/zig_imports.py names the file each path leads to
-as Zig does. Also checks
+paths decoded, scripts/zig_imports.py names the file each path leads to as
+Zig does, and scripts/zig_text.py reads Zig source as its bytes, with its
+lines as Zig counts them. Also checks
 two rules for every shell script and Python check in the repository: each cd
 clears CDPATH, and no check writes bytecode."""
 
@@ -18,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts, zig_imports
+from scripts import check_boundaries, zig_facts, zig_imports, zig_text
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -78,7 +79,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "zig_imports.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -100,6 +101,8 @@ class ShellScriptTests(unittest.TestCase):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     # A call scan's files whose named functions may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_in", ())]
+                    # The files whose functions a start-door rule names.
+                    names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
@@ -329,6 +332,24 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(r'a"b\c\x0ad\x07.zig', zig_imports.display(target))
 
 
+class ZigTextTests(unittest.TestCase):
+    """scripts/zig_text.py, the one reader of Zig source as text."""
+
+    def test_a_line_ends_only_at_a_line_feed(self) -> None:
+        # str.splitlines() would also break at each of these.
+        self.assertEqual(["a\u2028b\u2029c\x85d\x0ce\x0bf\x1cg\rh", "i\r", ""], zig_text.lines("a\u2028b\u2029c\x85d\x0ce\x0bf\x1cg\rh\ni\r\n"))
+
+    def test_a_file_reads_as_its_bytes(self) -> None:
+        # A byte that is not UTF-8 stays that byte, and a lone carriage
+        # return stays one, where read_text() would fail or make it a line feed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_bytes(b"a\xffb\rc\r\n")
+            text = zig_text.read(path)
+        self.assertEqual("a\udcffb\rc\r\n", text)
+        self.assertEqual(b"a\xffb\rc\r\n", text.encode("utf-8", "surrogateescape"))
+
+
 class ImportPathTests(unittest.TestCase):
     """The file an import path names, as Zig reads it."""
 
@@ -381,7 +402,7 @@ class ToolTests(unittest.TestCase):
             top = pathlib.Path(folder).resolve()
             repository = top / "repository"
             (repository / "scripts").mkdir(parents=True)
-            for name in ("__init__.py", "zig_imports.py", "zig_facts.py", "zig_facts.zig"):
+            for name in ("__init__.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig"):
                 shutil.copy(ROOT / "scripts" / name, repository / "scripts" / name)
             run = top / "run"
             run.mkdir()

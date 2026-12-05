@@ -135,10 +135,14 @@ const Continuation = struct {
 pub const files_dir_name = profile_paths.session_files_dir_name;
 /// Folder of v2 sessions' hosted terminal state, under `~/.fx` (D45).
 pub const terminal_dir_name = profile_paths.terminal_dir_name;
-/// The profile's home folder, opened for listing: creating `~/.fx` in it
-/// syncs it, and Linux cannot sync a folder opened any other way (`O_PATH`).
-fn openHome(home: []const u8) !io_mod.VerifiedDir {
-    return .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true, .follow_symlinks = false }) };
+/// The folder that holds fx's folder (`profile_paths.rootParent`), opened for
+/// listing and for making fx's folder in it. It follows symlinks: the folder
+/// belongs to the person, and a parent of `$FX_HOME` may be a link, as macOS's
+/// `/tmp` is to `/private/tmp`. fx's own folders below it are opened without
+/// following (D67). Creating `~/.fx` in it syncs it, and Linux cannot sync a
+/// folder opened any other way (`O_PATH`).
+fn openFxFolderParent(parent: []const u8) !io_mod.VerifiedDir {
+    return .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent, .{ .iterate = true, .follow_symlinks = true }) };
 }
 
 /// Pieces larger than this go to a blob; the line keeps a reference.
@@ -271,8 +275,16 @@ pub const Store = struct {
     /// the first write; one that others can read converts (D61).
     fn checkSessionsPath(home: []const u8) !void {
         // Start from the folder that holds fx's folder, so FX_HOME is checked.
-        var parent = openHome(profile_paths.rootParent(home)) catch |err| switch (err) {
-            error.FileNotFound => return,
+        var parent = openFxFolderParent(profile_paths.rootParent(home)) catch |err| switch (err) {
+            error.FileNotFound => {
+                // A link to nothing is refused as NotDir, as before; a missing folder is made later.
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), profile_paths.rootParent(home), .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
+                    error.FileNotFound => return,
+                    else => return stat_err,
+                };
+                if (stat.kind == .sym_link) return error.NotDir;
+                return;
+            },
             else => return err,
         };
         defer parent.close();
@@ -305,7 +317,7 @@ pub const Store = struct {
     /// install script keeps the default mode, and refusing it would refuse
     /// every resume.
     fn openProfileFolder(store: *Store, name: []const u8) !?io_mod.VerifiedDir {
-        var home = try openHome(profile_paths.rootParent(store.home));
+        var home = try openFxFolderParent(profile_paths.rootParent(store.home));
         defer home.close();
         _ = home.dir.statFile(io_mod.getIo(), profile_paths.rootName(), .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return null,
@@ -319,7 +331,7 @@ pub const Store = struct {
     /// `~/.fx/{name}`, made `0700` when missing; `~/.fx` too, as v1's
     /// writable root makes it.
     fn makeProfileFolder(store: *Store, name: []const u8) !io_mod.VerifiedDir {
-        var home = try openHome(profile_paths.rootParent(store.home));
+        var home = try openFxFolderParent(profile_paths.rootParent(store.home));
         defer home.close();
         var fx = try io_mod.openOrCreateVerifiedPrivateDir(&home, profile_paths.rootName());
         defer fx.close();
@@ -3600,8 +3612,8 @@ pub const Session = struct {
         };
         try items.append(a, .{ .item = try self.itemAs(a, recovery_type, bytes) });
         if (record != .save) return;
-        const try_number = record.save.own_resend_try orelse return;
-        try items.append(a, .{ .item = try self.itemAs(a, own_resend_type, try a.print("{{\"try\":{d}}}", .{try_number})) });
+        const resend = record.save.own_resend orelse return;
+        try items.append(a, .{ .item = try self.itemAs(a, own_resend_type, try ownResendData(a, resend)) });
     }
 
     /// The model request a crash or a close left unfinished in the newest
@@ -7654,8 +7666,8 @@ noinline fn replay(
                     // before it says so in Ctrl+O, even if that send never
                     // settled because fx died.
                     if (std.mem.eql(u8, piece.type, own_resend_type)) {
-                        if (try parseOwnResend(pa, try src.pieceData(pa, piece))) |try_number| {
-                            builder.noteOwnResend(try_number);
+                        if (try parseOwnResend(pa, try src.pieceData(pa, piece))) |resend| {
+                            try builder.noteOwnResend(resend.try_number, resend.cause);
                         } else {
                             debug_trace.logf("session", "event=sessions_v2_own_resend_unreadable session={s} dropped=retry_try", .{src.id});
                         }
@@ -8413,23 +8425,50 @@ const recovery_type = "recovery";
 /// conversation reads it. Older builds drop the piece as an unknown item.
 const model_recovery_type = "model_recovery";
 
-/// `{"try":N}`: the send the write goes before is try N, which the recovery
-/// module made on its own after a failure. It follows that write's
-/// `recovery` item, so a resume names the failed call before it
-/// `retrying (try N)` even when fx died before the send settled. Older
-/// builds drop the piece as an unknown item.
+/// `{"try":N,"cause":"Gateway error"}`: the send the write goes before is
+/// try N, which the recovery module made on its own after the failure the
+/// status line named so. It follows that write's `recovery` item, so a
+/// resume names the failed call before it `<cause> · retrying (try N)` even
+/// when fx died before the send settled. `cause` is left out when the
+/// status line named none, and fx before it wrote none. Older builds drop
+/// the piece as an unknown item.
 const own_resend_type = "own_resend";
 
-/// The try of an `own_resend` item, or null for one fx cannot read or one
-/// that names no try after the first. A newer fx's extra fields are
-/// ignored. Only running out of memory is an error.
-fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
-    const OwnResend = struct { @"try": u32 };
-    const parsed = json_decode.parseFromSliceLeaky(OwnResend, arena, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+/// What an `own_resend` item says. `cause` is in the arena it was read
+/// into, and null when the item has none fx may show.
+const OwnResendItem = struct {
+    try_number: u32,
+    cause: ?[]const u8 = null,
+};
+
+/// An `own_resend` item's data for `resend`. Owned by `a`.
+fn ownResendData(a: Allocator, resend: types.OwnResend) ![]u8 {
+    const Wire = struct { @"try": u16, cause: ?[]const u8 = null };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(Wire{ .@"try" = resend.try_number, .cause = resend.recordCause() }, .{ .emit_null_optional_fields = false }, &out.writer);
+    return out.toOwnedSlice();
+}
+
+/// An `own_resend` item, or null for one fx cannot read or one that names
+/// no try after the first. A cause that is not text a call record may show
+/// (`types.validModelCallText`) is left out, and the try still counts. A
+/// newer fx's extra fields are ignored. Only running out of memory is an
+/// error.
+fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?OwnResendItem {
+    const Wire = struct { @"try": u32, cause: ?std.json.Value = null };
+    const parsed = json_decode.parseFromSliceLeaky(Wire, arena, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    return if (parsed.@"try" > 1) parsed.@"try" else null;
+    if (parsed.@"try" <= 1) return null;
+    var item: OwnResendItem = .{ .try_number = parsed.@"try" };
+    if (parsed.cause) |cause| switch (cause) {
+        .string => |text| if (types.validModelCallText(text)) {
+            item.cause = text;
+        },
+        else => {},
+    };
+    return item;
 }
 /// A `recovery` item's data for a saved record, in the form
 /// `parseRecoveryRecord` reads. Owned by `a`.
@@ -9060,15 +9099,19 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
 }
 
 /// A call record from the log, or null when it can't be parsed or fails its
-/// checks. A newer fx's extra fields are ignored. Strings are in `arena`.
+/// checks. A newer fx's extra fields are ignored. Retry causes Ctrl+O may
+/// not show, as a foreign or damaged file can hold, are left out first, so
+/// the record and its tries still read (`types.withShowableRetryCauses`).
+/// Strings are in `arena`.
 fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.ModelCallRecord {
-    const record = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
+    const parsed = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+    const record = types.withShowableRetryCauses(parsed);
     session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version) catch return null;
     return record;
 }
@@ -9253,9 +9296,10 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(display.display_output.len > 0 and display.display_output.len <= session_event.max_conversation_text_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(display.display_output));
     }
-    // An own resend names a try after the first.
-    if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |try_number| {
-        try std.testing.expect(try_number > 1);
+    // An own resend names a try after the first, and a cause Ctrl+O may show.
+    if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |resend| {
+        try std.testing.expect(resend.try_number > 1);
+        if (resend.cause) |cause| try std.testing.expect(types.validModelCallText(cause));
     }
     const a = arena_state.allocator();
     const data = buffer[0..len];
@@ -9290,7 +9334,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
-        inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
+        inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
         }
     }
@@ -9719,6 +9763,84 @@ test "the store refuses a sessions folder that is a file or a symlink, and opens
     try tmp.dir.createDirPath(io, "elsewhere");
     try tmp.dir.symLink(io, "../elsewhere", ".fx/sessions", .{ .is_directory = true });
     try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, home));
+}
+
+test "a symlinked folder above FX_HOME is followed, and a session saves under FX_HOME" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real/home");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "link", "home" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    var store = try Store.open(testing.allocator, root);
+    defer store.deinit(testing.allocator);
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var v2 = try tmp.dir.openDir(io, "real/home/sessions/v2", .{});
+    v2.close(io);
+    const r = try Session.resumeSession(testing.allocator, &store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("first answer", restored.history[0].assistant.assistant);
+}
+
+test "a dangling symlink above FX_HOME is refused as NotDir, not read as a folder not made yet" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.symLink(io, "missing", "dangling", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "dangling", "home" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    if (Store.open(testing.allocator, root)) |opened| {
+        var store = opened;
+        store.deinit(testing.allocator);
+        return error.TestExpectedNotDir;
+    } else |err| try testing.expectEqual(error.NotDir, err);
+}
+
+test "a symlinked FX_HOME folder, or a symlinked sessions folder under FX_HOME, is still refused (D67)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real/home");
+    try tmp.dir.createDirPath(io, "real/other");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "real/home", "homelink", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../elsewhere", "real/other/sessions", .{ .is_directory = true });
+    {
+        const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "homelink" });
+        defer testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, root));
+    }
+    {
+        const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "real", "other" });
+        defer testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, root));
+    }
 }
 
 fn testSeed(model: []u8) Seed {
@@ -10453,7 +10575,11 @@ test "the write before fx's own retry keeps its try for the failed call before i
     // The first try fails and is saved; then the write before fx sends the
     // request again on its own, as try 2.
     try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
-    try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x33), .own_resend_try = 2 } });
+    var gateway_error: types.OwnResend = .{ .try_number = 2 };
+    const words = "Gateway error";
+    @memcpy(gateway_error.cause.bytes[0..words.len], words);
+    gateway_error.cause.len = words.len;
+    try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x33), .own_resend = gateway_error } });
     // Try 2 fails too, and the user's answer sends try 3: no try of fx's own.
     try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
     try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, s.id(), recovery_type));
@@ -10472,28 +10598,153 @@ test "the write before fx's own retry keeps its try for the failed call before i
     const saved = restored.history[0].interrupted.execution.model_calls;
     try testing.expectEqual(@as(usize, 2), saved.len);
     try testing.expectEqual(@as(?u32, 2), saved[0].next_try);
+    try testing.expectEqualStrings("Gateway error", saved[0].retry_cause.?);
     try testing.expectEqual(@as(?u32, null), saved[1].next_try);
+    try testing.expectEqual(@as(?[]const u8, null), saved[1].retry_cause);
 }
 
 test "an own_resend item names a try after the first, and any other one names no resend" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const named: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":2}");
-    try testing.expectEqual(@as(?u32, 2), try named);
-    const newer: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":7,\"future\":1}");
-    try testing.expectEqual(@as(?u32, 7), try newer);
-    for ([_][]const u8{ "{\"try\":1}", "{\"try\":0}", "{\"try\":-1}", "{\"try\":4294967296}", "{\"try\":true}", "{\"bad\":2}", "[]", "", "not json", "{\"try\":}" }) |data| {
-        const none: Allocator.Error!?u32 = parseOwnResend(a, data);
-        try testing.expectEqual(@as(?u32, null), try none);
+    const named = (try parseOwnResend(a, "{\"try\":2}")).?;
+    try testing.expectEqual(@as(u32, 2), named.try_number);
+    try testing.expectEqual(@as(?[]const u8, null), named.cause);
+    const newer = (try parseOwnResend(a, "{\"try\":7,\"future\":1}")).?;
+    try testing.expectEqual(@as(u32, 7), newer.try_number);
+    for ([_][]const u8{ "{\"try\":1}", "{\"try\":0}", "{\"try\":-1}", "{\"try\":4294967296}", "{\"try\":true}", "{\"bad\":2}", "[]", "", "not json", "{\"try\":}", "{\"try\":1,\"cause\":\"Gateway error\"}" }) |data| {
+        try testing.expectEqual(@as(?OwnResendItem, null), try parseOwnResend(a, data));
     }
+}
+
+test "an own_resend item keeps its cause through a write and a read, and one without a cause or with one fx may not show keeps its try" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var resend: types.OwnResend = .{ .try_number = 3 };
+    const words = "Connection \"lost\"";
+    @memcpy(resend.cause.bytes[0..words.len], words);
+    resend.cause.len = words.len;
+    const data = try ownResendData(a, resend);
+    try testing.expectEqualStrings("{\"try\":3,\"cause\":\"Connection \\\"lost\\\"\"}", data);
+    const read = (try parseOwnResend(a, data)).?;
+    try testing.expectEqual(@as(u32, 3), read.try_number);
+    try testing.expectEqualStrings(words, read.cause.?);
+    // A resend the status line names no failure for writes the try alone,
+    // the form fx before the cause wrote.
+    try testing.expectEqualStrings("{\"try\":4}", try ownResendData(a, .{ .try_number = 4 }));
+    // A cause another writer left that Ctrl+O may not show, or that is no
+    // text at all, is left out; the try still counts.
+    for ([_][]const u8{
+        "{\"try\":5,\"cause\":\"Gateway\\u001b[2J error\"}",
+        "{\"try\":5,\"cause\":\"\"}",
+        "{\"try\":5,\"cause\":7}",
+        "{\"try\":5,\"cause\":null}",
+        "{\"try\":5,\"cause\":[\"Gateway error\"]}",
+    }) |item| {
+        const kept = (try parseOwnResend(a, item)).?;
+        try testing.expectEqual(@as(u32, 5), kept.try_number);
+        try testing.expectEqual(@as(?[]const u8, null), kept.cause);
+    }
+    const long: [types.model_call_text_max_bytes + 1]u8 = @splat('w');
+    const too_long = (try parseOwnResend(a, try a.print("{{\"try\":5,\"cause\":\"{s}\"}}", .{&long}))).?;
+    try testing.expectEqual(@as(?[]const u8, null), too_long.cause);
+}
+
+test "a model call record keeps its retry causes through the session log, and an older one without them reads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const record: types.ModelCallRecord = .{
+        .at_ms = 1,
+        .outcome = .failed,
+        .provider = "gateway",
+        .model = "m",
+        .failure = "unavailable",
+        .next_try = 2,
+        .retry_cause = "Gateway error",
+        .resent_as_try = 2,
+        .resent_cause = "Connection lost",
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(record, .{}, &out.writer);
+    const decoded = (try decodeModelCall(a, out.written())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Gateway error", decoded.retry_cause.?);
+    try testing.expectEqualStrings("Connection lost", decoded.resent_cause.?);
+    try testing.expectEqual(@as(?u32, 2), decoded.resent_as_try);
+
+    const older = (try decodeModelCall(a, "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"unavailable\",\"resent_as_try\":2}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), older.retry_cause);
+    try testing.expectEqual(@as(?[]const u8, null), older.resent_cause);
+    try testing.expectEqual(@as(?u32, 2), older.resent_as_try);
+    // A cause with an escape is no text Ctrl+O may show: it is left out, and
+    // the record and its tries still read.
+    const unsafe = (try decodeModelCall(a, "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"unavailable\",\"next_try\":3,\"retry_cause\":\"y\\u001b[2J\",\"resent_as_try\":2,\"resent_cause\":\"x\\u001b[2J\"}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), unsafe.retry_cause);
+    try testing.expectEqual(@as(?[]const u8, null), unsafe.resent_cause);
+    try testing.expectEqual(@as(?u32, 2), unsafe.resent_as_try);
+    try testing.expectEqual(@as(?u32, 3), unsafe.next_try);
+    try testing.expectEqualStrings("unavailable", unsafe.failure.?);
+    // Any other text Ctrl+O may not show still refuses the record.
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"x\\u001b[2J\",\"resent_cause\":\"Gateway error\"}")) == null);
+    // A save never holds such words: the write check refuses them.
+    try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" }));
+    try testing.expect(session_event.modelCallRecordReadable(types.withShowableRetryCauses(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" })));
+}
+
+test "a resume keeps the tries of calls whose saved retry cause Ctrl+O may not show" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user_piece = try encodePiece(a, .{ .user = .{ .text = "go" } });
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    // A foreign or damaged writer left an escape in the answered call's
+    // cause; a host with no own_resend item, such as ACP, reads the failed
+    // call's try from that record.
+    _ = try s.handle.append(&.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = user_piece } },
+        .{ .item = .{ .type = "model_call", .data = "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"unavailable\"}" } },
+        .{ .item = .{ .type = "model_call", .data = "{\"at_ms\":2,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_2\",\"recovered_on_try\":2,\"resent_as_try\":2,\"resent_cause\":\"Gateway\\u001b[2J error\"}" } },
+    });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].interrupted.execution.model_calls;
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqual(@as(?u32, 2), saved[1].recovered_on_try);
+    try testing.expectEqual(@as(?[]const u8, null), saved[1].resent_cause);
+    // The failed call keeps its retry row, naming its failure, and the
+    // answered call keeps its row.
+    const metadata = @import("../output/full_transcript_metadata.zig");
+    var failed = saved[0];
+    failed.next_try = metadata.savedNextTry(saved, 0);
+    failed.retry_cause = metadata.savedRetryCause(saved, 0);
+    try testing.expectEqual(@as(?u32, 2), failed.next_try);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try metadata.writeModelCallText(&out.writer, failed);
+    try out.writer.writeAll("|");
+    try metadata.writeModelCallText(&out.writer, saved[1]);
+    try testing.expectEqualStrings(
+        "unavailable · retrying (try 2)\ngateway · m · no gen ID returned|m · 0.0 s · recovered on try 2 · gen_2",
+        out.written(),
+    );
 }
 
 test "an own_resend item fx has no memory to read is an error, not an item it cannot read" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var arena = std.heap.ArenaAllocator.init(failing.allocator());
     defer arena.deinit();
-    const got: Allocator.Error!?u32 = parseOwnResend(arena.allocator(), "{\"try\":2}");
+    const got: Allocator.Error!?OwnResendItem = parseOwnResend(arena.allocator(), "{\"try\":2}");
     try testing.expect(failing.has_induced_failure);
     try testing.expectError(error.OutOfMemory, got);
 }
