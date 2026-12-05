@@ -1413,6 +1413,10 @@ const KeptSignOutRetryTask = struct {
     transport: oauth_transport.Provider,
     future: std.Io.Future(void) = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
+    /// Sign-outs of every source that were dropped before fx could revoke
+    /// them, set by the worker when it ends and taken once by the main
+    /// thread (`takeDropped`).
+    dropped: std.atomic.Value(u32) = .init(0),
 
     fn start(transport: oauth_transport.Provider) !*KeptSignOutRetryTask {
         const alloc = std.heap.c_allocator;
@@ -1432,15 +1436,24 @@ const KeptSignOutRetryTask = struct {
         const fx_login = login_flow.retryKeptSignOuts(alloc, transport.provider(), null);
         const mcp: pending_revocation.RetryOutcome = if (io_mod.homeDir()) |home| mcp_kept_sign_outs.retry(alloc, home, transport.provider(), null) else .{};
         const failed = codex.failed or grok.failed or google.failed or fx_login.failed or mcp.failed;
-        if (codex.revoked + grok.revoked + google.revoked + fx_login.revoked + mcp.revoked == 0 and !failed) return;
-        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={}", .{
+        const dropped = codex.dropped +| grok.dropped +| google.dropped +| fx_login.dropped +| mcp.dropped;
+        self.dropped.store(dropped, .release);
+        if (codex.revoked + grok.revoked + google.revoked + fx_login.revoked + mcp.revoked == 0 and !failed and dropped == 0) return;
+        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={} dropped={d}", .{
             codex.revoked,
             grok.revoked,
             google.revoked,
             fx_login.revoked,
             mcp.revoked,
             failed,
+            dropped,
         });
+    }
+
+    /// The sign-outs the worker found dropped, once: 0 before it ends and
+    /// after the first call.
+    fn takeDropped(self: *KeptSignOutRetryTask) u32 {
+        return self.dropped.swap(0, .acq_rel);
     }
 
     fn stop(self: *KeptSignOutRetryTask) void {
@@ -4471,6 +4484,13 @@ pub const Runtime = struct {
             debug_trace.logf("auth", "kept sign-out retry unavailable err={s}", .{@errorName(err)});
             break :blk null;
         };
+    }
+
+    /// How many kept sign-outs the start retry found dropped before fx could
+    /// revoke them, once; 0 until that retry ends.
+    pub fn takeKeptSignOutsDropped(self: *Self) u32 {
+        const task = self.kept_sign_out_retry_task orelse return 0;
+        return task.takeDropped();
     }
 
     /// Returns one finished revocation's outcome, or null when none finished.
@@ -7569,4 +7589,13 @@ test "auth provider stage lists Vercel, Google, Codex, then Grok" {
     for (expected, 0..) |id, index| {
         try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
     }
+}
+
+test "the start retry hands its dropped sign-out count to the main thread once" {
+    // Never started: the worker would retry the real profile's sign-outs.
+    var task: KeptSignOutRetryTask = .{ .transport = undefined };
+    try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
+    task.dropped.store(3, .release);
+    try std.testing.expectEqual(@as(u32, 3), task.takeDropped());
+    try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
 }
