@@ -966,14 +966,6 @@ fn joinViewFor(join_context: *JoinContext) session_join.View {
     };
 }
 
-fn joinLockWrite(ctx: *anyopaque) void {
-    joinContextOf(ctx).session.session_write_mutex.lockUncancelable(io_mod.getIo());
-}
-
-fn joinUnlockWrite(ctx: *anyopaque) void {
-    joinContextOf(ctx).session.session_write_mutex.unlock(io_mod.getIo());
-}
-
 fn joinLockAudience(ctx: *anyopaque) void {
     joinContextOf(ctx).session.audience_mutex.lockUncancelable(io_mod.getIo());
 }
@@ -1004,8 +996,35 @@ fn joinDestroyJoiner(_: *anyopaque, joiner: session_join.Joiner) void {
     joinerMember(joiner).destroy();
 }
 
-fn joinListJoiner(ctx: *anyopaque, joiner: session_join.Joiner) bool {
-    return server.listMemberLocked(joinContextOf(ctx).session, joinerMember(joiner));
+fn joinListPending(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+    const member = joinerMember(joiner);
+    member.pending = .{ .alloc = member.alloc };
+    // Its first list is written before its answer (`joinCaptureClientsList`), not by a flush.
+    member.list_held = true;
+    return server.listMemberLocked(joinContextOf(ctx).session, member);
+}
+
+fn joinCaptureClientsList(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!?[]u8 {
+    var audience: server.Audience = .{ .session = joinContextOf(ctx).session };
+    return audience.captureJoinerList(joinerMember(joiner), alloc);
+}
+
+/// fx acp's commit saves a turn and frees its copy in one hold of `audience_mutex` (`prompt.zig`
+/// persistAcpHistoryTurn), so the count read in this hold falls between saved turns. A session
+/// with no log counts its turns in memory.
+fn joinRecordPosition(ctx: *anyopaque) u64 {
+    const session = joinContextOf(ctx).session;
+    if (session.v2) |v2| return v2.recordCount();
+    return session.session_rt.agent.history.items.len;
+}
+
+fn joinCaptureState(ctx: *anyopaque) sh_fx.SessionState {
+    return joinContextOf(ctx).session.reported_state;
+}
+
+fn joinGoLive(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+    var audience: server.Audience = .{ .session = joinContextOf(ctx).session };
+    return audience.goLive(joiner.connection_id);
 }
 
 fn joinUnlistJoiner(ctx: *anyopaque, connection_id: server.ConnectionId) void {
@@ -1021,22 +1040,32 @@ fn joinDropOpenPermission(ctx: *anyopaque, connection_id: server.ConnectionId) v
     server.dropOpenPermissionCopies(joinContextOf(ctx).session, connection_id);
 }
 
-fn joinOfferOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
-    try server.offerOpenPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc);
+fn joinClaimOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!?session_join.ClaimedQuestion {
+    return server.claimOpenPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc);
 }
 
-fn joinWriteState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
-    try server.writeStateToOpenerLocked(joinContextOf(ctx).session, writer, extensions, alloc);
+fn joinWriteOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator, question: session_join.ClaimedQuestion) anyerror!void {
+    try server.writeClaimedPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc, question);
 }
 
 fn joinFlushClientsList(ctx: *anyopaque) void {
     server.flushClientsListLocked(joinContextOf(ctx).session);
 }
 
-fn joinSendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+/// A saved log is read up to `position` with no lock held. A session with no log keeps its turns in
+/// memory, which its turn changes under `session_write_mutex`, so that walk holds it.
+fn joinSendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator, position: u64) anyerror!void {
+    const session = joinContextOf(ctx).session;
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    try sendActiveHistoryUpdates(joinerMember(joiner), joinContextOf(ctx).session, alloc, &sources);
+    const in_memory = session.v2 == null;
+    if (in_memory) session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer if (in_memory) session.session_write_mutex.unlock(io_mod.getIo());
+    var replay_host = FxReplayHost.forSession(joinerMember(joiner), session, alloc, &sources);
+    replay_host.saved = session.v2;
+    replay_host.position = position;
+    replay_host.turns = session.session_rt.agent.history.items;
+    try history_replay.sendSavedHistory(replay_host.view(joinerMember(joiner), session.session_id), alloc);
 }
 
 fn joinSendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
@@ -1044,20 +1073,22 @@ fn joinSendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allo
 }
 
 const join_ops: session_join.View.Ops = .{
-    .lock_write = joinLockWrite,
-    .unlock_write = joinUnlockWrite,
     .lock_audience = joinLockAudience,
     .unlock_audience = joinUnlockAudience,
     .close_decided = joinCloseDecided,
     .reserve_member = joinReserveMember,
     .make_joiner = joinMakeJoiner,
     .destroy_joiner = joinDestroyJoiner,
-    .list_joiner = joinListJoiner,
+    .list_pending = joinListPending,
     .unlist_joiner = joinUnlistJoiner,
-    .add_membership = joinAddMembership,
+    .record_position = joinRecordPosition,
+    .capture_state = joinCaptureState,
+    .claim_open_permission = joinClaimOpenPermission,
+    .write_open_permission = joinWriteOpenPermission,
     .drop_open_permission = joinDropOpenPermission,
-    .offer_open_permission = joinOfferOpenPermission,
-    .write_state = joinWriteState,
+    .go_live = joinGoLive,
+    .capture_clients_list = joinCaptureClientsList,
+    .add_membership = joinAddMembership,
     .flush_clients_list = joinFlushClientsList,
     .send_saved_history = joinSendSavedHistory,
     .send_session_info = joinSendSessionInfo,
@@ -2198,6 +2229,9 @@ const FxReplayHost = struct {
     identities_mutex: ?*std.Io.Mutex = null,
     saved: ?*session_adapter.Session = null,
     turns: []const types.HistoryTurn = &.{},
+    /// A join's recorded position: the log's record count, or the count of turns in memory. Null
+    /// reads every turn.
+    position: ?u64 = null,
 
     fn forSession(
         member: *const server.Member,
@@ -2229,9 +2263,13 @@ const FxReplayHost = struct {
 
     fn visitHistory(ctx: *anyopaque, alloc: Allocator, walk: *history_replay.HistoryWalk) anyerror!void {
         const self = of(ctx);
-        // Every saved turn, not only those in memory.
-        if (self.saved) |v2| return v2.visitHistory(alloc, walk);
-        for (self.turns, 0..) |turn, index| try walk.appendNumbered(turn, index + 1);
+        // Every saved turn, not only those in memory, up to a join's recorded position.
+        if (self.saved) |v2| {
+            if (self.position) |position| return v2.visitHistoryUpTo(alloc, position, walk);
+            return v2.visitHistory(alloc, walk);
+        }
+        const count = if (self.position) |position| @min(position, self.turns.len) else self.turns.len;
+        for (self.turns[0..count], 0..) |turn, index| try walk.appendNumbered(turn, index + 1);
     }
 
     fn displayTarget(ctx: *anyopaque, arena: Allocator, registry: tool_dispatch.Registry, call: types.ToolCall) anyerror!?[]const u8 {

@@ -73,6 +73,8 @@ pub const Member = struct {
     extensions: sh_fx.Set,
     client_notices: bool,
     client_compaction: bool,
+    /// Set while its join replays: live frames wait here until its answer is written.
+    pending: ?session_join.PendingFrames = null,
 
     pub fn joiner(self: *Member) session_join.Joiner {
         return .{
@@ -83,6 +85,12 @@ pub const Member = struct {
             .client_compaction = self.client_compaction,
             .handle = self,
         };
+    }
+
+    /// Frees the record and the frames still pending for it.
+    pub fn destroy(self: *Member, alloc: Allocator) void {
+        if (self.pending) |*frames| frames.deinit();
+        alloc.destroy(self);
     }
 };
 
@@ -109,15 +117,18 @@ pub const Audience = struct {
         for (self.members.items, 0..) |member, index| {
             if (!connection.sameConnection(member.connection_id, connection_id)) continue;
             _ = self.members.orderedRemove(index);
-            alloc.destroy(member);
+            member.destroy(alloc);
             return true;
         }
         return false;
     }
 
     /// Sends one notification to each member, `with` to those that `need` covers and `without` to
-    /// the others (none when it is null). A member whose write fails, or whose writer has stopped
-    /// because its client closed, is dropped: it loses this update and the rest go on, as in fx acp.
+    /// the others (none when it is null). Nothing here waits on a client: a pending member's frame
+    /// waits in its pending frames, and a live member's is offered to its connection's queue
+    /// (`session_join.offerNotificationToMember`). A member past its limit, whose write fails, or
+    /// whose writer has stopped because its client closed, is dropped: it loses this update and
+    /// the rest go on, as in fx acp.
     pub fn writeEachLocked(self: *Audience, alloc: Allocator, session_id: []const u8, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) void {
         var index: usize = 0;
         while (index < self.members.items.len) {
@@ -126,18 +137,22 @@ pub const Audience = struct {
                 index += 1;
                 continue;
             };
-            const failed: ?anyerror = if (member.writer.writeNotification(alloc, method, params)) |_| null else |err| err;
+            const failed: ?anyerror = if (session_join.offerNotificationToMember(&member.pending, member.writer, alloc, method, params)) |_| null else |err| err;
             if (failed == null and !writerStopped(member.writer)) {
                 index += 1;
                 continue;
             }
             if (failed) |err| {
-                debug_trace.logf("acp", "event=follower_dropped session={s} method={s} reason=write_failed err={s}", .{ session_id, method, @errorName(err) });
+                if (err == error.OutboxFull) {
+                    session_join.traceOutboxFull(session_id, member.connection_id, member.pending, member.writer);
+                } else {
+                    debug_trace.logf("acp", "event=follower_dropped session={s} method={s} reason=write_failed err={s}", .{ session_id, method, @errorName(err) });
+                }
             } else {
                 debug_trace.logf("acp", "event=follower_dropped session={s} method={s} reason=client_gone", .{ session_id, method });
             }
             _ = self.members.orderedRemove(index);
-            alloc.destroy(member);
+            member.destroy(alloc);
         }
     }
 
@@ -145,10 +160,26 @@ pub const Audience = struct {
     pub fn closeLocked(self: *Audience, alloc: Allocator, session_id: []const u8) void {
         for (self.members.items) |member| {
             debug_trace.logf("acp", "event=follower_dropped session={s} reason=session_closed", .{session_id});
-            alloc.destroy(member);
+            member.destroy(alloc);
         }
         self.members.deinit(alloc);
         self.members = .empty;
+    }
+
+    /// Makes a pending member live, after its answer: its pending frames move into its connection's
+    /// queue. False, and the member dropped, when the queue refuses one or the client is gone.
+    pub fn goLiveLocked(self: *Audience, alloc: Allocator, session_id: []const u8, connection_id: connection.ConnectionId) bool {
+        const member = self.findLocked(connection_id) orelse return false;
+        session_join.movePendingToQueue(&member.pending, member.writer) catch |err| {
+            if (err == error.OutboxFull) {
+                session_join.traceOutboxFull(session_id, connection_id, null, member.writer);
+            } else {
+                debug_trace.logf("acp", "event=follower_dropped session={s} reason=write_failed err={s}", .{ session_id, @errorName(err) });
+            }
+            _ = self.removeLocked(alloc, connection_id);
+            return false;
+        };
+        return true;
     }
 
     /// A writer that stopped after a broken pipe returns no error for a notification, so this is
@@ -811,5 +842,68 @@ test "served session: two joiners with different extensions get different replay
     } else {
         try std.testing.expectEqual(@as(usize, 0), listing_out.bytes.items.len + plain_out.bytes.items.len);
     }
+    _ = served.retireSession(&handle);
+}
+
+/// Delivers frames of `frame_bytes` to `entry` until `member` is no longer listed, at most
+/// `max_frames`, and returns how many went out.
+fn deliverUntilDropped(served: *TestServed, connection_id: connection.ConnectionId, frame_bytes: usize, max_frames: usize) !usize {
+    const alloc = std.testing.allocator;
+    const params = try alloc.alloc(u8, frame_bytes);
+    defer alloc.free(params);
+    @memset(params, ' ');
+    params[0] = '{';
+    params[params.len - 1] = '}';
+    const entry = served.current.?;
+    for (0..max_frames) |sent| {
+        served.deliver(entry, alloc, "session/update", .none, params, null);
+        entry.audience.lockUncancelable(io_mod.getIo());
+        const listed = entry.joiners.findLocked(connection_id) != null;
+        entry.audience.unlock(io_mod.getIo());
+        if (!listed) return sent + 1;
+    }
+    return error.TestMemberNotDropped;
+}
+
+test "served session: a pending joiner and a live joiner past the outbox limit are each dropped, and the other joiner goes on" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    try served.publishSession(&handle, "s1", "/w");
+    const frame_bytes = 64 * 1024;
+    const limit_frames = session_join.RunningCopy.outbox_limit_bytes / frame_bytes;
+
+    // A healthy joiner whose writer takes every frame at once.
+    var healthy: TestJoinerWriter = .{};
+    healthy.init();
+    try std.testing.expect(try testList(served, try testMember(alloc, &healthy)));
+
+    // A joiner whose join is still replaying: its frames wait in its pending frames.
+    var pending_out: TestJoinerWriter = .{};
+    pending_out.init();
+    const pending = try testMember(alloc, &pending_out);
+    pending.pending = .{ .alloc = alloc };
+    const pending_id = pending.connection_id;
+    try std.testing.expect(try testList(served, pending));
+    const to_pending = try deliverUntilDropped(served, pending_id, frame_bytes, 2 * limit_frames);
+    try std.testing.expect(to_pending > limit_frames - 1);
+    try std.testing.expectEqual(@as(usize, 0), pending_out.frames);
+
+    // A live joiner whose connection's queue is never drained: its client stopped reading.
+    var outbox = frame_writer.Outbox.init(alloc, session_join.RunningCopy.outbox_limit_bytes);
+    defer outbox.deinit();
+    var queued = frame_writer.Writer.initQueued(&outbox);
+    const live = try alloc.create(Member);
+    live.* = .{ .connection_id = connection.newConnectionId(), .writer = &queued, .extensions = .empty, .client_notices = false, .client_compaction = false };
+    const live_id = live.connection_id;
+    try std.testing.expect(try testList(served, live));
+    const to_live = try deliverUntilDropped(served, live_id, frame_bytes, 2 * limit_frames);
+    try std.testing.expect(to_live > limit_frames - 1);
+    try std.testing.expect(queued.stopped());
+
+    // The healthy joiner got every frame, and only it is still listed.
+    try std.testing.expectEqual(to_pending + to_live, healthy.frames);
+    try std.testing.expectEqual(@as(usize, 1), testJoinerCount(served));
     _ = served.retireSession(&handle);
 }

@@ -189,6 +189,36 @@ pub const RunningCopy = struct {
                 .{ @tagName(reason), self.entries.items.len, self.bytes, self.dropped },
             );
         }
+        self.freeAll(alloc);
+    }
+
+    /// Copies every entry, the progress, and the drop count into `out`, which is empty. A join
+    /// copies the copy in its first audience hold and replays it after (s14a3 part 4); the
+    /// caller frees `out` with `deinit`. Bounded by `limit_bytes`.
+    pub fn cloneInto(self: *const RunningCopy, alloc: Allocator, out: *RunningCopy) !void {
+        errdefer out.deinit(alloc);
+        try out.entries.ensureTotalCapacity(alloc, self.entries.items.len);
+        for (self.entries.items) |entry| {
+            if (entry.chunk) |chunk| {
+                out.entries.appendAssumeCapacity(.{ .method = entry.method, .need = entry.need, .with = &.{}, .without = null, .chunk = try dupeUserChunk(alloc, chunk) });
+                continue;
+            }
+            const with = try alloc.dupe(u8, entry.with);
+            errdefer alloc.free(with);
+            const without = if (entry.without) |bytes| try alloc.dupe(u8, bytes) else null;
+            out.entries.appendAssumeCapacity(.{ .method = entry.method, .need = entry.need, .with = with, .without = without });
+        }
+        if (self.progress) |bytes| out.progress = try alloc.dupe(u8, bytes);
+        out.bytes = self.bytes;
+        out.dropped = self.dropped;
+    }
+
+    /// Frees a copy that `cloneInto` made. It traces nothing: the turn's own copy still holds it.
+    pub fn deinit(self: *RunningCopy, alloc: Allocator) void {
+        self.freeAll(alloc);
+    }
+
+    fn freeAll(self: *RunningCopy, alloc: Allocator) void {
         for (self.entries.items) |entry| {
             if (entry.chunk) |chunk| {
                 freeUserChunk(alloc, chunk);
@@ -347,7 +377,83 @@ pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
     return jsonrpc.sessionNotFound("Session is closing; load it again", session_id);
 }
 
-/// The session a join serves, and the connection that asks. The ACP server fills it: its ops act on
+/// The frames a joiner is sent while its join replays (s14a3 part 4): from the first hold, which
+/// lists it as pending, to the second, which moves them into its connection's queue after its
+/// answer. Each host's member record holds one while it is pending, and null once it is live.
+pub const PendingFrames = struct {
+    /// Owns the frames: the member record's allocator, since they outlive the call that adds one.
+    alloc: Allocator,
+    /// Owned frames, in order.
+    frames: std.ArrayList([]u8) = .empty,
+    bytes: usize = 0,
+    /// What it held when it refused a frame, once it has.
+    refused: ?frame_writer.Outbox.Refusal = null,
+
+    pub fn deinit(self: *PendingFrames) void {
+        for (self.frames.items) |frame| self.alloc.free(frame);
+        self.frames.deinit(self.alloc);
+    }
+};
+
+/// Sends one notification to a member from inside an audience hold, never waiting on its client:
+/// into its pending frames while its join replays, or offered to its connection's queue once it
+/// is live. `error.OutboxFull` means the member is past `RunningCopy.outbox_limit_bytes`: the
+/// caller drops it (`traceOutboxFull`). A writer with no queue writes at once, as fx acp's own
+/// standard output does (ruling (b) of R-S14a3-outbox).
+pub fn offerNotificationToMember(pending: *?PendingFrames, writer: *frame_writer.Writer, alloc: Allocator, method: []const u8, params: []const u8) !void {
+    if (pending.*) |*frames| return addPending(frames, .{ .notification = .{ .method = method, .params_json = params } });
+    return writer.offerNotification(alloc, method, params);
+}
+
+/// `offerNotificationToMember` for a request.
+pub fn offerRequestToMember(pending: *?PendingFrames, writer: *frame_writer.Writer, alloc: Allocator, id: jsonrpc.RequestId, method: []const u8, params: []const u8) !void {
+    if (pending.*) |*frames| return addPending(frames, .{ .request = .{ .id = id, .method = method, .params_json = params } });
+    return writer.offerRequest(alloc, id, method, params);
+}
+
+fn addPending(frames: *PendingFrames, frame: jsonrpc.OutgoingFrame) !void {
+    const alloc = frames.alloc;
+    const bytes = try frame_writer.encodeFrame(alloc, frame);
+    if (frames.bytes > 0 and frames.bytes + bytes.len > RunningCopy.outbox_limit_bytes) {
+        frames.refused = .{ .queued_bytes = frames.bytes, .frame_bytes = bytes.len };
+        alloc.free(bytes);
+        return error.OutboxFull;
+    }
+    frames.frames.append(alloc, bytes) catch |err| {
+        alloc.free(bytes);
+        return err;
+    };
+    frames.bytes += bytes.len;
+}
+
+/// Moves a joiner's pending frames into its connection's queue, in order, with `offer`. The
+/// member is live after it. `error.OutboxFull`: the queue refused one, so the member is dropped.
+pub fn movePendingToQueue(pending: *?PendingFrames, writer: *frame_writer.Writer) !void {
+    var frames = pending.* orelse return;
+    pending.* = null;
+    defer frames.deinit();
+    for (frames.frames.items) |frame| try writer.offerEncoded(frame);
+}
+
+/// Traces a member dropped because its pending frames or its connection's queue passed the limit,
+/// with what was queued and the frame that did not fit.
+pub fn traceOutboxFull(session_id: []const u8, connection_id: ConnectionId, pending: ?PendingFrames, writer: *frame_writer.Writer) void {
+    const refused: frame_writer.Outbox.Refusal = (if (pending) |frames| frames.refused else null) orelse writer.refusal() orelse .{ .queued_bytes = 0, .frame_bytes = 0 };
+    debug_trace.logf(
+        "acp",
+        "event=follower_dropped session={s} connection={d} reason=outbox_full bytes={d} dropped_bytes={d}",
+        .{ session_id, connection.clientNumber(connection_id), refused.queued_bytes, refused.frame_bytes },
+    );
+}
+
+/// A permission question a join gives its joiner: claimed in the first hold, written before the
+/// answer. `params` is owned by the join's allocator.
+pub const ClaimedQuestion = struct {
+    request_id: u64,
+    params: []u8,
+};
+
+/// The session a join serves, and the connection that asks. Each host fills it: its ops act on
 /// the session's locks, its member list, and its connection records, which this file never names.
 pub const View = struct {
     context: *anyopaque,
@@ -359,31 +465,62 @@ pub const View = struct {
     /// The allocator that owns member records.
     member_alloc: Allocator,
 
+    /// The ops marked "hold" run with the audience lock held, and only touch memory there.
     pub const Ops = struct {
-        lock_write: *const fn (ctx: *anyopaque) void,
-        unlock_write: *const fn (ctx: *anyopaque) void,
         lock_audience: *const fn (ctx: *anyopaque) void,
         unlock_audience: *const fn (ctx: *anyopaque) void,
+        /// Hold.
         close_decided: *const fn (ctx: *anyopaque) bool,
+        /// Hold.
         reserve_member: *const fn (ctx: *anyopaque) Allocator.Error!void,
         make_joiner: *const fn (ctx: *anyopaque, alloc: Allocator) anyerror!Joiner,
+        /// Frees a joiner that is not listed.
         destroy_joiner: *const fn (ctx: *anyopaque, joiner: Joiner) void,
-        list_joiner: *const fn (ctx: *anyopaque, joiner: Joiner) bool,
+        /// Hold: lists the joiner as pending, owned by the audience from here on. False when its
+        /// connection is listed already.
+        list_pending: *const fn (ctx: *anyopaque, joiner: Joiner) bool,
+        /// Hold: takes the connection's record out and frees it.
         unlist_joiner: *const fn (ctx: *anyopaque, connection_id: ConnectionId) void,
-        add_membership: *const fn (ctx: *anyopaque, joiner: Joiner) void,
+        /// Hold: the count of records in the session's log, where the walk stops.
+        record_position: *const fn (ctx: *anyopaque) u64,
+        /// Hold: the state a joiner that lists `sh.fx/sessionState` is told.
+        capture_state: *const fn (ctx: *anyopaque) sh_fx.SessionState,
+        /// Hold: claims the open permission question for the joiner, if one is open.
+        claim_open_permission: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!?ClaimedQuestion,
+        /// Writes a claimed question to the joiner; a failure gives up the claim.
+        write_open_permission: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator, question: ClaimedQuestion) anyerror!void,
         drop_open_permission: *const fn (ctx: *anyopaque, connection_id: ConnectionId) void,
-        offer_open_permission: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!void,
-        write_state: *const fn (ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void,
+        /// Hold: moves the joiner's pending frames into its connection's queue and makes it live.
+        /// False when it is no longer listed, or was dropped because its queue refused a frame.
+        go_live: *const fn (ctx: *anyopaque, joiner: Joiner) bool,
+        /// Hold.
+        add_membership: *const fn (ctx: *anyopaque, joiner: Joiner) void,
+        /// Hold.
         flush_clients_list: *const fn (ctx: *anyopaque) void,
-        send_saved_history: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!void,
+        /// Hold, after the flush that tells the others: the list the joiner gets after its replay
+        /// and before its answer (`src/protocol/spec/sh-fx.md`, the clients list), or null when it
+        /// lists no `sh.fx/sessionClients`. The joiner gets no list from a flush until it is live.
+        capture_clients_list: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!?[]u8,
+        /// The saved turns up to the log's record `position`, with no lock held.
+        send_saved_history: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator, position: u64) anyerror!void,
         send_session_info: *const fn (ctx: *anyopaque, joiner: Joiner, alloc: Allocator) anyerror!void,
     };
 };
 
 /// Joins the session of `view` for the connection `view.writer` belongs to. The caller holds
-/// nothing. A load replays what it needs first: the saved turns, the session info, then the running
-/// copy. Then the state for the opener, the open permission question, and the listing; the answer is
-/// written after the replay and before the first live update, and the clients list goes out before it.
+/// nothing. No client write runs while the audience lock is held, so a thread that takes it, such
+/// as the TUI's UI thread at a commit, never waits on a client (s14a3 part 4;
+/// `tests/tla/acp/AcpJoin.tla` NoWriteUnderHold, EachFrameOnceInOrder):
+/// 1. A short hold: the joiner is listed as pending, the log's position and the running copy are
+///    recorded, an open permission question is claimed for it, the others get the clients list,
+///    and the joiner's own list is built. Live frames from here on wait in its pending frames.
+/// 2. No lock: a load writes the saved turns up to that position, the session info, and the copy
+///    as it was; then the state, the claimed question, and the clients list. These writes wait
+///    only on this connection's own queue.
+/// 3. The answer.
+/// 4. A short hold: the pending frames move into the connection's queue, the joiner is live, and
+///    a clients list that changed since step 1 goes out.
+/// A join that fails after step 1 unlists its joiner in a short hold.
 pub fn joinSession(
     view: View,
     alloc: Allocator,
@@ -395,43 +532,75 @@ pub fn joinSession(
     if (comptime !follow_supported) return;
     const ops = view.ops;
     const ctx = view.context;
-    if (kind.replaysHistory()) ops.lock_write(ctx);
-    defer if (kind.replaysHistory()) ops.unlock_write(ctx);
-    ops.lock_audience(ctx);
-    defer ops.unlock_audience(ctx);
-    // The decision to close is made in a hold of the audience lock, so a join either comes before it,
-    // and the closer sees this member, or sees the mark and is refused.
-    if (ops.close_decided(ctx)) return view.writer.writeError(alloc, request_id, closingSessionRefused(view.session_id));
-    // The joiner's record is made first: the replay writes through it while the audience lock is held.
-    try ops.reserve_member(ctx);
-    const joiner = try ops.make_joiner(ctx, view.member_alloc);
+    var copy: RunningCopy = .{};
+    defer copy.deinit(alloc);
+    var position: u64 = 0;
+    var state: sh_fx.SessionState = .idle;
+    var question: ?ClaimedQuestion = null;
+    defer if (question) |claimed| alloc.free(claimed.params);
+    var clients: ?[]u8 = null;
+    defer if (clients) |bytes| alloc.free(bytes);
     var listed = false;
-    errdefer if (!listed) ops.destroy_joiner(ctx, joiner);
-    if (kind.replaysHistory()) {
-        try ops.send_saved_history(ctx, joiner, alloc);
-        try ops.send_session_info(ctx, joiner, alloc);
-        try replayRunningCopy(joiner, alloc, view.session_id, view.running_copy);
-    }
-    // The current state, after the replay and before an open permission request and the answer.
-    try ops.write_state(ctx, joiner.writer, joiner.extensions, alloc);
-    try ops.offer_open_permission(ctx, joiner, alloc);
-    errdefer ops.drop_open_permission(ctx, joiner.connection_id);
-    if (!ops.list_joiner(ctx, joiner)) {
-        // A connection that is already listed gets its answer and no second membership.
-        ops.drop_open_permission(ctx, joiner.connection_id);
-        try view.writer.writeResponse(alloc, request_id, answer);
-        ops.destroy_joiner(ctx, joiner);
-        return;
-    }
-    listed = true;
-    errdefer {
+    const made_joiner: ?Joiner = joiner: {
+        ops.lock_audience(ctx);
+        defer ops.unlock_audience(ctx);
+        // The decision to close is made in a hold of the audience lock, so a join either comes
+        // before it, and the closer sees this member, or sees the mark and is refused.
+        if (ops.close_decided(ctx)) break :joiner null;
+        try ops.reserve_member(ctx);
+        const made = try ops.make_joiner(ctx, view.member_alloc);
+        errdefer if (!listed) ops.destroy_joiner(ctx, made);
+        if (kind.replaysHistory()) {
+            position = ops.record_position(ctx);
+            try view.running_copy.cloneInto(alloc, &copy);
+        }
+        state = ops.capture_state(ctx);
+        listed = ops.list_pending(ctx, made);
+        errdefer if (listed) ops.unlist_joiner(ctx, made.connection_id);
+        if (listed) {
+            question = try ops.claim_open_permission(ctx, made, alloc);
+            // The others learn of the joiner now, as before its answer.
+            ops.flush_clients_list(ctx);
+            clients = try ops.capture_clients_list(ctx, made, alloc);
+        }
+        break :joiner made;
+    };
+    const joiner = made_joiner orelse return view.writer.writeError(alloc, request_id, closingSessionRefused(view.session_id));
+    // A connection that is listed already gets the replay and its answer, and no second membership.
+    defer if (!listed) ops.destroy_joiner(ctx, joiner);
+    errdefer if (listed) {
+        if (question != null) ops.drop_open_permission(ctx, joiner.connection_id);
+        ops.lock_audience(ctx);
+        defer ops.unlock_audience(ctx);
         ops.unlist_joiner(ctx, joiner.connection_id);
         ops.flush_clients_list(ctx);
+    };
+    if (kind.replaysHistory()) {
+        try ops.send_saved_history(ctx, joiner, alloc, position);
+        try ops.send_session_info(ctx, joiner, alloc);
+        try replayRunningCopy(joiner, alloc, view.session_id, &copy);
     }
-    // The joiner is listed before its answer, so the list that names it goes out first.
-    ops.flush_clients_list(ctx);
+    // The state, after the replay and before an open permission request and the answer.
+    if (joiner.extensions.contains(.session_state)) {
+        var params: std.Io.Writer.Allocating = .init(alloc);
+        defer params.deinit();
+        try sh_fx.writeStateUpdateParams(&params.writer, view.session_id, state, null);
+        try joiner.writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
+    }
+    if (question) |claimed| {
+        question = null;
+        defer alloc.free(claimed.params);
+        try ops.write_open_permission(ctx, joiner, alloc, claimed);
+    }
+    if (clients) |bytes| try joiner.writer.writeNotification(alloc, sh_fx.method.session_clients_update, bytes);
     try view.writer.writeResponse(alloc, request_id, answer);
+    if (!listed) return;
+    ops.lock_audience(ctx);
+    defer ops.unlock_audience(ctx);
+    // A retire or a failed delivery may have dropped it meanwhile; it then gets nothing more.
+    if (!ops.go_live(ctx, joiner)) return;
     ops.add_membership(ctx, joiner);
+    ops.flush_clients_list(ctx);
 }
 
 /// The configuration values that a session's answer shows. The host reads them under its locks.

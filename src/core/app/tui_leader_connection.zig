@@ -257,12 +257,6 @@ const Join = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    // The TUI's commit releases the copy in one hold of the audience lock, which the join holds
-    // for its whole replay, so the join takes no write lock of its own.
-    fn lockWrite(_: *anyopaque) void {}
-
-    fn unlockWrite(_: *anyopaque) void {}
-
     fn lockAudience(ctx: *anyopaque) void {
         of(ctx).entry.audience.lockUncancelable(io_mod.getIo());
     }
@@ -299,11 +293,33 @@ const Join = struct {
     }
 
     fn destroyJoiner(ctx: *anyopaque, joiner: session_join.Joiner) void {
-        of(ctx).connection.served.session.alloc.destroy(memberOf(joiner));
+        memberOf(joiner).destroy(of(ctx).connection.served.session.alloc);
     }
 
-    fn listJoiner(ctx: *anyopaque, joiner: session_join.Joiner) bool {
-        return of(ctx).entry.joiners.listLocked(memberOf(joiner));
+    fn listPending(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+        const member = memberOf(joiner);
+        member.pending = .{ .alloc = of(ctx).connection.served.session.alloc };
+        return of(ctx).entry.joiners.listLocked(member);
+    }
+
+    /// The TUI's commit saves the turn in a hold of this audience lock (`ServedSession.holdForCommit`),
+    /// so the count read here falls between saved turns.
+    fn recordPosition(ctx: *anyopaque) u64 {
+        return of(ctx).entry.handle.recordCount();
+    }
+
+    fn captureState(ctx: *anyopaque) sh_fx.SessionState {
+        return of(ctx).state;
+    }
+
+    // The TUI sends no list of clients yet.
+    fn captureClientsList(_: *anyopaque, _: session_join.Joiner, _: Allocator) anyerror!?[]u8 {
+        return null;
+    }
+
+    fn goLive(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+        const self = of(ctx);
+        return self.entry.joiners.goLiveLocked(self.connection.served.session.alloc, self.entry.id, joiner.connection_id);
     }
 
     fn unlistJoiner(ctx: *anyopaque, connection_id: connection.ConnectionId) void {
@@ -318,24 +334,19 @@ const Join = struct {
     // A joiner answers no permission question of the TUI's (S12).
     fn dropOpenPermission(_: *anyopaque, _: connection.ConnectionId) void {}
 
-    fn offerOpenPermission(_: *anyopaque, _: session_join.Joiner, _: Allocator) anyerror!void {}
-
-    fn writeState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
-        if (!extensions.contains(.session_state)) return;
-        const self = of(ctx);
-        var params: std.Io.Writer.Allocating = .init(alloc);
-        defer params.deinit();
-        try sh_fx.writeStateUpdateParams(&params.writer, self.entry.id, self.state, null);
-        try writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
+    fn claimOpenPermission(_: *anyopaque, _: session_join.Joiner, _: Allocator) anyerror!?session_join.ClaimedQuestion {
+        return null;
     }
+
+    fn writeOpenPermission(_: *anyopaque, _: session_join.Joiner, _: Allocator, _: session_join.ClaimedQuestion) anyerror!void {}
 
     fn flushClientsList(_: *anyopaque) void {}
 
-    fn sendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    fn sendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator, position: u64) anyerror!void {
         const self = of(ctx);
         var sources: agent_tool_presentation.ReplayedSavedOutputSources = .{};
         defer sources.deinit(alloc);
-        var host: ReplayHost = .{ .alloc = alloc, .saved = self.entry.handle, .workspace_root = self.entry.folder, .sources = &sources };
+        var host: ReplayHost = .{ .alloc = alloc, .saved = self.entry.handle, .position = position, .workspace_root = self.entry.folder, .sources = &sources };
         return history_replay.sendSavedHistory(host.view(self.entry.id, joiner), alloc);
     }
 
@@ -356,20 +367,22 @@ const Join = struct {
 };
 
 const join_ops: session_join.View.Ops = .{
-    .lock_write = Join.lockWrite,
-    .unlock_write = Join.unlockWrite,
     .lock_audience = Join.lockAudience,
     .unlock_audience = Join.unlockAudience,
     .close_decided = Join.closeDecided,
     .reserve_member = Join.reserveMember,
     .make_joiner = Join.makeJoiner,
     .destroy_joiner = Join.destroyJoiner,
-    .list_joiner = Join.listJoiner,
+    .list_pending = Join.listPending,
     .unlist_joiner = Join.unlistJoiner,
-    .add_membership = Join.addMembership,
+    .record_position = Join.recordPosition,
+    .capture_state = Join.captureState,
+    .claim_open_permission = Join.claimOpenPermission,
+    .write_open_permission = Join.writeOpenPermission,
     .drop_open_permission = Join.dropOpenPermission,
-    .offer_open_permission = Join.offerOpenPermission,
-    .write_state = Join.writeState,
+    .go_live = Join.goLive,
+    .capture_clients_list = Join.captureClientsList,
+    .add_membership = Join.addMembership,
     .flush_clients_list = Join.flushClientsList,
     .send_saved_history = Join.sendSavedHistory,
     .send_session_info = Join.sendSessionInfo,
@@ -383,6 +396,8 @@ const ReplayHost = struct {
     /// Owns the entries `sources` records.
     alloc: Allocator,
     saved: *session_adapter.Session,
+    /// The log's record count the join recorded: the walk reads no record after it.
+    position: u64,
     workspace_root: []const u8,
     sources: *agent_tool_presentation.ReplayedSavedOutputSources,
 
@@ -407,7 +422,8 @@ const ReplayHost = struct {
     }
 
     fn visitHistory(ctx: *anyopaque, alloc: Allocator, walk: *history_replay.HistoryWalk) anyerror!void {
-        return of(ctx).saved.visitHistory(alloc, walk);
+        const self = of(ctx);
+        return self.saved.visitHistoryUpTo(alloc, self.position, walk);
     }
 
     fn displayTarget(ctx: *anyopaque, arena: Allocator, registry: tool_dispatch.Registry, call: types.ToolCall) anyerror!?[]const u8 {
@@ -710,7 +726,7 @@ test "TUI leader: a saved log replays to a joiner with the same bytes as fx acp'
         };
         var sources: agent_tool_presentation.ReplayedSavedOutputSources = .{};
         defer sources.deinit(alloc);
-        var host: ReplayHost = .{ .alloc = alloc, .saved = served.v2, .workspace_root = served.root, .sources = &sources };
+        var host: ReplayHost = .{ .alloc = alloc, .saved = served.v2, .position = served.v2.recordCount(), .workspace_root = served.root, .sources = &sources };
         try history_replay.sendSavedHistory(host.view(served.v2.id(), joiner), alloc);
 
         var acp_capture: TestCapture = .{};
@@ -787,4 +803,134 @@ test "TUI leader: a connection that ends while another joins does not deadlock w
     join_thread.join();
     leave_thread.join();
     try std.testing.expect(io_mod.milliTimestamp() - opened < 1000);
+}
+
+/// The longest the UI thread may wait for an audience hold while a joiner is slow. A hold only
+/// touches memory (s14a3 part 4), so tens of ms leave room for a loaded scheduler and stay far
+/// below the per-frame send limit that a client write under the hold would wait for.
+const max_ui_hold_wait_ms = 50;
+
+/// Commits `turns` text turns, each with an assistant reply of `reply_bytes`, so a replay of the
+/// log is larger than the connection's queue and the socket's buffers together.
+fn commitLargeLog(arena: Allocator, v2: *session_adapter.Session, turns: usize, reply_bytes: usize) !void {
+    const reply = try arena.alloc(u8, reply_bytes);
+    @memset(reply, 'a');
+    for (0..turns) |_| try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = try arena.dupe(u8, "Go.") },
+        .assistant = reply,
+    } }, types.ConversationLanguage.default());
+}
+
+/// Connects to `leader`, sends initialize and a load of `session_id`, and reads until the first
+/// replayed update arrived, so the join is in its replay.
+fn startStalledJoin(io: std.Io, alloc: Allocator, leader: *leader_mod.Leader, session_id: []const u8) !std.Io.net.Stream {
+    const address = try std.Io.net.UnixAddress.init(leader.socket_path);
+    const client = try address.connect(io);
+    errdefer client.close(io);
+    const load = try loadLine(alloc, session_id);
+    defer alloc.free(load);
+    const lines = try std.mem.concat(alloc, u8, &.{ initializeLine(""), load });
+    defer alloc.free(lines);
+    var send_buffer: [1024]u8 = undefined;
+    var send = client.writer(io, &send_buffer);
+    try send.interface.writeAll(lines);
+    try send.interface.flush();
+    var seen: std.ArrayList(u8) = .empty;
+    defer seen.deinit(alloc);
+    var buffer: [4096]u8 = undefined;
+    while (std.mem.find(u8, seen.items, "session/update") == null) {
+        const n = try std.posix.read(client.socket.handle, &buffer);
+        if (n == 0) return error.EndOfStream;
+        try seen.appendSlice(alloc, buffer[0..n]);
+    }
+    return client;
+}
+
+/// The UI thread's two audience holds, a delivery of one large turn update and a commit's hold,
+/// and the longer of their waits in ms. The update is larger than any replayed frame, so it never
+/// fits into a queue that a replay has filled.
+fn uiHoldWait(served: *TestServed) !i64 {
+    const alloc = std.testing.allocator;
+    const params = try alloc.alloc(u8, 256 * 1024);
+    defer alloc.free(params);
+    @memset(params, ' ');
+    params[0] = '{';
+    params[params.len - 1] = '}';
+    const entry = served.session.current.?;
+    const started = io_mod.milliTimestamp();
+    served.session.deliver(entry, alloc, "session/update", .none, params, null);
+    const delivered = io_mod.milliTimestamp();
+    const hold = served.session.holdForCommit(served.v2);
+    const held = io_mod.milliTimestamp();
+    hold.finish(false);
+    return @max(delivered - started, held - delivered);
+}
+
+/// Measures the UI thread's holds in `rounds` rounds paced `gap_ms` apart, while the joiner is slow,
+/// and fails on the first one past `max_ui_hold_wait_ms`.
+fn expectShortUiHolds(served: *TestServed, rounds: usize, gap_ms: u64) !void {
+    for (0..rounds) |_| {
+        const waited = try uiHoldWait(served);
+        if (waited >= max_ui_hold_wait_ms) {
+            std.debug.print("the UI thread waited {d} ms for an audience hold\n", .{waited});
+            return error.UiWaitedOnJoiner;
+        }
+        io_mod.sleep(gap_ms * std.time.ns_per_ms);
+    }
+}
+
+test "TUI leader: while a joiner stops reading mid-replay, the UI thread's holds wait less than max_ui_hold_wait_ms" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try commitLargeLog(arena_state.allocator(), served.v2, 400, 16 * 1024);
+    const leader = try leader_mod.Leader.start(alloc, io, null, served.served.runner());
+    defer leader.stop(io);
+    const client = try startStalledJoin(io, alloc, leader, served.v2.id());
+    defer client.close(io);
+    // The client reads nothing more: the join's writes fill its queue and wait for room.
+    try expectShortUiHolds(&served, 8, 100);
+}
+
+const TrickleReader = struct {
+    fd: std.posix.socket_t,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    /// Reads 16 KiB every 400 ms: each frame still leaves inside its send limit.
+    fn run(self: *TrickleReader) void {
+        var buffer: [16 * 1024]u8 = undefined;
+        while (!self.stop.load(.acquire)) {
+            const n = std.posix.read(self.fd, &buffer) catch return;
+            if (n == 0) return;
+            io_mod.sleep(400 * std.time.ns_per_ms);
+        }
+    }
+};
+
+test "TUI leader: while a joiner reads slowly mid-replay, the UI thread's holds wait less than max_ui_hold_wait_ms" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try commitLargeLog(arena_state.allocator(), served.v2, 400, 16 * 1024);
+    const leader = try leader_mod.Leader.start(alloc, io, null, served.served.runner());
+    defer leader.stop(io);
+    const client = try startStalledJoin(io, alloc, leader, served.v2.id());
+    defer client.close(io);
+    var trickle: TrickleReader = .{ .fd = client.socket.handle };
+    const reader = try std.Thread.spawn(.{}, TrickleReader.run, .{&trickle});
+    defer {
+        trickle.stop.store(true, .release);
+        // A failed shutdown means the socket is gone already, and the reader's read ends anyway.
+        _ = std.c.shutdown(client.socket.handle, std.c.SHUT.RDWR);
+        reader.join();
+    }
+    try expectShortUiHolds(&served, 8, 200);
 }
