@@ -317,8 +317,18 @@ function classify(c: SubscriptionCase, exit: number | null, signal: string | nul
   return "unknown";
 }
 
+// The case's folder goes on every path: fakes that fail to start, a stop that
+// throws, and a normal end.
 async function runSubscriptionCase(c: SubscriptionCase, helpers: any, scratch: string): Promise<Observation> {
   const root = mkdtempSync(join(scratch, `${c.id}-`));
+  try {
+    return await runSubscriptionCaseIn(root, c, helpers);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runSubscriptionCaseIn(root: string, c: SubscriptionCase, helpers: any): Promise<Observation> {
   const home = join(root, "home");
   const tmp = join(root, "tmp");
   mkdirSync(home, { recursive: true });
@@ -369,7 +379,6 @@ async function runSubscriptionCase(c: SubscriptionCase, helpers: any, scratch: s
     };
   } finally {
     fakes.stop();
-    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -479,8 +488,17 @@ function classifyMcp(exit: number | null, signal: string | null, stdout: string,
   return "unknown";
 }
 
+// The case's folder goes on every path, as in runSubscriptionCase.
 async function runMcpCase(c: McpCase, scratch: string): Promise<Observation> {
   const root = mkdtempSync(join(scratch, `${c.id}-`));
+  try {
+    return await runMcpCaseIn(root, c);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runMcpCaseIn(root: string, c: McpCase): Promise<Observation> {
   const home = join(root, "home");
   const tmp = join(root, "tmp");
   mkdirSync(home, { recursive: true });
@@ -542,7 +560,6 @@ async function runMcpCase(c: McpCase, scratch: string): Promise<Observation> {
     };
   } finally {
     fakes.stop();
-    rmSync(root, { recursive: true, force: true });
   }
 }
 
