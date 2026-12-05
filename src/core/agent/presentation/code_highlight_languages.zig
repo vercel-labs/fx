@@ -12,7 +12,44 @@ pub const BlockComment = struct {
     end: []const u8,
 };
 
-pub const Detection = enum {
+const BlockCommentKind = enum(u8) {
+    none,
+    c_style,
+    xml,
+    powershell,
+    haskell,
+    lua,
+
+    fn fromSpec(spec: ?*const BlockComment) BlockCommentKind {
+        const delimiters = spec orelse return .none;
+        if (std.mem.eql(u8, delimiters.start, "/*") and std.mem.eql(u8, delimiters.end, "*/")) return .c_style;
+        if (std.mem.eql(u8, delimiters.start, "<!--") and std.mem.eql(u8, delimiters.end, "-->")) return .xml;
+        if (std.mem.eql(u8, delimiters.start, "<#") and std.mem.eql(u8, delimiters.end, "#>")) return .powershell;
+        if (std.mem.eql(u8, delimiters.start, "{-") and std.mem.eql(u8, delimiters.end, "-}")) return .haskell;
+        if (std.mem.eql(u8, delimiters.start, "--[[") and std.mem.eql(u8, delimiters.end, "]]")) return .lua;
+        @compileError("unsupported block comment delimiter pair");
+    }
+
+    fn comment(self: BlockCommentKind) ?BlockComment {
+        const table = [_]struct { start_off: u8, start_len: u8, end_off: u8, end_len: u8 }{
+            .{ .start_off = 0, .start_len = 2, .end_off = 2, .end_len = 2 }, // /* */
+            .{ .start_off = 4, .start_len = 4, .end_off = 8, .end_len = 3 }, // <!-- -->
+            .{ .start_off = 11, .start_len = 2, .end_off = 13, .end_len = 2 }, // <# #>
+            .{ .start_off = 15, .start_len = 2, .end_off = 17, .end_len = 2 }, // {- -}
+            .{ .start_off = 19, .start_len = 4, .end_off = 23, .end_len = 2 }, // --[[ ]]
+        };
+        const bytes = "/**/" ++ "<!---->" ++ "<##>" ++ "{--}" ++ "--[[]]";
+        const idx = @backingInt(self);
+        if (idx == 0) return null;
+        const entry = table[idx - 1];
+        return .{
+            .start = bytes[entry.start_off..][0..entry.start_len],
+            .end = bytes[entry.end_off..][0..entry.end_len],
+        };
+    }
+};
+
+pub const Detection = enum(u8) {
     none,
     typescript_assertion,
     json,
@@ -25,34 +62,94 @@ pub const Detection = enum {
     diff_patch,
 };
 
-pub const Profile = struct {
+const ProfileSpec = struct {
     label: []const u8,
     aliases: []const u8,
     line_comments: []const u8 = "",
     block_comment: ?*const BlockComment = null,
     quotes: []const u8 = &.{},
-    /// Characters colored as operator runs in the keyword color.
     operators: []const u8 = &.{},
-    /// `$name`-style variables take the keyword color.
     dollar_vars: bool = false,
-    /// A dash at a word boundary opens a flag token (`-n`, `--json`) in the
-    /// number color.
     dash_flags: bool = false,
-    /// The first word of each command (after start, a pipe or logical
-    /// operator, `;`, `&`, `$(`, or a control keyword) takes the keyword
-    /// color. Mirrors how the bash grammar scopes command words vs arguments.
     command_words: bool = false,
-    /// When false, bare number arguments stay plain and only file
-    /// descriptors glued to a redirect take the number color.
     bare_numbers: bool = true,
-    /// Diff patches paint line-wise (+/-, hunks, file headers) instead of
-    /// running the tokenizer.
     diff_lines: bool = false,
     keywords: []const u8 = "",
     literals: []const u8 = "",
     keyword_case: KeywordCase = .sensitive,
     detection: Detection = .none,
 };
+
+pub const Profile = struct {
+    label_off: u16,
+    aliases_off: u16,
+    line_comments_off: u16,
+    quotes_off: u16,
+    operators_off: u16,
+    keywords_off: u16,
+    literals_off: u16,
+    keywords_len: u16,
+    literals_len: u16,
+    label_len: u8,
+    aliases_len: u8,
+    line_comments_len: u8,
+    quotes_len: u8,
+    operators_len: u8,
+    block_comment_kind: BlockCommentKind,
+    keyword_case: KeywordCase,
+    detection: Detection,
+    /// `$name`-style variables take the keyword color.
+    dollar_vars: bool,
+    /// A dash at a word boundary opens a flag token (`-n`, `--json`) in the
+    /// number color.
+    dash_flags: bool,
+    /// The first word of each command (after start, a pipe or logical
+    /// operator, `;`, `&`, `$(`, or a control keyword) takes the keyword
+    /// color. Mirrors how the bash grammar scopes command words vs arguments.
+    command_words: bool,
+    /// When false, bare number arguments stay plain and only file
+    /// descriptors glued to a redirect take the number color.
+    bare_numbers: bool,
+    /// Diff patches paint line-wise (+/-, hunks, file headers) instead of
+    /// running the tokenizer.
+    diff_lines: bool,
+
+    pub fn label(self: Profile) []const u8 {
+        return poolSlice(self.label_off, self.label_len);
+    }
+
+    pub fn aliases(self: Profile) []const u8 {
+        return poolSlice(self.aliases_off, self.aliases_len);
+    }
+
+    pub fn lineComments(self: Profile) []const u8 {
+        return poolSlice(self.line_comments_off, self.line_comments_len);
+    }
+
+    pub fn blockComment(self: Profile) ?BlockComment {
+        return self.block_comment_kind.comment();
+    }
+
+    pub fn quotes(self: Profile) []const u8 {
+        return poolSlice(self.quotes_off, self.quotes_len);
+    }
+
+    pub fn operators(self: Profile) []const u8 {
+        return poolSlice(self.operators_off, self.operators_len);
+    }
+
+    pub fn keywords(self: Profile) []const u8 {
+        return poolSlice(self.keywords_off, self.keywords_len);
+    }
+
+    pub fn literals(self: Profile) []const u8 {
+        return poolSlice(self.literals_off, self.literals_len);
+    }
+};
+
+fn poolSlice(off: u16, len: usize) []const u8 {
+    return pool[off..][0..len];
+}
 
 const double_quote = &[_]u8{'"'};
 const double_single_quotes = &[_]u8{ '"', '\'' };
@@ -68,7 +165,7 @@ fn packedWordsLen(comptime words: anytype) usize {
     return len;
 }
 
-fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
+pub fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
     @setEvalBranchQuota(100_000);
     var result: [packedWordsLen(words)]u8 = undefined;
     comptime var offset: usize = 0;
@@ -83,7 +180,7 @@ fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
 
 test "packed syntax words retain exact boundaries" {
     for (profiles) |profile| {
-        for ([_][]const u8{ profile.aliases, profile.line_comments, profile.keywords, profile.literals }) |words| {
+        for ([_][]const u8{ profile.aliases(), profile.lineComments(), profile.keywords(), profile.literals() }) |words| {
             var offset: usize = 0;
             while (offset < words.len) {
                 const len = words[offset];
@@ -98,7 +195,7 @@ test "packed syntax words retain exact boundaries" {
     }
 }
 
-const profiles = [_]Profile{
+const profile_specs = [_]ProfileSpec{
     .{
         .label = "zig",
         .aliases = &packWords(.{"zig"}),
@@ -432,13 +529,93 @@ const profiles = [_]Profile{
     },
 };
 
+fn rawPoolCapacity(comptime specs: []const ProfileSpec) usize {
+    var total: usize = 0;
+    for (specs) |spec| {
+        total += spec.label.len + spec.aliases.len + spec.line_comments.len +
+            spec.quotes.len + spec.operators.len + spec.keywords.len + spec.literals.len;
+    }
+    return total;
+}
+
+fn packProfileTable(comptime specs: []const ProfileSpec) struct {
+    blob_len: usize,
+    blob: [rawPoolCapacity(specs)]u8,
+    entries: [specs.len]Profile,
+} {
+    @setEvalBranchQuota(2_000_000);
+    var blob: [rawPoolCapacity(specs)]u8 = undefined;
+    var blob_len: usize = 0;
+    var entries: [specs.len]Profile = undefined;
+
+    const intern = struct {
+        fn put(buf: []u8, len: *usize, bytes: []const u8) u16 {
+            if (bytes.len == 0) return 0;
+            if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
+                return @intCast(existing);
+            }
+            const off = len.*;
+            if (off + bytes.len > std.math.maxInt(u16)) @compileError("packed language pool exceeds u16");
+            @memcpy(buf[off..][0..bytes.len], bytes);
+            len.* = off + bytes.len;
+            return @intCast(off);
+        }
+    }.put;
+
+    for (specs, 0..) |spec, i| {
+        if (spec.label.len > std.math.maxInt(u8)) @compileError("profile label exceeds u8");
+        if (spec.aliases.len > std.math.maxInt(u8)) @compileError("profile aliases exceed u8");
+        if (spec.line_comments.len > std.math.maxInt(u8)) @compileError("profile line_comments exceed u8");
+        if (spec.quotes.len > std.math.maxInt(u8)) @compileError("profile quotes exceed u8");
+        if (spec.operators.len > std.math.maxInt(u8)) @compileError("profile operators exceed u8");
+        if (spec.keywords.len > std.math.maxInt(u16)) @compileError("profile keywords exceed u16");
+        if (spec.literals.len > std.math.maxInt(u16)) @compileError("profile literals exceed u16");
+
+        entries[i] = .{
+            .label_off = intern(&blob, &blob_len, spec.label),
+            .aliases_off = intern(&blob, &blob_len, spec.aliases),
+            .line_comments_off = intern(&blob, &blob_len, spec.line_comments),
+            .quotes_off = intern(&blob, &blob_len, spec.quotes),
+            .operators_off = intern(&blob, &blob_len, spec.operators),
+            .keywords_off = intern(&blob, &blob_len, spec.keywords),
+            .literals_off = intern(&blob, &blob_len, spec.literals),
+            .keywords_len = @intCast(spec.keywords.len),
+            .literals_len = @intCast(spec.literals.len),
+            .label_len = @intCast(spec.label.len),
+            .aliases_len = @intCast(spec.aliases.len),
+            .line_comments_len = @intCast(spec.line_comments.len),
+            .quotes_len = @intCast(spec.quotes.len),
+            .operators_len = @intCast(spec.operators.len),
+            .block_comment_kind = BlockCommentKind.fromSpec(spec.block_comment),
+            .keyword_case = spec.keyword_case,
+            .detection = spec.detection,
+            .dollar_vars = spec.dollar_vars,
+            .dash_flags = spec.dash_flags,
+            .command_words = spec.command_words,
+            .bare_numbers = spec.bare_numbers,
+            .diff_lines = spec.diff_lines,
+        };
+    }
+
+    return .{
+        .blob_len = blob_len,
+        .blob = blob,
+        .entries = entries,
+    };
+}
+
+const packed_table = packProfileTable(&profile_specs);
+const pool: [packed_table.blob_len]u8 = packed_table.blob[0..packed_table.blob_len].*;
+const profiles: [profile_specs.len]Profile = packed_table.entries;
+
 pub fn resolve(label: []const u8) ?*const Profile {
     for (&profiles) |*profile| {
+        const alias_bytes = profile.aliases();
         var offset: usize = 0;
-        while (offset < profile.aliases.len) {
-            const len = profile.aliases[offset];
+        while (offset < alias_bytes.len) {
+            const len = alias_bytes[offset];
             offset += 1;
-            const alias = profile.aliases[offset..][0..len];
+            const alias = alias_bytes[offset..][0..len];
             offset += len;
             if (std.ascii.eqlIgnoreCase(label, alias)) return profile;
         }
@@ -562,7 +739,7 @@ test "TypeScript assertions infer the canonical TypeScript label" {
     const source =
         "const hook = await resumeHook(token, { cleanup: true } as CleanupSignal);";
 
-    try std.testing.expectEqualStrings("ts", infer(std.testing.allocator, source).?.label);
+    try std.testing.expectEqualStrings("ts", infer(std.testing.allocator, source).?.label());
     try std.testing.expect(infer(std.testing.allocator, "const value = 1;") == null);
     try std.testing.expect(infer(std.testing.allocator, "const value = {} as cleanupSignal;") == null);
 }
@@ -582,10 +759,10 @@ test "supported code fence labels resolve case insensitively" {
         .{ .label = "zsh", .profile = "sh" },
         .{ .label = "Shell", .profile = "sh" },
     };
-    for (cases) |case| try std.testing.expectEqualStrings(case.profile, resolve(case.label).?.label);
+    for (cases) |case| try std.testing.expectEqualStrings(case.profile, resolve(case.label).?.label());
     try std.testing.expect(resolve("") == null);
     // text resolves to a deliberate plain profile; rendering stays byte-identical.
-    try std.testing.expectEqualStrings("text", resolve("text").?.label);
+    try std.testing.expectEqualStrings("text", resolve("text").?.label());
 }
 
 test "expanded code fence labels resolve through the language registry" {
@@ -606,7 +783,7 @@ test "expanded code fence labels resolve through the language registry" {
         .{ .label = "hcl", .profile = "hcl" },               .{ .label = "terraform", .profile = "hcl" },
         .{ .label = "tf", .profile = "hcl" },
     };
-    for (cases) |case| try std.testing.expectEqualStrings(case.profile, resolve(case.label).?.label);
+    for (cases) |case| try std.testing.expectEqualStrings(case.profile, resolve(case.label).?.label());
 }
 
 test "high-confidence source shapes infer registered profiles" {
@@ -621,25 +798,27 @@ test "high-confidence source shapes infer registered profiles" {
         .{ .source = "fn main() { println!(\"ready\"); }", .profile = "rust" },
     };
 
-    for (cases) |case| try std.testing.expectEqualStrings(case.profile, infer(alloc, case.source).?.label);
+    for (cases) |case| try std.testing.expectEqualStrings(case.profile, infer(alloc, case.source).?.label());
     try std.testing.expect(infer(alloc, "const value = 1;") == null);
     try std.testing.expect(infer(alloc, "title: ready") == null);
 }
 
 test "aliases do not collide across profiles" {
     for (profiles, 0..) |profile, profile_index| {
+        const aliases1 = profile.aliases();
         var off1: usize = 0;
-        while (off1 < profile.aliases.len) {
-            const len1 = profile.aliases[off1];
+        while (off1 < aliases1.len) {
+            const len1 = aliases1[off1];
             off1 += 1;
-            const alias = profile.aliases[off1..][0..len1];
+            const alias = aliases1[off1..][0..len1];
             off1 += len1;
             for (profiles[profile_index + 1 ..]) |other| {
+                const aliases2 = other.aliases();
                 var off2: usize = 0;
-                while (off2 < other.aliases.len) {
-                    const len2 = other.aliases[off2];
+                while (off2 < aliases2.len) {
+                    const len2 = aliases2[off2];
                     off2 += 1;
-                    const other_alias = other.aliases[off2..][0..len2];
+                    const other_alias = aliases2[off2..][0..len2];
                     off2 += len2;
                     try std.testing.expect(!std.ascii.eqlIgnoreCase(alias, other_alias));
                 }
@@ -671,13 +850,65 @@ test "resolve covers the added languages and aliases" {
     };
     for (cases) |case| {
         const profile = resolve(case.alias).?;
-        try std.testing.expectEqualStrings(case.label, profile.label);
+        try std.testing.expectEqualStrings(case.label, profile.label());
     }
 }
 
 test "infer detects diff patches without a fence label" {
     const alloc = std.testing.allocator;
     const profile = infer(alloc, "--- a/main.zig\n+++ b/main.zig\n@@ -1 +1 @@\n-old\n+new").?;
-    try std.testing.expectEqualStrings("diff", profile.label);
+    try std.testing.expectEqualStrings("diff", profile.label());
     try std.testing.expect(infer(alloc, "plain prose about --- things") == null);
+}
+
+fn typeContainsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |opt| typeContainsPointer(opt.child),
+        .@"struct" => |info| inline for (info.field_types) |field_type| {
+            if (typeContainsPointer(field_type)) break true;
+        } else false,
+        .array => |arr| typeContainsPointer(arr.child),
+        else => false,
+    };
+}
+
+test "Profile holds no pointers or slices" {
+    try std.testing.expect(!typeContainsPointer(Profile));
+}
+
+test "packed profiles match source specs entry by entry" {
+    try std.testing.expectEqual(profile_specs.len, profiles.len);
+    for (profile_specs, &profiles) |spec, *packed_profile| {
+        try std.testing.expectEqualStrings(spec.label, packed_profile.label());
+        try std.testing.expectEqualStrings(spec.aliases, packed_profile.aliases());
+        try std.testing.expectEqualStrings(spec.line_comments, packed_profile.lineComments());
+        try std.testing.expectEqualStrings(spec.quotes, packed_profile.quotes());
+        try std.testing.expectEqualStrings(spec.operators, packed_profile.operators());
+        try std.testing.expectEqualStrings(spec.keywords, packed_profile.keywords());
+        try std.testing.expectEqualStrings(spec.literals, packed_profile.literals());
+        if (spec.block_comment) |expected| {
+            const actual = packed_profile.blockComment().?;
+            try std.testing.expectEqualStrings(expected.start, actual.start);
+            try std.testing.expectEqualStrings(expected.end, actual.end);
+        } else {
+            try std.testing.expect(packed_profile.blockComment() == null);
+        }
+        try std.testing.expectEqual(spec.dollar_vars, packed_profile.dollar_vars);
+        try std.testing.expectEqual(spec.dash_flags, packed_profile.dash_flags);
+        try std.testing.expectEqual(spec.command_words, packed_profile.command_words);
+        try std.testing.expectEqual(spec.bare_numbers, packed_profile.bare_numbers);
+        try std.testing.expectEqual(spec.diff_lines, packed_profile.diff_lines);
+        try std.testing.expectEqual(spec.keyword_case, packed_profile.keyword_case);
+        try std.testing.expectEqual(spec.detection, packed_profile.detection);
+
+        var off: usize = 0;
+        while (off < spec.aliases.len) {
+            const len = spec.aliases[off];
+            off += 1;
+            const alias = spec.aliases[off..][0..len];
+            off += len;
+            try std.testing.expectEqual(packed_profile, resolve(alias).?);
+        }
+    }
 }

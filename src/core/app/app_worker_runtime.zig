@@ -1141,7 +1141,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive() or !app.shell.shimmer_active) return false;
             // A worker status, such as a failed request, shows in its place.
             switch (app.shell.activityProjection()) {
-                .turn_thinking => |thinking| if (thinking.tone != .thinking) return false,
+                .turn_thinking => |status| if (!status.tone.blinks()) return false,
                 .none, .tool_slot => {},
             }
             // Counting walks every subagent, so wait until a frame is due.
@@ -1158,12 +1158,15 @@ pub fn Runtime(comptime App: type) type {
             now_ms: i64,
             buf: []u8,
         ) ?[]const u8 {
+            // A worker status, such as a request fx sends again, shows in the
+            // turn's place. Its label holds still, so only frames move its
+            // bullet.
             switch (app.shell.activityProjection()) {
-                .turn_thinking => |thinking| if (thinking.tone != .thinking) return null,
+                .turn_thinking => |status| return if (status.tone.blinks()) status.label else null,
                 .none, .tool_slot => {},
             }
             switch (activity_status.compactionProjection(buf, compaction, now_ms)) {
-                .turn_thinking => |thinking| return if (thinking.tone == .thinking) thinking.label else null,
+                .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
                 .none, .tool_slot => {},
             }
             // Existence guard only: pass no clock so the label skips the counter.
@@ -3089,7 +3092,7 @@ const testRecoveryText = types.testRecoveryText;
 fn testWaitingStatus(attempt: usize) types.RouteRecoveryStatus {
     return .{
         .kind = .waiting,
-        .text = testRecoveryText("Connection lost · next try in 4s · attempt 1 · 3s"),
+        .text = testRecoveryText("Connection lost · retrying in 4s (try 2) · 3s"),
         .attempt = attempt,
     };
 }
@@ -3546,6 +3549,35 @@ test "core.app_worker_runtime keeps frames coming for a footer loading marker wh
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
 
+test "core.app_worker_runtime keeps frames coming while a resend's status shows, so its bullet blinks" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().stream = .{ .active = true, .turn_started_ms = 1 };
+    app.shell.shimmer_active = true;
+    // A resend stuck before it reaches the network sends no event, and its
+    // label holds still: only frames move its bullet.
+    app.shell.worker_status_state().set_route_recovery(.{
+        .kind = .retrying,
+        .text = types.testRecoveryText("Offline · retrying (try 4)"),
+        .attempt = 4,
+    });
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(app.shell.render_requests.hasReason(.animation));
+
+    // A wait has no bullet, and the recovery module refreshes its countdown
+    // itself, so it takes no frames.
+    app.shell.worker_status_state().set_route_recovery(.{
+        .kind = .waiting,
+        .text = types.testRecoveryText("Offline · next try in 4s"),
+        .attempt = 4,
+    });
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
+}
+
 test "core.app_worker_runtime ignores turn token updates when stream inactive" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3594,7 +3626,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ Connection lost · next try in 4s · attempt 1 · 3s", thinking.label);
+            try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

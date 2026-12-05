@@ -12,7 +12,11 @@
 // - SIGKILL leaves the record of the send on the wire, so the next launch
 //   counts the death (KillCounts);
 // - an end of input while a SIGTERM close still runs waits, and the closer
-//   ends fx by SIGTERM, with one close (OneEnd).
+//   ends fx by SIGTERM, with one close (OneEnd);
+// - a resumed continuation whose commit fails after the close's mark is not
+//   dropped, so the turn stays open (CloseResumes), and an MCP request to a
+//   server on [::1] after the save holds before it connects
+//   (NoStepAfterClose), the deep review of #4263's bugs 2 and 4.
 //
 //   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
 //
@@ -20,6 +24,7 @@
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
@@ -269,6 +274,52 @@ test("a killed fx acp leaves the record of its send, so the next launch counts t
   }
 }, TIMEOUT * 2);
 
+// NoStepAfterClose for a cancel that comes after the close's save: the
+// client's session/cancel stops the request on the wire, and the turn's
+// cancelled end holds where the session saves it, so the turn stays open,
+// clean, and continues (CloseResumes).
+test("a session/cancel after the close's save leaves the turn open, clean, and it continues", async () => {
+  const run = await startRun("late-cancel");
+  const held = join(run.root, "closer-held");
+  const release = join(run.root, "closer-release");
+  const trace = join(run.root, "trace.log");
+  run.env.FX_TEST_CLOSER_FINISH_HELD = held;
+  run.env.FX_TEST_CLOSER_FINISH_RELEASE = release;
+  run.env.FX_TRACE_LOG = trace;
+  try {
+    const saved = await targetModule("saved-sessions.ts");
+    const acp = startAcp(run.workspace, run.env);
+    acp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await within(acp.response(1), "initialize");
+    acp.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: run.workspace, mcpServers: [] } });
+    const sessionId: string = (await within(acp.response(2), "session/new")).result.sessionId;
+    acp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: run.prompt }] } });
+    await within(run.held, "the prompt's held request");
+    acp.proc.kill("SIGTERM");
+    await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
+    const logPath = join(saved.sessionDir(run.home, sessionId), "log.jsonl");
+    acp.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+    // Waits until the turn's end holds, or the cancel ended the turn.
+    const holds = () => readText(trace).includes("event=close_hold step=turn_end");
+    await within(waitFor(() => holds() || turnEnd(readText(logPath)) !== null), "the cancelled end to hold, or the turn to end");
+    const endAtHold = turnEnd(readText(logPath));
+    writeFileSync(release, "");
+    const end = await within(acp.exited, "fx acp to end once the closer goes on");
+    const log = readText(logPath);
+    expect({ rule: "CloseResumes", endAtHold, end: turnEnd(log) }).toEqual({ rule: "CloseResumes", endAtHold: null, end: null });
+    expect(holds()).toBe(true);
+    expect(end).toEqual({ code: null, signal: "SIGTERM" });
+    expect({ rule: "NoFalseCrash", record: newestRecord(log) }).toEqual({ rule: "NoFalseCrash", record: { phase: 1, clean: true, deaths: 0 } });
+    expect(acp.stderr()).not.toContain("panic");
+    delete run.env.FX_TEST_CLOSER_FINISH_HELD;
+    delete run.env.FX_TEST_CLOSER_FINISH_RELEASE;
+    await continueSendsAgain(run, sessionId);
+  } finally {
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 test("an end of input while a SIGTERM close still runs waits, and fx ends by SIGTERM with one close", async () => {
   const run = await startRun("term-then-eof");
   // The closer holds after its save until the release file exists.
@@ -312,5 +363,210 @@ test("an end of input while a SIGTERM close still runs waits, and fx ends by SIG
   } finally {
     run.stop();
     rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+function logLines(path: string): string[] {
+  return readText(path).split("\n").filter(Boolean);
+}
+
+// CloseResumes for a resumed continuation whose commit fails after the
+// close's mark: the drop of the failed continuation is refused, as every
+// end of a turn that did not complete is once the close marked the
+// session, so the turn the close left open stays open.
+test("a resumed continuation whose commit fails after the close's mark stays open", async () => {
+  const helpers = await targetHelpers();
+  const saved = await targetModule("saved-sessions.ts");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-acp-close-failed-continuation-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+  const prompt = "ACP continuation whose commit fails after the close.";
+  let count = 0;
+  let firstSeen = () => {};
+  const first = new Promise<void>((resolve) => (firstSeen = resolve));
+  let secondSeen = () => {};
+  const second = new Promise<void>((resolve) => (secondSeen = resolve));
+  let answerSecond = () => {};
+  const secondAnswered = new Promise<void>((resolve) => (answerSecond = resolve));
+  const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
+    if (body.includes(helpers.TITLE_GENERATION_MARKER)) return helpers.fakeGatewayTitleDefault();
+    if (!body.includes(prompt)) return helpers.fakeGatewayFinalText("UNRELATED");
+    count += 1;
+    if (count === 1) {
+      firstSeen();
+      return new Promise<Response>(() => {});
+    }
+    secondSeen();
+    await secondAnswered;
+    return helpers.fakeGatewayFinalText("Finished after the close, then the commit fails.");
+  });
+  const env: Record<string, string | undefined> = {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-acp-close-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    NO_COLOR: "1",
+  };
+  const held = join(root, "closer-held");
+  const release = join(root, "closer-release");
+  const trace = join(root, "trace.log");
+  try {
+    // The first launch closes in the middle of the turn, which stays open.
+    const firstAcp = startAcp(workspace, env);
+    firstAcp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await within(firstAcp.response(1), "initialize");
+    firstAcp.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: workspace, mcpServers: [] } });
+    const sessionId: string = (await within(firstAcp.response(2), "session/new")).result.sessionId;
+    firstAcp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: prompt }] } });
+    await within(first, "the first launch's held request");
+    firstAcp.proc.kill("SIGTERM");
+    await within(firstAcp.exited, "the first fx acp to close");
+    const logPath = join(saved.sessionDir(home, sessionId), "log.jsonl");
+
+    // The next launch continues the turn, and its commit fails.
+    const acp = startAcp(workspace, {
+      ...env,
+      FX_TRACE_LOG: trace,
+      FX_TEST_CLOSER_FINISH_HELD: held,
+      FX_TEST_CLOSER_FINISH_RELEASE: release,
+      FX_TEST_ACP_COMMIT_FAIL: "1",
+    });
+    acp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await within(acp.response(1), "initialize");
+    acp.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: workspace, mcpServers: [] } });
+    await within(acp.response(2), "session/load");
+    acp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [], _meta: { fx: { continueRecovery: true } } } });
+    await within(second, "the continued turn's request");
+    acp.proc.kill("SIGTERM");
+    await within(waitFor(() => existsSync(held)), "the closer to hold after its save and mark");
+    const linesAtMark = logLines(logPath).length;
+    // The reply arrives after the mark, and the commit fails: the failed
+    // continuation's drop is refused, or, before the fix, it lands.
+    answerSecond();
+    const refused = () => readText(trace).includes("event=close_hold step=turn_end");
+    await within(waitFor(() => refused() || readText(logPath).includes('"superseded"')), "the drop to be refused, or to land");
+    const added = logLines(logPath).slice(linesAtMark);
+    writeFileSync(release, "");
+    const end = await within(acp.exited, "fx acp to end once the closer goes on");
+    const ended = added.filter((line) => line.includes('"superseded"') || line.includes('"turn_interrupted"'));
+    expect({ rule: "CloseResumes", ended }).toEqual({ rule: "CloseResumes", ended: [] });
+    expect({ rule: "CloseResumes", end: turnEnd(readText(logPath)) }).toEqual({ rule: "CloseResumes", end: null });
+    expect(refused()).toBe(true);
+    expect(end).toEqual({ code: null, signal: "SIGTERM" });
+    expect(acp.stderr()).not.toContain("panic");
+  } finally {
+    if (!existsSync(release)) writeFileSync(release, "");
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// NoStepAfterClose for an MCP server on [::1]: once the close saved, the MCP
+// client's next request holds at net_proxy.open, before any connection
+// opens, so the server sees no new connection. Its first answer closes the
+// connection, so that request needs a new one.
+test("an MCP request to a server on [::1] after the close's save opens no connection", async () => {
+  const helpers = await targetHelpers();
+  let closed = false;
+  let connectionsAfter = 0;
+  let firstSeen = () => {};
+  const first = new Promise<void>((resolve) => (firstSeen = resolve));
+  let answerFirst = () => {};
+  const firstAnswer = new Promise<void>((resolve) => (answerFirst = resolve));
+  let connections = 0;
+  const server = createServer((socket: Socket) => {
+    if (closed) {
+      connectionsAfter += 1;
+      socket.destroy();
+      return;
+    }
+    connections += 1;
+    const own = connections;
+    let request = "";
+    socket.on("data", (chunk: Buffer) => {
+      request += chunk.toString("utf8");
+      if (own !== 1 || !request.includes("\r\n\r\n")) return;
+      firstSeen();
+      void firstAnswer.then(() => {
+        const body = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "loopback", version: "1.0" } },
+        });
+        socket.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMCP-Session-Id: loopback-session\r\nConnection: close\r\n" +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+        );
+      });
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "::1", () => resolve());
+  });
+  const port = (server.address() as { port: number }).port;
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-acp-close-mcp-loopback-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+  const held = join(root, "closer-held");
+  const release = join(root, "closer-release");
+  const trace = join(root, "trace.log");
+  const gateway = helpers.startDynamicFakeGateway(async () => new Promise<Response>(() => {}));
+  try {
+    const acp = startAcp(workspace, {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-acp-close-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      NO_COLOR: "1",
+      FX_TRACE_LOG: trace,
+      FX_TEST_CLOSER_FINISH_HELD: held,
+      FX_TEST_CLOSER_FINISH_RELEASE: release,
+    });
+    acp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await within(acp.response(1), "initialize");
+    acp.send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/new",
+      params: { cwd: workspace, mcpServers: [{ type: "http", name: "loopback", url: `http://[::1]:${port}/mcp`, headers: [] }] },
+    });
+    const sessionId: string = (await within(acp.response(2), "session/new")).result.sessionId;
+    acp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "Hello with an MCP server." }] } });
+    await within(first, "the MCP server's first request");
+    acp.proc.kill("SIGTERM");
+    await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
+    closed = true;
+    const holds = () => readText(trace).match(/event=close_hold step=request/g)?.length ?? 0;
+    const holdsBefore = holds();
+    // The answer closes its connection, so the client's next request needs a
+    // new one: it holds at the door, or, before the fix, it connects first.
+    answerFirst();
+    await within(waitFor(() => holds() > holdsBefore || connectionsAfter > 0), "the next MCP request to hold, or to connect");
+    const connectedAfterClose = connectionsAfter;
+    writeFileSync(release, "");
+    const end = await within(acp.exited, "fx acp to end once the closer goes on");
+    expect({ rule: "NoStepAfterClose", connectedAfterClose }).toEqual({ rule: "NoStepAfterClose", connectedAfterClose: 0 });
+    expect(end).toEqual({ code: null, signal: "SIGTERM" });
+    expect(acp.stderr()).not.toContain("panic");
+  } finally {
+    if (!existsSync(release)) writeFileSync(release, "");
+    server.close();
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);

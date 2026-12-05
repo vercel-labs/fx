@@ -51,6 +51,12 @@ pub fn highlight(
     // Command-position state, used only by command_words profiles (shell):
     // the next word is a command name unless a token says otherwise.
     var command_position = profile.command_words;
+    const block_comment = profile.blockComment();
+    const line_comments = profile.lineComments();
+    const quotes = profile.quotes();
+    const operators = profile.operators();
+    const keywords = profile.keywords();
+    const literals = profile.literals();
     while (index < source.len) {
         const byte = source[index];
         if (byte == '\n') {
@@ -59,19 +65,19 @@ pub fn highlight(
             index += 1;
             continue;
         }
-        if (blockCommentEnd(source, index, profile.block_comment)) |end| {
+        if (blockCommentEnd(source, index, block_comment)) |end| {
             try appendStyled(alloc, &styled, palette.comment_style, source[index..end], base);
             command_position = false;
             index = end;
             continue;
         }
-        if (lineCommentEnd(source, index, profile.line_comments)) |end| {
+        if (lineCommentEnd(source, index, line_comments)) |end| {
             try appendStyled(alloc, &styled, palette.comment_style, source[index..end], base);
             command_position = false;
             index = end;
             continue;
         }
-        if (isQuote(byte, profile.quotes)) {
+        if (isQuote(byte, quotes)) {
             const end = quotedEnd(source, index);
             if (byte == '"' and profile.dollar_vars) {
                 try appendDoubleQuoted(alloc, &styled, palette, source[index..end], base);
@@ -110,22 +116,22 @@ pub fn highlight(
                 continue;
             }
         }
-        if (profile.dollar_vars and byte == '~' and tildeStart(source, index, profile.operators)) {
+        if (profile.dollar_vars and byte == '~' and tildeStart(source, index, operators)) {
             try appendStyled(alloc, &styled, palette.variable_style, "~", base);
             command_position = false;
             index += 1;
             continue;
         }
         if (profile.dash_flags and byte == '-') {
-            if (flagEnd(source, index, profile.operators)) |end| {
+            if (flagEnd(source, index, operators)) |end| {
                 try appendStyled(alloc, &styled, palette.number_style, source[index..end], base);
                 command_position = false;
                 index = end;
                 continue;
             }
         }
-        if (isOperatorChar(byte, profile.operators)) {
-            const end = operatorRunEnd(source, index, profile.operators);
+        if (isOperatorChar(byte, operators)) {
+            const end = operatorRunEnd(source, index, operators);
             const run = source[index..end];
             try appendStyled(alloc, &styled, palette.operator_style, run, base);
             // Redirect targets are paths, not commands; `2>&1`-style runs too.
@@ -152,18 +158,18 @@ pub fn highlight(
                 if (command_position and !after_separator) {
                     // Control keywords read as keywords; other command words
                     // as functions, matching the grammar's scopes.
-                    const style = if (inList(token, &command_prefixes, .sensitive))
+                    const style = if (inPackedList(token, &command_prefixes, .sensitive))
                         palette.keyword_style
                     else
                         palette.function_style;
                     try appendStyled(alloc, &styled, style, token, base);
                     styled_word = true;
                 }
-            } else if (!after_separator and (profile.keywords.len > 0 or profile.literals.len > 0)) {
-                if (inPackedList(token, profile.keywords, profile.keyword_case)) {
+            } else if (!after_separator and (keywords.len > 0 or literals.len > 0)) {
+                if (inPackedList(token, keywords, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.keyword_style, token, base);
                     styled_word = true;
-                } else if (inPackedList(token, profile.literals, profile.keyword_case)) {
+                } else if (inPackedList(token, literals, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.constant_style, token, base);
                     styled_word = true;
                 } else if (codeWordStyle(palette, source, token, end)) |style| {
@@ -176,7 +182,7 @@ pub fn highlight(
             // ordinary command word is followed by its arguments.
             if (profile.command_words) {
                 command_position = styled_word and command_position and
-                    inList(token, &command_prefixes, .sensitive);
+                    inPackedList(token, &command_prefixes, .sensitive);
             }
             index = end;
             continue;
@@ -219,7 +225,7 @@ fn isPunctuation(byte: u8) bool {
 }
 
 /// Control keywords after which the next word is again a command.
-const command_prefixes = [_][]const u8{ "if", "then", "elif", "else", "while", "until", "do" };
+const command_prefixes = languages.packWords(.{ "if", "then", "elif", "else", "while", "until", "do" });
 
 /// File descriptors glued to a redirect keep the number color when bare
 /// number arguments stay plain: the 2 in `2>` and the 1 in `>&1`.
@@ -332,7 +338,7 @@ pub fn highlightDiff(
     return styled.toOwnedSlice(alloc);
 }
 
-fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?*const languages.BlockComment) ?usize {
+fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.BlockComment) ?usize {
     const comment = block_comment orelse return null;
     if (!std.mem.startsWith(u8, source[index..], comment.start)) return null;
     const content_start = index + comment.start.len;
@@ -453,17 +459,6 @@ fn identifierEnd(source: []const u8, start: usize) usize {
     var index = start + 1;
     while (index < source.len and isIdentifierContinue(source[index])) : (index += 1) {}
     return index;
-}
-
-fn inList(token: []const u8, options: []const []const u8, keyword_case: languages.KeywordCase) bool {
-    for (options) |option| {
-        const matches = switch (keyword_case) {
-            .sensitive => std.mem.eql(u8, token, option),
-            .ascii_insensitive => std.ascii.eqlIgnoreCase(token, option),
-        };
-        if (matches) return true;
-    }
-    return false;
 }
 
 fn inPackedList(token: []const u8, options: []const u8, keyword_case: languages.KeywordCase) bool {

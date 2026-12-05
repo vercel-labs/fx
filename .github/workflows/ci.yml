@@ -162,6 +162,9 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check child environment boundary
+        run: ./scripts/check-child-env-boundary.sh
+
       - name: Check team readiness boundary
         run: ./scripts/check-team-readiness-boundary.sh
 
@@ -170,6 +173,15 @@ jobs:
 
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
+
+      - name: Check request door boundary
+        run: ./scripts/check-request-door-boundary.sh
+
+      - name: Check session log writer boundary
+        run: ./scripts/check-session-log-writer-boundary.sh
+
+      - name: Check process door boundary
+        run: ./scripts/check-process-door-boundary.sh
 
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
@@ -247,7 +259,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
@@ -1733,15 +1745,19 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-mods-store-boundary.sh
+            scripts/check-process-door-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-request-door-boundary.sh
+            scripts/check-session-log-writer-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh

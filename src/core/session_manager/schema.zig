@@ -31,6 +31,9 @@ pub const Kind = enum {
     input_accepted,
     input_delivered,
     input_withdrawn,
+    /// The person cancelled the open turn; it stays open until its own end,
+    /// and a reopen or a close ends it as cancelled (D108).
+    turn_cancelling,
 };
 
 pub const Header = struct {
@@ -135,6 +138,7 @@ pub const Body = union(Kind) {
     input_accepted: InputAccepted,
     input_delivered: InputRef,
     input_withdrawn: InputRef,
+    turn_cancelling: Turn,
 
     pub const InputAcceptedImage = struct {
         id: u64,
@@ -213,7 +217,7 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
                 try out.print(gpa, ",\"seq\":{d}}}", .{origin.seq});
             }
         },
-        .turn_started, .turn_committed => |t| try w.number("turn", t.turn),
+        .turn_started, .turn_committed, .turn_cancelling => |t| try w.number("turn", t.turn),
         .item => |p| {
             try w.number("turn", p.turn);
             try w.string("type", p.type);
@@ -312,6 +316,7 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
         } },
         .turn_started => .{ .turn_started = .{ .turn = try f.req(u64, "turn") } },
         .turn_committed => .{ .turn_committed = .{ .turn = try f.req(u64, "turn") } },
+        .turn_cancelling => .{ .turn_cancelling = .{ .turn = try f.req(u64, "turn") } },
         .item => .{ .item = .{
             .turn = try f.req(u64, "turn"),
             .type = try f.req([]const u8, "type"),
@@ -540,6 +545,9 @@ pub const Fields = struct {
         if (std.mem.eql(u8, value, "null")) return null;
         if (T == []const u8) return (try jsonText(f.arena, value)) orelse error.BadBody;
         if (fastValue(T, value)) |fast| return fast;
+        if (comptime canParseNoF128(T)) {
+            return try parseNoF128(T, f.arena, value);
+        }
         const parsed = std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch |err| return bodyError(err);
         if (comptime holdsText(T)) {
             const tree = std.json.parseFromSliceLeaky(std.json.Value, f.arena, value, .{}) catch |err| return bodyError(err);
@@ -548,6 +556,255 @@ pub const Fields = struct {
         return parsed;
     }
 };
+
+fn canParseNoF128(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .bool => true,
+        .@"enum" => !std.meta.hasFn(T, "jsonParse"),
+        .optional => |opt| canParseNoF128(opt.child),
+        .pointer => |ptr| ptr.size == .slice and ptr.sentinel_ptr == null and (ptr.child == u8 or canParseNoF128(ptr.child)),
+        .@"struct" => |info| blk: {
+            if (info.is_tuple or info.layout == .@"packed" or std.meta.hasFn(T, "jsonParse")) break :blk false;
+            for (info.field_types) |FieldType| {
+                if (!canParseNoF128(FieldType)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn parseNoF128(comptime T: type, arena: std.mem.Allocator, raw: []const u8) BodyError!T {
+    const value = std.mem.trim(u8, raw, json_space);
+    switch (@typeInfo(T)) {
+        .bool => {
+            if (std.mem.eql(u8, value, "true")) return true;
+            if (std.mem.eql(u8, value, "false")) return false;
+            return error.BadBody;
+        },
+        .int => {
+            var scanner = std.json.Scanner.initCompleteInput(arena, value);
+            const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| return bodyError(err);
+            const slice = switch (tok) {
+                inline .number, .allocated_number, .string, .allocated_string => |s| s,
+                else => return error.BadBody,
+            };
+            if ((scanner.next() catch |err| return bodyError(err)) != .end_of_document) return error.BadBody;
+            return parseIntNoF128(T, slice) catch return error.BadBody;
+        },
+        .@"enum" => {
+            var scanner = std.json.Scanner.initCompleteInput(arena, value);
+            const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| return bodyError(err);
+            const slice = switch (tok) {
+                inline .number, .allocated_number, .string, .allocated_string => |s| s,
+                else => return error.BadBody,
+            };
+            if ((scanner.next() catch |err| return bodyError(err)) != .end_of_document) return error.BadBody;
+            if (std.meta.stringToEnum(T, slice)) |e| return e;
+            if (!std.json.isNumberFormattedLikeAnInteger(slice)) return error.BadBody;
+            const n = std.fmt.parseInt(@typeInfo(T).@"enum".tag_type, slice, 10) catch return error.BadBody;
+            return std.enums.fromInt(T, n) orelse error.BadBody;
+        },
+        .optional => |opt| {
+            if (std.mem.eql(u8, value, "null")) return null;
+            return try parseNoF128(opt.child, arena, value);
+        },
+        .pointer => |ptr| {
+            if (ptr.child == u8) {
+                const text = (try jsonText(arena, value)) orelse return error.BadBody;
+                if (!ptr.attrs.@"const") return try arena.dupe(u8, text);
+                return text;
+            }
+            const elems = try rawElements(arena, value);
+            const out = try arena.alloc(ptr.child, elems.len);
+            for (elems, 0..) |elem, i| {
+                out[i] = try parseNoF128(ptr.child, arena, elem);
+            }
+            return out;
+        },
+        .@"struct" => |info| {
+            var scanner = std.json.Scanner.initCompleteInput(arena, value);
+            if ((scanner.next() catch |err| return bodyError(err)) != .object_begin) return error.BadBody;
+            var r: T = undefined;
+            var seen: [info.field_names.len]bool = @splat(false);
+            while (true) {
+                const tok = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| return bodyError(err);
+                const key = switch (tok) {
+                    .object_end => break,
+                    .string => |s| s,
+                    .allocated_string => |s| s,
+                    else => return error.BadBody,
+                };
+                const start = scanner.cursor;
+                scanner.skipValue() catch |err| return bodyError(err);
+                const field_raw = std.mem.trimStart(u8, value[start..scanner.cursor], ":" ++ json_space);
+                var matched = false;
+                inline for (info.field_names, info.field_types, 0..) |name, FieldType, i| {
+                    if (std.mem.eql(u8, name, key)) {
+                        if (seen[i]) return error.BadBody;
+                        @field(r, name) = try parseNoF128(FieldType, arena, field_raw);
+                        seen[i] = true;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return error.BadBody;
+            }
+            if ((scanner.next() catch |err| return bodyError(err)) != .end_of_document) return error.BadBody;
+            inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, FieldType, attrs, i| {
+                if (!seen[i]) {
+                    if (attrs.defaultValue(FieldType)) |default| {
+                        @field(r, name) = default;
+                    } else {
+                        return error.BadBody;
+                    }
+                }
+            }
+            return r;
+        },
+        else => unreachable,
+    }
+}
+
+fn parseIntNoF128(comptime T: type, slice: []const u8) error{ InvalidCharacter, InvalidNumber, Overflow }!T {
+    if (std.json.isNumberFormattedLikeAnInteger(slice)) {
+        return std.fmt.parseInt(T, slice, 10);
+    }
+    const info = @typeInfo(T).int;
+    const max_pos: u128 = @intCast(std.math.maxInt(T));
+    const max_neg: u128 = if (info.signedness == .unsigned or info.bits == 0)
+        0
+    else
+        @as(u128, 1) << @intCast(info.bits - 1);
+    const parsed = try parseDecimalIntNoF128(slice, max_pos, max_neg);
+    if (info.bits == 0) {
+        if (parsed.magnitude != 0) return error.Overflow;
+        return 0;
+    }
+    if (info.signedness == .unsigned) return @intCast(parsed.magnitude);
+    if (!parsed.negative) return @intCast(parsed.magnitude);
+    if (parsed.magnitude == max_neg) return std.math.minInt(T);
+    return -@as(T, @intCast(parsed.magnitude));
+}
+
+fn parseDecimalIntNoF128(slice: []const u8, max_pos: u128, max_neg: u128) error{ InvalidCharacter, InvalidNumber, Overflow }!struct { negative: bool, magnitude: u128 } {
+    if (slice.len == 0) return error.InvalidCharacter;
+    var i: usize = 0;
+    var negative = false;
+    if (slice[0] == '-') {
+        negative = true;
+        i = 1;
+    } else if (slice[0] == '+') {
+        i = 1;
+    }
+    if (i >= slice.len) return error.InvalidCharacter;
+    var saw_digit = false;
+    var saw_dot = false;
+    var just_saw_dot = false;
+    var prev_underscore = false;
+    var seen_nonzero = false;
+    var mag: u128 = 0;
+    var mag_overflow = false;
+    var frac_digits: i64 = 0;
+    var trailing_zeros: i64 = 0;
+    while (i < slice.len) : (i += 1) {
+        const b = slice[i];
+        if (b == 'e' or b == 'E') break;
+        if (b == '.') {
+            if (saw_dot or prev_underscore) return error.InvalidCharacter;
+            saw_dot = true;
+            just_saw_dot = true;
+            continue;
+        }
+        if (b == '_') {
+            if (!saw_digit or prev_underscore or just_saw_dot) return error.InvalidCharacter;
+            prev_underscore = true;
+            continue;
+        }
+        if (b < '0' or b > '9') return error.InvalidCharacter;
+        prev_underscore = false;
+        just_saw_dot = false;
+        saw_digit = true;
+        if (saw_dot and frac_digits < 1_000_000_000) frac_digits += 1;
+        if (b == '0') {
+            if (seen_nonzero and trailing_zeros < 1_000_000_000) trailing_zeros += 1;
+        } else {
+            if (seen_nonzero and trailing_zeros > 0) {
+                if (!mag_overflow) {
+                    if (trailing_zeros > 39) {
+                        mag_overflow = true;
+                    } else {
+                        var z: i64 = 0;
+                        while (z < trailing_zeros) : (z += 1) {
+                            mag = std.math.mul(u128, mag, 10) catch {
+                                mag_overflow = true;
+                                break;
+                            };
+                        }
+                    }
+                }
+                trailing_zeros = 0;
+            }
+            seen_nonzero = true;
+            if (!mag_overflow) {
+                const shifted = std.math.mul(u128, mag, 10) catch {
+                    mag_overflow = true;
+                    continue;
+                };
+                mag = std.math.add(u128, shifted, b - '0') catch {
+                    mag_overflow = true;
+                    continue;
+                };
+            }
+        }
+    }
+    if (!saw_digit or prev_underscore) return error.InvalidCharacter;
+    var exp: i64 = 0;
+    if (i < slice.len) {
+        i += 1;
+        if (i >= slice.len) return error.InvalidCharacter;
+        var exp_neg = false;
+        if (slice[i] == '-') {
+            exp_neg = true;
+            i += 1;
+        } else if (slice[i] == '+') {
+            i += 1;
+        }
+        if (i >= slice.len) return error.InvalidCharacter;
+        var exp_digits = false;
+        var exp_prev_underscore = false;
+        var exp_mag: i64 = 0;
+        const exp_cap: i64 = 1_000_000_000;
+        while (i < slice.len) : (i += 1) {
+            const b = slice[i];
+            if (b == '_') {
+                if (!exp_digits or exp_prev_underscore) return error.InvalidCharacter;
+                exp_prev_underscore = true;
+                continue;
+            }
+            if (b < '0' or b > '9') return error.InvalidCharacter;
+            exp_prev_underscore = false;
+            exp_digits = true;
+            if (exp_mag < exp_cap) exp_mag = @min(exp_cap, exp_mag * 10 + (b - '0'));
+        }
+        if (!exp_digits or exp_prev_underscore) return error.InvalidCharacter;
+        exp = if (exp_neg) -exp_mag else exp_mag;
+    }
+    if (!seen_nonzero) return .{ .negative = false, .magnitude = 0 };
+    const scale: i128 = @as(i128, trailing_zeros) - @as(i128, frac_digits) + @as(i128, exp);
+    if (scale < 0) return error.InvalidNumber;
+    if (negative and max_neg == 0) return error.Overflow;
+    if (mag_overflow) return error.Overflow;
+    const limit: u128 = if (negative) max_neg else max_pos;
+    if (mag > limit) return error.Overflow;
+    if (scale > 39) return error.Overflow;
+    var s: i128 = 0;
+    while (s < scale) : (s += 1) {
+        mag = std.math.mul(u128, mag, 10) catch return error.Overflow;
+        if (mag > limit) return error.Overflow;
+    }
+    return .{ .negative = negative, .magnitude = mag };
+}
 
 /// The elements of a complete JSON array, as raw slices into `array`, so
 /// nested raw values keep their exact bytes.
@@ -609,51 +866,81 @@ pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[
     const value = std.mem.trim(u8, raw, json_space);
     if (value.len == 0 or value[0] != '"') return null;
     if (plainString(value)) |plain| return plain;
-    return std.json.parseFromSliceLeaky([]const u8, arena, value, .{}) catch |err| switch (err) {
+    var scanner = std.json.Scanner.initCompleteInput(arena, value);
+    const token = scanner.nextAlloc(arena, .alloc_if_needed) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
+    const text = switch (token) {
+        .string, .allocated_string => |s| s,
+        else => return null,
+    };
+    const trailing = scanner.next() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    if (trailing != .end_of_document) return null;
+    return text;
 }
 
 /// Whether a value of `T` holds text: a byte slice or a byte array, at any
-/// depth of slices, arrays, pointers, optionals, structs and tagged unions,
-/// the shapes the full parse reads. A type with its own `jsonParse` reads
-/// its text its own way, which `textFromStrings` can't follow, so it does
-/// not compile here.
+/// depth of slices, arrays, vectors, pointers, optionals, structs, tuples
+/// and tagged unions, the shapes the full parse reads. A type with its own
+/// `jsonParse`, at any depth, reads its text its own way, which
+/// `textFromStrings` can't follow, so it does not compile here.
 fn holdsText(comptime T: type) bool {
-    return comptime holdsTextBeyond(T, &.{});
+    const walk = comptime walk: {
+        // The walk visits every field at every depth, which a deep type takes
+        // past the default quota.
+        @setEvalBranchQuota(100_000);
+        break :walk walkText(T, &.{});
+    };
+    if (walk.self_parser) |parser| @compileError(@typeName(parser) ++ " parses itself, so Fields.opt can't check that its text came from JSON strings");
+    return walk.text;
 }
 
-/// `holdsText` for a `T` that the walk reached through the types in
-/// `outer`. A type that refers to itself, such as a list node with a
-/// pointer to the next, comes back to a type in `outer`: its text, if any,
-/// counts where the walk first reached it, so the walk ends there.
-fn holdsTextBeyond(comptime T: type, comptime outer: []const type) bool {
-    inline for (outer) |seen| if (seen == T) return false;
-    const path: []const type = outer ++ &[1]type{T};
+/// What the walk of a type finds in it: whether it holds text, and the
+/// first type in it that has its own `jsonParse`.
+const TextWalk = struct { text: bool = false, self_parser: ?type = null };
+
+/// The walk of a `T` that the walk reached through the types in `outer`.
+/// It walks every field, since a type that parses itself can come after
+/// text. A type that refers to itself, such as a list node with a pointer
+/// to the next, comes back to a type in `outer`: what it holds counts where
+/// the walk first reached it, so the walk ends there.
+fn walkText(comptime T: type, comptime outer: []const type) TextWalk {
+    inline for (outer) |seen| if (seen == T) return .{};
     switch (@typeInfo(T)) {
-        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "jsonParse"))
-            @compileError(@typeName(T) ++ " parses itself, so Fields.opt can't check that its text came from JSON strings"),
+        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "jsonParse")) return .{ .self_parser = T },
         else => {},
     }
+    const path: []const type = outer ++ &[1]type{T};
     switch (@typeInfo(T)) {
-        .pointer => |ptr| return switch (ptr.size) {
-            .slice => ptr.child == u8 or holdsTextBeyond(ptr.child, path),
-            .one => holdsTextBeyond(ptr.child, path),
-            else => false,
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => return if (ptr.child == u8) .{ .text = true } else walkText(ptr.child, path),
+            .one => return walkText(ptr.child, path),
+            else => return .{},
         },
-        .array => |array| return array.child == u8 or holdsTextBeyond(array.child, path),
-        .optional => |optional| return holdsTextBeyond(optional.child, path),
-        .@"struct" => |info| {
-            inline for (info.field_types) |field_type| if (holdsTextBeyond(field_type, path)) return true;
-            return false;
-        },
-        .@"union" => |info| {
-            inline for (info.field_types) |field_type| if (holdsTextBeyond(field_type, path)) return true;
-            return false;
-        },
-        else => return false,
+        .array => |array| return if (array.child == u8) .{ .text = true } else walkText(array.child, path),
+        // The full parse reads a vector only from an array, so a vector of
+        // bytes holds numbers, not text.
+        .vector => |vector| return walkText(vector.child, path),
+        .optional => |optional| return walkText(optional.child, path),
+        .@"struct" => |info| return walkFields(info.field_types, path),
+        .@"union" => |info| return walkFields(info.field_types, path),
+        else => return .{},
     }
+}
+
+/// The walks of a struct's or a union's field types, joined.
+fn walkFields(comptime field_types: []const type, comptime path: []const type) TextWalk {
+    comptime var joined: TextWalk = .{};
+    inline for (field_types) |field_type| {
+        const walk = comptime walkText(field_type, path);
+        joined.text = joined.text or walk.text;
+        joined.self_parser = joined.self_parser orelse walk.self_parser;
+    }
+    return joined;
 }
 
 /// Whether every text in a `T` that the full parse read from `tree` came
@@ -669,7 +956,18 @@ fn textFromStrings(comptime T: type, tree: std.json.Value) bool {
         },
         .array => |array| return itemsFromStrings(array.child, tree),
         .optional => |optional| return tree == .null or textFromStrings(optional.child, tree),
+        .vector => |vector| {
+            if (tree != .array) return false;
+            for (tree.array.items) |item| if (!textFromStrings(vector.child, item)) return false;
+            return true;
+        },
         .@"struct" => |info| {
+            // A tuple is an array with one item for each field, in order.
+            if (info.is_tuple) {
+                if (tree != .array or tree.array.items.len != info.field_types.len) return false;
+                inline for (info.field_types, 0..) |field_type, i| if (!textFromStrings(field_type, tree.array.items[i])) return false;
+                return true;
+            }
             if (tree != .object) return false;
             inline for (info.field_names, info.field_types) |name, field_type| {
                 if (tree.object.get(name)) |field| if (!textFromStrings(field_type, field)) return false;
@@ -981,6 +1279,9 @@ test "every kind's fields round trip, raw values byte for byte" {
 
     const failed = (try roundTrip(arena, .{ .turn_interrupted = .{ .turn = 2, .reason = .failed } })).turn_interrupted;
     try testing.expectEqual(Reason.failed, failed.reason);
+
+    const marked = (try roundTrip(arena, .{ .turn_cancelling = .{ .turn = 3 } })).turn_cancelling;
+    try testing.expectEqual(@as(u64, 3), marked.turn);
 
     const snap = (try roundTrip(arena, .{ .snapshot = .{
         .covers_seq = 12,
@@ -1440,6 +1741,112 @@ test "a type that refers to itself is checked at every depth it reaches" {
     try std.testing.expectError(error.BadBody, f.opt(Named, "names_bytes"));
     try std.testing.expectEqualStrings("b", (try f.opt(Tree, "tree")).?.branch[1].branch[0].leaf);
     try std.testing.expectError(error.BadBody, f.opt(Tree, "tree_bytes"));
+}
+
+test "the walk of a type finds a type that parses itself after text, in every shape that holds fields or items" {
+    const Custom = struct {
+        raw: []const u8,
+        pub fn jsonParse(_: std.mem.Allocator, _: anytype, _: std.json.ParseOptions) !@This() {
+            return error.UnexpectedToken;
+        }
+    };
+    // Each pairs a type with the type in it that parses itself, `void` for none.
+    inline for (.{
+        .{ struct { name: []const u8, custom: Custom }, Custom },
+        .{ struct { custom: Custom, name: []const u8 }, Custom },
+        .{ union(enum) { name: []const u8, custom: Custom }, Custom },
+        .{ struct { []const u8, Custom }, Custom },
+        .{ struct { name: []const u8, extra: std.json.Value }, std.json.Value },
+        .{ @Vector(2, *const Custom), Custom },
+        .{ struct { name: []const u8, count: u64 }, void },
+    }) |case| {
+        const walk = comptime walkText(case[0], &.{});
+        try std.testing.expect(comptime (walk.self_parser orelse void) == case[1]);
+    }
+    try std.testing.expect(comptime walkText(struct { name: []const u8, count: u64 }, &.{}).text);
+    try std.testing.expect(!comptime walkText(struct { count: u64, rgb: @Vector(3, u8) }, &.{}).text);
+}
+
+test "a text in a tuple or a vector reads only from a JSON string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Pair = struct { []const u8, u64 };
+    const Boxes = @Vector(2, *const []const u8);
+    // A vector of bytes is read from numbers, also beside a text.
+    const Swatch = struct { name: []const u8, rgb: @Vector(3, u8) };
+    // Each as fx writes it, then with a text as an array of numbers, then a tuple of the wrong length.
+    const f = try Fields.parseObject(arena, "{\"pair\":[\"hello\",42],\"pair_bytes\":[[104],42],\"pair_long\":[\"hello\",42,1],\"boxes\":[\"a\",\"b\"],\"boxes_bytes\":[[255],\"b\"],\"swatch\":{\"name\":\"x\",\"rgb\":[1,2,3]}}");
+    const pair = (try f.opt(Pair, "pair")).?;
+    try std.testing.expectEqualStrings("hello", pair[0]);
+    try std.testing.expectEqual(@as(u64, 42), pair[1]);
+    try std.testing.expectError(error.BadBody, f.opt(Pair, "pair_bytes"));
+    try std.testing.expectError(error.BadBody, f.opt(Pair, "pair_long"));
+    const boxes = (try f.opt(Boxes, "boxes")).?;
+    try std.testing.expectEqualStrings("b", boxes[1].*);
+    try std.testing.expectError(error.BadBody, f.opt(Boxes, "boxes_bytes"));
+    const swatch = (try f.opt(Swatch, "swatch")).?;
+    try std.testing.expectEqualStrings("x", swatch.name);
+    try std.testing.expectEqual(@as(u8, 3), swatch.rgb[2]);
+}
+
+/// A struct nested `depth` levels deep with a text at every level, first or
+/// after the nested one, or only at the deepest level.
+fn DeepText(comptime depth: usize, comptime shape: enum { text_first, text_last, text_at_leaf }) type {
+    if (depth == 0) return struct { name: []const u8 };
+    const Child = DeepText(depth - 1, shape);
+    return switch (shape) {
+        .text_first => struct { name: []const u8, child: Child },
+        .text_last => struct { child: Child, name: []const u8 },
+        .text_at_leaf => struct { child: Child },
+    };
+}
+
+test "a text 64 levels deep reads only from a JSON string, whatever the field order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const depth = 64;
+    inline for (.{ .text_first, .text_last, .text_at_leaf }) |shape| {
+        const T = DeepText(depth, shape);
+        var json: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ "{\"ok\":", ",\"bytes\":" }, [_][]const u8{ "\"leaf\"", "[108]" }) |key, leaf| {
+            try json.appendSlice(arena, key);
+            for (0..depth) |_| try json.appendSlice(arena, if (shape == .text_first) "{\"name\":\"a\",\"child\":" else "{\"child\":");
+            try json.appendSlice(arena, "{\"name\":");
+            try json.appendSlice(arena, leaf);
+            try json.append(arena, '}');
+            for (0..depth) |_| try json.appendSlice(arena, if (shape == .text_last) ",\"name\":\"a\"}" else "}");
+        }
+        try json.append(arena, '}');
+        const f = try Fields.parseObject(arena, json.items);
+        try std.testing.expect(try f.opt(T, "ok") != null);
+        try std.testing.expectError(error.BadBody, f.opt(T, "bytes"));
+    }
+}
+
+const MutualText = struct {
+    const A = struct { name: []const u8, b: ?*const B = null };
+    const B = struct { tag: []const u8, a: ?*const A = null };
+};
+
+test "a text reads only from a JSON string beside a tag with no value, in an empty byte array, a sentinel slice, two types that refer to each other and under an escaped key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Maybe = union(enum) { none: void, name: []const u8 };
+    const Named = struct { name: []const u8 };
+    const f = try Fields.parseObject(arena, "{\"none\":{\"none\":{}},\"maybe_bytes\":{\"name\":[120]},\"empty\":\"\",\"empty_list\":[],\"zero\":\"ab\",\"zero_bytes\":[97,98],\"chain\":{\"name\":\"a\",\"b\":{\"tag\":\"t\",\"a\":{\"name\":\"c\"}}},\"chain_bytes\":{\"name\":\"a\",\"b\":{\"tag\":\"t\",\"a\":{\"name\":[99]}}},\"escaped\":{\"\\u006eame\":\"x\"},\"escaped_bytes\":{\"\\u006eame\":[120]}}");
+    try std.testing.expect((try f.opt(Maybe, "none")).? == .none);
+    try std.testing.expectError(error.BadBody, f.opt(Maybe, "maybe_bytes"));
+    try std.testing.expectEqual(@as(usize, 0), (try f.opt([0]u8, "empty")).?.len);
+    try std.testing.expectError(error.BadBody, f.opt([0]u8, "empty_list"));
+    try std.testing.expectEqualStrings("ab", (try f.opt([:0]const u8, "zero")).?);
+    try std.testing.expectError(error.BadBody, f.opt([:0]const u8, "zero_bytes"));
+    try std.testing.expectEqualStrings("c", (try f.opt(MutualText.A, "chain")).?.b.?.a.?.name);
+    try std.testing.expectError(error.BadBody, f.opt(MutualText.A, "chain_bytes"));
+    try std.testing.expectEqualStrings("x", (try f.opt(Named, "escaped")).?.name);
+    try std.testing.expectError(error.BadBody, f.opt(Named, "escaped_bytes"));
 }
 
 test "jsonText reads one whole JSON string, and nothing else" {

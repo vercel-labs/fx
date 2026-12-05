@@ -45,6 +45,8 @@ const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig")
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
+const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
@@ -222,6 +224,9 @@ pub const OutboundResponse = struct {
 const PendingOutbound = struct {
     kind: OutboundKind,
     response: ?OutboundResponse = null,
+    /// A permission request of a command's `fx mcp call`, which its turn's
+    /// end takes back (`cancelBridgePermissionRequests`).
+    from_bridge: bool = false,
 };
 
 const max_pending_outbound = 32;
@@ -298,6 +303,12 @@ pub const ActiveSessionState = struct {
     /// so the turn's workspace captures, which watch this, keep running (D98).
     /// Cleared as each prompt starts.
     turn_cancel: std.atomic.Value(bool) = .init(false),
+    /// Set only by the client's own cancel of the running turn
+    /// (`handleUserCancel`), never by the end of input, a close, or a
+    /// session switch: the v2 session writes the turn's durable cancel mark
+    /// when it is set (D108, `session_adapter.Session.watchCancel`). Cleared
+    /// as each prompt starts, before its turn opens.
+    cancel_intent: std.atomic.Value(bool) = .init(false),
     /// The host asked the running libfx turn to stop at its next safe point
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
@@ -479,6 +490,9 @@ pub const ServerState = struct {
     pending_outbound: std.AutoHashMapUnmanaged(u64, PendingOutbound) = .empty,
     legacy_url_mutex: std.Io.Mutex = .init,
     pending_legacy_urls: std.ArrayList(PendingLegacyUrl) = .empty,
+    /// The open session's agent for its commands' `fx mcp call`, and the
+    /// prompter its running prompt turn lends them.
+    mcp_call_lease: mcp_call_lease.TurnLease = .{},
 
     /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
@@ -1062,6 +1076,9 @@ fn loadSandboxPolicyOnce(state: *ServerState) void {
 }
 
 fn destroyActiveSession(state: *ServerState) void {
+    if (state.active_session == null) return;
+    // Before anything of the session goes: a command's call may still use it.
+    endMcpCallAgent(state);
     const active = if (state.active_session) |*session| session else return;
     // Every ACP session end comes here, including a session that a new one replaces. The user's
     // SessionEnd hooks see it while its id is still alive.
@@ -1447,6 +1464,12 @@ fn promptRuns(state: *ServerState) bool {
     const active = state.active_prompt orelse return false;
     if (active.reapable.load(.seq_cst)) return false;
     const session = if (state.active_session) |*value| value else return true;
+    // A turn the client cancelled runs until its own end, which can take as
+    // long as its slowest tool. The end of input closes it now instead: the
+    // close writes its cancel mark within one bounded wait, so no later
+    // start continues it (D108, `tests/tla/recovery/HeadlessClose.tla`
+    // CloseKeepsCancel).
+    if (session.cancel_intent.load(.seq_cst)) return true;
     return !session.cancel_flag.load(.seq_cst);
 }
 
@@ -1554,6 +1577,10 @@ pub fn outboundClosedOrCancelled(state: *ServerState) bool {
 }
 
 pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
+    return beginOutboundRequestFrom(state, kind, false);
+}
+
+fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge: bool) !?u64 {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
     if (outboundRefusedLocked(state) or
@@ -1564,7 +1591,7 @@ pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
     }
     const id = state.next_outbound_request_id;
     state.next_outbound_request_id += 1;
-    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind });
+    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind, .from_bridge = from_bridge });
     return id;
 }
 
@@ -1908,6 +1935,41 @@ pub fn cancelPermissionRequest(state: *ServerState, id: u64) void {
     cancelOutboundRequest(state, id);
 }
 
+/// `beginPermissionRequest` for a command's `fx mcp call`, which the turn's
+/// end takes back with `cancelBridgePermissionRequests`.
+pub fn beginBridgePermissionRequest(state: *ServerState) ?u64 {
+    return beginOutboundRequestFrom(state, .permission, true) catch null;
+}
+
+/// Takes back every `fx mcp call` permission request still open: each
+/// waiting check hears no answer, and the client is told to close each one.
+pub fn cancelBridgePermissionRequests(state: *ServerState) void {
+    var cancelled_ids: [max_pending_outbound]u64 = undefined;
+    var cancelled_count: usize = 0;
+    state.outbound_mutex.lockUncancelable(io_mod.getIo());
+    var pending = state.pending_outbound.iterator();
+    while (pending.next()) |entry| {
+        if (!entry.value_ptr.from_bridge or entry.value_ptr.response != null) continue;
+        entry.value_ptr.response = .{ .cancelled = true };
+        cancelled_ids[cancelled_count] = entry.key_ptr.*;
+        cancelled_count += 1;
+    }
+    state.outbound_cond.broadcast(io_mod.getIo());
+    state.outbound_mutex.unlock(io_mod.getIo());
+    for (cancelled_ids[0..cancelled_count]) |id| publishRequestCancellation(state, id);
+}
+
+/// The open session ends, and with it the agent its commands' `fx mcp call`
+/// acts for. Those commands can outlive it, so the bridge lets their
+/// requests go, and this returns once none uses the session.
+fn endMcpCallAgent(state: *ServerState) void {
+    if (comptime !mcp_call_bridge.supported) return;
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    const id = state.mcp_call_lease.endAgent();
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+    if (id != 0) mcp_call_bridge.agentEnded(id);
+}
+
 fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     reapActivePrompt(state, false);
     if (!state.initialized) return;
@@ -1915,7 +1977,7 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
         .request_cancel => handleRequestCancellation(state, alloc, msg.params_raw),
         .session_cancel => {
             if (notificationTargetsActiveSession(state, alloc, msg.params_raw)) {
-                handleCancel(state, true);
+                handleUserCancel(state);
             }
         },
         .mcp_message => {
@@ -1945,7 +2007,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
 
     if (method == .session_cancel) {
         if (!try requireActiveSessionTarget(state, alloc, msg)) return;
-        handleCancel(state, true);
+        handleUserCancel(state);
         return state.writer.writeResponse(alloc, msg.id, "null");
     }
 
@@ -2061,7 +2123,7 @@ fn handleRequestCancellation(
     if (state.active_prompt) |active| {
         if (active.msg.id) |active_id| {
             if (requestIdsEqual(active_id, requested)) {
-                handleCancel(state, true);
+                handleUserCancel(state);
                 return;
             }
         }
@@ -3033,6 +3095,7 @@ fn startPromptWithInputId(
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
     session.turn_cancel.store(false, .seq_cst);
+    session.cancel_intent.store(false, .seq_cst);
     session.cancel_flag.store(false, .seq_cst);
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
@@ -4351,7 +4414,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     // capability check remains the backstop.
     if (state.capability_resolver.state == .failed) return true;
 
-    const rejection = effortOverrideRejection(alloc, capabilities, effort, state.selected_model) catch {
+    const rejection = model_capabilities.chosenEffortRejection(alloc, capabilities, effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -4377,62 +4440,6 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
 /// Pure decision for a host-supplied effort override: returns an owned
 /// rejection message naming the model's advertised efforts, or null when the
 /// effort is usable. Caller frees the returned slice.
-fn effortOverrideRejection(
-    alloc: Allocator,
-    capabilities: model_capabilities.Capabilities,
-    effort: types.ReasoningEffort,
-    model: []const u8,
-) Allocator.Error!?[]u8 {
-    if (model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
-    if (capabilities.reasoning_efforts.len == 0) {
-        return try alloc.dupe(u8, "Reasoning effort is unavailable for the active model");
-    }
-    var set: std.ArrayList(u8) = .empty;
-    defer set.deinit(alloc);
-    for (capabilities.reasoning_efforts.slice(), 0..) |option, index| {
-        if (index > 0) try set.appendSlice(alloc, ", ");
-        try set.appendSlice(alloc, option.label());
-    }
-    return try alloc.print(
-        "Reasoning effort \"{s}\" is not available for model \"{s}\" (available: {s})",
-        .{ effort.label(), model, set.items },
-    );
-}
-
-test "effortOverrideRejection accepts default and advertised efforts" {
-    const alloc = std.testing.allocator;
-    const capabilities = model_capabilities.Capabilities{
-        .reasoning_efforts = .fromSlice(&.{
-            types.ReasoningEffort.literal("low"),
-            types.ReasoningEffort.literal("high"),
-        }),
-    };
-    try std.testing.expectEqual(@as(?[]u8, null), try effortOverrideRejection(alloc, capabilities, .auto, "provider/model"));
-    try std.testing.expectEqual(@as(?[]u8, null), try effortOverrideRejection(alloc, capabilities, .literal("high"), "provider/model"));
-}
-
-test "effortOverrideRejection names the advertised set" {
-    const alloc = std.testing.allocator;
-    const capabilities = model_capabilities.Capabilities{
-        .reasoning_efforts = .fromSlice(&.{
-            types.ReasoningEffort.literal("low"),
-            types.ReasoningEffort.literal("high"),
-        }),
-    };
-    const rejection = (try effortOverrideRejection(alloc, capabilities, .literal("max"), "provider/model")).?;
-    defer alloc.free(rejection);
-    try std.testing.expect(std.mem.find(u8, rejection, "\"max\"") != null);
-    try std.testing.expect(std.mem.find(u8, rejection, "provider/model") != null);
-    try std.testing.expect(std.mem.find(u8, rejection, "low, high") != null);
-}
-
-test "effortOverrideRejection reports models without advertised efforts" {
-    const alloc = std.testing.allocator;
-    const rejection = (try effortOverrideRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
-    defer alloc.free(rejection);
-    try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
-}
-
 /// Applies a host-supplied fast-lane override to sessions created after
 /// initialize. Enabling fast mode requires the selected model to offer a fast
 /// path whenever the catalog resolves; a catalog outage leaves the override in
@@ -4697,6 +4704,19 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     // catalog already listed stay in use.
     try std.testing.expect(elapsed_ms < 5_000);
     try std.testing.expectEqualStrings("openai/gpt-5.5", state.capability_resolver.catalogEntries().?[0].id);
+}
+
+/// The client cancelled the running turn: the session's cancel marker writes
+/// the turn's durable cancel mark, off this reader thread, so the next
+/// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
+fn handleUserCancel(state: *ServerState) void {
+    if (state.active_session) |*session| {
+        if (state.active_prompt != null) {
+            session.cancel_intent.store(true, .seq_cst);
+            session_adapter.wakeCancelMarker();
+        }
+    }
+    handleCancel(state, true);
 }
 
 fn handleCancel(state: *ServerState, notify_client: bool) void {

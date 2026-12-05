@@ -2,6 +2,7 @@
 //! parses response bodies; the caller owns all I/O.
 
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 
@@ -242,7 +243,7 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
     const results = root.object.get("results") orelse return error.InvalidResponse;
     if (results != .array) return error.InvalidResponse;
 
-    var rows: std.ArrayList(ModelRow) = .empty;
+    var rows: collections.List(ModelRow) = .empty;
     for (results.array.items) |item| {
         if (item != .object) return error.InvalidResponse;
         const model_value = item.object.get("model") orelse return error.InvalidResponse;

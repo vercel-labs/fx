@@ -360,6 +360,39 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
+// The catalog loads after the first frame, so the launch `--effort` meets the
+// model's levels at the first prompt rather than at launch.
+test.skipIf(!tmuxAvailable())("a launch --effort the model does not list keeps the first prompt in the composer, says so, and sends nothing", async () => {
+  const threeLevels = [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
+  const current = await launch({ args: "--effort xhigh", catalog: threeLevels, width: 220 });
+  const { session, gateway } = current;
+  await session.sendText("first question");
+  await session.waitForText(`Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). The next prompt uses the model's default effort.`, 5_000);
+  expect(gateway.requests).toHaveLength(0);
+
+  // The prompt stayed in the composer; Enter sends it at the session's effort.
+  await session.sendKeys("Enter");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  expect(gateway.requests).toHaveLength(1);
+  expect(gateway.requests[0]!.body).toContain("first question");
+  expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("reasoning");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a launch --effort the model lists goes out with the first prompt", async () => {
+  const current = await launch({ args: "--effort xhigh" });
+  const { session, gateway } = current;
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForComposer(10_000);
+  expect(gateway.requests).toHaveLength(1);
+  expect(JSON.parse(gateway.requests[0]!.body).reasoning).toBe("xhigh");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("/effort on GPT-6 keeps the session's first effort and sends the change as an update before the next message", async () => {
   // GPT-6 drops its whole prompt cache when the request's own effort changes
   // (D106).
@@ -1254,13 +1287,20 @@ test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does 
 // session list, the MCP list, the command skills menu, and the model picker.
 // Under each, the composer text is only that query.
 
+/// Waits for the catalog that Enter opens after "/help". The command menu
+/// that typing "/help" opens shows "Commands" too, so wait for the
+/// catalog's own footer.
+async function waitForHelpCatalog(session: TmuxSession): Promise<void> {
+  await session.waitForPane((pane) => pane.includes("tab category"), 5_000);
+}
+
 test.skipIf(!tmuxAvailable())("in the /help menu, a pasted image path stays query text and the next prompt carries no image", async () => {
   const current = await launch();
   const { session, gateway } = current;
   const image = join(current.root, "workspace", "secret.png");
   writeFileSync(image, Buffer.from(ONE_PIXEL_PNG, "base64"));
   await session.sendText("/help");
-  await session.waitForText("Commands", 5_000);
+  await waitForHelpCatalog(session);
   await bracketPaste(session, image);
   await session.waitForPane((pane) => pane.includes("secret.png") && !pane.includes("[Image 1]"), 5_000);
   await session.sendKeys("Escape");
@@ -1279,7 +1319,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, Space after a model name switc
   const current = await launch();
   const { session } = current;
   await session.sendText("/help");
-  await session.waitForText("Commands", 5_000);
+  await waitForHelpCatalog(session);
   await session.sendLiteral(`/model ${PLAIN_MODEL}`);
   await session.waitForPane((pane) => pane.includes(`┃ /model ${PLAIN_MODEL}`), 5_000);
   await session.sendLiteral(" x");
@@ -1303,7 +1343,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   });
   const { session } = current;
   await session.sendText("/help");
-  await session.waitForText("Commands", 5_000);
+  await waitForHelpCatalog(session);
   await bracketPaste(session, "$demo");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session_store = @import("session_store.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
@@ -144,12 +145,12 @@ pub fn relativeActivityAge(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u
     const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "just now";
     if (delta_ms < std.time.ms_per_hour) {
-        return std.mem.print(buf, "{d}m ago", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}m ago", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
     }
     if (delta_ms < std.time.ms_per_day) {
-        return std.mem.print(buf, "{d}h ago", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}h ago", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
     }
-    return std.mem.print(buf, "{d}d ago", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
+    return fmt_rt.bufPrint(buf, "{d}d ago", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
 // Same buckets as relativeActivityAge without the " ago" suffix, for tight
@@ -158,12 +159,12 @@ pub fn relativeActivityAgeCompact(buf: []u8, updated_at_ms: i64, now_ms: i64) []
     const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "now";
     if (delta_ms < std.time.ms_per_hour) {
-        return std.mem.print(buf, "{d}m", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}m", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
     }
     if (delta_ms < std.time.ms_per_day) {
-        return std.mem.print(buf, "{d}h", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}h", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
     }
-    return std.mem.print(buf, "{d}d", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
+    return fmt_rt.bufPrint(buf, "{d}d", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
 /// A session matches by its title, or by the words of its workspace path or

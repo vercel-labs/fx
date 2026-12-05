@@ -11427,8 +11427,9 @@ fn dumpFillScreen(screen: *FillScrollback, live: *const FillLive) !void {
 /// code, folded command output and subagent rows. That history is installed
 /// as a resume installs it, a prompt is sent, and each later byte is a step,
 /// with one frame after it: a key, Esc, Ctrl+O opened and closed, a second
-/// prompt, a theme change, a resize, a live row, a storm of command output,
-/// a session switch, or a frame alone. After every frame:
+/// prompt, a theme change, a resize, a live tool row or raw row, a storm of
+/// command output, a session switch, a frame the terminal takes only part of,
+/// or a frame alone. After every frame:
 ///   - a key typed before it shows in the composer (one frame per key);
 ///   - the newest prompt is on screen while the rows under it fit
 ///     (LiveShown);
@@ -11497,6 +11498,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
             10 => "storm",
             11 => "switch",
             12 => "partial",
+            13 => "raw_row",
             else => "frame",
         }});
         switch (step) {
@@ -11546,6 +11548,13 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "● Read live {d}\n", .{steps}), .tool_status);
                 live.rows_after_prompt += 1;
             },
+            13 => {
+                // A raw row, which extends the flow's last bytes instead of
+                // adding an entry.
+                var line_buf: [48]u8 = undefined;
+                _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "live raw row {d}\n", .{steps}), .unknown_raw);
+                live.rows_after_prompt += 1;
+            },
             10 => {
                 for (0..in.below(40) + 1) |line| {
                     var line_buf: [48]u8 = undefined;
@@ -11571,25 +11580,24 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
             },
             12 => {
                 // The terminal takes only the first bytes of this frame, as a
-                // busy one does; the frames after it finish the work
-                // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
+                // busy one does; the next steps run while fx recovers from
+                // it, and the frames after them finish the work
+                // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial,
+                // Recover). The top bit also refuses the cleanup after the
+                // cut.
                 const cut = in.next();
-                var partial = PartialFrameSink{ .file = h.file };
-                if (cut & 1 == 0) partial.accept = @as(usize, cut >> 1) * 64 else partial.leave = cut >> 1;
+                var partial = PartialFrameSink{ .file = h.file, .block_cleanup = cut & 0x80 != 0, .owed = &h.shell.terminal_owed };
+                const amount: usize = (cut >> 1) & 0x3f;
+                if (cut & 1 == 0) partial.accept = amount * 64 else partial.leave = amount;
                 h.shell.test_frame_sink = partial.sink();
                 defer h.shell.test_frame_sink = null;
-                fillFrame(&h, &screen, &input, &approval) catch |err| switch (err) {
-                    // A cut inside the history append cannot be undone, so
-                    // fx ends (`terminal_diff`: every cut in the append
-                    // segment is terminal); the run ends with it.
-                    error.DocumentAppendInterrupted => return,
-                    else => return err,
-                };
+                try fillFrame(&h, &screen, &input, &approval);
                 try live.note("accepted={d}", .{partial.accepted});
+                continue;
             },
             else => {},
         }
-        try fillFrame(&h, &screen, &input, &approval);
+        try fillFrameNotBusy(&h, &screen, &input, &approval, &live);
         try expectFillFrame(&h, &screen, &live, budget, reset_frame, typed);
     }
 
@@ -11603,34 +11611,74 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
     var frames: usize = 0;
     while (!try fillWritten(&h)) : (frames += 1) {
         if (frames > frame_limit) {
+            try dumpFillScreen(&screen, &live);
             std.debug.print("resumed fill: rows still owed after {d} frames: {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
             return error.TestFillNeverFinished;
         }
-        try fillFrame(&h, &screen, &input, &approval);
+        try fillFrameNotBusy(&h, &screen, &input, &approval, &live);
         try expectFillFrame(&h, &screen, &live, budget, false, false);
     }
     try expectFillScrollbackIsStore(&h, &screen, markers.items);
 }
 
+/// One frame of the fuzzed fill. It fails when the frame leaves a recovery
+/// as it was and still asks for the next frame: nothing changes between such
+/// frames, so fx would draw them without end
+/// (`tests/tla/flow_ledger/FlowLedger.tla` NoBusyFrames). Only reads the
+/// requests: the ones pending before the frame stay pending.
+fn fillFrameNotBusy(
+    h: *Harness,
+    screen: *FillScrollback,
+    input: *const InputRuntime,
+    approval: *const approval_prompt.ApprovalPrompt,
+    live: *const FillLive,
+) !void {
+    const before = h.shell.transcriptCommitDiagnostic();
+    const pending = h.shell.render_requests.pending_reasons;
+    h.shell.render_requests.pending_reasons = .empty;
+    try fillFrame(h, screen, input, approval);
+    const asked = h.shell.render_requests.pending_reasons;
+    h.shell.render_requests.pending_reasons = pending.unionWith(asked);
+    const after = h.shell.transcriptCommitDiagnostic();
+    if (before.state == .recovering and after.state == .recovering and
+        std.meta.eql(before, after) and asked.contains(.transcript))
+    {
+        try dumpFillScreen(screen, live);
+        std.debug.print("resumed fill: a frame left the recovery unchanged and asked again: {any}\n", .{after});
+        return error.TestBusyFrame;
+    }
+}
+
 /// A terminal that takes only part of the next frame write, as a busy
-/// terminal does, then takes every later write whole.
+/// terminal does, then takes every later write whole, or with
+/// `block_cleanup` none of the cleanup write after it. What it owes then goes
+/// to `owed`, the shell's, which fx's own sink writes first on the next frame.
 const PartialFrameSink = struct {
     file: std.Io.File,
     /// The most bytes it takes, counted from the start of the write.
     accept: usize = std.math.maxInt(usize),
     /// The bytes it leaves, counted from the end of the write.
     leave: usize = 0,
+    block_cleanup: bool = false,
+    owed: ?*@import("transcript/io.zig").OwedBytes = null,
     accepted: usize = 0,
-    used: bool = false,
+    writes: usize = 0,
 
     fn sink(self: *PartialFrameSink) vt_emulator_frame_sink {
-        return .{ .ctx = self, .write_frame = writeFrame };
+        return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = oweBytes };
+    }
+
+    fn oweBytes(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *PartialFrameSink = @ptrCast(@alignCast(ctx));
+        const owed = self.owed orelse return false;
+        return owed.replace(bytes);
     }
 
     fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
         const self: *PartialFrameSink = @ptrCast(@alignCast(ctx));
-        const first = !self.used;
-        self.used = true;
+        self.writes += 1;
+        const first = self.writes == 1;
+        if (self.writes == 2 and self.block_cleanup) return .{ .partial = .{ .accepted_bytes = 0, .err = error.WouldBlock } };
         const taken = if (first) @min(self.accept, bytes.len - @min(self.leave, bytes.len)) else bytes.len;
         self.file.writeStreamingAll(io_mod.getIo(), bytes[0..taken]) catch |err| {
             return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
@@ -12340,7 +12388,36 @@ fn installNumberedHistoryForTest(h: *Harness, lines: usize) !void {
 /// only part of, the frame coordinator keeps the frame's requests, so the
 /// next frame runs anyway. `partial_frame` names that frame, if any.
 fn expectPartialFrameKeepsOwedRows(partial_frame: ?usize, cut: PartialFrameSink) !void {
+    if (partial_frame) |frame| return expectFillSteps(&.{.{ .frame = frame, .cut = cut }});
+    return expectFillSteps(&.{});
+}
+
+/// What happens before or at one frame of a resumed fill: live rows land
+/// before it, and the terminal takes only part of it when `cut` is set.
+const FillStepAt = struct {
+    frame: usize,
+    /// Tool rows, which land as their own entries.
+    live_rows: usize = 0,
+    /// Raw rows, which extend the flow's last bytes.
+    raw_rows: usize = 0,
+    /// The terminal's new width, applied before the frame as a resize is.
+    resize_cols: ?u16 = null,
+    cut: ?PartialFrameSink = null,
+};
+
+/// Runs a resumed fill with `steps`, frame by frame as fx's event loop does,
+/// and checks that it ends `.stable` with every row once, in order, and that
+/// no frame that leaves a recovery unchanged asks for another one
+/// (`tests/tla/flow_ledger/FlowLedger.tla` NoBusyFrames, Completes).
+fn expectFillSteps(steps: []const FillStepAt) !void {
+    return expectFillStepsOver(400, steps);
+}
+
+/// `expectFillSteps` over a resumed history of `history_rows` rows.
+fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     const alloc = std.testing.allocator;
+    var last_step: usize = 0;
+    for (steps) |step| last_step = @max(last_step, step.frame);
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
     h.shell.history_slice_bytes = 1024;
@@ -12351,25 +12428,49 @@ fn expectPartialFrameKeepsOwedRows(partial_frame: ?usize, cut: PartialFrameSink)
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try h.shell.initViewport(&h.metrics, 1);
-    try installNumberedHistoryForTest(&h, 400);
+    try installNumberedHistoryForTest(&h, history_rows);
     var frames: usize = 0;
     var frame_due = true;
+    var live: usize = 0;
     while (frames < 200) : (frames += 1) {
-        if (frames > (partial_frame orelse 0) and try fillWritten(&h)) break;
+        if (frames > last_step and try fillWritten(&h)) break;
+        // What lands before this frame asks for it as it does in fx.
+        var cut: ?PartialFrameSink = null;
+        for (steps) |step| if (step.frame == frames) {
+            for (0..step.live_rows) |_| {
+                live += 1;
+                var line_buf: [48]u8 = undefined;
+                _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "● Read live {d}\n", .{live}), .tool_status);
+            }
+            for (0..step.raw_rows) |_| {
+                live += 1;
+                var line_buf: [48]u8 = undefined;
+                _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "live prefix row {d}\n", .{live}), .unknown_raw);
+            }
+            if (step.resize_cols) |cols| {
+                try screen.grid.resize(cols, 12);
+                try h.vt.resize(cols, 12);
+                try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, 12, 4), true);
+            }
+            cut = step.cut;
+        };
         if (!frame_due and !h.shell.render_requests.hasPending()) {
-            std.debug.print("partial frame test: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
+            std.debug.print("fill steps: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
             return error.TestFillStalled;
         }
         frame_due = false;
         h.shell.render_requests.pending_reasons = .empty;
         h.shell.render_requests.clearPendingInvalidations();
-        if (frames == partial_frame) {
-            var partial = cut;
+        const before = h.shell.transcriptCommitDiagnostic();
+        const resets = h.shell.terminal_reset_pending;
+        if (cut) |taken| {
+            var partial = taken;
             partial.file = h.file;
+            partial.owed = &h.shell.terminal_owed;
             h.shell.test_frame_sink = partial.sink();
             defer h.shell.test_frame_sink = null;
             fillFrame(&h, &screen, &input, &approval) catch |err| {
-                std.debug.print("partial frame test: the partial frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
+                std.debug.print("fill steps: the partial frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
                 return err;
             };
             try std.testing.expectEqual(.terminal_partial_write, h.last_frame.shadow_state);
@@ -12377,12 +12478,27 @@ fn expectPartialFrameKeepsOwedRows(partial_frame: ?usize, cut: PartialFrameSink)
             continue;
         }
         fillFrame(&h, &screen, &input, &approval) catch |err| {
-            std.debug.print("partial frame test: frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
+            std.debug.print("fill steps: frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
             return err;
         };
+        // A frame that leaves a recovery as it was moved nothing, so it must
+        // not ask for another frame: one that does spins.
+        const after = h.shell.transcriptCommitDiagnostic();
+        // A reset replays every row, so its stable anchor has written them all
+        // (`tests/tla/flow_ledger/FlowLedger.tla` Resize, LedgerExact).
+        if (resets and after.state == .stable) try std.testing.expectEqual(after.visual_offset, after.history_visual_offset);
+        if (before.state == .recovering and after.state == .recovering and
+            std.meta.eql(before, after) and h.shell.render_requests.hasPending())
+        {
+            std.debug.print("fill steps: frame {d} left the recovery unchanged and asked again; {any}\n", .{ frames, after });
+            return error.TestBusyFrame;
+        }
     }
-    if (frames >= 200) std.debug.print("partial frame test {?d}: rows still owed: {any}\n", .{ partial_frame, h.shell.transcriptCommitDiagnostic() });
+    const diagnostic = h.shell.transcriptCommitDiagnostic();
+    if (frames >= 200) std.debug.print("fill steps: rows still owed: {any}\n", .{diagnostic});
     try std.testing.expect(frames < 200);
+    try std.testing.expectEqual(.stable, diagnostic.state);
+    try std.testing.expectEqual(@as(u32, 0), diagnostic.remaining_inline_rows);
     try expectFillScrollbackIsStore(&h, &screen, &.{});
     var markers: usize = 0;
     for (screen.rows.items) |row| {
@@ -12408,6 +12524,218 @@ test "a frame the terminal took none of in the middle of a resumed fill keeps ev
     // Nothing of the frame reaches the terminal, so its history slice never
     // reached scrollback; scrolling the live view cannot write it.
     try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .accept = 0 });
+}
+
+test "a live row between a partial frame and its recovery: the fill still ends stable" {
+    // The terminal takes the history rows and all but the last bytes of the
+    // live view; a live row lands before the next frame.
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 16 } },
+        .{ .frame = 3, .raw_rows = 1 },
+    });
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 16 } },
+        .{ .frame = 3, .live_rows = 1 },
+    });
+}
+
+test "a live row after a frame the terminal took none of: the fill still ends stable" {
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cut = .{ .file = undefined, .accept = 0 } },
+        .{ .frame = 3, .raw_rows = 1 },
+    });
+}
+
+test "two live rows during the recovery from a partial frame: no row is planned as a scroll" {
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 16 } },
+        .{ .frame = 3, .raw_rows = 1 },
+        .{ .frame = 4, .raw_rows = 1 },
+    });
+}
+
+test "two partial frames in a row: the fill still ends stable" {
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 16 } },
+        .{ .frame = 3, .cut = .{ .file = undefined, .accept = 0 } },
+    });
+}
+
+test "a partial frame, a live row, a second partial frame while recovering, then more live rows" {
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 16 } },
+        .{ .frame = 3, .raw_rows = 1, .cut = .{ .file = undefined, .accept = 0 } },
+        .{ .frame = 4, .raw_rows = 2 },
+        .{ .frame = 5, .live_rows = 1 },
+    });
+}
+
+test "a live row while fx recovers from a cut after the last history slice: the rows the view passes stay owed" {
+    // Frame 1 writes every owed row of a short history in one slice, and the
+    // terminal takes all of them but not the repaint after them. The live
+    // row that lands before the recovery moves the view past rows that
+    // reached no scrollback; they stay owed and the fill still ends stable.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .raw_rows = 1 },
+    });
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .live_rows = 2 },
+    });
+}
+
+test "two partial frames after the last history slice, then live rows: the rows the view passes stay owed" {
+    // Frame 1 writes the last owed rows and is cut in its repaint; the
+    // recovery frame is cut too, so a recovery recovers from a recovery.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .cut = .{ .file = undefined, .accept = 0 } },
+        .{ .frame = 3, .raw_rows = 1 },
+    });
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 3, .live_rows = 2 },
+    });
+}
+
+/// `n` partial frames in a row from `first`, the first cut `first_cut` and
+/// the rest taking none or all but 8 bytes of their frame by `pattern`'s
+/// bits, then raw and tool rows. With `rows_between` a raw row also lands
+/// before each cut after the first.
+fn expectCutsInARow(history_rows: usize, first: usize, first_cut: PartialFrameSink, n: usize, pattern: u8, rows_between: bool) !void {
+    var steps: [8]FillStepAt = undefined;
+    var len: usize = 0;
+    steps[len] = .{ .frame = first, .cut = first_cut };
+    len += 1;
+    for (1..n) |k| {
+        const cut: PartialFrameSink = if (pattern >> @intCast(k - 1) & 1 == 0)
+            .{ .file = undefined, .accept = 0 }
+        else
+            .{ .file = undefined, .leave = 8 };
+        steps[len] = .{ .frame = first + k, .cut = cut, .raw_rows = if (rows_between) 1 else 0 };
+        len += 1;
+    }
+    steps[len] = .{ .frame = first + n, .raw_rows = 1, .live_rows = 1 };
+    len += 1;
+    steps[len] = .{ .frame = first + n + 1, .live_rows = 2 };
+    len += 1;
+    expectFillStepsOver(history_rows, steps[0..len]) catch |err| {
+        std.debug.print("cuts in a row: history={d} first={d} n={d} pattern={b} rows_between={}\n", .{ history_rows, first, n, pattern, rows_between });
+        return err;
+    };
+}
+
+test "two to four partial frames in a row, after the last history slice and in the middle of a fill, then live rows: the fill ends stable" {
+    for (2..5) |n| {
+        for (0..@as(u8, 1) << @intCast(n - 1)) |pattern| {
+            for ([_]bool{ false, true }) |rows_between| {
+                try expectCutsInARow(20, 1, .{ .file = undefined, .leave = 8 }, n, @intCast(pattern), rows_between);
+                try expectCutsInARow(400, 2, .{ .file = undefined, .leave = 16 }, n, @intCast(pattern), rows_between);
+            }
+        }
+    }
+}
+
+test "a resize between a cut after the last history slice and its recovery, then live rows: every row lands once" {
+    // The resize's one-frame replay writes every row at the new width, so
+    // the recovery's debt at the old width is not carried over.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .resize_cols = 32 },
+        .{ .frame = 3, .raw_rows = 1, .live_rows = 1 },
+    });
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .cut = .{ .file = undefined, .accept = 0 } },
+        .{ .frame = 3, .resize_cols = 52, .raw_rows = 1 },
+        .{ .frame = 4, .live_rows = 2 },
+    });
+}
+
+test "a frame cut inside its history append keeps every owed row owed" {
+    // A busy terminal takes the first 200 bytes, which end inside the rows
+    // the frame writes behind the live view.
+    try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .accept = 200 });
+}
+
+test "a frame cut inside its history append whose cleanup the terminal refuses too keeps every owed row owed" {
+    // The terminal is still busy when fx writes the cleanup after the cut,
+    // so the cleanup goes out first in the next frame.
+    try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .accept = 200, .block_cleanup = true });
+}
+
+test "a cut on a resize's redraw ends fx and counts no row as written" {
+    // A settled resize redraws the whole flow in one frame. The terminal takes
+    // none of it, and the next frame would redraw it all again, so the frame
+    // ends fx. It records no recovery: the commit state stays invalid, so no
+    // row counts as written (`tests/tla/flow_ledger/FlowLedger.tla` ResizeCut).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..25) |row| {
+        var line_buf: [48]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "plain row {d}\n", .{row}), .unknown_raw);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
+
+    try screen.grid.resize(32, 12);
+    try h.vt.resize(32, 12);
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(32, 12, 4), true);
+    try std.testing.expect(h.shell.terminal_reset_pending);
+    var cut = PartialFrameSink{ .file = h.file, .accept = 0, .owed = &h.shell.terminal_owed };
+    h.shell.test_frame_sink = cut.sink();
+    try std.testing.expectError(error.TerminalRedrawCut, fillFrame(&h, &screen, &input, &approval));
+    h.shell.test_frame_sink = null;
+    try std.testing.expectEqual(.invalid, h.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(h.shell.terminal_reset_pending);
+
+    // Had fx gone on, the whole redraw would have written every row.
+    try fillFrame(&h, &screen, &input, &approval);
+    const diagnostic = h.shell.transcriptCommitDiagnostic();
+    try std.testing.expectEqual(.stable, diagnostic.state);
+    try std.testing.expectEqual(diagnostic.visual_offset, diagnostic.history_visual_offset);
+}
+
+test "after a frame a busy terminal cut, the terminal holds the committed frame only once the recovery commits" {
+    // fx's native clear probe compares the cursor with the committed footer.
+    // While a cut frame is recovered, or bytes are owed, the cursor is
+    // elsewhere, so a report then would look like a clear that never happened.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    h.shell.history_slice_bytes = 1024;
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try installNumberedHistoryForTest(&h, 400);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
+
+    var cut = PartialFrameSink{ .file = h.file, .accept = 200, .block_cleanup = true, .owed = &h.shell.terminal_owed };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(h.shell.terminal_owed.len > 0);
+    try std.testing.expect(!h.shell.terminalHoldsCommittedFrame());
+
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
 }
 
 test "a partial first frame of a resumed fill keeps every row owed" {

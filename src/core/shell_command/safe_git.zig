@@ -9,8 +9,10 @@
 //! TLA+ model: `tests/tla/shell_command/GitAdmission.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const indexer = @import("../indexer/indexer.zig");
 const repo_path = @import("../shared/repo_path.zig");
@@ -209,7 +211,7 @@ fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Read
     for (ready.filter_names) |name| {
         for ([_][]const u8{ "clean", "smudge", "process" }) |program| {
             try argv.append(arena, "-c");
-            try argv.append(arena, try arena.print("filter.{s}.{s}=", .{ name, program }));
+            try argv.append(arena, try fmt_rt.allocPrint(arena, "filter.{s}.{s}=", .{ name, program }));
         }
     }
     try appendHooksOff(arena, argv, ready.hook_names);
@@ -344,7 +346,7 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
 /// failed. Memory belongs to `arena`.
 fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) Allocator.Error!?[]const u8 {
     var env = try environment(arena);
-    const result = std.process.run(arena, io_mod.getIo(), .{
+    const result = process_group.runChild(arena, io_mod.getIo(), .{
         .argv = argv,
         .cwd = .{ .path = cwd },
         .environ_map = &env,
@@ -476,7 +478,7 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
 fn appendHooksOff(arena: Allocator, argv: *std.ArrayList([]const u8), names: []const []const u8) Allocator.Error!void {
     for (names) |name| {
         try argv.append(arena, "-c");
-        try argv.append(arena, try arena.print("hook.{s}.enabled=false", .{name}));
+        try argv.append(arena, try fmt_rt.allocPrint(arena, "hook.{s}.enabled=false", .{name}));
     }
 }
 
@@ -869,7 +871,7 @@ fn runStoreWith(
                 try argv.appendSlice(arena, &.{ "-p", parent });
             }
             // The `@` form: git rejects a bare small number as an ambiguous date.
-            const date = try arena.print("@{d} +0000", .{commit.unix_seconds});
+            const date = try fmt_rt.allocPrint(arena, "@{d} +0000", .{commit.unix_seconds});
             try base.put("GIT_AUTHOR_DATE", date);
             try base.put("GIT_COMMITTER_DATE", date);
             try input.appendSlice(arena, commit.message);
@@ -955,7 +957,7 @@ fn runStoreWith(
         .gc => "--expire=now",
         // git prunes an object whose modification second is at or before
         // the expiry, so the second before the locks keeps every later one.
-        .gc_locked => |gc| try arena.print("--expire=@{d}", .{gc.locked_unix - 1}),
+        .gc_locked => |gc| try fmt_rt.allocPrint(arena, "--expire=@{d}", .{gc.locked_unix - 1}),
         else => null,
     };
     if (prune_expire != null and outcome.result == .ok) {
@@ -993,7 +995,7 @@ fn listRepositoryWith(
         .tracked => &.{ "ls-files", "-z", "--full-name", "--stage", "-v", "--", ":/" },
         .untracked => &.{ "ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", ":/" },
     });
-    if (skip_folder) |folder| try argv.append(arena, try arena.print(":(top,literal,exclude){s}", .{folder}));
+    if (skip_folder) |folder| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,literal,exclude){s}", .{folder}));
     return runBounded(arena, argv.items, cwd, base, null, null, limits);
 }
 
@@ -1383,13 +1385,17 @@ fn runBoundedWithStderr(
         .stderr = .pipe,
     };
     if (comptime has_process_groups) options.pgid = 0;
-    var child = std.process.spawn(io, options) catch |err| switch (err) {
+    const spawned = process_group.spawn(io, options, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .result = .{ .failed = .spawn_failed } },
     };
+    var child = spawned.child;
     var finished = false;
     defer {
         if (!finished) terminateGroup(&child);
+        // Before the kill below reaps a child left running; one the wait
+        // reaped was released there.
+        process_group.release(spawned.slot);
         child.kill(io);
     }
 
@@ -1436,6 +1442,7 @@ fn runBoundedWithStderr(
         },
         else => return .{ .result = .{ .failed = .read_failed } },
     };
+    process_group.release(spawned.slot);
     finished = true;
     const stdout = try reader.toOwnedSlice(0);
     const stderr = try reader.toOwnedSlice(1);

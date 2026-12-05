@@ -83,6 +83,9 @@
 # tests/evals/eval-helpers.ts, and the saved-session helpers in
 # tests/e2e/saved-sessions.ts.
 #
+# tests/e2e/tmux-helpers.ts imports tests/e2e/fixtures/held-replies.ts, so
+# each check that tmux-helpers.ts starts also runs when that file changes.
+#
 # All six run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
 # the base it diffs against. A change to shared code the checks also run, such
@@ -261,7 +264,7 @@ while IFS= read -r -d '' path; do
     tests/e2e/fixtures/mcp-modern-http.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the accepted-input driver loads changed" ;;
-    tests/e2e/tmux-helpers.ts | tests/evals/eval-helpers.ts)
+    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/evals/eval-helpers.ts)
       require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the subagent and session drivers load changed"
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
@@ -275,7 +278,7 @@ while IFS= read -r -d '' path; do
   # The transcript window drivers load these helpers too. The arms above
   # match them first, so they are checked here on their own.
   case "$path" in
-    tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
+    tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
       require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"

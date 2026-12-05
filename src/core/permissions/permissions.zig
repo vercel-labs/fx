@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -160,7 +161,7 @@ pub fn permissionTargetForCall(
         const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
         const source = try tool_args.requiredStringArg(args, "source");
         if (tool_args.optionalStringArg(args, "skill")) |skill| {
-            return arena.print("{s}#{s}", .{ source, skill });
+            return fmt_rt.allocPrint(arena, "{s}#{s}", .{ source, skill });
         }
         return arena.dupe(u8, source);
     }
@@ -180,7 +181,7 @@ pub fn permissionTargetForCall(
         .command_cwd => blk: {
             const command = try tool_args.requiredStringArg(args, "command");
             const cwd = try resolveCommandCwdFromArgs(arena, workspace_root, args);
-            break :blk arena.print("{s}::{s}", .{ cwd, command });
+            break :blk fmt_rt.allocPrint(arena, "{s}::{s}", .{ cwd, command });
         },
         .url => arena.dupe(u8, try tool_args.requiredStringArg(args, "url")),
         .path_optional_existing => blk: {
@@ -313,7 +314,7 @@ pub fn permissionTargetForCallInScope(
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const command = try tool_args.requiredStringArg(args, "command");
     const cwd = try resolveCommandCwdFromArgsInScope(arena, scope, args);
-    return arena.print("{s}::{s}", .{ cwd, command });
+    return fmt_rt.allocPrint(arena, "{s}::{s}", .{ cwd, command });
 }
 
 /// Resolves the canonical requested path without requiring it to exist.

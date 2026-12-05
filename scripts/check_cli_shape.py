@@ -32,7 +32,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import WHITESPACE
+from scripts import zig_text
+from scripts.zig_imports import WHITESPACE, display
 
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
@@ -113,7 +114,9 @@ class Problem:
     message: str
 
     def render(self) -> str:
-        return f"{self.path}:{self.number}: [{self.check}] {self.message}"
+        # A message quotes names from the source, whose bytes may be control
+        # bytes or not UTF-8.
+        return display(f"{self.path}:{self.number}: [{self.check}] {self.message}")
 
 
 class ShapeSourceError(Exception):
@@ -130,12 +133,13 @@ def code_only(text: str) -> str:
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose."""
+    """Every line outside `test` blocks, which use odd arguments on purpose,
+    as Zig counts lines (`zig_text.lines`)."""
     lines: list[Line] = []
     depth = 0
     in_test = False
     opened = False
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(zig_text.lines(text), 1):
         code = code_only(raw)
         if not in_test and TEST_START.match(raw):
             in_test, depth, opened = True, 0, False
@@ -211,7 +215,7 @@ class Checker:
 
     def lines(self, path: str) -> list[Line]:
         if path not in self.cache:
-            self.cache[path] = non_test_lines(path, (self.root / path).read_text())
+            self.cache[path] = non_test_lines(path, zig_text.read(self.root / path))
         return self.cache[path]
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:
@@ -485,10 +489,10 @@ class Checker:
         """A spelling that warns it stops working at a release is named by
         old_spelling_removal; once fx reaches that version it must be gone. With
         no such constant, no spelling is scheduled, so there is nothing to check."""
-        command_specs = (self.root / COMMAND_SPECS).read_text()
+        command_specs = zig_text.read(self.root / COMMAND_SPECS)
         if OLD_SPELLING_REMOVAL.search(command_specs) is None:
             return
-        version = version_tuple(VERSION, (self.root / MAIN).read_text(), MAIN)
+        version = version_tuple(VERSION, zig_text.read(self.root / MAIN), MAIN)
         removal = version_tuple(OLD_SPELLING_REMOVAL, command_specs, COMMAND_SPECS)
         if version >= removal:
             shown = ".".join(str(part) for part in removal)

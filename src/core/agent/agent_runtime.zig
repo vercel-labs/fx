@@ -67,6 +67,7 @@ test {
     _ = @import("runtime/agent.zig");
     _ = @import("runtime/cache_warming.zig");
     _ = @import("runtime/cache_warmer.zig");
+    _ = @import("runtime/config.zig");
     _ = @import("runtime/finalization.zig");
     _ = @import("runtime/model_call_record.zig");
     _ = @import("runtime/orchestrator.zig");

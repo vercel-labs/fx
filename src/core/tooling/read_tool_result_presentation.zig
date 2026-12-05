@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const result_store = @import("../session/result_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const compactor = @import("../compactor/compactor.zig");
@@ -314,7 +315,7 @@ fn recordNoun(kind: OpenedRecordId.Kind) []const u8 {
 /// A saved record by its kind and ID, such as "tool call T5". The caller
 /// owns the result.
 fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
-    return alloc.print("{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
+    return fmt_rt.allocPrint(alloc, "{s} {c}{s}", .{ recordNoun(recordKind(handle[0])), std.ascii.toUpper(handle[0]), handle[1..] });
 }
 
 /// `query` as a row repeats it: terminal-safe, cut short past
@@ -322,7 +323,7 @@ fn recordName(alloc: Allocator, handle: []const u8) Allocator.Error![]u8 {
 fn quotedQuery(alloc: Allocator, query: []const u8) Allocator.Error![]u8 {
     var encoded = try text_utils.encodeTerminalSafe(alloc, query, max_query_label_bytes);
     defer encoded.deinit(alloc);
-    return alloc.print("\"{s}\"", .{encoded.bytes});
+    return fmt_rt.allocPrint(alloc, "\"{s}\"", .{encoded.bytes});
 }
 
 /// `handle` as `validate` opens it. The caller owns the result.
@@ -438,17 +439,17 @@ pub fn displayTarget(
     switch (view.kind) {
         .range => {
             const name = source orelse return null;
-            return try alloc.print("more output from {s}", .{name});
+            return try fmt_rt.allocPrint(alloc, "more output from {s}", .{name});
         },
         .query => {
             const query = try quotedQuery(alloc, view.query);
             defer alloc.free(query);
-            return try alloc.print("{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
+            return try fmt_rt.allocPrint(alloc, "{s} output for {s}", .{ source orelse savedOutputNoun(view.handle), query });
         },
         .record => {
             const name = try recordName(alloc, view.handle);
             defer alloc.free(name);
-            return try alloc.print("earlier {s}", .{name});
+            return try fmt_rt.allocPrint(alloc, "earlier {s}", .{name});
         },
         .images, .history_search => return null,
     }

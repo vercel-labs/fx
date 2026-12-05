@@ -2,14 +2,14 @@ const std = @import("std");
 const command_classification = @import("../shell_command/command_classification.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
-pub const DestructiveEffect = enum {
+const DestructiveEffect = enum {
     discard_version_control_state,
     remove_files,
 };
 
 /// Returns a destructive effect only when it appears at an executed command
 /// position. Unknown wrappers and quoted or argument text remain unresolved.
-pub fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
+fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
     var buffer: [max_joined_command_bytes]u8 = undefined;
     for (analysisTails(joinLineContinuations(command, &buffer))) |analysis| {
         if (destructive_effect_in_analysis(analysis)) |effect| return effect;
@@ -74,7 +74,7 @@ fn safer_alternative_for_risk(risk: DestructiveEffect) []const u8 {
 }
 
 /// Returns an informational annotation for non-error non-zero exit codes.
-pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
+fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
     if (exit_code == 0) return null;
 
     var buffer: [max_joined_command_bytes]u8 = undefined;
@@ -88,7 +88,11 @@ fn exitAnnotationFor(analysis: []const u8, exit_code: i64, stderr_text: []const 
     // A command that opens a here-document has no terminal segment, as its
     // body is no command, so it gets no note.
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
-    const base = command_classification.base_command_token(terminal) orelse return null;
+    // A `$` before the last command, as in `CI=$(echo 1) gr\<newline>ep foo`,
+    // keeps `semantic_exit_annotation` from joining the lines, so the last
+    // command's own lines are joined here.
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    const base = command_classification.base_command_token(joinLineContinuations(terminal, &buffer)) orelse return null;
 
     if (is_pattern_matcher(base)) {
         return if (exit_code == 1) "note: no matches found" else null;
@@ -136,9 +140,16 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     // written.
     var parens: u64 = 0;
     var depth: usize = 0;
+    // How deep the scan is in a ksh pattern or a zsh glob qualifier, as in
+    // `@(#a|b)` or `test(N)`: a `#` in one starts no comment, and the word
+    // goes on after its `)`.
+    var pattern_depth: usize = 0;
     // Whether the byte before is an unquoted `<` or `>`. A removed pair
     // keeps it, as bash reads `<\<newline>(` as `<(`.
     var after_angle = false;
+    // Where a comment ended the line before: its `\` joins no line, so a
+    // look-back from a `(` stops at its newline.
+    var line_start: usize = 0;
     var i: usize = 0;
     while (i < command.len) : (i += 1) {
         const ch = command[i];
@@ -147,6 +158,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
         if (in_comment) {
             in_comment = ch != '\n';
             word_start = !in_comment;
+            if (!in_comment) line_start = i;
         } else if (quote == .single) {
             if (ch == '\'') quote = .none;
         } else if (ch == '\\' and i + 1 < command.len) {
@@ -164,6 +176,18 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
             return command;
         } else if (quote == .double) {
             if (ch == '"') quote = .none;
+        } else if (pattern_depth > 0) {
+            switch (ch) {
+                '(' => pattern_depth += 1,
+                ')' => pattern_depth -= 1,
+                '\'' => quote = .single,
+                '"' => quote = .double,
+                else => {},
+            }
+            word_start = false;
+        } else if (ch == '(' and !word_start and command_lex.opensPatternAfterWordAt(command[line_start..], i - line_start)) {
+            pattern_depth = 1;
+            word_start = false;
         } else {
             if (ch == '<' and command_lex.byteAfterContinuations(command, i + 1) == '<') return command;
             in_comment = ch == '#' and word_start;
@@ -300,7 +324,8 @@ const CommandPosition = union(enum) { effect: ?DestructiveEffect, su_script: SuS
 /// `<`, and `warning_in_su_script` refuses a first command that opens one.
 /// Its words are read with `nextCommandArgument`, so the program comes after
 /// the assignments and the redirections before it, as in `CI=a<(pwd) rm` or
-/// `&>/dev/null rm`.
+/// `&>/dev/null rm`. Here and in the readers it calls, a name or an option
+/// is compared without its line continuations (`max_joined_word_bytes`).
 fn readCommandPosition(command: []const u8, digits: command_classification.RedirectDigits) CommandPosition {
     var current = command;
     while (true) {
@@ -308,23 +333,33 @@ fn readCommandPosition(command: []const u8, digits: command_classification.Redir
         while (command_classification.startsAssignment(first.text)) {
             first = command_classification.nextCommandArgument(current, first.end, digits) orelse return .{ .effect = null };
         }
+        var name_buffer: [max_joined_word_bytes]u8 = undefined;
+        const name = command_classification.joinedWord(first.text, &name_buffer);
 
-        if (std.mem.eql(u8, first.text, "su")) {
+        if (std.mem.eql(u8, name, "su")) {
             return if (su_command_tail(current, first.end, digits)) |script| .{ .su_script = script } else .{ .effect = null };
         }
-        if (privileged_command_tail(current, first, digits)) |tail| {
+        if (privileged_command_tail(current, name, first.end, digits)) |tail| {
             current = tail;
             continue;
         }
 
         const rest = current[first.end..];
-        return .{ .effect = git_destructive_effect(first.text, rest, digits) orelse file_removal_effect(first.text, rest, digits) };
+        return .{ .effect = git_destructive_effect(name, rest, digits) orelse file_removal_effect(name, rest, digits) };
     }
 }
 
-fn privileged_command_tail(command: []const u8, first: command_classification.Token, digits: command_classification.RedirectDigits) ?[]const u8 {
-    if (std.mem.eql(u8, first.text, "sudo") or std.mem.eql(u8, first.text, "doas")) {
-        return sudo_like_command_tail(command, first.end, digits);
+/// The longest word that the readers of a command position compare without
+/// its line continuations, as the shell reads `r\<newline>m` as `rm` and
+/// `-\<newline>-hard` as `--hard`. They compare each word so, as a `$` before
+/// the word, as in `CI=$(echo 1) r\<newline>m`, keeps
+/// `joinLineContinuations` from joining the command first. A longer word is
+/// compared as written.
+const max_joined_word_bytes = 256;
+
+fn privileged_command_tail(command: []const u8, name: []const u8, end: usize, digits: command_classification.RedirectDigits) ?[]const u8 {
+    if (std.mem.eql(u8, name, "sudo") or std.mem.eql(u8, name, "doas")) {
+        return sudo_like_command_tail(command, end, digits);
     }
     return null;
 }
@@ -360,8 +395,15 @@ noinline fn warningInSuScriptAs(outer: SuScript, digits: command_classification.
         // `root`, and a here-document's body on the lines after it is no
         // command, so a first command that opens one gets no note. A word
         // that never closes is a syntax error, and the shell runs nothing.
-        const first = firstCommand(text) orelse return null;
-        if (command_classification.opensHereDocument(first)) return null;
+        // A line with no program, as `>/dev/null` or `CI=1 # quiet`, runs
+        // none, so the first command is on a line after it.
+        var lines = text;
+        const first = while (true) {
+            const command = firstCommand(lines) orelse return null;
+            if (command_classification.opensHereDocument(command)) return null;
+            if (hasProgram(command, digits)) break command;
+            lines = lines[lineAfter(lines, command) orelse return null ..];
+        };
         switch (readCommandPosition(first, digits)) {
             .effect => |effect| return effect,
             .su_script => |next| script = next,
@@ -401,6 +443,31 @@ fn firstCommand(script: []const u8) ?[]const u8 {
         at = end;
     }
     return script[start..];
+}
+
+/// Whether `command` names a program after its assignments and
+/// redirections, as `readCommandPosition` reads them.
+fn hasProgram(command: []const u8, digits: command_classification.RedirectDigits) bool {
+    var at: usize = 0;
+    while (command_classification.nextCommandArgument(command, at, digits)) |word| {
+        if (!command_classification.startsAssignment(word.text)) return true;
+        at = word.end;
+    }
+    return false;
+}
+
+/// Where the line after `command`, a command that `firstCommand` read from
+/// `script`, starts: past the newline that ends it, or past a comment and its
+/// newline. Null when a control operator or the end of `script` ends it.
+fn lineAfter(script: []const u8, command: []const u8) ?usize {
+    const end = @intFromPtr(command.ptr) - @intFromPtr(script.ptr) + command.len;
+    if (end >= script.len) return null;
+    const newline = switch (script[end]) {
+        '\n' => end,
+        '#' => std.mem.findScalarPos(u8, script, end, '\n') orelse return null,
+        else => return null,
+    };
+    return newline + 1;
 }
 
 /// Where the first command of `script` starts, past the blanks, newlines,
@@ -465,7 +532,9 @@ const SuScript = struct { text: []const u8, double_quoted: bool = false };
 fn sudo_like_command_tail(command: []const u8, start: usize, digits: command_classification.RedirectDigits) ?[]const u8 {
     var cursor = start;
     while (command_classification.nextCommandArgument(command, cursor, digits)) |token| {
-        if (std.mem.eql(u8, token.text, "--")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (std.mem.eql(u8, text, "--")) {
             const next = command_classification.nextCommandArgument(command, token.end, digits) orelse return null;
             return command[next.start..];
         }
@@ -473,8 +542,8 @@ fn sudo_like_command_tail(command: []const u8, start: usize, digits: command_cla
             cursor = token.end;
             continue;
         }
-        if (std.mem.startsWith(u8, token.text, "-")) {
-            if (privilege_option_takes_value(token.text)) {
+        if (std.mem.startsWith(u8, text, "-")) {
+            if (privilege_option_takes_value(text)) {
                 const value = command_classification.nextCommandArgument(command, token.end, digits) orelse return null;
                 cursor = value.end;
             } else {
@@ -511,7 +580,8 @@ fn privilege_option_takes_value(option: []const u8) bool {
 fn su_command_tail(command: []const u8, start: usize, digits: command_classification.RedirectDigits) ?SuScript {
     var cursor = start;
     while (command_classification.nextCommandArgument(command, cursor, digits)) |token| {
-        if (std.mem.eql(u8, token.text, "-c")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        if (std.mem.eql(u8, command_classification.joinedWord(token.text, &buffer), "-c")) {
             return parse_su_command_argument(command, token.end, digits);
         }
         cursor = token.end;
@@ -550,16 +620,18 @@ fn git_destructive_effect(command_name: []const u8, rest: []const u8, digits: co
     if (!std.mem.eql(u8, std.Io.Dir.path.basename(command_name), "git")) return null;
 
     const sub = git_subcommand(rest, digits) orelse return null;
-    const args = git_effect_args(sub.text, rest[sub.end..], digits);
+    var sub_buffer: [max_joined_word_bytes]u8 = undefined;
+    const sub_name = command_classification.joinedWord(sub.text, &sub_buffer);
+    const args = git_effect_args(sub_name, rest[sub.end..], digits);
 
     if (!args.supported or args.help_or_version) return null;
-    if (std.mem.eql(u8, sub.text, "reset") and args.hard_reset) {
+    if (std.mem.eql(u8, sub_name, "reset") and args.hard_reset) {
         return .discard_version_control_state;
     }
-    if (std.mem.eql(u8, sub.text, "clean") and !args.dry_run) {
+    if (std.mem.eql(u8, sub_name, "clean") and !args.dry_run) {
         return .remove_files;
     }
-    if (std.mem.eql(u8, sub.text, "rm") and
+    if (std.mem.eql(u8, sub_name, "rm") and
         !args.dry_run and
         args.has_operand)
     {
@@ -582,8 +654,9 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
         offset = token.end;
-        if (token_starts_shell_comment(token.text)) break;
-        if (options and std.mem.eql(u8, token.text, "--")) {
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (options and std.mem.eql(u8, text, "--")) {
             options = false;
             continue;
         }
@@ -592,68 +665,59 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
             continue;
         }
         if (std.mem.eql(u8, subcommand, "clean")) {
-            if (clean_exclude_short_index(token.text)) |exclude_index| {
-                if (std.mem.findScalar(u8, token.text[1..exclude_index], 'n') != null) {
+            if (clean_exclude_short_index(text)) |exclude_index| {
+                if (std.mem.findScalar(u8, text[1..exclude_index], 'n') != null) {
                     args.dry_run = true;
                 }
-                if (std.mem.findScalar(u8, token.text[1..exclude_index], 'h') != null) {
+                if (std.mem.findScalar(u8, text[1..exclude_index], 'h') != null) {
                     args.help_or_version = true;
                 }
-                if (exclude_index + 1 == token.text.len) {
+                if (exclude_index + 1 == text.len) {
                     const pattern = command_classification.nextCommandArgument(rest, offset, digits) orelse {
                         args.supported = false;
                         break;
                     };
-                    if (token_starts_shell_comment(pattern.text)) {
-                        args.supported = false;
-                        break;
-                    }
                     offset = pattern.end;
                 }
                 continue;
             }
-            if (std.mem.eql(u8, token.text, "--exclude")) {
+            if (std.mem.eql(u8, text, "--exclude")) {
                 const pattern = command_classification.nextCommandArgument(rest, offset, digits) orelse {
                     args.supported = false;
                     break;
                 };
-                if (token_starts_shell_comment(pattern.text)) {
-                    args.supported = false;
-                    break;
-                }
                 offset = pattern.end;
                 continue;
             }
-            if (std.mem.startsWith(u8, token.text, "--exclude=")) {
-                if (token.text.len == "--exclude=".len) args.supported = false;
+            if (std.mem.startsWith(u8, text, "--exclude=")) {
+                if (text.len == "--exclude=".len) args.supported = false;
                 continue;
             }
         }
-        if (std.mem.eql(u8, token.text, "--help") or
-            std.mem.eql(u8, token.text, "--version") or
-            std.mem.eql(u8, token.text, "-h") or
-            short_option_contains(token.text, 'h')) args.help_or_version = true;
-        if (std.mem.eql(u8, token.text, "--hard")) args.hard_reset = true;
-        if (std.mem.eql(u8, token.text, "--dry-run") or
-            std.mem.eql(u8, token.text, "-n") or
-            short_option_contains(token.text, 'n')) args.dry_run = true;
-        if (std.mem.eql(u8, token.text, "--pathspec-from-file") and
+        if (std.mem.eql(u8, text, "--help") or
+            std.mem.eql(u8, text, "--version") or
+            std.mem.eql(u8, text, "-h") or
+            short_option_contains(text, 'h')) args.help_or_version = true;
+        if (std.mem.eql(u8, text, "--hard")) args.hard_reset = true;
+        if (std.mem.eql(u8, text, "--dry-run") or
+            std.mem.eql(u8, text, "-n") or
+            short_option_contains(text, 'n')) args.dry_run = true;
+        if (std.mem.eql(u8, text, "--pathspec-from-file") and
             !std.mem.eql(u8, subcommand, "clean"))
         {
             const path = command_classification.nextCommandArgument(rest, offset, digits) orelse break;
-            if (token_starts_shell_comment(path.text)) break;
             args.has_operand = true;
             offset = path.end;
             continue;
         }
         if (!std.mem.eql(u8, subcommand, "clean") and
-            std.mem.startsWith(u8, token.text, "--pathspec-from-file=") and
-            token.text.len > "--pathspec-from-file=".len)
+            std.mem.startsWith(u8, text, "--pathspec-from-file=") and
+            text.len > "--pathspec-from-file=".len)
         {
             args.has_operand = true;
             continue;
         }
-        if (!std.mem.startsWith(u8, token.text, "-")) args.has_operand = true;
+        if (!std.mem.startsWith(u8, text, "-")) args.has_operand = true;
     }
     return args;
 }
@@ -674,20 +738,19 @@ fn short_option_contains(option: []const u8, needle: u8) bool {
 fn git_subcommand(rest: []const u8, digits: command_classification.RedirectDigits) ?command_classification.Token {
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
-        if (token_starts_shell_comment(token.text)) return null;
-        if (std.mem.eql(u8, token.text, "--")) {
-            const subcommand = command_classification.nextCommandArgument(rest, token.end, digits) orelse return null;
-            return if (token_starts_shell_comment(subcommand.text)) null else subcommand;
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (std.mem.eql(u8, text, "--")) {
+            return command_classification.nextCommandArgument(rest, token.end, digits);
         }
-        if (!std.mem.startsWith(u8, token.text, "-")) return token;
-        if (git_global_option_takes_value(token.text)) {
+        if (!std.mem.startsWith(u8, text, "-")) return token;
+        if (git_global_option_takes_value(text)) {
             const value = command_classification.nextCommandArgument(rest, token.end, digits) orelse return null;
-            if (token_starts_shell_comment(value.text)) return null;
             offset = value.end;
             continue;
         }
-        if (git_global_option_has_inline_value(token.text) or
-            git_global_flag(token.text))
+        if (git_global_option_has_inline_value(text) or
+            git_global_flag(text))
         {
             offset = token.end;
             continue;
@@ -749,23 +812,22 @@ fn removal_has_operand(executable: []const u8, rest: []const u8, digits: command
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
         offset = token.end;
-        if (token_starts_shell_comment(token.text)) return false;
-        if (std.mem.eql(u8, token.text, "--help") or
-            std.mem.eql(u8, token.text, "--version")) return false;
-        if (std.mem.eql(u8, token.text, "--")) {
-            const operand = command_classification.nextCommandArgument(rest, offset, digits) orelse return false;
-            return !token_starts_shell_comment(operand.text);
+        var buffer: [max_joined_word_bytes]u8 = undefined;
+        const text = command_classification.joinedWord(token.text, &buffer);
+        if (std.mem.eql(u8, text, "--help") or
+            std.mem.eql(u8, text, "--version")) return false;
+        if (std.mem.eql(u8, text, "--")) {
+            return command_classification.nextCommandArgument(rest, offset, digits) != null;
         }
         if (std.mem.eql(u8, executable, "shred") and
-            shred_option_takes_value(token.text))
+            shred_option_takes_value(text))
         {
             const value = command_classification.nextCommandArgument(rest, offset, digits) orelse return false;
-            if (token_starts_shell_comment(value.text)) return false;
             offset = value.end;
             continue;
         }
-        if (std.mem.eql(u8, token.text, "-") or
-            !std.mem.startsWith(u8, token.text, "-")) return true;
+        if (std.mem.eql(u8, text, "-") or
+            !std.mem.startsWith(u8, text, "-")) return true;
     }
     return false;
 }
@@ -776,10 +838,6 @@ fn shred_option_takes_value(option: []const u8) bool {
         std.mem.eql(u8, option, "--iterations") or
         std.mem.eql(u8, option, "--size") or
         std.mem.eql(u8, option, "--random-source");
-}
-
-fn token_starts_shell_comment(token: []const u8) bool {
-    return token.len > 0 and token[0] == '#';
 }
 
 fn is_pattern_matcher(command: []const u8) bool {
@@ -1868,6 +1926,14 @@ test "semantic annotation reads line continuations as the shell does" {
     try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
 }
 
+test "semantic annotation joins the last command's lines after a $" {
+    // The `$` keeps the whole command from being joined, and the shell still
+    // runs `grep` or `diff` last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("CI=$(echo 1) gr\\\nep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo $HOME; gr\\\nep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("CI=$(echo 1) di\\\nff a b", 1, "").?);
+}
+
 test "semantic annotation reads a redirection to stdout as part of the command" {
     // `2>&1` sends errors to stdout and starts no background job, so `grep` ran last.
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar 2>&1", 1, "").?);
@@ -1875,6 +1941,9 @@ test "semantic annotation reads a redirection to stdout as part of the command" 
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b <&0", 1, "").?);
     // `>|` writes the file `grep`, so `ls` ran last and its exit means nothing here.
     try std.testing.expect(semantic_exit_annotation("ls >| grep", 1, "") == null);
+    // A redirection before the program or in its word only redirects, so `grep` ran last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo ok; >/dev/null grep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("CI=1 grep>/dev/null foo", 1, "").?);
 }
 
 test "command risk note sees a substitution opened across a line continuation" {
@@ -1918,10 +1987,130 @@ test "safer path and exit note read words that line continuations split" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("gr\\\nep foo \\\nbar", 1, "").?);
 }
 
+test "a # in a pattern or glob qualifier or right after its ) starts no comment, so the line continuations after it join" {
+    // bash with extglob reads `@(#a|b)` and `@(a|b)#2` as one word, and zsh
+    // reads `test(N)#2` so, so the `\<newline>` later on the line joins `gr`
+    // and `ep`.
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "echo @(#a|b); gr\\\nep foo bar", "echo @(#a|b); grep foo bar" },
+        .{ "echo @(a|b)#2; gr\\\nep foo bar", "echo @(a|b)#2; grep foo bar" },
+        .{ "echo test(N)#2; gr\\\nep foo bar", "echo test(N)#2; grep foo bar" },
+        .{ "echo @(a|*(#b)); gr\\\nep foo bar", "echo @(a|*(#b)); grep foo bar" },
+        .{ "echo @(a|')'#); gr\\\nep foo bar", "echo @(a|')'#); grep foo bar" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], joinLineContinuations(case[0], &buffer)) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+        try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(case[0], 1, "").?);
+    }
+    // An array's `(` and a function's empty `()` open no pattern, so a `#`
+    // after their `)` starts a comment, whose last `\` joins no line.
+    for ([_][]const u8{ "a=(1 2) #x\\\ngrep foo", "f()# x\\\ngrep foo" }) |command| {
+        try std.testing.expectEqualStrings(command, joinLineContinuations(command, &buffer));
+    }
+    // A removal after a pattern in `$( )` is the program the shell runs.
+    for ([_][]const u8{
+        "CI=$(printf %s @(a|b)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s test(N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(echo @(#a|b)) rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a ( after a comment's last \\ or after a quoted blank, a $( ), or a qualifier is read as the shell reads it" {
+    const remove = "note: command may remove files forcefully";
+    // A `\` at the end of a comment joins no line, so the `(` on the next
+    // line opens a subshell or an array, whose `#` starts a comment; the
+    // `)` on the line after closes it, and the next `)` closes the `$( )`.
+    // zsh with extendedglob reads a glob qualifier after a quoted blank,
+    // after a `$( )`, and after another qualifier, and its `#2` is part of
+    // the word. Each shell runs `rm`.
+    for ([_][]const u8{
+        "CI=$(\n# note\\\n(echo # )\n)) rm -rf /tmp/x",
+        "CI=$(\n# note!\\\na=(1 # )\n)) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp\\ (N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp(N)(.)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s $(echo /tmp)(N)#2 | wc -c) rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings(remove, command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The comment in the array keeps its last `\`, and the pair later on the
+    // line after joins `gr` and `ep`.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("# note!\\\na=(1 # x\\\n2); gr\\\nep foo bar", 1, "").?);
+    // The `#2` after a second qualifier or after a quoted blank starts no
+    // comment, so the pair later on the line joins.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp(N)(.)#2; gr\\\nep foo bar", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp\\ (N)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "a removal after an assignment or a redirection whose word holds a pattern gets its note" {
+    // bash with extglob and zsh read each pattern as part of its word, so
+    // they run `rm`.
+    for ([_][]const u8{
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=@(a|b)#2 rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a removal after a redirection whose target name=( ) holds a pattern gets its note, also after a blank" {
+    // zsh reads each target as a file name pattern, as it reads
+    // `>a=(a|b)`, so it runs `rm`.
+    for ([_][]const u8{
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "su -c 'CI=1 > a=(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The `#` that such a target holds starts no comment, so the line
+    // continuation after it joins `grep`, as zsh joins it.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo hi > a=(x)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "an option word that holds a pattern is read whole, so a > in it hides none of its letters" {
+    // bash with extglob passes `-@(a>n)` on as one word, as it passes
+    // `-@(a|n)`, so each reads as its twin.
+    for ([_][2][]const u8{
+        .{ "git clean -f -@(a>n)", "git clean -f -@(a|n)" },
+        .{ "git clean -f -@(a>h)", "git clean -f -@(a|h)" },
+        .{ "su -c 'git clean -f -@(a>n)'", "su -c 'git clean -f -@(a|n)'" },
+    }) |pair| {
+        std.testing.expectEqualDeep(command_risk_note_for(pair[1]), command_risk_note_for(pair[0])) catch |err| {
+            std.debug.print("command: {s}\n", .{pair[0]});
+            return err;
+        };
+    }
+}
+
 test "command notes read a command as written when its line continuations cannot be joined" {
     // A here-document and a `$'...'` quote keep their pairs, so nothing is joined.
     try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
-    try std.testing.expect(semantic_exit_annotation("echo $'a\\\nb'; gr\\\nep foo bar", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("gr\\\nep $'a\\\nb' bar", 1, "") == null);
+    // The last command after a `$'...'` quote holds no `$` of its own, so its
+    // lines are joined, and every shell runs `grep` last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo $'a\\\nb'; gr\\\nep foo bar", 1, "").?);
 
     // A command longer than the join buffer still gets the note that its words as written show.
     const alloc = std.testing.allocator;
@@ -2025,6 +2214,72 @@ test "command risk note joins the line continuations of an su -c script" {
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git \\\nreset --hard'").?);
     try std.testing.expect(command_risk_note_for("su -c 'rm \\\n--help'") == null);
     try std.testing.expect(command_risk_note_for("su -c 'rm \\\n'") == null);
+}
+
+test "command risk note reads names and options that line continuations split after a $" {
+    // A `$` keeps the policy from joining the lines first, and sh, dash,
+    // bash, and zsh still remove each pair before they split words, so they
+    // run `rm`, `sudo -u root rm`, and `git reset --hard`.
+    const remove = "note: command may remove files forcefully";
+    const discard = "note: command may discard version-control state";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "CI=$(echo 1) r\\\nm -rf /tmp/x", remove },
+        .{ "CI=$(echo 1) /bin/r\\\nm -rf /tmp/x", remove },
+        .{ "su -c 'CI=$(echo 1) s\\\nudo rm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=$(echo 1) sudo -\\\nu root rm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=$(echo 1) sudo -\\\n- r\\\nm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=$(echo 1) s\\\nu -\\\nc \"rm -rf /tmp/x\"'", remove },
+        .{ "CI=$(echo 1) g\\\nit reset -\\\n-hard", discard },
+        .{ "CI=$(echo 1) git cl\\\nean -f\\\nd", remove },
+        .{ "CI=$(echo 1) git -\\\nC /tmp/r reset --hard", discard },
+        // `-n` takes `3`, so shred gets no file.
+        .{ "CI=$(echo 1) shred -\\\nn 3", null },
+        .{ "CI=$(echo 1) r\\\nm -\\\n-help", null },
+        .{ "CI=$(echo 1) git reset -\\\n-soft", null },
+        .{ "CI=$(echo 1) git clean -\\\nn", null },
+        .{ "su -c 'CI=$(echo 1) sudo -\\\nu root'", null },
+        // In single quotes the pair is a part of the name, so the program is no `rm`.
+        .{ "CI=$(echo 1) 'r\\\nm' -rf /tmp/x", null },
+    }) |case| {
+        const note = command_risk_note_for(case[0]);
+        std.testing.expectEqualStrings(case[1] orelse "none", note orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+
+    // A word longer than the buffer is compared as written: an operand still
+    // starts with its first byte.
+    const alloc = std.testing.allocator;
+    const long = try std.mem.concat(alloc, u8, &.{ "CI=$(echo 1) rm -rf /tmp/", &@as([max_joined_word_bytes]u8, @splat('a')), "\\\nb" });
+    defer alloc.free(long);
+    try std.testing.expectEqualStrings(remove, command_risk_note_for(long).?);
+}
+
+test "an su -c script's line with no program leaves its first command to the next line" {
+    // sh, dash, bash, and zsh run `rm` in each script: `>/dev/null` alone
+    // only opens the file, an assignment alone only sets a variable, and a
+    // comment runs to its newline.
+    const remove = "note: command may remove files forcefully";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "su -c '>/dev/null\nrm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=1 # quiet\nrm -rf /tmp/x'", remove },
+        .{ "su -c 'CI=1\nrm -rf /tmp/x'", remove },
+        .{ "su -c '2>&1 </dev/null\nCI=1\n# a\nsudo rm -rf /tmp/x'", remove },
+        .{ "su -c \">/dev/null\nrm -rf /tmp/x\"", remove },
+        .{ "su -c 'CI=1\nsu -c \"rm -rf /tmp/x\"'", remove },
+        .{ "su -c 'CI=$(echo 1) >/dev/null\nr\\\nm -rf /tmp/x'", remove },
+        // A here-document's body is no command.
+        .{ "su -c '>/dev/null <<EOF\nrm -rf /tmp/x\nEOF'", null },
+        // A comment that no newline ends holds the rest of the script.
+        .{ "su -c 'CI=1 # rm -rf /tmp/x'", null },
+    }) |case| {
+        const note = command_risk_note_for(case[0]);
+        std.testing.expectEqualStrings(case[1] orelse "none", note orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
 }
 
 test "command risk note reads a double-quoted su -c script as the outer shell passes it on" {
@@ -2288,7 +2543,7 @@ const fuzz_fragments = [_][]const u8{
     "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
     "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
     "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",      "(",
-    "<(",     ">(",    "&>",     "10>",
+    "<(",     ">(",    "&>",     "10>",      "@(",
 };
 
 const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };

@@ -269,6 +269,50 @@ test "a sweep that cannot list the sandboxes says so in the trace, and deletes n
     try testing.expect(std.mem.find(u8, text, "event=sweep_skipped what=isolated reason=list_refused status=500") != null);
 }
 
+test "a sweep asks for the next page with cursor=, the field the sandbox list reads (I1)" {
+    const alloc = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const page_one =
+        \\{"pagination":{"count":1,"next":"c2"},"sandboxes":[{"name":"fx-a","createdAt":0,"status":"running"}]}
+    ;
+    const page_two =
+        \\{"pagination":{"count":1,"next":null},"sandboxes":[{"name":"fx-b","createdAt":0,"status":"running"}]}
+    ;
+    var server: test_server.Server = .{ .replies = &.{ .{ .body = page_one }, .{ .body = page_two } } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const origin = try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{server.port()});
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var ctx: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(origin),
+        .token = .{ .value = "fx-test-token" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-test",
+        .repo_root = "/w/repo",
+        .state_dir = &state_dir,
+    };
+
+    sweep(arena, &ctx, "fx-", 0);
+
+    try testing.expectEqual(@as(usize, 2), server.servedCount());
+    try testing.expectEqualStrings("GET /v2/sandboxes?project=prj_1&sortBy=name&namePrefix=fx-&teamId=team_1 HTTP/1.1", server.line(0));
+    try testing.expectEqualStrings("GET /v2/sandboxes?project=prj_1&sortBy=name&namePrefix=fx-&cursor=c2&teamId=team_1 HTTP/1.1", server.line(1));
+}
+
 pub const RunEntry = struct {
     name: []const u8,
     /// The folder's modification time, in milliseconds since the epoch.

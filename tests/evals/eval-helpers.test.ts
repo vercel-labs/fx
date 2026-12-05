@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
+import { endPending, untilStopped } from "../e2e/fixtures/held-replies";
 import { runPaths } from "../e2e/mcp-rules-paths";
 import { startRemoteSetupFixture } from "../e2e/remote-setup-fixture";
 import { Profile } from "../e2e/shell-sessions";
@@ -30,6 +31,14 @@ function evalHomes(): Set<string> {
 }
 
 describe("eval helpers", () => {
+  test("fxChildEnv mutes sound unless the caller sets FX_SOUND", () => {
+    const loud = { FX_SOUND: "max", PATH: "/bin" };
+    expect(fxChildEnv({}, { inherited: loud }).FX_SOUND).toBe("0");
+    expect(fxChildEnv({ FX_SOUND: "1" }, { inherited: loud }).FX_SOUND).toBe("1");
+    expect(fxChildEnv({ FX_SOUND: undefined }, { inherited: loud }).FX_SOUND).toBeUndefined();
+    expect(fxChildEnv({}, { inherited: {} }).FX_SOUND).toBe("0");
+  });
+
   test("passes the selected eval model to fx through FX_MODEL", () => {
     const previous = process.env.FX_MODEL;
     process.env.FX_MODEL = "ambient/model";
@@ -103,6 +112,9 @@ describe("eval helpers", () => {
     "stops fx when the eval budget runs out and removes its home",
     async () => {
       let modelRequests = 0;
+      // Model requests are never answered; the stop below also ends the
+      // replies the gateway still holds.
+      const pending = new Set<() => void>();
       const gateway = Bun.serve({
         port: 0,
         idleTimeout: 0,
@@ -118,7 +130,7 @@ describe("eval helpers", () => {
           }
           if (req.method === "POST") {
             modelRequests += 1;
-            return new Promise<Response>(() => {});
+            return untilStopped(pending, new Promise<Response>(() => {}), "test ended");
           }
           return new Response("not found", { status: 404 });
         },
@@ -164,6 +176,7 @@ describe("eval helpers", () => {
           }
         }
         gateway.stop(true);
+        endPending(pending);
       }
     },
     15_000,

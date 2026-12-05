@@ -78,6 +78,11 @@ pub const BlobError = error{
     FileTooBig,
 };
 
+/// What keeping a compactor record can fail with: a blob's errors, or the
+/// session refusing every write after an earlier fault (D40), which only a
+/// reopen clears.
+pub const RecordError = BlobError || error{SessionPersistenceUncertain};
+
 /// The large bodies of a v2 session, each a blob of that session named by
 /// its hash (D44). The session adapter implements it; every capability
 /// that holds it keeps it alive through `retain` and `release`, so a copy
@@ -94,7 +99,7 @@ pub const Blobs = struct {
         put_file: *const fn (ctx: *anyopaque, file: std.Io.File, len: u64) BlobError!Hash,
         /// Keeps `bytes` as the compactor record `name`, replacing any record
         /// of that name (D50).
-        put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void,
+        put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) RecordError!void,
         /// Every compactor record's name, with a moved session's old
         /// tool-results names (D50). `arena` owns the list.
         record_names: *const fn (ctx: *anyopaque, arena: Allocator) BlobError![]const []const u8,
@@ -687,7 +692,7 @@ pub const MemoryBlobsForTesting = struct {
         return put(ctx, bytes);
     }
 
-    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void {
+    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) RecordError!void {
         const self = from(ctx);
         const hash = try put(ctx, bytes);
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -811,7 +816,7 @@ pub const SessionChildCapability = struct {
     /// Keeps `bytes` as the compactor record `name`, replacing any of that
     /// name; `holdsBlobs` only (D50). `readBlob` and `openBlobFile` read it
     /// back under `.tool_results`.
-    pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) BlobError!void {
+    pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) RecordError!void {
         const blobs = try self.writableBlobs();
         return blobs.vtable.put_record(blobs.ctx, name, bytes);
     }
@@ -1257,7 +1262,7 @@ pub const SessionChildCapability = struct {
             };
         };
 
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |name| alloc.free(name);
             names.deinit(alloc);

@@ -21,7 +21,6 @@ const transcript_presentation = @import("../output/transcript_presentation.zig")
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
@@ -144,7 +143,7 @@ pub fn closeOnHangup(turn_running: bool) void {
     }
     // SIGHUP is blocked in this thread: end at once, with the status it
     // gives, as a death by SIGHUP would.
-    std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
+    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
 }
 
 /// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
@@ -1065,11 +1064,13 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
 }
 
+/// Writes `bytes` after the bytes the terminal still owes, so they never go
+/// out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
-    shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-        if (terminal_hangup.terminalGone(shell.stdout_file.handle, err)) return error.TerminalHungUp;
-        return err;
-    };
+    switch (shell.writeTerminalBytes(metrics, bytes)) {
+        .complete => {},
+        .partial => |partial| return partial.err,
+    }
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
@@ -1077,8 +1078,6 @@ pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics,
             .{ bytes.len, @errorName(err) },
         );
     }
-    record_tape.recordStdout(bytes);
-    metrics.ansi_bytes += bytes.len;
 }
 
 fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
@@ -1581,6 +1580,9 @@ test "installed close handlers cover SIGINT as they cover SIGTERM" {
     var saved_int: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
     defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    // The install starts the closer and the uninstall claims the end of fx,
+    // so a later test starts from neither.
+    defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     defer uninstallAbnormalExitHandlers();
@@ -1595,6 +1597,7 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
     var saved_int: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
     defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     uninstallAbnormalExitHandlers();
@@ -1684,6 +1687,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
 
     const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
     installAbnormalExitHandlers(null, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;
@@ -1763,6 +1767,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
 
     const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
     installAbnormalExitHandlers(null, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;

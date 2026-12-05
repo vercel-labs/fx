@@ -3,6 +3,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
+const paste_start_marker = "\x1b[200~";
 const paste_end_marker = "\x1b[201~";
 
 pub const Owner = enum {
@@ -86,7 +87,9 @@ pub const Settlement = union(enum) {
 
 /// A paste that ended in this delivery epoch. Bytes that followed its end
 /// marker in the same epoch are never input: they may be clipboard content
-/// after an end marker embedded in the paste, so they are only counted.
+/// after an end marker embedded in the paste, so they are only counted. A
+/// start marker right after the end marker is the terminal's next block of
+/// the same paste instead (`State.continueAfterEndMarker`).
 const Finish = struct {
     dropped_suffix_bytes: usize,
 };
@@ -110,6 +113,8 @@ pub const State = struct {
     /// Bytes that followed the end marker in the delivery that ended the paste.
     /// Kept through `beginHandling` so the empty-paste check can read them.
     unsafe_suffix_bytes: usize = 0,
+    /// How much of a start marker came right after the end marker.
+    continuation_match_len: usize = 0,
     end_match_len: usize = 0,
     end_candidate_buffer_len: usize = 0,
     end_candidate_overflow_bytes: usize = 0,
@@ -155,11 +160,35 @@ pub const State = struct {
     pub fn stalled(self: *State, now_ms: i64) bool {
         if (!self.active() or !endsWhenStalled(self.owner)) return false;
         if (self.boundary == .end_candidate) return false;
+        return self.quietFor(now_ms, paste_stall_ms);
+    }
+
+    /// Whether a paste that ended, followed so far only by the start of a
+    /// start marker, has had no bytes for too long. Its own text came whole,
+    /// so every owner stops waiting then and keeps it
+    /// (`stopAwaitingContinuation`).
+    pub fn continuationStalled(self: *State, now_ms: i64) bool {
+        if (!self.active() or self.boundary != .end_candidate or !self.awaitsContinuation()) return false;
+        return self.quietFor(now_ms, paste_stall_ms);
+    }
+
+    /// Ends the wait for a start marker after the end marker. The bytes it
+    /// matched stay counted as dropped suffix, so the next settlement
+    /// finishes the paste. Returns whether the paste was waiting.
+    pub fn stopAwaitingContinuation(self: *State) bool {
+        if (self.boundary != .end_candidate or !self.awaitsContinuation()) return false;
+        self.continuation_match_len = 0;
+        return true;
+    }
+
+    /// Whether no bytes came for `quiet_ms` up to `now_ms`. A check that
+    /// finds new bytes since the last one moves the clock to `now_ms`.
+    fn quietFor(self: *State, now_ms: i64, quiet_ms: i64) bool {
         if (self.seen_bytes != self.seen_bytes_at_last) {
             self.noteStarted(now_ms);
             return false;
         }
-        return now_ms - self.last_bytes_ms >= paste_stall_ms;
+        return now_ms - self.last_bytes_ms >= quiet_ms;
     }
 
     pub fn ingestDecodedSlice(
@@ -189,7 +218,7 @@ pub const State = struct {
         switch (self.boundary) {
             .capturing => {},
             .end_candidate => {
-                self.unsafe_suffix_bytes +|= 1;
+                if (self.advanceContinuationMatcher(byte)) self.continueAfterEndMarker();
                 return;
             },
         }
@@ -230,8 +259,18 @@ pub const State = struct {
         if (!self.active()) return .none;
         return switch (self.boundary) {
             .capturing => .none,
-            .end_candidate => .{ .finish = .{ .dropped_suffix_bytes = self.unsafe_suffix_bytes } },
+            // A read can cut the next block's start marker, so the paste
+            // waits for the rest of it.
+            .end_candidate => if (self.awaitsContinuation())
+                .none
+            else
+                .{ .finish = .{ .dropped_suffix_bytes = self.unsafe_suffix_bytes } },
         };
+    }
+
+    /// Whether every byte after the end marker so far begins a start marker.
+    fn awaitsContinuation(self: *const State) bool {
+        return self.continuation_match_len > 0;
     }
 
     pub fn byteCount(self: *const State) usize {
@@ -251,6 +290,7 @@ pub const State = struct {
     pub fn beginHandling(self: *State) void {
         self.owner = .none;
         self.boundary = .capturing;
+        self.continuation_match_len = 0;
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
         self.end_candidate_overflow_bytes = 0;
@@ -365,6 +405,7 @@ pub const State = struct {
         self.owner = .none;
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
+        self.continuation_match_len = 0;
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
         self.end_candidate_overflow_bytes = 0;
@@ -409,6 +450,35 @@ pub const State = struct {
             try self.buffer.ensureTotalCapacityPrecise(alloc, self.buffer_limit);
         }
         try self.buffer.append(alloc, byte);
+    }
+
+    /// Counts `byte` as suffix, and says whether the suffix is now exactly a
+    /// start marker. Only a start marker with nothing before it continues
+    /// the paste; any other byte keeps the whole suffix dropped.
+    fn advanceContinuationMatcher(self: *State, byte: u8) bool {
+        const opens_suffix = self.unsafe_suffix_bytes == self.continuation_match_len;
+        self.unsafe_suffix_bytes +|= 1;
+        if (!opens_suffix or byte != paste_start_marker[self.continuation_match_len]) {
+            self.continuation_match_len = 0;
+            return false;
+        }
+        self.continuation_match_len += 1;
+        return self.continuation_match_len == paste_start_marker.len;
+    }
+
+    /// Some terminals, such as iTerm2, VS Code's terminal and Neovim's
+    /// `:terminal`, send one large paste as back-to-back bracketed blocks.
+    /// The next block's bytes are paste text, never keys, so they join this
+    /// paste.
+    fn continueAfterEndMarker(self: *State) void {
+        debug_trace.logf(
+            "input",
+            "paste continued owner={s} bytes={d} reason=start_marker_after_end_marker",
+            .{ @tagName(self.owner), self.byteCount() },
+        );
+        self.boundary = .capturing;
+        self.unsafe_suffix_bytes = 0;
+        self.continuation_match_len = 0;
     }
 
     fn advanceEndMatcher(self: *State, byte: u8) bool {
@@ -765,10 +835,190 @@ test "a same-epoch suffix is counted and never captured" {
     );
 }
 
+test "a start marker right after the end marker continues the same paste" {
+    // iTerm2, VS Code's terminal and Neovim's :terminal send one large paste
+    // as back-to-back bracketed blocks.
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ paste_start_marker ++ "two" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+
+    try std.testing.expectEqualStrings("onetwo", state.buffer.items);
+    try std.testing.expectEqual(@as(usize, 6), state.carried_bytes);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 0 } }, state.settleDeliveryEpoch());
+}
+
+test "a start marker after other suffix bytes never continues the paste" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ "\r" ++ paste_start_marker ++ "two" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+
+    try std.testing.expectEqualStrings("one", state.buffer.items);
+    try std.testing.expectEqual(
+        Settlement{ .finish = .{ .dropped_suffix_bytes = 1 + paste_start_marker.len + 3 + paste_end_marker.len } },
+        state.settleDeliveryEpoch(),
+    );
+}
+
+test "a start marker that the delivery cuts off waits for the next delivery" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..3]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expectEqual(Settlement.none, state.settleDeliveryEpoch());
+
+    for (paste_start_marker[3..] ++ "two" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expectEqualStrings("onetwo", state.buffer.items);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 0 } }, state.settleDeliveryEpoch());
+}
+
+test "a cut-off start marker that the next delivery breaks is counted as suffix" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..3]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expectEqual(Settlement.none, state.settleDeliveryEpoch());
+
+    try state.consumeByte(std.testing.allocator, 'x');
+    try std.testing.expectEqualStrings("one", state.buffer.items);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 4 } }, state.settleDeliveryEpoch());
+}
+
+test "a cut-off start marker with nothing after it ends its wait and keeps the paste" {
+    for ([_]Owner{ .composer, .question_freeform, .approval_amendment, .auth_code }) |owner| {
+        var state: State = .{};
+        defer state.deinit(std.testing.allocator);
+        // A secret's buffer takes its whole limit up front.
+        state.begin(owner, 64);
+        state.noteStarted(0);
+        for ("one" ++ paste_end_marker ++ paste_start_marker[0..2]) |byte| {
+            try state.consumeByte(std.testing.allocator, byte);
+        }
+        try std.testing.expect(!state.continuationStalled(10));
+        try std.testing.expect(!state.continuationStalled(10 + paste_stall_ms - 1));
+        try std.testing.expect(state.continuationStalled(10 + paste_stall_ms));
+        // A paste that ended is never dropped as stalled.
+        try std.testing.expect(!state.stalled(10 + paste_stall_ms));
+
+        // The paste itself ended, so it is kept, and the marker's bytes are
+        // the suffix that the notice counts.
+        try std.testing.expect(state.stopAwaitingContinuation());
+        try std.testing.expectEqualStrings("one", state.buffer.items);
+        try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 2 } }, state.settleDeliveryEpoch());
+    }
+}
+
+test "a paste still capturing never ends a continuation wait" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    try state.consumeByte(std.testing.allocator, 'x');
+    try std.testing.expect(!state.continuationStalled(10));
+    try std.testing.expect(!state.continuationStalled(10 + paste_stall_ms));
+}
+
+test "a cut-off start marker keeps its wait while bytes come" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..2]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.continuationStalled(10));
+    try state.consumeByte(std.testing.allocator, paste_start_marker[2]);
+    try std.testing.expect(!state.continuationStalled(10 + paste_stall_ms));
+    try std.testing.expect(state.continuationStalled(10 + 2 * paste_stall_ms));
+}
+
+test "the stall check leaves a wait for a cut-off start marker alone" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..2]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.stalled(10));
+    try std.testing.expect(!state.stalled(10 + paste_stall_ms));
+    try std.testing.expect(state.stopAwaitingContinuation());
+    try std.testing.expectEqualStrings("one", state.buffer.items);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 2 } }, state.settleDeliveryEpoch());
+}
+
+test "a paste that awaits no start marker has no wait to stop" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    try state.consumeByte(std.testing.allocator, 'x');
+    try std.testing.expect(!state.stopAwaitingContinuation());
+    for (paste_end_marker ++ "\r") |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.stopAwaitingContinuation());
+}
+
+test "a finished paste never stalls" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    for ("one" ++ paste_end_marker) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.stalled(10));
+    try std.testing.expect(!state.stalled(10 + paste_stall_ms));
+}
+
+test "generated pastes split into back-to-back blocks keep every byte" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2468);
+    const random = prng.random();
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(alloc);
+    for (0..500) |_| {
+        payload.clearRetainingCapacity();
+        for (0..random.uintLessThan(usize, 256)) |_| {
+            const byte: u8 = if (random.uintLessThan(u8, 20) == 0) '\n' else random.intRangeAtMost(u8, ' ', '~');
+            try payload.append(alloc, byte);
+        }
+
+        var state: State = .{};
+        defer state.deinit(alloc);
+        state.begin(.composer, std.math.maxInt(usize));
+        for (payload.items) |byte| {
+            if (random.uintLessThan(u8, 16) == 0) {
+                for (paste_end_marker ++ paste_start_marker) |marker_byte| try state.consumeByte(alloc, marker_byte);
+            }
+            try state.consumeByte(alloc, byte);
+        }
+        for (paste_end_marker) |byte| try state.consumeByte(alloc, byte);
+
+        try std.testing.expectEqualStrings(payload.items, state.buffer.items);
+        try std.testing.expectEqual(payload.items.len, state.carried_bytes);
+        try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 0 } }, state.settleDeliveryEpoch());
+    }
+}
+
 test "generated same-epoch suffixes never join the paste and are all counted" {
     // A crafted clipboard can follow an embedded end marker with anything,
     // including more end markers and paste starts. None of it may join the
     // paste, and every byte must be counted for the dropped-input notice.
+    // A suffix that opens with a start marker is a terminal's next block and
+    // continues the paste, so such a suffix gets a CR in front
+    // (`expectSuffixDroppedWhole`).
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1379);
     const random = prng.random();
@@ -786,25 +1036,74 @@ test "generated same-epoch suffixes never join the paste and are all counted" {
         for (0..random.uintLessThan(usize, 48)) |_| {
             switch (random.uintLessThan(u8, 10)) {
                 0 => try suffix.appendSlice(alloc, paste_end_marker),
-                1 => try suffix.appendSlice(alloc, "\x1b[200~"),
+                1 => try suffix.appendSlice(alloc, paste_start_marker),
                 2 => try suffix.append(alloc, '\r'),
                 else => try suffix.append(alloc, random.int(u8)),
             }
         }
-
-        var state: State = .{};
-        defer state.deinit(alloc);
-        state.begin(.composer, std.math.maxInt(usize));
-        for (payload.items) |byte| try state.consumeByte(alloc, byte);
-        for (paste_end_marker) |byte| try state.consumeByte(alloc, byte);
-        for (suffix.items) |byte| try state.consumeByte(alloc, byte);
-
-        try std.testing.expectEqualStrings(payload.items, state.buffer.items);
-        try std.testing.expectEqual(
-            Settlement{ .finish = .{ .dropped_suffix_bytes = suffix.items.len } },
-            state.settleDeliveryEpoch(),
-        );
+        try expectSuffixDroppedWhole(alloc, payload.items, &suffix);
     }
+
+    // Each start of a start marker, alone, is a suffix the generator can
+    // build too.
+    for (1..paste_start_marker.len + 1) |len| {
+        suffix.clearRetainingCapacity();
+        try suffix.appendSlice(alloc, paste_start_marker[0..len]);
+        try expectSuffixDroppedWhole(alloc, "payload", &suffix);
+    }
+}
+
+/// Checks that `suffix`, after an end marker in the same delivery, never
+/// joins `payload` and is counted whole. A suffix that a terminal's next
+/// block could open, a start marker or the start of one, gets a CR in front.
+fn expectSuffixDroppedWhole(alloc: Allocator, payload: []const u8, suffix: *std.ArrayList(u8)) !void {
+    const opens_next_block = std.mem.startsWith(u8, suffix.items, paste_start_marker) or
+        (suffix.items.len > 0 and std.mem.startsWith(u8, paste_start_marker, suffix.items));
+    if (opens_next_block) try suffix.insert(alloc, 0, '\r');
+
+    var state: State = .{};
+    defer state.deinit(alloc);
+    state.begin(.composer, std.math.maxInt(usize));
+    for (payload) |byte| try state.consumeByte(alloc, byte);
+    for (paste_end_marker) |byte| try state.consumeByte(alloc, byte);
+    for (suffix.items) |byte| try state.consumeByte(alloc, byte);
+
+    try std.testing.expectEqualStrings(payload, state.buffer.items);
+    try std.testing.expectEqual(
+        Settlement{ .finish = .{ .dropped_suffix_bytes = suffix.items.len } },
+        state.settleDeliveryEpoch(),
+    );
+}
+
+test "a continued paste's trace counts the bytes its owner holds" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "paste-continued.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    // A decision prompt discards a paste but still counts its bytes.
+    var decision: State = .{};
+    defer decision.deinit(alloc);
+    decision.begin(.decision_prompt, std.math.maxInt(usize));
+    for ("ab" ++ paste_end_marker ++ paste_start_marker) |byte| try decision.consumeByte(alloc, byte);
+
+    var composer: State = .{};
+    defer composer.deinit(alloc);
+    composer.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ paste_start_marker) |byte| try composer.consumeByte(alloc, byte);
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "paste continued owner=decision_prompt bytes=2 ") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "paste continued owner=composer bytes=3 ") != null);
 }
 
 test "traced reset reports dropped captures and clears only paste state" {
@@ -1112,6 +1411,7 @@ test "paste_framing keeps its laws on fuzzed bytes" {
             "plain text\n",
             "before\x1b[201~after",
             "one\r\ntwo\r\n",
+            "first\x1b[201~\x1b[200~second\x1b[201~",
         }) ++ @import("fuzz_corpus").paste_framing.*),
     });
 }

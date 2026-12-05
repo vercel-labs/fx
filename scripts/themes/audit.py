@@ -43,9 +43,12 @@ from dataclasses import dataclass
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    # The repository root, for the one reader of Zig source.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
     import color  # type: ignore[no-redef]
 else:
     from . import color
+from scripts import zig_text
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -114,7 +117,7 @@ def load() -> dict[str, dict[str, dict]]:
 
 def shipped_names() -> list[str]:
     """Names listed in named_themes in theme.zig."""
-    return re.findall(r'shipped\("([a-z0-9-]+)"', THEME_ZIG.read_text())
+    return re.findall(r'shipped\("([a-z0-9-]+)"', zig_text.read(THEME_ZIG))
 
 
 def slots(theme: dict) -> dict[str, object]:

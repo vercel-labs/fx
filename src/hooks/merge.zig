@@ -192,15 +192,13 @@ pub fn merge(
                 effective[index] = eff;
             },
             .changed => {
-                try builder.addOwned(.changed, result.hook_id, try alloc.print("{s}: its command or a file it runs changed since you trusted it. Run fx hook trust {s} to trust it again.", .{
-                    result.hook_id,
+                try builder.addOwned(.changed, result.hook_id, try alloc.print("{s}: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it.", .{
                     result.hook_id,
                 }));
                 // On an event that can deny, a hook that changed since it was trusted stops the action, since the
                 // trust that let its command run is gone. Other events only warn.
                 if (caps.deny) {
-                    const reason = try builder.keep(try alloc.print("hook {s} changed since you trusted it. Run fx hook trust {s} to trust it again.", .{
-                        result.hook_id,
+                    const reason = try builder.keep(try alloc.print("hook {s} changed since you trusted this folder. Run /trust or fx hook trust to review it.", .{
                         result.hook_id,
                     }));
                     effective[index] = .{ .decision = .deny, .reason = reason };
@@ -388,13 +386,13 @@ test "a hook that changed since it was trusted denies on an event that can deny,
 
     try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
     try std.testing.expectEqualStrings("guard", outcome.decided_by.?);
-    try std.testing.expectEqualStrings("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.", outcome.reason.?);
+    try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", outcome.reason.?);
     try std.testing.expectEqual(@as(usize, 1), outcome.ran);
     try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
     try std.testing.expectEqual(answer.NoticeKind.changed, outcome.notices[0].kind);
     try std.testing.expectEqualStrings("guard", outcome.notices[0].hook_id);
     try std.testing.expectEqualStrings(
-        "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again.",
+        "guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it.",
         outcome.notices[0].text,
     );
 }

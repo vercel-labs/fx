@@ -5,6 +5,7 @@
 //! R2.3).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const model_catalog = @import("model_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
@@ -31,22 +32,22 @@ pub fn reason(
     const name = provider_catalog.label(target);
     var status_buf: [16]u8 = undefined;
     const status: []const u8 = if (failure.http_status) |code|
-        std.mem.print(&status_buf, " (HTTP {d})", .{@backingInt(code)}) catch ""
+        fmt_rt.bufPrint(&status_buf, " (HTTP {d})", .{@backingInt(code)}) catch ""
     else
         "";
     return switch (failure.category) {
         .cancellation => alloc.dupe(u8, "Provider switching was cancelled."),
-        .transport => alloc.print("fx couldn't connect to {s} to load the target provider catalog. Check your network connection or firewall.", .{model_catalog.serviceName(target)}),
+        .transport => fmt_rt.allocPrint(alloc, "fx couldn't connect to {s} to load the target provider catalog. Check your network connection or firewall.", .{model_catalog.serviceName(target)}),
         .authentication => if (isForbidden(failure))
-            alloc.print("{s} refused access to its model list{s}. Check that this account or team can use {s}, then switch again.", .{ name, status, name })
+            fmt_rt.allocPrint(alloc, "{s} refused access to its model list{s}. Check that this account or team can use {s}, then switch again.", .{ name, status, name })
         else
-            alloc.print("{s} did not accept {s} for its model list{s}. {s}", .{ name, credentialNoun(context.source), status, rejectedNextStep(context) }),
-        .rate_limited => alloc.print("{s} is busy{s}, so fx could not load its model list. Try again in a moment.", .{ name, status }),
-        .gateway_unavailable => alloc.print("{s} did not answer{s}, so fx could not load its model list. Try again in a moment.", .{ name, status }),
-        .malformed_response => alloc.print("{s} sent a model list fx could not read{s}. Try again in a moment.", .{ name, status }),
-        .http_status => alloc.print("{s} refused the model list request{s}.", .{ name, status }),
-        .resource_exhausted => alloc.print("fx ran out of memory while it loaded the {s} model list.", .{name}),
-        .runtime => alloc.print("fx could not load the {s} model list because of an internal error.", .{name}),
+            fmt_rt.allocPrint(alloc, "{s} did not accept {s} for its model list{s}. {s}", .{ name, credentialNoun(context.source), status, rejectedNextStep(context) }),
+        .rate_limited => fmt_rt.allocPrint(alloc, "{s} is busy{s}, so fx could not load its model list. Try again in a moment.", .{ name, status }),
+        .gateway_unavailable => fmt_rt.allocPrint(alloc, "{s} did not answer{s}, so fx could not load its model list. Try again in a moment.", .{ name, status }),
+        .malformed_response => fmt_rt.allocPrint(alloc, "{s} sent a model list fx could not read{s}. Try again in a moment.", .{ name, status }),
+        .http_status => fmt_rt.allocPrint(alloc, "{s} refused the model list request{s}.", .{ name, status }),
+        .resource_exhausted => fmt_rt.allocPrint(alloc, "fx ran out of memory while it loaded the {s} model list.", .{name}),
+        .runtime => fmt_rt.allocPrint(alloc, "fx could not load the {s} model list because of an internal error.", .{name}),
     };
 }
 

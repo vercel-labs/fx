@@ -8,9 +8,10 @@
 //! Outside signal context, that thread saves every request in flight marked
 //! clean (`RequestRecovery.closeActive`) and marks every open session turn as
 //! closed (`session_adapter.closeOpenTurns`), so the next launch resumes each
-//! without counting a crash, and from then on every turn holds before its
-//! next send or tool start. It then stops fx's process groups and calls the
-//! host's `Finish`, which ends fx by the signal.
+//! without counting a crash. From then on no request leaves fx, no hook
+//! runs, and no tool starts (`close_latch`). It then stops every process fx
+//! started, commands included, and calls the host's `Finish`, which ends fx
+//! by the signal.
 //!
 //! One decision ends fx: the first close signal, or the host's own exit
 //! (`claimExit`), whichever comes first. The other never ends it.
@@ -21,10 +22,17 @@ const build_options = @import("build_options");
 const request_recovery = @import("request_recovery.zig");
 const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
+const mcp_host = @import("../../mcp_host/host.zig");
+const terminal_client = @import("../../terminal/client.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
+const close_latch = @import("../../shared/close_latch.zig");
+
+/// A process that a signal ends exits with this plus the signal's number,
+/// as a shell reports it.
+pub const signal_exit_base = 128;
 
 /// The host's last step: it ends fx by `sig`, as a death by that signal
 /// would, and does not return. It runs on the closer thread, after the save,
@@ -71,6 +79,14 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
     // Otherwise a close already runs, and its signal ends fx.
 }
 
+/// Whether a close claimed the end of fx: a close signal the handler took,
+/// a hang-up, or the end of `fx acp`'s input. Async-signal-safe, so a
+/// host's own signal handler can ask it: once a close was taken, a later
+/// signal changes nothing (`tests/tla/recovery/HeadlessClose.tla` Signal).
+pub fn closeTaken() bool {
+    return end_claim.load(.seq_cst) > open;
+}
+
 /// A host calls this when its run ended, before it gives the close signals
 /// back, and ends fx itself only once it returns. It claims the end of fx
 /// for the host's exit. When a close signal came first, even one whose save
@@ -102,17 +118,45 @@ fn claimOrHold(claim: i32) void {
 
 /// Saves every request in flight marked clean and marks every open session
 /// turn as closed, so a close during a tool is not read as a crash
-/// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops fx's process
-/// groups. Returns how many records it saved. A terminal that hangs up
-/// closes through this on the main thread.
+/// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops every process
+/// fx started (`stopEveryProcess`). Returns how many records it saved. A
+/// terminal that hangs up closes through this on the main thread.
 pub fn saveAndStop() usize {
+    // This thread ends fx after the save, so it must never hold for it.
+    close_latch.enterClose();
+    // From here on no child starts: the process door holds on the latch
+    // that `closeActive` sets.
     const saved = request_recovery.RequestRecovery.closeActive();
+    // Before the first mark, so no session takes an unfinished end from here
+    // on, also one the marks skip (`Session.writeHeld`).
+    close_latch.beginMarks();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
-    // After the save, so a helper killed here cannot change the saved
-    // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
-    process_group.stopAll();
+    stopEveryProcess();
     return saved;
+}
+
+/// How long the close waits for the children it stopped to be gone.
+const child_stop_wait_ms: u32 = 2_000;
+
+/// Stops every child fx started, through the process door's one list: each
+/// stops by the stop it was listed with, a command's supervisor by its force
+/// request, so nothing fx started acts after the close's save. It runs after
+/// the save, so nothing it ends can change what the close saved
+/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop,
+/// `tests/tla/process_group/ProcessGroup.tla` `OwnerStop`). Then the
+/// connections to the shared MCP owner end, so it stops the servers only
+/// this process held, and the terminals' records are marked ended. A process
+/// that left its session with setsid outside a command's supervisor is not
+/// fx's to find, and runs on.
+fn stopEveryProcess() void {
+    close_latch.stopProcesses();
+    process_group.beginStopForClose();
+    mcp_host.endOwnerConnectionsForClose();
+    terminal_client.closeEveryTerminal();
+    const left = process_group.waitReleased(child_stop_wait_ms);
+    // Each command's supervisor stops it once fx is gone.
+    if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }
 
 /// Starts the closer thread once per process, with the first host's
@@ -196,7 +240,7 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     // `finish` does not return outside tests. If it ever did, fx would still
     // run with every turn held, so it ends here with the status the signal
     // gives.
-    if (!builtin.is_test) std.c._exit(128 + sig_number);
+    if (!builtin.is_test) std.c._exit(signal_exit_base + sig_number);
 }
 
 /// Test-only, from the environment: with `FX_TEST_CLOSER_FINISH_HELD` and
@@ -356,6 +400,8 @@ test "installAll hands the closer each close signal, leaves one that starts igno
     var saved: [all_close_signals.len]std.posix.Sigaction = undefined;
     for (all_close_signals, starts, &saved) |sig, start_action, *old| std.posix.sigaction(sig, &start_action, old);
     defer for (all_close_signals, &saved) |sig, *old| std.posix.sigaction(sig, old, null);
+    // The install starts the closer, so a later test starts from none.
+    defer resetForTest();
 
     var installed = installAll(testFinish);
     var during: [all_close_signals.len]std.posix.Sigaction = undefined;
