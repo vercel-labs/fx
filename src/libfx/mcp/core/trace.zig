@@ -165,3 +165,26 @@ test "escapes strings so a record never spans two lines" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\n"));
     try std.testing.expect(std.mem.find(u8, written, "\"line\\nbreak \\\"quoted\\\" back\\\\slash\"") != null);
 }
+
+/// Writes `step` the way each core machine does: only through the writer its
+/// owner handed in, or not at all.
+fn traceStep(writer: ?*Writer, step: Step) !void {
+    if (on(writer)) |t| try t.write(step);
+}
+
+test "with no writer from its owner, a core step writes nothing, and with one it writes only there" {
+    try std.testing.expect(on(null) == null);
+    try traceStep(null, .{ .machine = "request", .instance = "linear#1", .event = "send", .from = "idle", .to = "sent" });
+
+    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buffer.deinit();
+    var trace: Writer = .init(&buffer.writer);
+    try std.testing.expect(on(&trace).? == &trace);
+    try traceStep(&trace, .{ .machine = "request", .instance = "linear#1", .event = "send", .from = "idle", .to = "sent" });
+    try traceStep(null, .{ .machine = "request", .instance = "linear#2", .event = "send", .from = "idle", .to = "sent" });
+    try std.testing.expectEqualStrings(
+        "{\"v\":1,\"seq\":1,\"machine\":\"request\",\"inst\":\"linear#1\",\"event\":\"send\",\"from\":\"idle\",\"to\":\"sent\",\"effects\":[],\"data\":{}}\n",
+        buffer.written(),
+    );
+    try std.testing.expectEqual(@as(u64, 2), trace.next_seq);
+}
