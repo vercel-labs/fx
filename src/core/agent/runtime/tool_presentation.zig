@@ -1668,7 +1668,6 @@ pub fn finishExecutedToolStatus(
         .facts = facts,
         .noop_text = result.model_output,
         .result_text = display_result,
-        .subagent_status = result.subagent_completion,
         .diff_stats = if (diff_entry) |payload| .{ .additions = payload.additions, .deletions = payload.deletions } else null,
     });
     const shell_command = activity_kind == .command and
@@ -1764,6 +1763,14 @@ pub const RowWords = struct {
     }
 };
 
+/// The subagent's status when its turn ended, which its row shows on a line
+/// of its own. Only the subagent tool reports one, and its call reaches core
+/// as a `subagent` call, a toolbox run of it too (`toolboxRunSubject`).
+fn subagentStatus(facts: types.ToolOutcomeFacts) ?types.SubagentStatus {
+    const subagent = facts.subagent orelse return null;
+    return subagent.status;
+}
+
 /// The lines a call's change added and removed.
 pub const DiffStats = struct {
     additions: u32,
@@ -1782,9 +1789,6 @@ pub const ExecutedCall = struct {
     noop_text: []const u8 = "",
     /// The result a failed `subagent` call's label reads its error code from.
     result_text: []const u8 = "",
-    /// The subagent's status when its turn ended, which the row shows on a
-    /// line of its own.
-    subagent_status: ?types.SubagentStatus = null,
     diff_stats: ?DiffStats = null,
 };
 
@@ -1837,7 +1841,7 @@ pub fn executedRow(words: RowWords, arena: Allocator, ended: ExecutedCall) ![]co
         try formatWebFetchCompletion(arena, base_line, completion)
     else if (facts.web_search) |completion|
         try formatWebSearchCompletion(arena, base_line, completion)
-    else if (ended.subagent_status) |status|
+    else if (subagentStatus(facts)) |status|
         renderedSubagentSummary(words, arena, base_line, status)
     else
         base_line;
@@ -4883,7 +4887,6 @@ test "the row worded from a finished call's outcome facts is the summary core se
             .facts = terminal.facts,
             .noop_text = case.result.model_output,
             .result_text = case.result.model_output,
-            .subagent_status = if (terminal.facts.subagent) |subagent| subagent.status else null,
         });
         try std.testing.expectEqualStrings(terminal.outcome.summary, row);
     }
