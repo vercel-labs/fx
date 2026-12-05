@@ -11,6 +11,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
+const child_env = @import("../child_env/child_env.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -245,6 +246,9 @@ pub const Context = struct {
     mcp_review_schema_json: ?[]const u8 = null,
     mcp_access: tool_mcp_runtime.Access = .unrestricted,
     mcp_input_responder: ?tool_mcp_runtime.InputResponder = null,
+    /// What this agent lends a command's `fx mcp call` for the command's
+    /// life, or null where commands get no bridge (`AgentBridge`).
+    mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
     mcp_progress_ctx: ?*anyopaque = null,
     on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     tool_progress_ctx: ?*anyopaque = null,
@@ -291,9 +295,20 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    /// What the programs that the tools start get (`child_env`), set for a
+    /// subagent: the chat at the top of its tree and its names below it.
+    /// Null for an agent whose own session is the chat (`programIdentity`).
+    /// Borrowed for the turn.
+    program_identity: ?child_env.Identity = null,
     /// The agent whose turn runs the tools, for the trace headers of the
     /// model requests a tool sends, such as Vision's. Borrowed for the turn.
     agent_trace: ?agent_stream_provider.AgentTrace = null,
+
+    /// The identity of the programs the tools start: `program_identity`, or
+    /// else the agent's own session, which is then the chat.
+    pub fn programIdentity(self: Context) child_env.Identity {
+        return self.program_identity orelse .{ .session_id = self.lifecycle_scope.session_id };
+    }
 
     /// Projects only the borrowed capabilities consumed by admission.
     pub fn admissionInput(self: Context) tool_admission.Input {
@@ -1001,6 +1016,12 @@ fn executeRegisteredTool(
     };
     if (ctx.mcp_ctx != null and ctx.mcp_call_tool != null) {
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
+        dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
+        dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
+        dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
+            .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
+        else
+            null;
     }
     if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
@@ -1068,15 +1089,18 @@ fn executeRegisteredTool(
     return execution;
 }
 
-/// Lends this tool call's permission check and MCP call to the `fx mcp call`
-/// bridge while the call runs (`mcp_call_capability.zig`).
+/// A permission check and MCP call over one context: this tool call's own,
+/// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
+/// (`AgentBridge`) (`mcp_call_capability.zig`).
 const McpCallBridgeState = struct {
     runtime: Context,
+    /// No person can answer this agent's prompts now, but one can in a later
+    /// turn, so a check that needs one waits for that turn.
+    prompt_later: bool = false,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
             .context = @ptrCast(self),
-            .agent = bridgeAgent(self.runtime.lifecycle_scope),
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
@@ -1084,14 +1108,28 @@ const McpCallBridgeState = struct {
     }
 };
 
-/// The agent a bridge capability names: empty for the main agent, else the
-/// subagent's child session id, which stays the same on each of its turns,
-/// while `subagent_id` is new each turn. A subagent's scope always names its
-/// child (`agent_adapter.zig`, `app_agent_runtime.zig` `lifecycleContext`);
-/// one that does not is still never the main agent.
-fn bridgeAgent(scope: hooks.Scope) []const u8 {
-    if (scope.kind != .subagent) return "";
-    return scope.session_id orelse "subagent";
+/// The tool context one `fx mcp call` request of an agent runs in, which the
+/// surface that owns the agent built for it from the agent's state at that
+/// moment, with its own copy of every value the owner can change or free.
+pub const BridgeContext = struct {
+    ctx: Context,
+    /// No person can answer the agent's prompts now, but one can in a later
+    /// turn: an editor between prompt turns, or a subagent between its turns.
+    prompt_later: bool = false,
+};
+
+/// The permission check and call of one request over `built`, in `arena`, with
+/// its row in the opening's group: the group of the shell call that follows
+/// its command, and none while no shell call does (`BridgeCallRow.start`),
+/// and the user's requests the command started with for automatic review. A
+/// surface's `AgentCapability.open` returns it.
+pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
+    const state = try arena.create(McpCallBridgeState);
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later };
+    state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
+    state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
+    state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    return state.capability();
 }
 
 /// Checks a bridge call as the agent's own call of an MCP tool it never
@@ -1118,6 +1156,7 @@ fn authorizeBridgeCall(
     return switch (try checkNestedCall(ctx, arena, call, resolved)) {
         .allow => .{ .allow = .{ .binding = resolved.mcp_binding } },
         .deny => |why| .{ .deny = why },
+        .needs_person => |why| if (state.prompt_later) .needs_turn else .{ .deny = why },
     };
 }
 
@@ -1154,6 +1193,9 @@ const NestedCheck = union(enum) {
     allow: Context,
     /// Why not, for the model.
     deny: []const u8,
+    /// The check needs a person, and no one can be asked through this
+    /// context; why, for the model, as a denial says it.
+    needs_person: []const u8,
 };
 
 /// The permission check of a call the agent makes through another tool, a
@@ -1192,6 +1234,13 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         return .{ .allow = check };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
+    if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
+        arena,
+        call.name,
+        .permission_required,
+        if (outcome.auto_review_result) |result| result.rationale else null,
+        outcome.auto_review_failure,
+    ) };
     // Say why, as a direct call would: a held review's reason and advice tell
     // the calling command what to change, such as an action too large to
     // review in full.
@@ -1700,29 +1749,6 @@ test "a bridge call cancelled before it starts sends nothing and shows no row" {
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "Nothing ran.") != null);
     try std.testing.expectEqual(@as(usize, 0), room.sends);
     try std.testing.expectEqual(@as(usize, 0), rows.events);
-}
-
-test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
-    var runtime = TestRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-    const workspace = runtime.workspace_root;
-    var first_turn = McpCallBridgeState{ .runtime = runtime.context() };
-    first_turn.runtime.lifecycle_scope = .{ .kind = .subagent, .workspace_root = workspace, .session_id = "child-a", .subagent_id = 1 };
-    var later_turn = first_turn;
-    later_turn.runtime.lifecycle_scope.subagent_id = 2;
-    var other = first_turn;
-    other.runtime.lifecycle_scope.session_id = "child-b";
-    var parent = McpCallBridgeState{ .runtime = runtime.context() };
-    parent.runtime.lifecycle_scope = .{ .kind = .ask, .workspace_root = workspace, .session_id = "parent" };
-
-    try std.testing.expectEqualStrings(first_turn.capability().agent, later_turn.capability().agent);
-    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, other.capability().agent));
-    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, parent.capability().agent));
-    try std.testing.expectEqualStrings("", parent.capability().agent);
-    // A subagent scope without its child id is still not the main agent.
-    var unnamed = first_turn;
-    unnamed.runtime.lifecycle_scope.session_id = null;
-    try std.testing.expect(!std.mem.eql(u8, unnamed.capability().agent, parent.capability().agent));
 }
 
 /// The bridge's messages carry the tool name a command typed. They go to the
@@ -2323,6 +2349,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
+        .program_identity = ctx.programIdentity(),
         .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
             .interactive, .subagent => .interactive,
             .ask => .headless,
@@ -2884,6 +2911,7 @@ fn toolRunCommand(
         .timeout_started_ms = timeout.started_ms,
         .command_artifact_capability = ctx.session_child_capability,
         .command_artifact_dir = ctx.command_artifact_dir,
+        .identity = ctx.programIdentity(),
     }, arena, route) catch |err| {
         if (err == error.TimeoutExpired) {
             return finishCommandToolResult(
@@ -3377,7 +3405,7 @@ const SubagentApprovalCheck = struct {
         // above, so nothing is checked through a view this path cannot supply.
         return switch (try checkNestedCall(ctx, arena, check_call, null)) {
             .allow => null,
-            .deny => |message| message,
+            .deny, .needs_person => |message| message,
         };
     }
 };
@@ -9907,11 +9935,30 @@ const HeldShellCall = struct {
     }
 };
 
+/// The agent a test's shell call runs as: each `fx mcp call` request is checked
+/// over `rt` with the approvals the agent has when the request comes.
+const TestBridgeAgent = struct {
+    rt: *TestRuntime,
+    grants: []const PermissionGrant,
+
+    fn capability(self: *TestBridgeAgent) mcp_call_capability.AgentCapability {
+        return .{ .context = @ptrCast(self), .id = 900, .open_fn = open };
+    }
+
+    fn open(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+        const self: *TestBridgeAgent = @ptrCast(@alignCast(raw));
+        var ctx = self.rt.context();
+        ctx.permission_grants = self.grants;
+        ctx.session_grants = self.grants;
+        return openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    }
+};
+
 /// What the bridge answers `tool`, called as a shell command's `fx mcp call` is,
-/// while a shell call runs under `rt` with `grants` in its request: the answer
-/// of the nested check that `executeToolCallAuthorized` set up from that
-/// request, and not what a `Context` holds.
-fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: []const u8) !mcp_call_wire.Status {
+/// while a shell call runs under `rt` with `start_grants` in its request, and
+/// its agent has `call_grants` when the call comes: the answer of a check over
+/// the agent's state then, not the shell call's.
+fn nestedBridgeStatus(rt: *TestRuntime, start_grants: []const PermissionGrant, call_grants: []const PermissionGrant, tool: []const u8) !mcp_call_wire.Status {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9942,6 +9989,8 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
     defer managed.deinit();
     var ctx = rt.context();
     ctx.managed_executions = &managed;
+    var agent: TestBridgeAgent = .{ .rt = rt, .grants = start_grants };
+    ctx.mcp_call_agent = agent.capability();
     const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), arena, call);
     var held = HeldShellCall{
         .ctx = ctx,
@@ -9951,7 +10000,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
             .result_allocator = call_arena.allocator(),
             .call = call,
             .authority = .{ .run_command = .{ .shell_allowed = .{ .fingerprint = .init(command_ctx), .source = .configured_rule } } },
-            .session_grants = grants,
+            .session_grants = start_grants,
             .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
             .max_tool_result_bytes = ctx.max_tool_result_bytes,
         },
@@ -9974,6 +10023,8 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
         socket_path = lines.next() orelse continue;
         token = mcp_call_wire.parseToken(lines.next() orelse continue);
     }
+    // The agent's approvals change after the shell call began.
+    agent.grants = call_grants;
     const reply = try mcp_call_client.call(arena, std.testing.io, socket_path, token.?, .{ .call = .{ .tool = tool, .arguments_json = "{}" } });
     return reply.header.status;
 }
@@ -9987,7 +10038,7 @@ const mcp_call = @import("../mcp_host/mcp_call.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const mcp_call_wire = @import("../mcp_host/mcp_call_wire.zig");
 
-test "a command's fx mcp call is checked against the approvals its tool call began with" {
+test "a command's fx mcp call is checked against the approvals its agent has when the call comes" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;
     const echo = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_echo"), .target_path = @constCast("mcp_fixture_echo"), .shell_epoch = 0 }};
     const other = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_fixture_other"), .target_path = @constCast("mcp_fixture_other"), .shell_epoch = 0 }};
@@ -10003,28 +10054,33 @@ test "a command's fx mcp call is checked against the approvals its tool call beg
     };
     defer rt.deinit(std.testing.allocator);
 
-    // The approval the call began with lets the nested call run, with no prompt.
-    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo") != .denied);
+    // The agent's approval lets the nested call run, with no prompt.
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    // One the agent gained after its shell call began counts too.
+    try std.testing.expect(try nestedBridgeStatus(&rt, &.{}, &echo, "mcp_fixture_echo") != .denied);
+    try std.testing.expectEqual(@as(usize, 2), counting.calls);
 
-    // Without it the nested call is not allowed, and the tool does not run.
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &.{}, "mcp_fixture_echo"));
+    // Without it the nested call is not allowed, and the tool does not run,
+    // even when the shell call began with it.
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &.{}, &.{}, "mcp_fixture_echo"));
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, &.{}, "mcp_fixture_echo"));
     // An approval of another tool does not cover it.
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &other, "mcp_fixture_echo"));
-    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &other, &other, "mcp_fixture_echo"));
+    try std.testing.expectEqual(@as(usize, 2), counting.calls);
 
     // A deny rule still wins over the approval.
     var deny_rules = [_]types.PermissionRule{
         .{ .permission = @constCast("mcp_fixture_echo"), .pattern = @constCast("mcp_fixture_echo"), .action = .deny },
     };
     rt.permission_rules = .{ .rules = &deny_rules };
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo"));
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo"));
     rt.permission_rules = .{};
 
     // A tool this agent is not offered stays unavailable, approval or not.
     rt.mcp_tool_schema = goneMcpSchema;
-    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo"));
-    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    try std.testing.expectEqual(mcp_call_wire.Status.denied, try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo"));
+    try std.testing.expectEqual(@as(usize, 2), counting.calls);
 }
 
 test "in auto mode a command's fx mcp call skips the safety check for the approved tool only" {
@@ -10045,14 +10101,15 @@ test "in auto mode a command's fx mcp call skips the safety check for the approv
     defer rt.deinit(std.testing.allocator);
 
     // The approved tool runs without a review.
-    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_echo") != .denied);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
     try std.testing.expectEqual(@as(usize, 1), counting.calls);
 
-    // Another tool, and the same tool without the approval, each get one.
-    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, "mcp_fixture_other") != .denied);
+    // Another tool, and the same tool once the agent no longer has the
+    // approval, each get one.
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &echo, "mcp_fixture_other") != .denied);
     try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
-    try std.testing.expect(try nestedBridgeStatus(&rt, &.{}, "mcp_fixture_echo") != .denied);
+    try std.testing.expect(try nestedBridgeStatus(&rt, &echo, &.{}, "mcp_fixture_echo") != .denied);
     try std.testing.expectEqual(@as(usize, 2), reviewer.calls);
 }
 
@@ -10141,7 +10198,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
     };
     switch (try checkNestedCall(ctx, arena, interact_call, null)) {
         .allow => {},
-        .deny => return error.TestExpectedAllowed,
+        .deny, .needs_person => return error.TestExpectedAllowed,
     }
     try std.testing.expectEqual(@as(usize, 1), recorder.grants.items.len);
     try std.testing.expectEqualStrings("terminal", recorder.grants.items[0].tool_name);

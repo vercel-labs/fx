@@ -2,6 +2,7 @@
 //! parent receives. Pure: the host decides with these and owns every effect.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const child_state = @import("child_state.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -267,7 +268,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
 
 /// A report's `next` when its subagent is idle. Caller owns the result.
 fn idleNote(alloc: Allocator, agent: []const u8) error{OutOfMemory}![]const u8 {
-    return alloc.print("{s} is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.", .{agent});
+    return fmt_rt.allocPrint(alloc, "{s} is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.", .{agent});
 }
 
 test "a report says its subagent is idle only when it is" {

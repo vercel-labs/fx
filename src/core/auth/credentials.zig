@@ -486,7 +486,7 @@ pub fn resolveForProvider(
             if (model_provider.authorizesCredential(.google, explicit) and explicit != .host_managed) {
                 const chosen = loadPreferredSource(alloc, transport, secret_store, mode, explicit) catch |err| {
                     if (err == error.OutOfMemory or err == error.Cancelled) return err;
-                    debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ explicit, @errorName(err) });
+                    debug_trace.logf("auth", "provider source load failed source={t} err={t}", .{ explicit, err });
                     return .{ .failure = .{ .source = explicit, .err = err } };
                 };
                 return .{ .credential = chosen };
@@ -496,14 +496,14 @@ pub fn resolveForProvider(
         // and never fall back between sources once the plan login fails (SEC-31).
         const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
-            debug_trace.logf("auth", "provider source load failed source=google_subscription err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "provider source load failed source=google_subscription err={t}", .{err});
             return .{ .failure = .{ .source = .google_subscription, .err = err } };
         };
         if (plan) |credential| return .{ .credential = credential };
 
         const api_key = loadPreferredSource(alloc, transport, secret_store, mode, .gemini_api_key) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
-            debug_trace.logf("auth", "provider source load failed source=gemini_api_key err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "provider source load failed source=gemini_api_key err={t}", .{err});
             return .{ .failure = .{ .source = .gemini_api_key, .err = err } };
         };
         return .{ .credential = api_key };
@@ -512,7 +512,7 @@ pub fn resolveForProvider(
         const source = provider_catalog.find(provider).login_source;
         const credential = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
-            debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "provider source load failed source={t} err={t}", .{ source, err });
             return .{ .failure = .{ .source = source, .err = err } };
         };
         return .{ .credential = credential };
@@ -545,7 +545,7 @@ pub fn resolvePreferring(
 
         const chosen = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
-            debug_trace.logf("auth", "explicit source load failed source={t} err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "explicit source load failed source={t} err={t}", .{ source, err });
             return unavailableExplicitResolution(source, err);
         };
         if (chosen) |credential| return .{ .credential = credential };
@@ -567,7 +567,7 @@ pub fn resolvePreferring(
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
         fx_login_status = .unavailable;
         failure = .{ .source = .fx_login, .err = err };
-        debug_trace.logf("auth", "fx login load failed mode={t} err={s}; using precedence", .{ mode, @errorName(err) });
+        debug_trace.logf("auth", "fx login load failed mode={t} err={t}; using precedence", .{ mode, err });
         break :blk null;
     };
     if (fx_login) |credential| return .{ .credential = credential };
@@ -579,7 +579,7 @@ pub fn resolvePreferring(
         if (err == error.OutOfMemory) return err;
         status = .unavailable;
         failure = .{ .source = .stored_key, .err = err };
-        debug_trace.logf("auth", "stored key load failed err={s} status={t}", .{ @errorName(err), status });
+        debug_trace.logf("auth", "stored key load failed err={t} status={t}", .{ err, status });
         break :blk null;
     };
     if (stored) |credential| return .{ .credential = credential, .fx_login_status = fx_login_status };
@@ -719,7 +719,7 @@ pub fn sourceExists(
             const loaded = oauth_session.load(alloc) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("auth", "source probe failed source=fx_login err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", "source probe failed source=fx_login err={t}", .{err});
                     break :blk false;
                 },
             };
@@ -730,14 +730,14 @@ pub fn sourceExists(
         .chatgpt_subscription => chatgpt_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("auth", "source probe failed source=chatgpt err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "source probe failed source=chatgpt err={t}", .{err});
                 break :blk false;
             },
         },
         .grok_subscription => grok_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("auth", "source probe failed source=grok err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "source probe failed source=grok err={t}", .{err});
                 break :blk false;
             },
         },
@@ -775,7 +775,7 @@ pub fn sourceExists(
         .google_subscription => if (!experiments.on(.google)) false else google_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("auth", "source probe failed source=google err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "source probe failed source=google err={t}", .{err});
                 break :blk false;
             },
         },

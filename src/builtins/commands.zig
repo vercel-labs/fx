@@ -137,6 +137,7 @@ const config_options = [_]command_specs.OptionDoc{
 
 const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
+    .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
     .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_options },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
@@ -239,7 +240,7 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
 /// `--global` names ~/.fx/mcp.json, the default, and `--project` the
 /// project's .mcp.json.
 pub const mcp_scope_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--global", .description = "Use ~/.fx/mcp.json, the default" },
+    .{ .flag = "--global", .description = "Use mcp.json in the fx profile (~/.fx, or $FX_HOME), the default" },
     .{ .flag = "--profile", .description = "", .replacement = "use --global" },
     .{ .flag = "--project", .description = "Use the project's .mcp.json" },
 };
@@ -484,12 +485,13 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .usage = "session <last|current|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_options,
         .details = &.{
             "<id>/<agent> reads a subagent by the name its parent gave it, and <id>/<agent>/<agent> that subagent's own; fx sessions --live lists them.",
+            "current reads the session that FX_SESSION_ID names, and below it the subagent that FX_AGENT names. fx sets both for every command its agent runs.",
             "Reading takes no lock, so it works while another fx has the session open. --tail shows finished turns; the one in progress is not saved yet.",
         },
     },

@@ -15,6 +15,8 @@ import {
   CREDENTIAL_ENV_KEYS,
   DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
+  fxChildEnv,
+  fxEnvChanges,
   REPO_ROOT,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -193,7 +195,7 @@ const LIVE_TURN_STATUS_ROW =
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
@@ -202,8 +204,8 @@ const MAX_STATUS_ROW_LINES = 3;
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
 // Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
-  /· next try in \d+/,
-  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
+  /· retrying in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) \(try \d+\)/,
   /· retrying \(try \d+\)/,
 ];
 // A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
@@ -922,7 +924,7 @@ export function buildTmuxLaunchCommand(opts: {
   const defaultArgs = [
     ["FX_DISABLE_KEYCHAIN", "1"],
     ["FX_TEST_SKIP_ONBOARDING", "1"],
-    ["FX_SOUND", "0"],
+    ...Object.entries(fxEnvChanges().set),
     // fx panics if it makes a network request on the input loop.
     ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
   ].flatMap(([key, value]) =>
@@ -1051,12 +1053,9 @@ export class TmuxSession {
       launchScriptPath,
       startGate: gatedLaunch ? startGate : undefined,
     });
-    const processEnv = {
-      ...process.env,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: process.env.FX_SOUND ?? "0",
-    };
-    for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
+    // The tmux client's environment is the environment of a server it
+    // starts, which later panes start from, so it is muted as fx is.
+    const processEnv = fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" });
 
     const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;

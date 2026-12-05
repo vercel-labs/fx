@@ -627,6 +627,34 @@ describe("fx ask presentation", () => {
     ).toEqual([]);
   }, TIMEOUT);
 
+  test("a shell tty run under FX_HOME whose parent is a symlink runs and answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell-tty-linked-home", "shell", {
+        request: { action: "run", command: "printf 'TTY_%s_HOME' LINKED", tty: true, yield_time_ms: 30_000 },
+      }),
+      fakeGatewayFinalText("TTY_LINKED_HOME_DONE"),
+    ]);
+    gateways.push(gateway);
+    // The folder above FX_HOME is a symlink to a real folder, as macOS's /tmp is to /private/tmp.
+    mkdirSync(join(root.root, "real"));
+    symlinkSync(join(root.root, "real"), join(root.root, "link"));
+    const result = await runFx(["ask", "--json", "--yolo", "Run a tty command under a linked FX_HOME."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_HOME: join(root.root, "link", "home") },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code).toBe(0);
+    const output = JSON.parse(result.stdout) as {
+      output: string;
+      tool_calls: Array<{ name: string; status: string }>;
+    };
+    expect(output.output).toBe("TTY_LINKED_HOME_DONE");
+    expect(output.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([{ name: "shell", status: "success" }]);
+    // The command's output reaches the model; the command text alone does not contain it.
+    expect(gateway.requests.some((request) => request.body.includes("TTY_LINKED_HOME"))).toBe(true);
+  }, TIMEOUT);
+
   test("a shell run returns a 35-second command as completed when it waits 45 seconds", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([

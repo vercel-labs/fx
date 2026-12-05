@@ -943,8 +943,8 @@ test "recovery reports write the shape fx ask and ACP share" {
 
     const cases = [_]struct { status: RouteRecoveryStatus, json: []const u8 }{
         .{
-            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 2s · attempt 1 · 0s"), .attempt = 1 },
-            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · next try in 2s · attempt 1 · 0s\"}",
+            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 2s (try 2) · 0s"), .attempt = 1 },
+            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · retrying in 2s (try 2) · 0s\"}",
         },
         .{
             .status = .{ .kind = .need_user, .need = .content_filter, .text = testRecoveryText("Blocked by the content filter · press Esc and rephrase"), .attempt = 2 },
@@ -1781,6 +1781,11 @@ pub const ModelCallRecord = struct {
     /// (`own_resend` items) or reads it from the call after
     /// (`full_transcript_metadata.savedNextTry`).
     next_try: ?u32 = null,
+    /// Beside `next_try`: the status line's name for what failed, such as
+    /// `Gateway error`, which Ctrl+O shows in place of `failure` on the
+    /// call's first line. Null when the status line names none; set only
+    /// where `next_try` is.
+    retry_cause: ?[]const u8 = null,
     /// For a call that answered on a later try than its request's first: the
     /// try that worked, counted as the status line counts it.
     recovered_on_try: ?u32 = null,
@@ -1790,6 +1795,11 @@ pub const ModelCallRecord = struct {
     /// compaction. A replay reads from it that the failed call before it was
     /// retried (`full_transcript_metadata.savedNextTry`).
     resent_as_try: ?u32 = null,
+    /// Beside `resent_as_try`: the status line's name for the failure that
+    /// send went after, which a replay gives the failed call before it as
+    /// its `retry_cause` (`full_transcript_metadata.savedRetryCause`). Null
+    /// in records an older fx saved.
+    resent_cause: ?[]const u8 = null,
     /// The call's reply showed text before the call settled. Ctrl+O shows
     /// its line under that text, live and in a replay, which places the
     /// step's text above the last call that showed some
@@ -1816,6 +1826,22 @@ pub const model_call_text_max_bytes = 256;
 /// characters, so provider text cannot move the cursor or forge a line.
 pub fn validModelCallText(text: []const u8) bool {
     return validCallRecordText(text, model_call_text_max_bytes);
+}
+
+/// `record` without a `retry_cause` or `resent_cause` that is not
+/// `validModelCallText`. Those words only name a failure for Ctrl+O, so
+/// unsafe ones are left out and the line names the failure instead; the
+/// record and its tries are kept. Borrows `record`'s strings and frees
+/// nothing.
+pub fn withShowableRetryCauses(record: ModelCallRecord) ModelCallRecord {
+    var kept = record;
+    if (kept.retry_cause) |text| if (!validModelCallText(text)) {
+        kept.retry_cause = null;
+    };
+    if (kept.resent_cause) |text| if (!validModelCallText(text)) {
+        kept.resent_cause = null;
+    };
+    return kept;
 }
 
 /// Whether `text` may be saved as a call record's requested model: a model ID
@@ -1863,6 +1889,10 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     copy.finish = try dupeOptionalText(alloc, record.finish);
     errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
+    errdefer if (copy.failure) |text| alloc.free(text);
+    copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
+    errdefer if (copy.retry_cause) |text| alloc.free(text);
+    copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
     return copy;
 }
 
@@ -1873,7 +1903,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -3388,11 +3418,37 @@ pub const RecoveryRecordWrite = union(enum) {
 pub const SavedRecoveryRecord = struct {
     record: [32]u8,
     /// When the write goes before a send the recovery module made on its own
-    /// after a failure: that send's try. The session keeps it beside the
-    /// record, so a resume after fx died with the send on the wire names
-    /// the failed call before it `retrying (try N)`, as Ctrl+O did live
-    /// (`tests/tla/full_detail/RetryRows.tla` CrashKeepsLive).
-    own_resend_try: ?u16 = null,
+    /// after a failure: that send's try and cause. The session keeps them
+    /// beside the record, so a resume after fx died with the send on the
+    /// wire names the failed call before it `<cause> · retrying (try N)`, as
+    /// Ctrl+O did live (`tests/tla/full_detail/RetryRows.tla` CrashKeepsLive).
+    own_resend: ?OwnResend = null,
+};
+
+/// A send the recovery module made on its own after a failure
+/// (`recovery.nextAutomaticTry`): its try, and the status line's name for
+/// what failed (`recovery.automaticRetryCause`), empty when it names none.
+pub const OwnResend = struct {
+    try_number: u16,
+    cause: recovery.Text = .{},
+
+    /// The resend of `state`'s latest failure, or null when the module
+    /// makes none on its own.
+    pub fn of(state: *const recovery.State) ?OwnResend {
+        var resend: OwnResend = .{ .try_number = recovery.nextAutomaticTry(state) orelse return null };
+        const words = recovery.automaticRetryCause(state) orelse return resend;
+        const len = @min(words.len, recovery.Text.capacity);
+        @memcpy(resend.cause.bytes[0..len], words[0..len]);
+        resend.cause.len = @intCast(len);
+        return resend;
+    }
+
+    /// The cause as a call record may keep it (`validModelCallText`), or
+    /// null when there is none or it is not such text. Borrows `self`.
+    pub fn recordCause(self: *const OwnResend) ?[]const u8 {
+        const words = self.cause.slice();
+        return if (validModelCallText(words)) words else null;
+    }
 };
 
 pub const InterruptedTerminalReason = enum {

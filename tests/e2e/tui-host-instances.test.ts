@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
@@ -1687,7 +1687,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's always approval given while main's command runs does not reach that command's fx mcp call, which asks, and main's next command's call does not",
+    "a subagent's always approval given while main's command runs reaches that command's later fx mcp call, which runs with no prompt, and main's next command's call too",
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
@@ -1709,10 +1709,11 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
         expect(existsSync(join(workspace, "mcp-exit-1.txt"))).toBe(false);
         writeFileSync(join(workspace, "go"), "");
-        // The command began before the approval, so its own call asks.
-        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the approval runs its call with no prompt.
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        // Main's next command starts after the approval, so its call does not.
+        expect(await session.capturePane()).not.toContain("Allow this MCP tool call?");
+        // Main's next command's call does not ask either.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 0 });
         for (const n of [1, 2]) expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");
       });
@@ -1721,7 +1722,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "/permissions reset while main's command runs does not reach that command's fx mcp call, and main's next command's call asks",
+    "/permissions reset while main's command runs reaches that command's later fx mcp call, which asks, and main's next command's call asks too",
     async () => {
       const finished = new Set<string>();
       const gates = { later: held() };
@@ -1744,10 +1745,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(grants.before).toMatch(/Session grants +1$/);
         expect(grants.after).toMatch(/Session grants +none$/);
         writeFileSync(join(workspace, "go"), "");
-        // The command read the approvals when it started, so its call does not ask.
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the reset asks for its call.
+        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "mcp-exit-1.txt"), "utf8").trim()).toBe("exit=0");
-        // The next command starts after the reset, so its call asks.
+        // The next command's call asks too.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
       });
@@ -3179,6 +3182,39 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
 
 
   test(
+    "a secondary instance shows once that its sessions are not saved, when the sessions folder is a symlink",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      // $FX_HOME/sessions is a symlink, so the store refuses to open (D67).
+      mkdirSync(join(home, "elsewhere"));
+      symlinkSync(join(home, "elsewhere"), join(fxHome, "sessions"));
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-")));
+      const notice = "Sessions are not saved: fx could not open $FX_HOME/sessions (SessionPathUnsafe)";
+      const shownOnce = (pane: string) => pane.split(notice).length - 1 === 1;
+      try {
+        await withHost(answerByLetter, { instances: 2, remainOnExit: true, env: { FX_HOME: fxHome }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText(notice, 30_000);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(second)).toBe(true);
+          // Back to the first instance and again to the second: its view is built once, so the notice is not repeated.
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes(notice), 15_000);
+          await switchAgent(session, 2);
+          const again = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(again)).toBe(true);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "resuming brings each instance back in the profile it ran in",
     async () => {
       const home = createIsolatedTestHome();
@@ -3761,6 +3797,102 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await Bun.sleep(300);
         expect(await session.capturePane()).not.toContain("needs you");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_SESSION_ID identifies the calling session in user and clean shells",
+    async () => {
+      let step = 0;
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          if (step < 2) {
+            const profile = step++ === 0 ? "user" : "clean";
+            return call(`session_env_${step}`, "shell", {
+              action: "run",
+              command: "printf 'SESSION_ENV_ID=%s' \"$FX_SESSION_ID\"",
+              profile,
+            });
+          }
+          return text("session_env_done", "SESSION_ENV_VERIFIED");
+        },
+        { env: { FX_PERMISSION_MODE: "full-access" } },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_CALLING_SESSION_ENV");
+          await session.waitForReplyAndTurnEnd("SESSION_ENV_VERIFIED", 30_000);
+          const id = sessionHolding(home, "CHECK_CALLING_SESSION_ENV");
+          expect(id).not.toBeNull();
+          expect(results).toHaveLength(2);
+          for (const body of results) expect(body).toContain(`SESSION_ENV_ID=${id}`);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's commands name the chat in FX_SESSION_ID and the subagent in FX_AGENT, at every depth",
+    async () => {
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
+      const report = (label: string, options: object = { profile: "clean" }) => ({
+        action: "run",
+        command: "printf '" + label + "=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+        ...options,
+      });
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          const texts = userTexts(body).join("\n");
+          // The subagent that `reviewer` starts: one plain command and one in a terminal.
+          if (texts.includes("HELPER_IDS_TASK")) {
+            if (!body.includes('"helper_ids"')) return call("helper_ids", "shell", report("HELPER_IDS"));
+            if (!body.includes('"helper_tty_ids"')) return call("helper_tty_ids", "shell", report("HELPER_TTY_IDS", { tty: true }));
+            return text("helper_ids_done", "HELPER_IDS_DONE");
+          }
+          if (texts.includes("REVIEWER_IDS_TASK")) {
+            if (!body.includes('"reviewer_ids"')) return call("reviewer_ids", "shell", report("REVIEWER_IDS"));
+            if (!body.includes('"reviewer_message"')) {
+              return call("reviewer_message", "subagent", {
+                request: { action: "message", agent: "helper", message: "HELPER_IDS_TASK" },
+              });
+            }
+            return text("reviewer_ids_done", "REVIEWER_IDS_DONE");
+          }
+          if (!body.includes('"root_ids"')) return call("root_ids", "shell", report("ROOT_IDS"));
+          if (!body.includes('"root_message"')) {
+            return call("root_message", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "REVIEWER_IDS_TASK" },
+            });
+          }
+          return text("root_ids_done", "ROOT_IDS_SENT");
+        },
+        // An outer fx's values, which no command may see.
+        { env: { FX_PERMISSION_MODE: "full-access", FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
+          await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
+          const v2Dir = join(home, ".fx", "sessions", "v2");
+          const sessionIds = readdirSync(v2Dir).filter(
+            (id) => !id.startsWith(".") && statSync(join(v2Dir, id)).isDirectory(),
+          );
+          const roleOf = (id: string) =>
+            parseCompleteJsonlLines<{ role?: string }>(readFileSync(join(v2Dir, id, "log.jsonl"), "utf8"))[0]?.role;
+          const rootIds = sessionIds.filter((id) => roleOf(id) !== "child");
+          expect(rootIds).toHaveLength(1);
+          expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
+          const chat = rootIds[0];
+          const all = results.join("\n");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper`);
+          expect(all).not.toContain("outer-");
+        },
+      );
     },
     TIMEOUT,
   );

@@ -70,7 +70,7 @@ fn readProfile(experiment: Experiment) bool {
 /// unreadable, or malformed file leaves it off.
 fn enabledInFile(alloc: std.mem.Allocator, path: []const u8, experiment: Experiment) bool {
     var parsed = (config_runtime.readSettingsFileJson(alloc, path) catch |err| {
-        debug_trace.logf("config", "experiment {t} stays off: the profile settings did not load: {s}", .{ experiment, @errorName(err) });
+        debug_trace.logf("config", "experiment {t} stays off: the profile settings did not load: {t}", .{ experiment, err });
         return false;
     }) orelse return false;
     defer parsed.deinit();

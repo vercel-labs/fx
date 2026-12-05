@@ -122,7 +122,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             if (comptime host_target.is_wasm) return null;
             const home = io_mod.homeDir() orelse return null;
             var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_home err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_home err={t}", .{err});
                 if (err == error.FileNotFound) return null;
                 return session_presence.storageError(spec.auth_file_name, err);
             };
@@ -133,7 +133,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 .follow_symlinks = false,
             }) catch |err| {
                 if (err != error.FileNotFound) {
-                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_profile err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_profile err={t}", .{err});
                 }
                 if (err == error.FileNotFound) return null;
                 return session_presence.storageError(spec.auth_file_name, err);
@@ -144,7 +144,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
 
         fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
             var current = (session_presence.openCurrent(fx_dir.*, spec.auth_file_name) catch |err| {
-                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_file err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_file err={t}", .{err});
                 return session_presence.storageError(spec.auth_file_name, err);
             }) orelse return null;
             defer current.file.close(io_mod.getIo());
@@ -162,7 +162,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             return parse(alloc, bytes) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=parse err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=parse err={t}", .{err});
                     return invalid_session;
                 },
             };

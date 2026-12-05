@@ -40,7 +40,68 @@ pub const DurableSessionPreferences = struct {
             .ultrafast_mode = self.ultrafast_mode,
         };
     }
+
+    /// The preferences a session keeps after a run that chose `choices`.
+    /// Borrows `choices.model`; save the result before it is freed.
+    pub fn withRunChoices(self: DurableSessionPreferences, choices: RunChoices) DurableSessionPreferences {
+        var next = self;
+        if (choices.provider) |provider| next.provider = provider;
+        if (choices.model) |model| next.model = @constCast(model);
+        if (choices.effort) |effort| next.effort = effort;
+        // Fast and Ultrafast exclude each other, as the run's flags do.
+        if (choices.fast_mode) |fast| {
+            next.fast_mode = fast;
+            if (fast) next.ultrafast_mode = false;
+        }
+        if (choices.ultrafast_mode) |ultrafast| {
+            next.ultrafast_mode = ultrafast;
+            if (ultrafast) next.fast_mode = false;
+        }
+        return next;
+    }
 };
+
+/// What a run's flags chose for its session. A session goes on with the
+/// provider, model, effort, Fast and Ultrafast it last ran with, so each
+/// field set here replaces the saved value on every host, and a later run
+/// with no flag continues with it. An environment value, such as `FX_MODEL`
+/// or `FX_ULTRAFAST`, applies to every run of its shell and is never a
+/// choice for the session.
+pub const RunChoices = struct {
+    provider: ?model_provider.ProviderId = null,
+    model: ?[]const u8 = null,
+    effort: ?types.ReasoningEffort = null,
+    fast_mode: ?bool = null,
+    ultrafast_mode: ?bool = null,
+
+    pub fn any(self: RunChoices) bool {
+        return self.provider != null or self.model != null or self.effort != null or
+            self.fast_mode != null or self.ultrafast_mode != null;
+    }
+};
+
+test "a run's choices replace only what it chose, and Fast and Ultrafast exclude each other" {
+    var model = "saved/model".*;
+    const saved: DurableSessionPreferences = .{ .model = &model, .effort = .literal("medium"), .fast_mode = false, .ultrafast_mode = true };
+
+    const none = saved.withRunChoices(.{});
+    try std.testing.expect(!(RunChoices{}).any());
+    try std.testing.expectEqualStrings("saved/model", none.model);
+    try std.testing.expect(none.effort.eql(.literal("medium")));
+    try std.testing.expect(none.ultrafast_mode and !none.fast_mode);
+
+    const fast = saved.withRunChoices(.{ .effort = .literal("high"), .fast_mode = true });
+    try std.testing.expect(fast.effort.eql(.literal("high")));
+    try std.testing.expect(fast.fast_mode and !fast.ultrafast_mode);
+    try std.testing.expectEqualStrings("saved/model", fast.model);
+
+    const both = saved.withRunChoices(.{ .fast_mode = true, .ultrafast_mode = true, .model = "chosen/model" });
+    try std.testing.expect(both.ultrafast_mode and !both.fast_mode);
+    try std.testing.expectEqualStrings("chosen/model", both.model);
+
+    const off = saved.withRunChoices(.{ .ultrafast_mode = false });
+    try std.testing.expect(!off.ultrafast_mode and !off.fast_mode);
+}
 
 /// Decodes persisted preferences; the caller owns the returned model.
 pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessionPreferences {
@@ -3207,7 +3268,7 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
     const object = try requireObject(value);
     _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
     _ = try requireString(object, "parts_json");
-    const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
+    const parsed = json_decode.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
     };

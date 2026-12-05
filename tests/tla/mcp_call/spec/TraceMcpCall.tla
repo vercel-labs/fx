@@ -5,9 +5,10 @@
 (* tests/tla/drivers/mcp_call/code-to-spec.ts runs event sequences through *)
 (* the harness around src/core/mcp_host/mcp_call.zig, with crashes (the    *)
 (* process is killed), forged and revoked tokens, duplicated, late, and    *)
-(* garbage answers, disconnects at every stage, lost replies, queue        *)
-(* deadlines, and stops and subagent ends mid-call. It writes each run as  *)
-(* one sequence of states into TraceData.tla. Each state is what the core  *)
+(* garbage answers, disconnects at every stage, lost replies, queue and    *)
+(* turn deadlines, turns that start and end, and stops and command ends    *)
+(* mid-call. It writes each run as one sequence of states into             *)
+(* TraceData.tla. Each state is what the core                              *)
 (* showed (abstract(state) and the effects of the step) plus the event the *)
 (* driver sent. The harness prints sets as JSON arrays; Load reads them as *)
 (* sets.                                                                   *)
@@ -21,18 +22,18 @@ EXTENDS Naturals, Sequences, FiniteSets, TraceData
 
 CONSTANTS MaxInFlight, MaxEntries, MaxIds
 
-VARIABLES open, registered, followed, next, entries, out, act, trace, at
+VARIABLES open, registered, turning, next, entries, out, act, trace, at
 
 MC == INSTANCE McpCall
 
-vars == <<open, registered, followed, next, entries, out, act>>
+vars == <<open, registered, turning, next, entries, out, act>>
 
 ToSet(s) == {s[i] : i \in DOMAIN s}
 
 Load(s) ==
     /\ open = s.open
     /\ registered = ToSet(s.registered)
-    /\ followed = ToSet(s.followed)
+    /\ turning = ToSet(s.turning)
     /\ next = s.next
     /\ entries = ToSet(s.entries)
     /\ out = ToSet(s.out)
@@ -41,7 +42,7 @@ Load(s) ==
 LoadNext(s) ==
     /\ open' = s.open
     /\ registered' = ToSet(s.registered)
-    /\ followed' = ToSet(s.followed)
+    /\ turning' = ToSet(s.turning)
     /\ next' = s.next
     /\ entries' = ToSet(s.entries)
     /\ out' = ToSet(s.out)
@@ -79,9 +80,9 @@ OneReplyPerRequest == MC!OneReplyPerRequest
 ReplyMatchesOutcome == MC!ReplyMatchesOutcome
 StaleIsQuiet == MC!StaleIsQuiet
 DroppedStateIsLogged == MC!DroppedStateIsLogged
-AdmitOnlyFollowed == MC!AdmitOnlyFollowed
-UnfollowKeepsOwner == MC!UnfollowKeepsOwner
-CancelLetsGo == MC!CancelLetsGo
+NoLostTurn == MC!NoLostTurn
+WaitOnlyWithoutTurn == MC!WaitOnlyWithoutTurn
+TurnRechecks == MC!TurnRechecks
 WorkConserving == MC!WorkConserving
 FifoPromotion == MC!FifoPromotion
 GoneLetsGo == MC!GoneLetsGo

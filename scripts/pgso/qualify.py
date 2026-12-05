@@ -115,6 +115,7 @@ BENCHMARK_PLANS = (
         selector="ui_activity",
         profile_module="ui-activity-progress-bench",
         function_prefixes=(
+            "core.agent.presentation.inline_render.",
             "core.output.activity_runtime.",
             "core.output.worker_status.",
             "ui.transcript.",

@@ -36,6 +36,11 @@ pub const FrameSinkWriteResult = union(enum) {
 pub const FrameSink = struct {
     ctx: *anyopaque,
     write_frame: *const fn (ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) FrameSinkWriteResult,
+    /// Owes a cut frame's cleanup that a busy terminal did not take: the sink
+    /// writes it after the bytes it already owes and before any later byte,
+    /// never in place of them (`transcript/io.zig` OwedBytes). False when the
+    /// sink cannot keep it; null for a sink that never does.
+    owe_bytes: ?*const fn (ctx: *anyopaque, bytes: []const u8) bool = null,
 };
 
 pub const FrameTerminalTransition = union(enum) {
@@ -373,6 +378,8 @@ pub const FrameCommitResult = struct {
 const CleanupState = enum {
     none,
     complete,
+    /// The sink keeps the part the terminal did not take, and writes it first.
+    owed,
     failed,
 };
 
@@ -561,13 +568,27 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     );
 
     const sink_result = input.sink.write_frame(input.sink.ctx, input.metrics, wire_frame_bytes);
+    // A cut never splits a character: the cleanup sends the rest of the one
+    // the cut fell inside first, so the terminal shows the character the
+    // frame meant, and this frame counts those bytes as taken.
+    const character_rest = switch (sink_result) {
+        .complete => wire_frame_bytes[0..0],
+        .partial => |partial| cutCharacterRest(wire_frame_bytes, partial.accepted_bytes),
+    };
+    const terminal_result: FrameSinkWriteResult = switch (sink_result) {
+        .complete => .complete,
+        .partial => |partial| .{ .partial = .{
+            .accepted_bytes = partial.accepted_bytes + character_rest.len,
+            .err = partial.err,
+        } },
+    };
     const accepted_write = try acceptedFrameWrite(
         alloc,
         input.previous,
         target.cols,
         target.rows,
         wire_frame_bytes,
-        sink_result,
+        terminal_result,
         document_append_range,
         frame_movement_segments,
         complete_scroll_attribution,
@@ -594,6 +615,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
                 changed_cells,
                 full_repaint,
                 wire_frame_bytes,
+                partial.accepted_bytes,
+                character_rest,
                 accepted_write,
                 scroll_commit,
             );
@@ -891,12 +914,18 @@ fn recoverPartialFrame(
     changed_cells: usize,
     full_repaint: bool,
     wire_frame: []const u8,
+    sink_accepted: usize,
+    character_rest: []const u8,
     accepted_write: AcceptedFrameWrite,
     scroll_commit: frame_scroll_plan.FrameScrollCommit,
 ) !FrameCommitResult {
-    const cleanup = recoveryBytes(input.synchronized_update, input.previous.autowrap);
+    const recovery = recoveryBytes(input.synchronized_update, input.previous.autowrap);
+    var cleanup_buf: [max_character_rest_bytes + max_recovery_bytes]u8 = undefined;
+    @memcpy(cleanup_buf[0..character_rest.len], character_rest);
+    @memcpy(cleanup_buf[character_rest.len..][0..recovery.len], recovery);
+    const cleanup = cleanup_buf[0 .. character_rest.len + recovery.len];
     const cleanup_result = input.sink.write_frame(input.sink.ctx, input.metrics, cleanup);
-    _ = acceptedBytesForSinkResult(cleanup, cleanup_result) catch {
+    const cleanup_accepted = acceptedBytesForSinkResult(cleanup, cleanup_result) catch {
         debug_trace.logf(
             "frame_commit",
             "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
@@ -906,11 +935,18 @@ fn recoverPartialFrame(
     };
     switch (cleanup_result) {
         .complete => {},
-        .partial => |partial| {
+        .partial => |partial| owed: {
+            // A busy terminal takes the rest later: the sink writes it before
+            // any later byte (the commit below traces `cleanup=owed`).
+            if (partial.err == error.WouldBlock) {
+                if (input.sink.owe_bytes) |owe| {
+                    if (owe(input.sink.ctx, cleanup[cleanup_accepted..])) break :owed;
+                }
+            }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s}",
-                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={s}",
+                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, @errorName(partial.err) },
             );
             // The window is gone, so nothing can repair the frame: fx closes
             // as a hang-up does.
@@ -922,8 +958,23 @@ fn recoverPartialFrame(
                 );
                 return error.TerminalHungUp;
             }
+            // Any other failure leaves the terminal in a state nothing can
+            // repair.
             return error.TerminalSyncRecoveryFailed;
         },
+    }
+    // A frame that resets the terminal replays the whole flow, and while the
+    // reset is pending every next frame replays it all again from the start:
+    // on a terminal that cannot take it in one write that never ends. So a
+    // cut redraw ends fx, after its cleanup went out or is owed; only fill
+    // and live frames recover from a cut (FXC-3067).
+    if (input.surface.plan.reset_terminal) {
+        debug_trace.logf(
+            "frame_commit",
+            "wire_frame bytes={d} accepted_bytes={d} reset_cut=true",
+            .{ wire_frame.len, accepted_write.accepted_bytes },
+        );
+        return error.TerminalRedrawCut;
     }
     try repairAcceptedScroll(
         input.surface.alloc,
@@ -932,13 +983,21 @@ fn recoverPartialFrame(
         input.surface.plan.layout.rows,
         scroll_commit.physical_terminal_scroll_rows,
     );
-    if (accepted_write.document_append_interrupted) {
-        return error.DocumentAppendInterrupted;
-    }
+    // A cut inside the history append is a partial write like any other:
+    // the rows that scrolled are counted from the bytes the terminal took
+    // (`attributeAcceptedTerminalScrollRows`), always a prefix of the
+    // history, and the rows after them stay owed
+    // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
     debug_trace.logf(
         "frame_commit",
-        "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
-        .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.complete) },
+        "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} append_interrupted={s} cleanup={s}",
+        .{
+            wire_frame.len,
+            accepted_write.accepted_bytes,
+            accepted_write.applied_scroll_rows,
+            if (accepted_write.document_append_interrupted) "true" else "false",
+            @tagName(if (cleanup_accepted == cleanup.len) CleanupState.complete else CleanupState.owed),
+        },
     );
     return retry_result(
         .terminal_partial_write,
@@ -948,7 +1007,7 @@ fn recoverPartialFrame(
         .partial_write,
         changed_cells,
         full_repaint,
-        accepted_write.accepted_bytes + cleanup.len,
+        sink_accepted + cleanup_accepted,
         accepted_write.scroll_attribution,
         accepted_write.document_append_committed,
     );
@@ -991,6 +1050,54 @@ fn retry_result(
         .shadow_state = state,
         .next_invalidation = next_invalidation,
     };
+}
+
+/// A UTF-8 character is at most 4 bytes, so a cut leaves at most 3 of it.
+const max_character_rest_bytes = 3;
+/// The longest `recoveryBytes`.
+const max_recovery_bytes = 32;
+
+comptime {
+    for ([_]bool{ true, false }) |sync| for ([_]bool{ true, false }) |autowrap| {
+        if (recoveryBytes(sync, autowrap).len > max_recovery_bytes) @compileError("raise max_recovery_bytes");
+    };
+}
+
+/// The bytes of `wire` after `accepted` that finish the UTF-8 character the
+/// cut at `accepted` fell inside, or none when the cut fell between
+/// characters.
+fn cutCharacterRest(wire: []const u8, accepted: usize) []const u8 {
+    if (accepted == 0 or accepted >= wire.len) return wire[0..0];
+    var start = accepted;
+    while (start > 0 and accepted - start < max_character_rest_bytes and wire[start - 1] & 0xc0 == 0x80) start -= 1;
+    if (start == 0) return wire[0..0];
+    const length = std.unicode.utf8ByteSequenceLength(wire[start - 1]) catch return wire[0..0];
+    const end = @min(start - 1 + length, wire.len);
+    // Only continuation bytes finish it: a lead byte followed by anything
+    // else, such as `\xe2\r\n`, is a broken character, not a split one.
+    var rest_end = accepted;
+    while (rest_end < end and wire[rest_end] & 0xc0 == 0x80) rest_end += 1;
+    return wire[accepted..rest_end];
+}
+
+test "cutCharacterRest finishes only a character the cut split" {
+    try std.testing.expectEqualStrings("", cutCharacterRest("abc", 1));
+    try std.testing.expectEqualStrings("\x81", cutCharacterRest("e\xcc\x81x", 2));
+    try std.testing.expectEqualStrings("\x95\x8c", cutCharacterRest("\xe7\x95\x8cx", 1));
+    try std.testing.expectEqualStrings("\x8c", cutCharacterRest("\xe7\x95\x8cx", 2));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\xe7\x95\x8cx", 3));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\x1b[0m", 2));
+    try std.testing.expectEqualStrings("\x81", cutCharacterRest("\xc3\x81x", 1));
+    try std.testing.expectEqualStrings("\x9f\x98\x80", cutCharacterRest("\xf0\x9f\x98\x80x", 1));
+    try std.testing.expectEqualStrings("\x80", cutCharacterRest("\xf0\x9f\x98\x80x", 3));
+}
+
+test "cutCharacterRest takes no byte after a lead byte that is not a continuation byte" {
+    // A broken character before a line end: the cleanup must not carry the
+    // line end, which the frame did not write yet.
+    try std.testing.expectEqualStrings("", cutCharacterRest("ab\xe2\r\ncd", 3));
+    try std.testing.expectEqualStrings("\x83", cutCharacterRest("\xe2\x83\r\n", 1));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\xf0\x9f\x1b[0m", 2));
 }
 
 fn recoveryBytes(synchronized_update: bool, expected_autowrap: bool) []const u8 {
@@ -1904,13 +2011,30 @@ const TestSink = struct {
     hung_up: bool = false,
     invalid_progress: bool = false,
     write_calls: usize = 0,
+    /// The error of the first write's cut.
+    cut_err: anyerror = error.TestFrameWriteFailure,
+    /// The second write, the cleanup after a cut, takes this many bytes and
+    /// then fails with `second_err`.
+    second_accept: ?usize = null,
+    second_err: anyerror = error.WouldBlock,
+    /// The sink keeps bytes it is told it owes, as the terminal's does.
+    keeps_owed: bool = false,
+    owed: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *TestSink, alloc: Allocator) void {
         self.bytes.deinit(alloc);
+        self.owed.deinit(alloc);
     }
 
     fn frameSink(self: *TestSink) FrameSink {
-        return .{ .ctx = self, .write_frame = writeFrame };
+        return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = if (self.keeps_owed) oweBytes else null };
+    }
+
+    fn oweBytes(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *TestSink = @ptrCast(@alignCast(ctx));
+        self.owed.clearRetainingCapacity();
+        self.owed.appendSlice(std.testing.allocator, bytes) catch return false;
+        return true;
     }
 
     fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) FrameSinkWriteResult {
@@ -1919,6 +2043,13 @@ const TestSink = struct {
         if (self.hung_up) {
             return .{ .partial = .{ .accepted_bytes = 0, .err = error.TerminalHungUp } };
         }
+        if (self.write_calls == 2) if (self.second_accept) |taken| {
+            const accepted = @min(taken, bytes.len);
+            self.bytes.appendSlice(std.testing.allocator, bytes[0..accepted]) catch |err| {
+                return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
+            };
+            return .{ .partial = .{ .accepted_bytes = accepted, .err = self.second_err } };
+        };
         if (self.fail_on_call == self.write_calls) {
             return .{ .partial = .{ .accepted_bytes = 0, .err = error.TestFrameWriteFailure } };
         }
@@ -1939,7 +2070,7 @@ const TestSink = struct {
                 self.bytes.appendSlice(std.testing.allocator, bytes[0..accepted]) catch |err| {
                     return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
                 };
-                return .{ .partial = .{ .accepted_bytes = accepted, .err = error.TestFrameWriteFailure } };
+                return .{ .partial = .{ .accepted_bytes = accepted, .err = self.cut_err } };
             }
             if (self.fail) return .{ .partial = .{ .accepted_bytes = 0, .err = error.TestFrameWriteFailure } };
         }
@@ -2100,8 +2231,14 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
         try physical.feed(sink.bytes.items);
         try std.testing.expectEqualStrings(expected, physical.history.items);
 
-        // Every cut in the append segment is terminal, not a retryable suffix.
-        // After the segment, the receipt must prevent a second publication.
+        // A cut anywhere in the append segment is a partial write, as a cut
+        // elsewhere is: its receipt counts exactly the rows that reached
+        // scrollback, so the rest stay owed. After the segment, the receipt
+        // must prevent a second publication.
+        var seeded = try @import("../resize_tests.zig").PhysicalHistoryProbe.init(case.cols, 4);
+        defer seeded.deinit();
+        try seeded.feed(seed);
+        const seed_rows = std.mem.count(u8, seeded.history.items, "\n");
         const prefix_len = "\x1b[?2026h\x1b[?25l".len;
         const range = movement.documentAppendWireRange(prefix_len);
         for (range.start + 1..range.end + 1) |cut| {
@@ -2109,21 +2246,56 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
             defer partial_previous.deinit();
             var partial_sink = TestSink{ .fail_after_prefix = cut };
             defer partial_sink.deinit(alloc);
-            const partial = flush_test_frame(&partial_previous, &partial_sink, .{ .plan = plan, .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = case.scroll, .prepared_movement = &movement });
-            if (cut < range.end) {
-                try std.testing.expectError(error.DocumentAppendInterrupted, partial);
-            } else {
-                const receipt = try partial;
-                try std.testing.expect(receipt.document_append_committed);
-                try std.testing.expectEqual(case.scroll, receipt.terminal_scroll_rows_applied());
-            }
+            const receipt = try flush_test_frame(&partial_previous, &partial_sink, .{ .plan = plan, .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = case.scroll, .prepared_movement = &movement });
+            try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, receipt.state());
+            try std.testing.expectEqual(cut >= range.end, receipt.document_append_committed);
             var accepted = try @import("../resize_tests.zig").PhysicalHistoryProbe.init(case.cols, 4);
             defer accepted.deinit();
             try accepted.feed(seed);
             try accepted.feed(partial_sink.bytes.items);
             try std.testing.expect(std.mem.startsWith(u8, expected, accepted.history.items));
             try std.testing.expect(!accepted.grid.sync_active);
+            try std.testing.expectEqual(
+                std.mem.count(u8, accepted.history.items, "\n") - seed_rows,
+                receipt.terminal_scroll_rows_applied(),
+            );
+            if (cut >= range.end) try std.testing.expectEqual(case.scroll, receipt.terminal_scroll_rows_applied());
         }
+    }
+}
+
+test "a cleanup a busy terminal does not take is owed to it, not fatal" {
+    const alloc = std.testing.allocator;
+    const Case = struct { taken: usize, err: anyerror, keeps_owed: bool, expect: ?anyerror };
+    for ([_]Case{
+        // The terminal is busy: what it did not take goes out before the next frame.
+        .{ .taken = 0, .err = error.WouldBlock, .keeps_owed = true, .expect = null },
+        .{ .taken = 5, .err = error.WouldBlock, .keeps_owed = true, .expect = null },
+        // A sink that cannot keep them, or a real write error, still ends fx.
+        .{ .taken = 0, .err = error.WouldBlock, .keeps_owed = false, .expect = error.TerminalSyncRecoveryFailed },
+        .{ .taken = 0, .err = error.InputOutput, .keeps_owed = true, .expect = error.TerminalSyncRecoveryFailed },
+        .{ .taken = 0, .err = error.TerminalHungUp, .keeps_owed = true, .expect = error.TerminalHungUp },
+    }) |case| {
+        var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer previous.deinit();
+        const cleanup = recoveryBytes(true, previous.autowrap);
+        var sink = TestSink{
+            .fail_after_prefix = 10,
+            .cut_err = error.WouldBlock,
+            .second_accept = case.taken,
+            .second_err = case.err,
+            .keeps_owed = case.keeps_owed,
+        };
+        defer sink.deinit(alloc);
+        const result = flush_test_frame(&previous, &sink, .{});
+        if (case.expect) |expected| {
+            try std.testing.expectError(expected, result);
+            continue;
+        }
+        const receipt = try result;
+        try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, receipt.state());
+        try std.testing.expectEqualStrings(cleanup[case.taken..], sink.owed.items);
+        try std.testing.expectEqual(@as(usize, 10 + case.taken), receipt.bytes_written);
     }
 }
 
@@ -2401,7 +2573,7 @@ test "normal-screen restore partial write retries to the committed frame" {
     try expect_grid_and_cursor_equal(uninterrupted, physical);
 }
 
-test "normal-screen reset replay recovers interrupted controls and accepted document bytes" {
+test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup" {
     const alloc = std.testing.allocator;
     const transition: FrameTerminalTransition = .{
         .restore_normal_screen = .{ .mouse_tracking_active = true },
@@ -2487,52 +2659,12 @@ test "normal-screen reset replay recovers interrupted controls and accepted docu
                 .prepared_movement = &movement,
                 .history_reset_uses_ris = reset == .ris,
             });
-            if (cut == document + 3) {
-                try std.testing.expectError(error.DocumentAppendInterrupted, failure);
-                try physical.feed(failing_sink.bytes.items);
-                try std.testing.expect(!physical.sync_active and physical.cursor_visible);
-                try std.testing.expectEqual(seed.autowrap, physical.autowrap);
-                continue;
-            }
-            const failed = try failure;
-            try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, failed.state());
-            try std.testing.expectEqual(failing_sink.bytes.items.len, failed.bytes_written);
-            try std.testing.expectEqual(cut >= append_end, failed.document_append_applied());
-            try std.testing.expect(failed.terminal_scroll_rows_applied() <= complete.terminal_scroll_rows_applied());
+            // The next frame would replay the whole flow again, so a cut
+            // redraw ends fx; the cleanup still leaves the terminal out of
+            // synchronized output.
+            try std.testing.expectError(error.TerminalRedrawCut, failure);
             try physical.feed(failing_sink.bytes.items);
-
-            var retry_plan = plan;
-            try retry_plan.invalidation.append(failed.retry_invalidation().?);
-            retry_plan.footer_clean_allowed = false;
-            var retry_movement = try prepareTerminalMovementForFrame(
-                alloc,
-                &authoritative,
-                document_append,
-                0,
-                0,
-                8,
-                4,
-                0,
-                transition,
-                reset,
-            );
-            defer retry_movement.deinit(alloc);
-            var retry_sink = TestSink{};
-            defer retry_sink.deinit(alloc);
-            const retried = try flush_test_frame(&authoritative, &retry_sink, .{
-                .plan = retry_plan,
-                .surface_shadow = retry_movement.post_movement,
-                .document_append = document_append,
-                .terminal_transition = transition,
-                .prepared_movement = &retry_movement,
-                .history_reset_uses_ris = reset == .ris,
-            });
-            try std.testing.expect(retried.is_committed());
-            try physical.feed(retry_sink.bytes.items);
-            try expect_grid_and_cursor_equal(uninterrupted, authoritative);
-            try expect_grid_and_cursor_equal(uninterrupted, physical);
-            try std.testing.expectEqual(uninterrupted.autowrap, physical.autowrap);
-            try std.testing.expectEqual(uninterrupted.autowrap, authoritative.autowrap);
+            try std.testing.expect(!physical.sync_active);
         }
     }
 }
@@ -3419,8 +3551,8 @@ test "flushFrame shadow feed retry converges physical and authoritative grids" {
     try expect_grid_and_cursor_equal(uninterrupted, physical);
 }
 
-test "flushFrame retries resize external clear and reset to uninterrupted state" {
-    inline for (std.meta.tags(RecoveryScenario)) |scenario| {
+test "flushFrame retries a cut resize or external clear to uninterrupted state, and a cut reset ends fx" {
+    for (std.meta.tags(RecoveryScenario)) |scenario| {
         const plan = try recovery_scenario_plan(scenario);
 
         var uninterrupted = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
@@ -3478,6 +3610,20 @@ test "flushFrame retries resize external clear and reset to uninterrupted state"
         defer movement.deinit(std.testing.allocator);
         var failing_sink = TestSink{ .fail_after_prefix = 3 };
         defer failing_sink.deinit(std.testing.allocator);
+        if (scenario == .reset) {
+            // The next frame would replay the reset again from the start, so
+            // a cut reset ends fx (`recoverPartialFrame`).
+            try std.testing.expectError(error.TerminalRedrawCut, flush_test_frame(
+                &authoritative,
+                &failing_sink,
+                .{
+                    .plan = plan,
+                    .surface_shadow = movement.post_movement,
+                    .prepared_movement = &movement,
+                },
+            ));
+            continue;
+        }
         const failed = try flush_test_frame(
             &authoritative,
             &failing_sink,
@@ -4327,7 +4473,7 @@ test "prepared movement keeps scrolled-out and visible append links before paint
     try std.testing.expectEqualStrings("https://c.example", previous.hyperlinkUrl(4).?);
 }
 
-test "flushFrame rejects retry after interrupted document append" {
+test "flushFrame reports a write cut inside its document append as a partial write" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
     var surface = try makeSurface(std.testing.allocator, previous, testPlan());
@@ -4336,19 +4482,19 @@ test "flushFrame rejects retry after interrupted document append" {
     defer sink.deinit(std.testing.allocator);
     var metrics: Metrics = .{};
 
-    try std.testing.expectError(
-        error.DocumentAppendInterrupted,
-        flushFrame(.{
-            .previous = &previous,
-            .surface = &surface,
-            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
-            .synchronized_update = false,
-            .scroll_plan = testScrollPlan(1),
-            .document_append = .{ .bytes = "x\r\n", .start_row = 4, .start_col = 1 },
-            .sink = sink.frameSink(),
-            .metrics = &metrics,
-        }),
-    );
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+        .synchronized_update = false,
+        .scroll_plan = testScrollPlan(1),
+        .document_append = .{ .bytes = "x\r\n", .start_row = 4, .start_col = 1 },
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, result.state());
+    try std.testing.expect(!result.document_append_applied());
+    try std.testing.expectEqual(@as(u16, 0), result.terminal_scroll_rows_applied());
 }
 
 test "flushFrame acknowledges complete document append before later repaint failure" {

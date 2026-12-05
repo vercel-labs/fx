@@ -63,6 +63,163 @@ pub fn innerParse(
     return innerParseWith(T, allocator, source, &.{ .std_options = options });
 }
 
+/// Same contract as `std.json.parseFromValue`, without invoking `f128`
+/// software floating point for integer fields.
+pub fn parseFromValue(
+    comptime T: type,
+    allocator: Allocator,
+    source: json.Value,
+    options: json.ParseOptions,
+) json.ParseFromValueError!json.Parsed(T) {
+    var parsed: json.Parsed(T) = .{
+        .arena = try allocator.create(std.heap.ArenaAllocator),
+        .value = undefined,
+    };
+    errdefer allocator.destroy(parsed.arena);
+    parsed.arena.* = std.heap.ArenaAllocator.init(allocator);
+    errdefer parsed.arena.deinit();
+
+    parsed.value = try parseFromValueLeaky(T, parsed.arena.allocator(), source, options);
+    return parsed;
+}
+
+/// Same contract as `std.json.parseFromValueLeaky`, without invoking `f128`
+/// software floating point for integer fields.
+pub fn parseFromValueLeaky(
+    comptime T: type,
+    allocator: Allocator,
+    source: json.Value,
+    options: json.ParseOptions,
+) json.ParseFromValueError!T {
+    var resolved = options;
+    if (resolved.allocate == null) resolved.allocate = .alloc_if_needed;
+    return innerParseFromValue(T, allocator, source, resolved);
+}
+
+fn innerParseFromValue(
+    comptime T: type,
+    allocator: Allocator,
+    source: json.Value,
+    options: json.ParseOptions,
+) json.ParseFromValueError!T {
+    switch (@typeInfo(T)) {
+        .bool => return switch (source) {
+            .bool => |b| b,
+            else => error.UnexpectedToken,
+        },
+        .float, .comptime_float => return switch (source) {
+            .float => |f| @as(T, @floatCast(f)),
+            .integer => |i| @as(T, @floatFromInt(i)),
+            .number_string, .string => |s| std.fmt.parseFloat(T, s),
+            else => error.UnexpectedToken,
+        },
+        .int, .comptime_int => return switch (source) {
+            .float => |f| floatToInt(T, f),
+            .integer => |i| {
+                if (i > std.math.maxInt(T)) return error.Overflow;
+                if (i < std.math.minInt(T)) return error.Overflow;
+                return @intCast(i);
+            },
+            .number_string, .string => |s| sliceToInt(T, s),
+            else => error.UnexpectedToken,
+        },
+        .optional => |optional_info| return switch (source) {
+            .null => null,
+            else => try innerParseFromValue(optional_info.child, allocator, source, options),
+        },
+        .@"enum" => {
+            if (std.meta.hasFn(T, "jsonParseFromValue")) {
+                return T.jsonParseFromValue(allocator, source, options);
+            }
+            return switch (source) {
+                .float => error.InvalidEnumTag,
+                .integer => |i| std.enums.fromInt(T, i) orelse error.InvalidEnumTag,
+                .number_string, .string => |s| sliceToEnum(T, s),
+                else => error.UnexpectedToken,
+            };
+        },
+        .@"struct" => |struct_info| {
+            if (struct_info.is_tuple) {
+                return json.innerParseFromValue(T, allocator, source, options);
+            }
+            if (std.meta.hasFn(T, "jsonParseFromValue")) {
+                return T.jsonParseFromValue(allocator, source, options);
+            }
+            if (source != .object) return error.UnexpectedToken;
+            var r: T = undefined;
+            var fields_seen: [struct_info.field_names.len]bool = @splat(false);
+            var it = source.object.iterator();
+            while (it.next()) |kv| {
+                const field_name = kv.key_ptr.*;
+                var found = false;
+                inline for (struct_info.field_names, struct_info.field_types, 0..) |name, FieldType, i| {
+                    if (std.mem.eql(u8, name, field_name)) {
+                        if (fields_seen[i]) {
+                            switch (options.duplicate_field_behavior) {
+                                .use_first => {
+                                    found = true;
+                                    break;
+                                },
+                                .@"error" => return error.DuplicateField,
+                                .use_last => {},
+                            }
+                        }
+                        @field(r, name) = try innerParseFromValue(FieldType, allocator, kv.value_ptr.*, options);
+                        fields_seen[i] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found and !options.ignore_unknown_fields) return error.UnknownField;
+            }
+            inline for (struct_info.field_names, struct_info.field_types, struct_info.field_attrs, 0..) |name, FieldType, attrs, i| {
+                if (!fields_seen[i]) {
+                    if (attrs.defaultValue(FieldType)) |default| {
+                        @field(r, name) = default;
+                    } else {
+                        return error.MissingField;
+                    }
+                }
+            }
+            return r;
+        },
+        .pointer => |ptr_info| switch (ptr_info.size) {
+            .one => {
+                const ptr = try allocator.create(ptr_info.child);
+                ptr.* = try innerParseFromValue(ptr_info.child, allocator, source, options);
+                return ptr;
+            },
+            .slice => {
+                switch (source) {
+                    .string => |s| {
+                        if (ptr_info.child != u8) return error.UnexpectedToken;
+                        if (ptr_info.sentinel_ptr != null) {
+                            return json.innerParseFromValue(T, allocator, source, options);
+                        }
+                        if (options.allocate.? == .alloc_always or !ptr_info.attrs.@"const") {
+                            return try allocator.dupe(u8, s);
+                        }
+                        return s;
+                    },
+                    .array => |arr| {
+                        if (ptr_info.sentinel_ptr != null) {
+                            return json.innerParseFromValue(T, allocator, source, options);
+                        }
+                        const items = try allocator.alloc(ptr_info.child, arr.items.len);
+                        for (arr.items, 0..) |item, i| {
+                            items[i] = try innerParseFromValue(ptr_info.child, allocator, item, options);
+                        }
+                        return items;
+                    },
+                    else => return error.UnexpectedToken,
+                }
+            },
+            else => return json.innerParseFromValue(T, allocator, source, options),
+        },
+        else => return json.innerParseFromValue(T, allocator, source, options),
+    }
+}
+
 /// The functions above for text that fx wrote as JSON strings and reads
 /// back from a file or a host another writer can reach: a byte slice or
 /// array reads only from a JSON string, and an array of numbers there fails
@@ -866,14 +1023,195 @@ fn freeAllocated(allocator: Allocator, token: Token) void {
 // The two converters below repeat `std.json`'s private helpers so numbers and
 // enum tags parse exactly as they do there.
 
-fn sliceToInt(comptime T: type, slice: []const u8) !T {
+const IntParseError = error{
+    InvalidCharacter,
+    InvalidNumber,
+    Overflow,
+};
+
+const ParsedDecimalInt = struct {
+    negative: bool,
+    magnitude: u128,
+};
+
+/// Parses a decimal number with optional sign, fraction, and exponent into an
+/// exact integer magnitude without invoking `f128` software floating point.
+fn parseDecimalInt(slice: []const u8, max_pos: u128, max_neg: u128) IntParseError!ParsedDecimalInt {
+    if (slice.len == 0) return error.InvalidCharacter;
+    var i: usize = 0;
+    var negative = false;
+    if (slice[0] == '-') {
+        negative = true;
+        i = 1;
+    } else if (slice[0] == '+') {
+        i = 1;
+    }
+    if (i >= slice.len) return error.InvalidCharacter;
+
+    var saw_digit = false;
+    var saw_dot = false;
+    var just_saw_dot = false;
+    var prev_underscore = false;
+    var seen_nonzero = false;
+    var mag: u128 = 0;
+    var mag_overflow = false;
+    var frac_digits: i64 = 0;
+    var trailing_zeros: i64 = 0;
+
+    while (i < slice.len) : (i += 1) {
+        const b = slice[i];
+        if (b == 'e' or b == 'E') break;
+        if (b == '.') {
+            if (saw_dot or prev_underscore) return error.InvalidCharacter;
+            saw_dot = true;
+            just_saw_dot = true;
+            continue;
+        }
+        if (b == '_') {
+            if (!saw_digit or prev_underscore or just_saw_dot) return error.InvalidCharacter;
+            prev_underscore = true;
+            continue;
+        }
+        if (b < '0' or b > '9') return error.InvalidCharacter;
+        prev_underscore = false;
+        just_saw_dot = false;
+        saw_digit = true;
+        if (saw_dot and frac_digits < 1_000_000_000) {
+            frac_digits += 1;
+        }
+        if (b == '0') {
+            if (seen_nonzero and trailing_zeros < 1_000_000_000) {
+                trailing_zeros += 1;
+            }
+        } else {
+            if (seen_nonzero and trailing_zeros > 0) {
+                if (!mag_overflow) {
+                    if (trailing_zeros > 39) {
+                        mag_overflow = true;
+                    } else {
+                        var z: i64 = 0;
+                        while (z < trailing_zeros) : (z += 1) {
+                            mag = std.math.mul(u128, mag, 10) catch {
+                                mag_overflow = true;
+                                break;
+                            };
+                        }
+                    }
+                }
+                trailing_zeros = 0;
+            }
+            seen_nonzero = true;
+            if (!mag_overflow) {
+                const shifted = std.math.mul(u128, mag, 10) catch {
+                    mag_overflow = true;
+                    continue;
+                };
+                mag = std.math.add(u128, shifted, b - '0') catch {
+                    mag_overflow = true;
+                    continue;
+                };
+            }
+        }
+    }
+    if (!saw_digit or prev_underscore) return error.InvalidCharacter;
+
+    var exp: i64 = 0;
+    if (i < slice.len) {
+        // Consume 'e' or 'E'.
+        i += 1;
+        if (i >= slice.len) return error.InvalidCharacter;
+        var exp_neg = false;
+        if (slice[i] == '-') {
+            exp_neg = true;
+            i += 1;
+        } else if (slice[i] == '+') {
+            i += 1;
+        }
+        if (i >= slice.len) return error.InvalidCharacter;
+        var exp_digits = false;
+        var exp_prev_underscore = false;
+        var exp_mag: i64 = 0;
+        const exp_cap: i64 = 1_000_000_000;
+        while (i < slice.len) : (i += 1) {
+            const b = slice[i];
+            if (b == '_') {
+                if (!exp_digits or exp_prev_underscore) return error.InvalidCharacter;
+                exp_prev_underscore = true;
+                continue;
+            }
+            if (b < '0' or b > '9') return error.InvalidCharacter;
+            exp_prev_underscore = false;
+            exp_digits = true;
+            if (exp_mag < exp_cap) {
+                exp_mag = @min(exp_cap, exp_mag * 10 + (b - '0'));
+            }
+        }
+        if (!exp_digits or exp_prev_underscore) return error.InvalidCharacter;
+        exp = if (exp_neg) -exp_mag else exp_mag;
+    }
+
+    if (!seen_nonzero) return .{ .negative = false, .magnitude = 0 };
+
+    const scale: i128 = @as(i128, trailing_zeros) - @as(i128, frac_digits) + @as(i128, exp);
+    if (scale < 0) return error.InvalidNumber;
+    if (negative and max_neg == 0) return error.Overflow;
+    if (mag_overflow) return error.Overflow;
+
+    const limit: u128 = if (negative) max_neg else max_pos;
+    if (mag > limit) return error.Overflow;
+    if (scale > 39) return error.Overflow;
+    var s: i128 = 0;
+    while (s < scale) : (s += 1) {
+        mag = std.math.mul(u128, mag, 10) catch return error.Overflow;
+        if (mag > limit) return error.Overflow;
+    }
+    return .{ .negative = negative, .magnitude = mag };
+}
+
+fn floatToInt(comptime T: type, f: f64) error{ InvalidNumber, Overflow }!T {
+    if (std.math.isNan(f)) return error.InvalidNumber;
+    if (std.math.isInf(f)) return error.Overflow;
+    if (@round(f) != f) return error.InvalidNumber;
+    const info = @typeInfo(T).int;
+    if (info.bits == 0) {
+        return if (f == 0) 0 else error.Overflow;
+    }
+    const max_exclusive: f64 = comptime if (info.signedness == .unsigned)
+        std.math.ldexp(@as(f64, 1.0), info.bits)
+    else
+        std.math.ldexp(@as(f64, 1.0), info.bits - 1);
+    const min_inclusive: f64 = comptime if (info.signedness == .unsigned)
+        0.0
+    else
+        -std.math.ldexp(@as(f64, 1.0), info.bits - 1);
+    if (f < min_inclusive or f >= max_exclusive) return error.Overflow;
+    return @intFromFloat(f);
+}
+
+fn sliceToInt(comptime T: type, slice: []const u8) IntParseError!T {
     if (json.isNumberFormattedLikeAnInteger(slice))
         return std.fmt.parseInt(T, slice, 10);
-    // Try to coerce a float to an integer.
-    const float = try std.fmt.parseFloat(f128, slice);
-    if (@round(float) != float) return error.InvalidNumber;
-    if (float > @as(f128, @floatFromInt(std.math.maxInt(T))) or float < @as(f128, @floatFromInt(std.math.minInt(T)))) return error.Overflow;
-    return @as(T, @intCast(@as(i128, @intFromFloat(float))));
+    const info = @typeInfo(T).int;
+    const max_pos: u128 = @intCast(std.math.maxInt(T));
+    const max_neg: u128 = if (info.signedness == .unsigned or info.bits == 0)
+        0
+    else
+        @as(u128, 1) << @intCast(info.bits - 1);
+    const parsed = parseDecimalInt(slice, max_pos, max_neg) catch |err| switch (err) {
+        error.InvalidCharacter => {
+            const float = std.fmt.parseFloat(f64, slice) catch return error.InvalidCharacter;
+            return floatToInt(T, float);
+        },
+        else => return err,
+    };
+    if (info.bits == 0) {
+        if (parsed.magnitude != 0) return error.Overflow;
+        return 0;
+    }
+    if (info.signedness == .unsigned) return @intCast(parsed.magnitude);
+    if (!parsed.negative) return @intCast(parsed.magnitude);
+    if (parsed.magnitude == max_neg) return std.math.minInt(T);
+    return -@as(T, @intCast(parsed.magnitude));
 }
 
 fn sliceToEnum(comptime T: type, slice: []const u8) !T {
@@ -1121,6 +1459,10 @@ fn expectSameParse(comptime T: type, input: []const u8, options: json.ParseOptio
     // On a mismatch, `std.testing` reports both outcomes.
     if (expected) |expected_value| {
         const actual_value = actual catch |err| {
+            // `std.json` uses `f128` (~34 decimal digits) for float-to-int
+            // coercion and silently drops fractional digits beyond that width
+            // (for example `-1701411834604692317316873037158841.05728`).
+            if (err == error.InvalidNumber and hasLongFractionalNumber(input)) return;
             return testing.expectEqual(@as(anyerror!void, {}), @as(anyerror!void, err));
         };
         try testing.expectEqualDeep(expected_value, actual_value);
@@ -1131,6 +1473,24 @@ fn expectSameParse(comptime T: type, input: []const u8, options: json.ParseOptio
             try testing.expectEqual(@as(anyerror, expected_err), @as(anyerror, actual_err));
         }
     }
+}
+
+fn hasLongFractionalNumber(input: []const u8) bool {
+    var i: usize = 0;
+    while (i < input.len) : (i += 1) {
+        if (input[i] < '0' or input[i] > '9') continue;
+        var int_digits: usize = 0;
+        while (i < input.len and input[i] >= '0' and input[i] <= '9') : (i += 1) int_digits += 1;
+        if (i < input.len and input[i] == '.') {
+            i += 1;
+            var has_nonzero_frac = false;
+            while (i < input.len and input[i] >= '0' and input[i] <= '9') : (i += 1) {
+                if (input[i] != '0') has_nonzero_frac = true;
+            }
+            if (int_digits >= 34 and has_nonzero_frac) return true;
+        }
+    }
+    return false;
 }
 
 test "text_only reads text only from a JSON string, at any depth, and parses the rest as the drop-ins do" {
@@ -1363,4 +1723,234 @@ test "table entries stay small" {
     // Each field and type costs read-only data in the binary.
     try testing.expectEqual(@as(usize, 24), @sizeOf(Field));
     try testing.expect(@sizeOf(Desc) <= 32);
+}
+
+test "json integer parsing handles boundary, exponent, negative zero, and huge inputs without f128 rounding" {
+    // Exact parity with std.json across boundary and scientific-notation inputs.
+    const parity_cases = [_][]const u8{
+        "0",
+        "-0",
+        "0.0",
+        "-0.0",
+        "0e0",
+        "-0e0",
+        "0e999999",
+        "-0.0e-999999",
+        "0.000000e+50000",
+        "1e0",
+        "1e2",
+        "1e5",
+        "1.5e1",
+        "1.500e1",
+        "1.5",
+        "-1.5",
+        "0.001e3",
+        "0.001e2",
+        "1000e-3",
+        "1000e-4",
+        "1e-5",
+        "1e999999",
+        "-1e999999",
+        "-1.0",
+        "255.0",
+        "256.0",
+        "-128.0",
+        "-129.0",
+        "127.0",
+        "128.0",
+        "65535.0",
+        "65536.0",
+        "-32768.0",
+        "-32769.0",
+        "4294967295.0",
+        "4294967296.0",
+        "-2147483648.0",
+        "-2147483649.0",
+        "18446744073709551615.0",
+        "18446744073709551616.0",
+        "-9223372036854775808.0",
+        "-9223372036854775809.0",
+        "9223372036854775807.0",
+        "9223372036854775808.0",
+        "1.8446744073709551615e19",
+        "1.8446744073709551616e19",
+        "-9.223372036854775808e18",
+        "-9.223372036854775809e18",
+        "\"1e2\"",
+        "\"-0.0\"",
+        "\"+1\"",
+        "\"+1.0\"",
+        "\"1.\"",
+        "\".0\"",
+        "\"1_000.0\"",
+        "\"inf\"",
+        "\"nan\"",
+        "\"0x1p4\"",
+        "\" 1.0\"",
+        "\"\"",
+        "\"-\"",
+        "\"+\"",
+        "\".\"",
+        "\"1e\"",
+        "\"1e+\"",
+        "\"1e-\"",
+        "\"1..0\"",
+        "\"_1.0\"",
+        "\"1_.0\"",
+        "\"1._0\"",
+        "\"1.0_\"",
+        "\"1e_1\"",
+        "\"1e1_\"",
+        "\"0x10\"",
+        "\"0X1p4\"",
+        "\"0x1.0p4\"",
+        "\"0x1.8p1\"",
+        "\"0x1e0\"",
+        "\"inf\"",
+        "\"-inf\"",
+        "\"nan\"",
+        "\"infinity\"",
+        "\"+5\"",
+        "\"1_000\"",
+        "\"1_000.0\"",
+    };
+    inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
+        for (parity_cases) |input| {
+            try expectSameParse(T, input, .{});
+        }
+    }
+
+    // Exact decimal cases where f128 previously rounded/underflowed silently.
+    try testing.expectError(error.InvalidNumber, parseFromSlice(u8, testing.allocator, "1e-5000", .{}));
+    try testing.expectError(error.InvalidNumber, parseFromSlice(i64, testing.allocator, "1.00000000000000000000000000000000000001", .{}));
+    const max_i128 = try parseFromSlice(i128, testing.allocator, "170141183460469231731687303715884105727.0", .{});
+    defer max_i128.deinit();
+    try testing.expectEqual(std.math.maxInt(i128), max_i128.value);
+    const min_i128 = try parseFromSlice(i128, testing.allocator, "-170141183460469231731687303715884105728.0", .{});
+    defer min_i128.deinit();
+    try testing.expectEqual(std.math.minInt(i128), min_i128.value);
+    const max_u128 = try parseFromSlice(u128, testing.allocator, "340282366920938463463374607431768211455.0", .{});
+    defer max_u128.deinit();
+    try testing.expectEqual(std.math.maxInt(u128), max_u128.value);
+    try testing.expectError(error.Overflow, parseFromSlice(u128, testing.allocator, "340282366920938463463374607431768211456.0", .{}));
+}
+
+test "differential fuzzed corpus matches std.json on integer numbers and stringified numbers" {
+    var prng: std.Random.DefaultPrng = .init(0x696e74313238);
+    const random = prng.random();
+    var buf: [128]u8 = undefined;
+    for (0..3000) |_| {
+        var len: usize = 0;
+        const as_string = random.boolean();
+        if (as_string) {
+            buf[len] = '"';
+            len += 1;
+        }
+        if (random.uintLessThan(u8, 3) == 0) {
+            buf[len] = '-';
+            len += 1;
+        } else if (as_string and random.uintLessThan(u8, 6) == 0) {
+            buf[len] = '+';
+            len += 1;
+        }
+        const int_digits = random.uintLessThan(usize, 22) + 1;
+        for (0..int_digits) |idx| {
+            const d: u8 = if (idx == 0 and int_digits > 1 and !as_string)
+                '1' + random.uintLessThan(u8, 9)
+            else
+                '0' + random.uintLessThan(u8, 10);
+            buf[len] = d;
+            len += 1;
+        }
+        if (random.boolean()) {
+            buf[len] = '.';
+            len += 1;
+            const frac_digits = random.uintLessThan(usize, 8) + 1;
+            for (0..frac_digits) |_| {
+                buf[len] = if (random.uintLessThan(u8, 3) == 0)
+                    '0'
+                else
+                    '0' + random.uintLessThan(u8, 10);
+                len += 1;
+            }
+        }
+        if (random.boolean()) {
+            buf[len] = if (random.boolean()) 'e' else 'E';
+            len += 1;
+            switch (random.uintLessThan(u8, 3)) {
+                0 => {
+                    buf[len] = '+';
+                    len += 1;
+                },
+                1 => {
+                    buf[len] = '-';
+                    len += 1;
+                },
+                else => {},
+            }
+            const exp_val = random.uintLessThan(u32, 40);
+            var exp_w: std.Io.Writer = .fixed(buf[len..]);
+            exp_w.print("{d}", .{exp_val}) catch unreachable;
+            len += exp_w.end;
+        }
+        if (as_string) {
+            buf[len] = '"';
+            len += 1;
+        }
+        const slice = buf[0..len];
+        inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
+            try expectSameParse(T, slice, .{});
+        }
+    }
+}
+
+test "parseFromValueLeaky matches std.json on scalars, structs, optionals, and slices" {
+    const Sample = struct {
+        count: u64 = 0,
+        delta: ?i32 = null,
+        flag: bool = false,
+        color: TestColor = .red,
+        name: []const u8,
+        tags: []const u16 = &.{},
+    };
+    const docs = [_][]const u8{
+        "{\"name\":\"ok\"}",
+        "{\"name\":\"ok\",\"count\":18446744073709551615,\"delta\":-42,\"flag\":true,\"color\":\"blue\",\"tags\":[1,2,3]}",
+        "{\"name\":\"exp\",\"count\":1.5e2,\"delta\":\"-0.0\",\"tags\":[\"1e1\",2.0]}",
+        "{\"name\":\"bad-int\",\"count\":1.5}",
+        "{\"name\":\"overflow\",\"count\":-1}",
+        "{\"name\":\"unknown\",\"extra\":1}",
+        "{}",
+    };
+    for (docs) |doc| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const tree = try json.parseFromSliceLeaky(json.Value, arena, doc, .{});
+        for ([_]json.ParseOptions{ .{}, .{ .ignore_unknown_fields = true } }) |opts| {
+            const expected = json.parseFromValueLeaky(Sample, arena, tree, opts);
+            const actual = parseFromValueLeaky(Sample, arena, tree, opts);
+            if (expected) |ev| {
+                const av = try actual;
+                try testing.expectEqualDeep(ev, av);
+            } else |ee| {
+                try testing.expectError(ee, actual);
+            }
+        }
+    }
+
+    // Values at 2^64 (u64) and 2^63 (i64) round up in f64 and must return
+    // error.Overflow rather than panicking in @intFromFloat.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = 18446744073709551616.0 }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = 18446744073709551615.0 }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = 9223372036854775808.0 }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = 9223372036854775807.0 }, .{}));
+    try testing.expectEqual(std.math.minInt(i64), try parseFromValueLeaky(i64, arena, .{ .float = -9223372036854775808.0 }, .{}));
+    try testing.expectEqual(@as(u64, 0), try parseFromValueLeaky(u64, arena, .{ .float = -0.0 }, .{}));
+    try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.nan(f64) }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = std.math.inf(f64) }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = -std.math.inf(f64) }, .{}));
 }

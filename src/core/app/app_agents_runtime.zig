@@ -3220,6 +3220,8 @@ pub fn Runtime(comptime App: type) type {
             for (set) |entry| {
                 entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
                 entry.agent.managed_executions.shutdown();
             }
             for (set) |entry| {
@@ -3442,8 +3444,13 @@ pub fn Runtime(comptime App: type) type {
             // so its first view comes from it. Only a subagent's is read from
             // the host that started it.
             if (child.agent.role == .instance) {
-                buildView(app, agent, child.agent.session.agent.history.items) catch |err| {
+                const instance_history = child.agent.session.agent.history.items;
+                buildView(app, agent, instance_history) catch |err| {
                     debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                };
+                // A fresh instance says after its welcome that its sessions are not saved, once: its view is built once.
+                if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
                 return;
             }
@@ -3686,6 +3693,8 @@ pub fn Runtime(comptime App: type) type {
             // never lets go is closed but kept.
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 child.agent.managed_executions.shutdown();
             }
             for (app.child_agents.items) |child| _ = child.bound.waitReleased(releaseTimeoutMs());
@@ -3736,6 +3745,8 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 switch (mode) {
                     .cooperative => child.agent.managed_executions.shutdown(),
                     .force => child.agent.managed_executions.terminateForProcessExit(),
@@ -4425,6 +4436,8 @@ pub fn Runtime(comptime App: type) type {
         /// agent freed. Its session closes either way.
         pub fn dropHosted(app: *App, child: *ChildAgent) void {
             child.agent.worker.requestShutdown();
+            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             child.agent.managed_executions.shutdown();
             // A slot thread that never lets go leaves the agent allocated and
             // its worker whole, so it reads no freed memory, rather than
@@ -4738,7 +4751,46 @@ pub fn Runtime(comptime App: type) type {
             var owned = run;
             // Its tool calls and hooks name it, as a subagent turn's do.
             if (owned.subagent_id == 0) owned.subagent_id = debug_trace.nextSubagentId();
+            setProgramIdentity(app, child, &owned);
             child.agent.child_run = owned;
+        }
+
+        /// Gives `run` what the programs its tools start get (`child_env`):
+        /// the chat at the top of `child`'s tree and `child`'s names below it.
+        fn setProgramIdentity(app: *App, child: *const ChildAgent, run: *agents.ChildRun) void {
+            const chat = app_session_runtime.Runtime(App).activeSessionId(rootInstance(app, child)) orelse "";
+            const chat_copy = app.alloc.dupe(u8, chat) catch {
+                debug_trace.logf("host", "subagent run without program identity agent={s} err=OutOfMemory: its programs name no chat", .{child.id});
+                return;
+            };
+            const path = agentPath(app, child) catch {
+                app.alloc.free(chat_copy);
+                debug_trace.logf("host", "subagent run without program identity agent={s} err=OutOfMemory: its programs name no chat", .{child.id});
+                return;
+            } orelse blk: {
+                debug_trace.logf("host", "subagent run without agent path agent={s}: a subagent in its tree has no name, so its programs name only the chat", .{child.id});
+                break :blk @as([]u8, &.{});
+            };
+            app.alloc.free(run.program_chat_id);
+            app.alloc.free(run.program_agent_path);
+            run.program_chat_id = chat_copy;
+            run.program_agent_path = path;
+        }
+
+        /// `child`'s names below the instance at the top of its tree, joined
+        /// by `/` as `fx session <id>/<names>` takes them: `reviewer/helper`
+        /// for the subagent that `reviewer` started. Null when one of them
+        /// has no name. The caller owns the result.
+        fn agentPath(app: *App, child: *const ChildAgent) Allocator.Error!?[]u8 {
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(app.alloc);
+            var current: ?*const ChildAgent = child;
+            while (current) |agent| : (current = parentSubagent(app, agent)) {
+                if (agent.name.len == 0) return null;
+                try names.append(app.alloc, agent.name);
+            }
+            std.mem.reverse([]const u8, names.items);
+            return try std.mem.join(app.alloc, "/", names.items);
         }
 
         /// Saves and closes `agent`'s session. When the user quit from this
@@ -4767,14 +4819,21 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Stops `agent` and closes its session: its worker stops and is
-        /// joined, its finished turns are saved, and its session closes. It
-        /// frees nothing a slot thread may still read, so it also runs for an
-        /// agent whose slot thread has not let go.
+        /// joined, its cache warming stops, its finished turns are saved, and
+        /// its session closes. It frees nothing a slot thread may still read,
+        /// so it also runs for an agent whose slot thread has not let go.
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.worker.requestShutdown();
+            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| thread.join();
             agent.worker_thread = null;
+            // Only the agent's own worker arms the warmer, and it is joined, so
+            // no ping goes out for a closed agent, nor after fx frees the
+            // providers its pings use. A slot thread that has not let go reads
+            // the worker, never the warmer.
+            agent.session.closeCacheWarmer();
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };

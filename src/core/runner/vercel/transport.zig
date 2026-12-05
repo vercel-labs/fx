@@ -4,6 +4,7 @@
 //! cancel flag and a deadline, and its response body is bounded.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
@@ -102,7 +103,7 @@ pub const RequestError = std.mem.Allocator.Error || error{
 /// with `error.Timeout` after `request_deadline_ms`, and with `error.BodyTooLarge`
 /// past `call.max_bytes`. A redirect is not followed, so the token never
 /// goes to another host. The caller owns the response and frees it with `deinit`.
-pub fn request(
+fn request(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     base: BaseUrl,
@@ -113,7 +114,8 @@ pub fn request(
     return requestWithin(alloc, cancel_flag, base, real, trace, call, request_deadline_ms);
 }
 
-fn requestWithin(
+/// `request` with its own deadline, for a send that gets only what is left of a budget.
+pub fn requestWithin(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     base: BaseUrl,
@@ -164,7 +166,7 @@ pub fn requestUrl(alloc: std.mem.Allocator, base: BaseUrl, path: []const u8) Req
     for (path) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidPath;
     }
-    return alloc.print("{s}{s}", .{ base.origin, path });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ base.origin, path });
 }
 
 /// The work one bounded request does on its own thread. The connection opens on
@@ -180,7 +182,7 @@ const Operation = struct {
 
     pub fn run(self: *@This()) anyerror!Response {
         const uri = try std.Uri.parse(self.url);
-        const authorization = try self.alloc.print("Bearer {s}", .{self.bearer});
+        const authorization = try fmt_rt.allocPrint(self.alloc, "Bearer {s}", .{self.bearer});
         defer secret.zeroAndFree(self.alloc, authorization);
         const accept = [_]std.http.Header{.{ .name = "Accept", .value = "application/json" }};
         var opened = try gateway_client.openRequestOnJob(self.method, uri, .{
@@ -232,13 +234,13 @@ fn mapError(err: anyerror) RequestError {
 
 pub fn traceStatus(trace: credentials.Trace, step: []const u8, status: u16) void {
     var buffer: [256]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel request: step {s}, status {d}", .{ step, status }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel request: step {s}, status {d}", .{ step, status }) catch return;
     trace.write(text);
 }
 
 pub fn traceFailure(trace: credentials.Trace, step: []const u8, err: anyerror) void {
     var buffer: [256]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel request: step {s}, failed {s}", .{ step, @errorName(err) }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel request: step {s}, failed {s}", .{ step, @errorName(err) }) catch return;
     trace.write(text);
 }
 
@@ -251,7 +253,7 @@ const real_token_text = "vca_real_fake";
 const test_now: i64 = 1_800_000_000;
 
 fn loopbackOrigin(buffer: []u8, port_number: u16) ![]const u8 {
-    return std.mem.print(buffer, "http://127.0.0.1:{d}", .{port_number});
+    return fmt_rt.bufPrint(buffer, "http://127.0.0.1:{d}", .{port_number});
 }
 
 test "FX_TEST_VERCEL_API_URL is honored only for the loopback forms (spec 3.10)" {

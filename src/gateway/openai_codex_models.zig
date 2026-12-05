@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
@@ -179,7 +180,7 @@ const FetchOperation = struct {
             .accept_encoding = .omit,
         };
         if (self.credential) |credential| {
-            auth_header = try self.alloc.print("Bearer {s}", .{credential});
+            auth_header = try fmt_rt.allocPrint(self.alloc, "Bearer {s}", .{credential});
             headers.authorization = .{ .override = auth_header.? };
         }
         const body_buffer = try self.alloc.alloc(u8, max_catalog_bytes + 1);
@@ -223,7 +224,8 @@ pub fn modelsUrl(alloc: std.mem.Allocator, version: ?[]const u8) ![]u8 {
     }
     const compatible = version orelse return alloc.dupe(u8, base);
     const separator: u8 = if (std.mem.findScalar(u8, base, '?') == null) '?' else '&';
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}{c}client_version={s}",
         .{ base, separator, compatible },
     );

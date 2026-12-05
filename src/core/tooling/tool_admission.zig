@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -498,7 +499,7 @@ fn decodeFileMutationInput(
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
-        else => try alloc.print("file mutation target resolution failed: {s}", .{@tagName(failure)}),
+        else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
 
@@ -1306,18 +1307,20 @@ fn unavailableReviewExplanation(
     };
 }
 
-/// Whether a person answers the prompt for an action whose review gave no
-/// decision. Only the terminal's and an ACP client's prompters reach one;
-/// elsewhere the hold stands
-/// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked, AsksPerson).
-fn unavailableReviewAsksPerson(input: Input, outcome: command_admission.PermissionOutcome) bool {
+/// Whether fx asks about an action whose review gave no decision. Only a
+/// person or a fresh check may let it run: the terminal's and an ACP
+/// client's prompters reach a person, and a subagent's reaches its parent,
+/// which answers only through its own check. Elsewhere, as in `fx ask`, the
+/// hold stands (`tests/tla/auto_classifier/ReviewWait.tla`
+/// OnlyPersonOrParentAsked, NoSilentHold).
+fn unavailableReviewAsks(input: Input, outcome: command_admission.PermissionOutcome) bool {
     if (outcome.denial_reason != .review_unavailable) return false;
     const prompter = input.permission_prompter orelse return false;
-    return prompter.person_answers;
+    return prompter.person_answers or prompter.parent_checks;
 }
 
-/// Asks the person about `hold`, an action whose safety review gave no
-/// decision, and says why. A prompt that cannot open keeps the hold.
+/// Asks about `hold`, an action whose safety review gave no decision, and
+/// says why. A prompt that cannot open keeps the hold.
 fn promptUnavailableReview(
     input: Input,
     arena: Allocator,
@@ -1330,7 +1333,18 @@ fn promptUnavailableReview(
         "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
-    const asked = try promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation);
+    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation) catch |err| switch (err) {
+        error.OutOfMemory, error.Cancelled => return err,
+        // A subagent whose request has no turn to wait in cannot ask.
+        else => {
+            debug_trace.logf(
+                "permission",
+                "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
+                .{ call.name, call.id, @errorName(err) },
+            );
+            return hold;
+        },
+    };
     if (asked.decision == .permission_required) return hold;
     return asked;
 }
@@ -1675,7 +1689,7 @@ fn resolveFileMutationPreflightAdmission(
                     authorization,
                 );
                 if (reviewed.decision != .permission_required) {
-                    if (unavailableReviewAsksPerson(input, reviewed)) break :blk .{ .prompt = .{
+                    if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
                         .authorization = authorization,
                         .unavailable_review = reviewed,
                     } };
@@ -1963,7 +1977,7 @@ fn requestPermissionOutcomeResolved(
         permission_mode,
     );
     if (resolution.decision != .permission_required) {
-        if (unavailableReviewAsksPerson(input, resolution)) return bindVisionPathExecutionAuthority(
+        if (unavailableReviewAsks(input, resolution)) return bindVisionPathExecutionAuthority(
             try promptUnavailableReview(input, arena, call, resolution, vision_path_label),
             vision_path_authority,
         );
@@ -2574,7 +2588,18 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 authorization.grant_offer.?.grants,
             ) catch |err| switch (err) {
                 error.PermissionPromptUnavailable => break :blk unavailable,
-                else => return err,
+                error.OutOfMemory, error.Cancelled => return err,
+                // A review with no decision whose prompt cannot open, as for
+                // a subagent whose request has no turn to wait in, keeps its
+                // hold.
+                else => if (pending.unavailable_review != null) {
+                    debug_trace.logf(
+                        "permission",
+                        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
+                        .{ call.name, call.id, @errorName(err) },
+                    );
+                    break :blk unavailable;
+                } else return err,
             };
             defer response.deinit();
             if (response.decision == .once) {
@@ -2929,6 +2954,28 @@ pub fn workerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
     return .{
         .context = @ptrCast(worker),
         .request_fn = requestWorkerPermission,
+        .person_answers = true,
+    };
+}
+
+fn requestWorkerPermissionAnyTime(
+    raw: *anyopaque,
+    alloc: Allocator,
+    request: permission_request.PermissionRequest,
+    _: ToolCall,
+    review: ?*const diff_mod.FileReview,
+    _: ?[]const PermissionGrant,
+) anyerror!permission_request.OwnedPermissionResponse {
+    const worker: *WorkerRuntime = @ptrCast(@alignCast(raw));
+    return worker.requestPermissionAnyTime(alloc, request, review);
+}
+
+/// `workerPrompter` for a command's `fx mcp call` in the terminal app: the
+/// person is asked on screen at once, whether or not a turn runs.
+pub fn anyTimeWorkerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
+    return .{
+        .context = @ptrCast(worker),
+        .request_fn = requestWorkerPermissionAnyTime,
         .person_answers = true,
     };
 }
@@ -5843,7 +5890,50 @@ const RecordingPrompter = struct {
         value.person_answers = true;
         return value;
     }
+
+    fn parentPrompter(self: *@This()) permission_prompter.Prompter {
+        var value = self.prompter();
+        value.parent_checks = true;
+        return value;
+    }
 };
+
+// A subagent's parent answers its prompts only through its own permission
+// check, so an action whose review gave no decision goes to it, never held
+// in silence (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
+test "an unavailable review in a subagent goes to its parent, and says why" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_permanent };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.permission_prompter = recording.parentPrompter();
+    const call = ToolCall{
+        .id = "child-unavailable-review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
+    };
+
+    const allowed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqualStrings("child-unavailable-review", recording.last_call_id.?);
+    try std.testing.expect(std.mem.startsWith(u8, recording.last_explanation.?, "Safety review unavailable: the reviewer refused the request"));
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.execution_authority != null);
+
+    // A parent's refusal keeps it from running.
+    recording.decision = .deny;
+    const refused = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expect(refused.decision.isDenied());
+    try std.testing.expect(refused.execution_authority == null);
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
 
 test "an unavailable review asks a person who can answer, and says why" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5863,8 +5953,8 @@ test "an unavailable review asks a person who can answer, and says why" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
     };
 
-    // A prompter that a model answers, as a parent answers its subagent,
-    // never sees the action: the hold stands.
+    // A prompter no person answers, as in `fx ask`, never sees the action:
+    // the hold stands.
     input.permission_prompter = recording.prompter();
     const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);

@@ -56,6 +56,7 @@
 // failure.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { endPending, untilStopped } from "../../../e2e/fixtures/held-replies";
 import { binary as binaryPath, targetHelpers } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
 
@@ -279,10 +280,12 @@ function startIssuer(c: Case, helpers: any) {
     return header.startsWith("Bearer ") ? tokens.get(header.slice(7)) : undefined;
   }
 
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const body = request.method === "POST" ? await request.text() : "";
       requests.push(`${request.method} ${url.pathname}`);
@@ -378,7 +381,7 @@ function startIssuer(c: Case, helpers: any) {
       }
       unexpected.push(`${request.method} ${url.pathname}`);
       return new Response("not found", { status: 404 });
-    },
+    })(), "issuer stopped"),
   });
   const base = `http://127.0.0.1:${server.port}`;
   return {
@@ -406,7 +409,10 @@ function startIssuer(c: Case, helpers: any) {
     holdNextRefresh(onHeld: () => void) { holdNext = true; onRefreshHeld = onHeld; },
     delayRefresh(ms: number) { refreshDelayMs = ms; },
     releaseHeld() { holdRefresh?.(Response.json({ error: "server_error" }, { status: 500 })); holdRefresh = null; },
-    stop() { server.stop(true); },
+    stop() {
+      server.stop(true);
+      endPending(pending);
+    },
   };
 }
 

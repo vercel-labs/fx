@@ -10,6 +10,7 @@ const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const http_decompress = @import("../core/shared/http_decompress.zig");
 const tls_roots = @import("../core/shared/tls_roots.zig");
 const net_proxy = @import("../core/shared/net_proxy.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
@@ -756,10 +757,11 @@ fn fetchGatewayJsonAtUrlCore(
 /// than growing memory without bound.
 const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
 
-/// std's zstd decoder asserts that its buffer holds a window and one block.
-const zstd_decompress_buffer_bytes: usize = std.compress.zstd.default_window_len + std.compress.zstd.block_size_max;
+/// The compact zstd decoder partitions one caller buffer into the window plus
+/// block and literal scratch without heap allocation.
+const zstd_decompress_buffer_bytes: usize = http_decompress.zstd_decompress_buffer_bytes;
 
-/// The zstd decoder peeks up to 2048 bytes of FSE tables from its input, so 64 bytes fails with InputBufferUndersize. Matches the transfer buffer in fetchGatewayJsonAtUrlCore.
+/// Transfer buffer for streaming zstd HTTP responses.
 const zstd_transfer_buffer_bytes: usize = 64 * 1024;
 
 fn decodeGatewayJsonBody(
@@ -777,8 +779,8 @@ fn decodeGatewayJsonBody(
     };
     defer alloc.free(decompress_buffer);
 
-    var decompress: std.http.Decompress = undefined;
-    const reader = std.http.Decompress.init(&decompress, raw_reader, decompress_buffer, encoding);
+    var decompress: http_decompress.Decompress = undefined;
+    const reader = http_decompress.Decompress.init(&decompress, raw_reader, decompress_buffer, encoding);
     // ReadFailed alone hides why the body failed; the decoder's error says whether it was cut off or broken.
     return readGatewayJsonBody(alloc, reader, max_bytes) catch |err| {
         if (err == error.ReadFailed) {
@@ -3400,11 +3402,13 @@ fn readFetchResponseBody(
     const zstd_transfer_buffer: ?[]u8 = if (response.head.content_encoding == .zstd) try client_alloc.alloc(u8, zstd_transfer_buffer_bytes) else null;
     defer if (zstd_transfer_buffer) |buffer| client_alloc.free(buffer);
     const transfer_buffer: []u8 = zstd_transfer_buffer orelse &small_transfer_buffer;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(transfer_buffer, &decompress, decompress_buffer);
+    var decompress: http_decompress.Decompress = undefined;
+    const encoding = response.head.content_encoding;
+    const raw_reader = response.reader(transfer_buffer);
+    const reader = http_decompress.Decompress.init(&decompress, raw_reader, decompress_buffer, encoding);
     const body_len = reader.streamRemaining(response_writer) catch |err| switch (err) {
         error.ReadFailed => {
-            if (decompressError(response.head.content_encoding, &decompress)) |decoded| return decoded;
+            if (decompressError(encoding, &decompress)) |decoded| return decoded;
             return bodyReadError(response);
         },
         else => |e| return e,
@@ -3425,13 +3429,9 @@ fn plainBodyCutOff(response: *const std.http.Client.Response, body_len: usize) b
 
 /// The decoder's own error. ReadFailed means the input read failed, and an
 /// identity body with no length leaves decompress unset.
-fn decompressError(content_encoding: std.http.ContentEncoding, decompress: *const std.http.Decompress) ?anyerror {
+fn decompressError(content_encoding: std.http.ContentEncoding, decompress: *const http_decompress.Decompress) ?anyerror {
     if (content_encoding == .identity) return null;
-    const err: ?anyerror = switch (decompress.*) {
-        .flate => |*flate| flate.err,
-        .zstd => |*zstd| zstd.err,
-        .none => null,
-    };
+    const err = decompress.decoderErr();
     if (err) |decoder_error| {
         if (decoder_error == error.ReadFailed) return null;
     }

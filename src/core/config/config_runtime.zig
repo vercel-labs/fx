@@ -751,7 +751,7 @@ test "the gateway endpoint comes from the profile's top level, and a bad one fai
 /// (`tests/tla/configured_provider/ConfiguredResume.tla`).
 pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.ConfiguredProviderChanged => profile_paths.displayText("This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."),
+        error.ConfiguredProviderChanged => profile_paths.displayText("This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."),
         error.ConfiguredProviderRemoved => profile_paths.displayText("This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session."),
         else => null,
     };
@@ -761,7 +761,7 @@ pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {
 /// away in the settings after fx loaded them, or null for any other error.
 pub fn switchConnectionNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.ConfiguredProviderChanged => profile_paths.displayText("This custom connection changed in ~/.fx/settings.json after fx started: its protocol, base_url, or auth. Restart fx to use it."),
+        error.ConfiguredProviderChanged => profile_paths.displayText("This custom connection changed in ~/.fx/settings.json or its mod after fx started: its protocol, base_url, or auth. Restart fx to use it."),
         error.ConfiguredProviderRemoved => profile_paths.displayText("This custom connection is no longer in ~/.fx/settings.json or an installed mod. Restart fx to update the list."),
         else => null,
     };
@@ -778,7 +778,9 @@ pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Erro
         var at: configured_provider.FailurePath = .{};
         const refusal = (try refusedProviderSetting(alloc, &at)) orelse return null;
         if (refusal.err != err) return null;
-        return try alloc.print("{s}: providers.{s}: {s}", .{ profile_paths.displayText("~/.fx/settings.json"), at.text(), advice });
+        const path = at.text();
+        if (path.len == 0) return try alloc.print("{s}: providers: {s}", .{ profile_paths.displayText("~/.fx/settings.json"), advice });
+        return try alloc.print("{s}: providers.{s}: {s}", .{ profile_paths.displayText("~/.fx/settings.json"), path, advice });
     }
     if (err == error.MissingConfiguredProviderHeader or err == error.InvalidConfiguredProviderHeader) return headerVariableMessage(alloc);
     if (err == error.ConfiguredCommandAuthLimit) {
@@ -1228,7 +1230,7 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             .layer = .user,
             .cause = .invalid_ultrafast_mode_override,
         });
-        debug_trace.logf("config", "invalid FX_ULTRAFAST value err={s}", .{@errorName(err)});
+        debug_trace.logf("config", "invalid FX_ULTRAFAST value err={t}", .{err});
         break :blk null;
     };
     if (comptime !build_options.libfx) {
@@ -6531,6 +6533,37 @@ test "merged settings and mod providers stay bounded by max_providers" {
     try std.testing.expect(reg.get("mod-p2") == null);
     try std.testing.expect(hasDiagnosticContaining(detailed.diagnostics, "m2"));
     try std.testing.expect(hasDiagnosticContaining(detailed.diagnostics, "mod-p2"));
+}
+
+test "changed connection notices name the mod as well as settings.json" {
+    const session_notice = sessionConnectionNotice(error.ConfiguredProviderChanged).?;
+    try std.testing.expect(std.mem.find(u8, session_notice, "changed in ~/.fx/settings.json or its mod after the session was saved") != null);
+    const switch_notice = switchConnectionNotice(error.ConfiguredProviderChanged).?;
+    try std.testing.expect(std.mem.find(u8, switch_notice, "changed in ~/.fx/settings.json or its mod after fx started") != null);
+}
+
+test "too many settings connections name the providers setting with no trailing dot" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home_root);
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try json.writer.writeAll("{\"providers\":{");
+    for (0..configured_provider.max_providers + 1) |i| {
+        if (i > 0) try json.writer.writeByte(',');
+        try json.writer.print("\"c{d}\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{{\"type\":\"none\"}}}}", .{i});
+    }
+    try json.writer.writeAll("}}");
+    try writeFixtureFile(tmp.dir, ".fx/settings.json", json.written());
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    const msg = (try configuredProviderMessage(alloc, error.LimitExceeded)).?;
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("~/.fx/settings.json: providers: this is over fx's limit; make it shorter, or use fewer entries", msg);
 }
 
 test "sessionConnectionNotice includes installed mods for removed connections" {

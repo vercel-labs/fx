@@ -38,6 +38,9 @@ pub const StartupState = struct {
     /// Keychain-backed credential to be resolved after the first frame.
     deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
     credential_load_failure: ?credentials.LoadFailure = null,
+    /// What the credential read that set `credential` and its statuses was
+    /// for. Null when startup read no credential.
+    credential_read: ?CredentialRead = null,
     auth_mode: credentials.AuthMode = .local,
     credential_source_preference: ?credentials.Source = null,
     credential_onboarding_skipped: bool = false,
@@ -205,6 +208,32 @@ pub const StartupState = struct {
         const value = self.credential;
         self.credential = null;
         return value;
+    }
+
+    /// Moves out what startup's credential read found when that read is the
+    /// one the caller would make: `provider`'s credential with `preferred`,
+    /// in `mode`. Each Keychain read starts a helper process, so the caller
+    /// takes this result instead of reading the store again. Null when startup
+    /// made another read or none, or when its credential has since reached
+    /// its refresh deadline, so the caller's own read refreshes it.
+    pub fn takeCredentialRead(
+        self: *StartupState,
+        provider: model_provider.ProviderId,
+        preferred: ?credentials.Source,
+        mode: CredentialLoadMode,
+    ) ?credentials.Resolution {
+        const read = self.credential_read orelse return null;
+        if (!read.provider.same_authority(provider) or !std.meta.eql(read.preferred, preferred) or read.mode != mode) return null;
+        if (self.credential) |credential| {
+            if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
+        }
+        self.credential_read = null;
+        return .{
+            .credential = self.takeCredential(),
+            .stored_key_status = self.stored_key_status,
+            .fx_login_status = self.fx_login_status,
+            .failure = self.credential_load_failure,
+        };
     }
 
     pub fn takeSelectedModel(self: *StartupState) []u8 {
@@ -616,6 +645,13 @@ fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, de
 
 const CredentialLoadMode = credentials.LoadMode;
 
+/// The inputs of one `credentials.resolveForProvider` call.
+const CredentialRead = struct {
+    provider: model_provider.ProviderId,
+    preferred: ?credentials.Source,
+    mode: CredentialLoadMode,
+};
+
 /// Whether a launch credential stored in the macOS Keychain is read during
 /// startup or left in `StartupState.deferred_credential` for the caller.
 const KeychainRead = enum { blocking, deferred };
@@ -773,6 +809,11 @@ fn loadStartupStateWithKeychainRead(
             state.credential_load_failure = resolution.failure;
             state.stored_key_status = resolution.stored_key_status;
             state.fx_login_status = resolution.fx_login_status;
+            state.credential_read = .{
+                .provider = state.provider,
+                .preferred = settings.credential_source,
+                .mode = mode,
+            };
         }
     }
     try resolveSettings(alloc, &state, &detailed);

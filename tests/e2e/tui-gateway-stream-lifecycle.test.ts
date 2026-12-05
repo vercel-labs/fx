@@ -2168,7 +2168,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(scrollback).toContain(
       "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again.",
     );
-    expect(scrollback).not.toContain("next try in");
+    expect(scrollback).not.toContain("retrying in");
     expect(scrollback).not.toContain("Tool state needs review");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
@@ -3900,29 +3900,38 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Recover from provider route failure.");
       // The module's own countdown, refreshed once a second.
-      await session.waitForText("⚠ Gateway error · next try in 4s · attempt 1", TIMEOUT);
-      await session.waitForText("next try in 3s · attempt 1", TIMEOUT);
-      await session.waitForText("next try in 2s · attempt 1", TIMEOUT);
-      await session.waitForText("next try in 1s · attempt 1", TIMEOUT);
+      await session.waitForText("⚠ Gateway error · retrying in 4s (try 2)", TIMEOUT);
+      await session.waitForText("retrying in 3s (try 2)", TIMEOUT);
+      await session.waitForText("retrying in 2s (try 2)", TIMEOUT);
+      await session.waitForText("retrying in 1s (try 2)", TIMEOUT);
       await waitForCondition(
         () => queuedGateway.requests.length === 2,
         "silent-head retry request",
       );
       // The gateway sends no headers while a model thinks, so the resend is
       // silent. For all of it, the status row says the request is a retry,
-      // in the thinking row's place, and never plain "Thinking". Its bullet
-      // blinks, so the row reads with or without it.
-      const retryRow = /^(?:•| ) Gateway error · retrying \(try 2\)$/;
+      // in the thinking row's place, and never plain "Thinking". Nothing
+      // else on screen changes, yet its bullet blinks once a second, like
+      // the thinking row's, so the row never looks stuck.
+      const retryRow = /^(•| ) Gateway error · retrying \(try 2\)$/;
       await session.waitForText("Gateway error · retrying (try 2)", TIMEOUT);
       const silentUntil = Date.now() + 5_000;
       let silentFrames = 0;
+      let bulletFlips = 0;
+      let lastBullet: string | undefined;
       while (Date.now() < silentUntil) {
         const pane = await session.capturePane();
         expect(pane).not.toContain("Thinking");
-        expect(pane.split("\n").filter((row) => retryRow.test(row.trimEnd()))).toHaveLength(1);
+        const matches = pane.split("\n").map((row) => retryRow.exec(row.trimEnd())).filter((match) => match !== null);
+        expect(matches).toHaveLength(1);
+        const bullet = matches[0]![1];
+        if (lastBullet !== undefined && bullet !== lastBullet) bulletFlips += 1;
+        lastBullet = bullet;
         silentFrames += 1;
       }
       expect(silentFrames).toBeGreaterThan(5);
+      // Ten flips in five seconds; a slow capture can miss a few.
+      expect(bulletFlips).toBeGreaterThanOrEqual(4);
       expect(queuedGateway.requests.length).toBe(2);
 
       await session.resizeWindow(32, 24);
@@ -3947,16 +3956,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(scrollback).toMatch(TURN_SUMMARY_WITH_TOKENS);
       expect(scrollback).toContain(finalText);
 
-      // Ctrl+O shows the failure as retried, not as a final error, and the
-      // call that answered as the try that recovered. A wide window keeps
-      // each record on its own rows.
+      // Ctrl+O shows the failure as retried, not as a final error, in the
+      // status row's words, with the failure's kind after the model, and
+      // the call that answered as the try that recovered. A wide window
+      // keeps each record on its own rows.
       await session.resizeWindow(110, 24);
       await session.sendKeys("C-o");
       const full = await session.waitForPane((pane) => pane.includes("recovered on try 2"), TIMEOUT);
       const rows = full.split("\n").map((row) => row.trimEnd());
       expect(full).not.toContain("Error ·");
-      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/.test(row))).toHaveLength(1);
-      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
+      expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · Gateway error · retrying \(try 2\)$/.test(row))).toHaveLength(1);
+      expect(rows.filter((row) => row === "    gateway · gpt-5.5 · unavailable · server asked to wait 4 s · no gen ID returned")).toHaveLength(1);
       expect(rows.filter((row) => /^  \d\d:\d\d:\d\d · gpt-5\.5 · \d+\.\d s · in \d+ · out \d+ · recovered on try 2 · no gen ID returned$/.test(row))).toHaveLength(1);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -4247,9 +4257,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForText("Resuming the interrupted request", TIMEOUT);
         // The status row says which attempt is resuming the request, and it
         // keeps saying so while the resumed response is silent.
-        await session.waitForText("Resuming the interrupted request · attempt", TIMEOUT);
+        await session.waitForText("Resuming the interrupted request (try", TIMEOUT);
         const silentPane = await session.capturePane();
-        expect(silentPane).toContain("Resuming the interrupted request · attempt");
+        expect(silentPane).toContain("Resuming the interrupted request (try");
         expect(silentPane).not.toContain("Thinking");
         expect(queuedGateway.requests).toHaveLength(3);
 
@@ -4260,7 +4270,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           await session.sendInterruptEscapePair(TIMEOUT);
           await session.waitForText("What can fx do differently?", TIMEOUT);
         }
-        await session.waitForPane((pane) => !pane.includes("Resuming the interrupted request · attempt") && hasEmptyComposer(pane), TIMEOUT);
+        await session.waitForPane((pane) => !pane.includes("Resuming the interrupted request (try") && hasEmptyComposer(pane), TIMEOUT);
         const scrollback = await session.captureFullScrollback();
         // The prompt shows once in the history; the resume line above it
         // names the session by the same text.
@@ -4715,7 +4725,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Keep the canonical fallback through restart.");
       await session!.waitForText(
-        "⚠ Gateway error · next try in",
+        "⚠ Gateway error · retrying in",
         TIMEOUT,
       );
       expect(queuedGateway.requests).toHaveLength(1);
@@ -4794,7 +4804,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Cancel during provider recovery backoff.");
       await session!.waitForText(
-        /⚠ Gateway error · next try in \ds · attempt 3/,
+        /⚠ Gateway error · retrying in \ds \(try 4\)/,
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
@@ -11103,10 +11113,17 @@ test.skipIf(!tmuxAvailable())("/new stops the pings of the previous conversation
   expect(requests().filter(isPing).length).toBe(before);
 }, 60_000);
 
-// A person can type on a subagent's own screen. That turn keeps the child's
-// cache warm, and AI Gateway must still see the pings as the child's, linked
-// to main, not as main's.
-test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the subagent's trace headers", async () => {
+const traceOf = (headers: Headers) => ({
+  session: headers.get("x-session-id"),
+  trace: headers.get("x-ai-trace-id"),
+  kind: headers.get("x-ai-trace-kind"),
+  parent: headers.get("x-ai-parent-trace-id"),
+});
+
+// Starts the app on a gateway where main sends one message to a subagent
+// named worker. The worker answers CHILD_FIRST_DONE, or CHILD_OWN_REPLY to a
+// turn typed on its own screen; every ping reads the cache.
+async function startDelegatingSession() {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cache-warming-child-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
@@ -11153,25 +11170,47 @@ test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the su
   await session.waitForComposer();
   await session.sendText("Delegate to worker.");
   await session.waitForReplyAndTurnEnd("MAIN_DELEGATED", TIMEOUT);
-  const traceOf = (headers: Headers) => ({
-    session: headers.get("x-session-id"),
-    trace: headers.get("x-ai-trace-id"),
-    kind: headers.get("x-ai-trace-kind"),
-    parent: headers.get("x-ai-parent-trace-id"),
-  });
   const mainTurn = host.requests.find((request) => !request.body.includes("You are the subagent"));
   expect(mainTurn).toBeDefined();
   const mainId = mainTurn!.headers.get("x-session-id");
   expect(mainId).toBeTruthy();
+  return { host, mainId };
+}
 
-  await session.sendKeys("C-x");
-  await session.waitForText("worker", TIMEOUT);
-  await session.sendKeys("Down");
-  await session.sendKeys("Enter");
-  await session.waitForText("CHILD_FIRST_DONE", TIMEOUT);
+// Main's messages to a subagent often come minutes apart, and the app keeps
+// the child's conversation open between them. A turn main started keeps the
+// child's cache warm as main's own turns do: each ping resends the child's
+// exact last request, as the child's, linked to main.
+test.skipIf(!tmuxAvailable())("a subagent turn main started warms the subagent's cache with its trace headers", async () => {
+  const { host, mainId } = await startDelegatingSession();
+  const childTurn = host.requests.find((request) =>
+    request.body.includes("You are the subagent") && JSON.parse(request.body).maxOutputTokens !== 1);
+  expect(childTurn).toBeDefined();
+  const childId = childTurn!.headers.get("x-session-id");
+  expect(childId).toBeTruthy();
+  expect(childId).not.toBe(mainId);
+
+  const childPing = () => host.requests.find((request) =>
+    JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
+  await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
+  expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+  expect(JSON.parse(childPing()!.body)).toEqual({ ...JSON.parse(childTurn!.body), maxOutputTokens: 1 });
+}, 60_000);
+
+// A person can type on a subagent's own screen. That turn keeps the child's
+// cache warm, and AI Gateway must still see the pings as the child's, linked
+// to main, not as main's.
+test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the subagent's trace headers", async () => {
+  const { host, mainId } = await startDelegatingSession();
+  const tui = session!;
+  await tui.sendKeys("C-x");
+  await tui.waitForText("worker", TIMEOUT);
+  await tui.sendKeys("Down");
+  await tui.sendKeys("Enter");
+  await tui.waitForText("CHILD_FIRST_DONE", TIMEOUT);
   const before = host.requests.length;
-  await session.sendText("CHILD_OWN_TURN reply");
-  await session.waitForReplyAndTurnEnd("CHILD_OWN_REPLY", TIMEOUT);
+  await tui.sendText("CHILD_OWN_TURN reply");
+  await tui.waitForReplyAndTurnEnd("CHILD_OWN_REPLY", TIMEOUT);
   const ownTurn = host.requests.slice(before).find((request) => request.body.includes("CHILD_OWN_TURN"));
   expect(ownTurn).toBeDefined();
   const childId = ownTurn!.headers.get("x-session-id");

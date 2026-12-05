@@ -61,7 +61,6 @@ const BrowserLoginContext = struct {
     redirect_uri: []u8,
     code_verifier: []u8,
     state: []u8,
-    transport: oauth_transport.Provider,
     manual_code_mutex: std.Io.Mutex = .init,
     manual_code: ?[]u8 = null,
     pending_callback: ?browser_callback.Accepted(BrowserCallback) = null,
@@ -123,7 +122,7 @@ pub fn startSignIn(
     transport: oauth_transport.Provider,
 ) !bool {
     try credentials.requireSignInStorage(.grok_subscription);
-    const browser = try prepareBrowserSignIn(alloc, transport);
+    const browser = try prepareBrowserSignIn(alloc);
     return runtime.startPrepared(
         alloc,
         browser.prepared,
@@ -148,7 +147,7 @@ fn submitBrowserManualCode(raw: ?*anyopaque, alloc: Allocator, code: []const u8)
     try context.submitManualCode(alloc, code);
 }
 
-fn prepareBrowserSignIn(alloc: Allocator, transport: oauth_transport.Provider) !PreparedBrowserLogin {
+fn prepareBrowserSignIn(alloc: Allocator) !PreparedBrowserLogin {
     const configured_issuer = try configuredEndpoint(alloc, e2e_issuer_url_env, issuer_url);
     defer alloc.free(configured_issuer);
     const configured_token_endpoint = try configuredEndpoint(alloc, e2e_token_url_env, token_url);
@@ -199,7 +198,6 @@ fn prepareBrowserSignIn(alloc: Allocator, transport: oauth_transport.Provider) !
         .redirect_uri = redirect_uri,
         .code_verifier = code_verifier,
         .state = state,
-        .transport = transport,
     };
     listener_owned = false;
 

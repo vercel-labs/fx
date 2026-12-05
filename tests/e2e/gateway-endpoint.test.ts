@@ -269,7 +269,7 @@ describe("gateway endpoint", () => {
 
     const ask = await fx(fixture, ["ask", "Say the answer."], { ...allow, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" });
     expect(ask.code).not.toBe(0);
-    expect(ask.stdout + ask.stderr).toContain(`Gateway endpoint ${baseUrl} is not answering · next try in`);
+    expect(ask.stdout + ask.stderr).toContain(`Gateway endpoint ${baseUrl} is not answering · retrying in`);
     expect(ask.stdout + ask.stderr).toContain(detail);
     expect(ask.stdout + ask.stderr).not.toContain("Offline");
     expect(ask.egress).toContain(`connect ${address}`);

@@ -2,6 +2,7 @@
 //! imports only this file.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const shared_theme = @import("../shared/theme.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -71,7 +72,7 @@ pub fn writeChoices(writer: *std.Io.Writer, list: *const Catalog) std.Io.Writer.
         if (index > 0) try writer.writeAll(if (index + 1 == count and more == 0) ", or " else ", ");
         try writer.writeAll(name);
     }
-    if (more > 0) try writer.print(", or one of {d} more that /theme lists", .{more});
+    if (more > 0) try fmt_rt.print(writer, ", or one of {d} more that /theme lists", .{more});
 }
 
 /// A `theme` value, as `settings.json`, `FX_THEME`, `fx config set theme`,
@@ -195,7 +196,7 @@ pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.
     } else {
         try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
     }
-    try writer.print(" {s}", .{broken.problem.text()});
+    try fmt_rt.print(writer, " {s}", .{broken.problem.text()});
 }
 
 /// The broken file a catalog entry lists, or null for a theme that loads.
