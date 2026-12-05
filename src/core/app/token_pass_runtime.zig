@@ -14,6 +14,7 @@ const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const model_cache_runtime = @import("model_cache_runtime.zig");
 const session_commands = @import("session_commands.zig");
 
 const Allocator = std.mem.Allocator;
@@ -111,7 +112,7 @@ pub fn Runtime(comptime App: type) type {
             credits_answer: ?token_pass.Answer,
             catalog_has_marks: bool,
         ) !void {
-            if (comptime !@hasField(App, "model_cache") or !@hasDecl(@FieldType(App, "model_cache"), "observeTokenPassAnswer")) return;
+            if (comptime !@hasField(App, "model_cache") or !@hasDecl(model_cache_runtime.HeldType(@FieldType(App, "model_cache")), "observeTokenPassAnswer")) return;
             if (provider_runtime.provider(app) != .gateway) return;
 
             if (credits_answer) |fresh| {
