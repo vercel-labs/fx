@@ -126,6 +126,14 @@
       "breaks": "The engine resolves the paths a ready call acts on, on disk, itself instead of asking the host through the socket.",
       "change": "ResolveTargets records the read as \"engine\" instead of \"host\" (only when Bug is engine_resolves)",
       "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_grant_stat",
+      "config": "sockets-mutation-engine-grant-stat.cfg",
+      "others": "sockets-mutation-engine-grant-stat-others.cfg",
+      "breaks": "The engine stats a target outside the workspace itself to pick an always grant's root instead of taking the host's answer.",
+      "change": "GrantRoot records the read as \"engine\" instead of \"host\" (only when Bug is engine_grant_stat)",
+      "expect": "WorkspaceThroughSocket"
     }
   ]
 }

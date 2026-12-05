@@ -149,8 +149,16 @@
 \*     come from the host's Socket.resolve_call_targets
 \* Before L18c-2 the engine resolved them on disk itself, through
 \* src/libfx/permissions/permissions.zig, the direct read that
-\* sockets-targets-today.cfg keeps as history (EngineResolvesToday). The
-\* workspace part runs only when WorkspaceOn is TRUE (MCSocketsWorkspace.tla).
+\* sockets-targets-today.cfg keeps as history (EngineResolvesToday). It also
+\* follows the root of an always grant for a path outside the workspace:
+\*   src/libfx/permissions/permissions.zig, suggestedSessionGrants and
+\*     structuredFileGrantOffer: the grant covers the target's folder, so they
+\*     need to know whether the target is an existing folder; the host's
+\*     resolved target says it (target_is_directory, a file change's targets)
+\* Before L18c-2 suggestedSessionGrants stat'd the target itself
+\* (externalPathGrantRoot), the direct read that sockets-grant-root-today.cfg
+\* keeps as history (EngineGrantStatToday). The workspace part runs only when
+\* WorkspaceOn is TRUE (MCSocketsWorkspace.tla).
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
@@ -165,7 +173,7 @@ Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
          "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
          "drop_on_failure", "own_credential", "authority_kept", "engine_hooks",
-         "engine_stats", "engine_resolves"}
+         "engine_stats", "engine_resolves", "engine_grant_stat"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -236,6 +244,10 @@ EngineStatsToday == FALSE
 \* EngineResolvesToday is the engine's own resolution of a call's paths on
 \* disk, as the code did it before L18c-2 (sockets-targets-today.cfg).
 EngineResolvesToday == FALSE
+\* EngineGrantStatToday is the engine's own stat of an external target to pick
+\* an always grant's root, as the code did it before L18c-2
+\* (sockets-grant-root-today.cfg).
+EngineGrantStatToday == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -707,6 +719,19 @@ ResolveTargets(c) ==
     /\ wsReads' = wsReads \cup {IF Bug = "engine_resolves" \/ EngineResolvesToday THEN "engine" ELSE "host"}
     /\ UNCHANGED NotWorkspace
 
+\* When the engine offers an always grant for a path outside the workspace,
+\* the grant's root depends on whether the target is an existing folder, which
+\* the host's resolved target tells it. The planted defect engine_grant_stat
+\* makes the engine stat the target itself, as permissions.zig did before
+\* L18c-2 (EngineGrantStatToday).
+GrantRoot(c) ==
+    /\ WorkspaceOn
+    /\ power = "on"
+    /\ c \in pending
+    /\ Ready(c)
+    /\ wsReads' = wsReads \cup {IF Bug = "engine_grant_stat" \/ EngineGrantStatToday THEN "engine" ELSE "host"}
+    /\ UNCHANGED NotWorkspace
+
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
@@ -745,6 +770,7 @@ Next ==
     \/ Renew
     \/ StampSource
     \/ \E c \in Ids : ResolveTargets(c)
+    \/ \E c \in Ids : GrantRoot(c)
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -860,8 +886,9 @@ LiveAuthorityPerCall ==
 HooksThroughSocket == ownHooks = {}
 
 \* 14. The engine reads the workspace only through the socket: the stamp of
-\* each instruction file it delivered and the paths each call acts on come
-\* from the host. The planted defects engine_stats and engine_resolves each
+\* each instruction file it delivered, the paths each call acts on, and
+\* whether an external grant's target is a folder come from the host. The
+\* planted defects engine_stats, engine_resolves and engine_grant_stat each
 \* break it and no other rule.
 WorkspaceThroughSocket == wsReads \subseteq {"host"}
 

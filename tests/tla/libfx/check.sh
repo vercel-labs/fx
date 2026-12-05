@@ -30,6 +30,7 @@
 #   engine-hooks           the engine runs a hook with no hooks socket HooksThroughSocket
 #   engine-stats           the engine stats an instruction file itself WorkspaceThroughSocket
 #   engine-resolves        the engine resolves a call's paths itself   WorkspaceThroughSocket
+#   engine-grant-stat      the engine stats a grant's target itself    WorkspaceThroughSocket
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
@@ -37,8 +38,9 @@
 # sockets-mutation-own-credential-others.cfg for HostProviderOnly,
 # sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall,
 # sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket, and
-# sockets-mutation-engine-stats-others.cfg and
-# sockets-mutation-engine-resolves-others.cfg for WorkspaceThroughSocket.
+# sockets-mutation-engine-stats-others.cfg,
+# sockets-mutation-engine-resolves-others.cfg and
+# sockets-mutation-engine-grant-stat-others.cfg for WorkspaceThroughSocket.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -60,7 +62,8 @@
 # L18c (history): the engine stamped a local file by its own stat, so
 # WorkspaceThroughSocket must fail there. sockets-targets-today.cfg is the
 # code before L18c-2 (history): the engine resolved a call's paths on disk
-# itself, so WorkspaceThroughSocket must fail there too.
+# itself, so WorkspaceThroughSocket must fail there too, and so must
+# sockets-grant-root-today.cfg: the engine stat'd an external grant's target.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -132,6 +135,9 @@ MCSocketsWorkspace sockets-mutation-engine-stats-others -
 MCSocketsWorkspace sockets-targets-today WorkspaceThroughSocket
 MCSocketsWorkspace sockets-mutation-engine-resolves WorkspaceThroughSocket
 MCSocketsWorkspace sockets-mutation-engine-resolves-others -
+MCSocketsWorkspace sockets-grant-root-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-grant-stat WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-grant-stat-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins
