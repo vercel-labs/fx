@@ -47,6 +47,13 @@
 # item), with fx acp's HandBack and MergeGroup steps on A2, and its restore
 # notice that does not reach a closed client (RestoreShowFails), whose inputs
 # stay pending; accepted-mutant-a2-withdraw-unshown withdraws them anyway.
+# A restore withdraws its prompts only after the person has seen them;
+# accepted-mutant-a2-withdraw-unseen withdraws them before, as the TUI did.
+# WithdrawOnlyShown (a property of every design-a2 config) holds only when a
+# frame has drawn a restored prompt in the current open, and
+# accepted-mutant-a2-withdraw-stale-seen, whose second restore withdraws with
+# no new frame, breaks that property and no other; its -others config checks
+# the rest.
 # accepted-current-survives shows fx before the fix loses accepted prompts on a
 # crash; accepted-design-a, accepted-design-a2, accepted-design-a2-merge, and
 # accepted-design-b must pass; the accepted-mutant-* configs must fail on
@@ -67,7 +74,7 @@ if [ "$#" -gt 0 ]; then
     expanded=""
     for arg in "$@"; do
         if [ "$arg" = "accepted" ]; then
-            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-a2-merge accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-mutant-a2-handback-withdraws accepted-mutant-a2-merge-withdraw-first accepted-mutant-a2-waiting-unrecorded accepted-mutant-a2-withdraw-unshown accepted-simulate-ideal accepted-simulate-nonideal"
+            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-a2-merge accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-mutant-a2-handback-withdraws accepted-mutant-a2-merge-withdraw-first accepted-mutant-a2-waiting-unrecorded accepted-mutant-a2-withdraw-unshown accepted-mutant-a2-withdraw-unseen accepted-mutant-a2-withdraw-stale-seen accepted-mutant-a2-withdraw-stale-seen-others accepted-simulate-ideal accepted-simulate-nonideal"
         else
             expanded="$expanded $arg"
         fi
@@ -158,6 +165,9 @@ AcceptedInput accepted-mutant-a2-handback-withdraws AcceptedSurvives
 AcceptedInput accepted-mutant-a2-merge-withdraw-first AcceptedSurvives
 AcceptedInput accepted-mutant-a2-waiting-unrecorded AcceptedSurvives
 AcceptedInput accepted-mutant-a2-withdraw-unshown NoSilentDrop
+AcceptedInput accepted-mutant-a2-withdraw-unseen AcceptedSurvives
+AcceptedInput accepted-mutant-a2-withdraw-stale-seen WithdrawOnlyShown
+AcceptedInput accepted-mutant-a2-withdraw-stale-seen-others -
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted
 EOF
