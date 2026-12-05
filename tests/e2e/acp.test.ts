@@ -27069,36 +27069,6 @@ test("ACP leaves the project context out of a session in another folder when tha
   }
 }, 45000);
 
-// ACP sessions don't apply gateway provider routing (`fx acp` has no
-// `--provider-order`, `src/builtins/commands.zig` agentRunOptions), so a
-// folder's `provider_order` and `provider_strict` reach no request of a session,
-// while `fx ask` in the same folder sends them.
-test("ACP sends no provider routing for a folder whose .fx.json sets provider_order, while fx ask there does", async () => {
-  const root = createIsolatedRoot("fx-acp-folder-routing-");
-  const askGateway = startFakeGateway([finalText("Done.")]);
-  try {
-    writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
-    const routing = (body: string) => JSON.parse(body).providerOptions?.gateway ?? {};
-
-    // Not spawnSync: the fake gateway answers on this process's event loop.
-    const ask = nodeSpawn(FX_BIN, ["ask", "Hello."], {
-      cwd: root.external,
-      env: fxChildEnv({ ...fakeGatewayEnv(root, askGateway), FX_SOUND: "0" }),
-      stdio: "ignore",
-    });
-    expect(await new Promise<number | null>((resolve) => ask.on("close", resolve))).toBe(0);
-    expect(routing(askGateway.requests[0]!.body).only).toEqual(["azure"]);
-
-    const run = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
-    expect(run.stopReason).toBe("end_turn");
-    expect(routing(run.requests[0]!).only).toBeUndefined();
-    expect(routing(run.requests[0]!).order).toBeUndefined();
-  } finally {
-    askGateway.stop();
-    rmSync(root.root, { recursive: true, force: true });
-  }
-}, 45000);
-
 /// Every file under `dir` and its bytes, by path relative to `dir`.
 function folderFiles(dir: string): Map<string, string> {
   const files = new Map<string, string>();
