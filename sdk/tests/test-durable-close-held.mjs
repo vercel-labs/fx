@@ -153,8 +153,10 @@ const cases = [
       const session = agent.session();
       const { turn } = await holdPrompt(agent, session);
       const gate = modelGate;
-      setTimeout(() => gate.open(), 20);
-      await closeWithin(agent, "a turn that ends");
+      // The model answers once close has started, so the turn ends inside the budget.
+      const closing = closeWithin(agent, "a turn that ends");
+      gate.open();
+      await closing;
       const result = await settled(turn);
       assert.equal(result.stopReason, "end_turn", "the turn ended by itself, not cut off");
       modelGate = null;
