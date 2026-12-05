@@ -5,9 +5,29 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-pub fn writeJsonStr(s: []const u8, w: *std.Io.Writer) !void {
+/// Writes `s` as a JSON string. Every string a frame carries goes through
+/// here, so a frame is always valid UTF-8, as JSON requires: each byte that is
+/// not part of a valid UTF-8 sequence, such as a 0xFF in a file name, becomes
+/// the text `\xNN`, as the terminal shows it. A valid UTF-8 string keeps its
+/// bytes. `text_utils.writeByteEscape` keeps the same `\xNN` rule, since this
+/// file imports only std; the test "a frame string shows each byte that is not
+/// UTF-8 as the terminal does" in `src/acp/transport.zig` pins the two together.
+pub fn writeJsonStr(s: []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeByte('"');
-    for (s) |c| {
+    var index: usize = 0;
+    while (index < s.len) {
+        const c = s[index];
+        if (c >= 0x80) {
+            const len = utf8SequenceLen(s[index..]);
+            if (len == 0) {
+                try w.print("\\\\x{x:0>2}", .{c});
+                index += 1;
+            } else {
+                try w.writeAll(s[index .. index + len]);
+                index += len;
+            }
+            continue;
+        }
         switch (c) {
             '"' => try w.writeAll("\\\""),
             '\\' => try w.writeAll("\\\\"),
@@ -24,8 +44,65 @@ pub fn writeJsonStr(s: []const u8, w: *std.Io.Writer) !void {
                 }
             },
         }
+        index += 1;
     }
     try w.writeByte('"');
+}
+
+/// The length of the valid UTF-8 sequence that starts `bytes`, or 0 when its
+/// first byte starts none: a lone continuation byte, a sequence cut short, an
+/// overlong form, a surrogate half, or a code point above U+10FFFF.
+fn utf8SequenceLen(bytes: []const u8) usize {
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
+    if (len > bytes.len or !std.unicode.utf8ValidateSlice(bytes[0..len])) return 0;
+    return len;
+}
+
+/// A string that `std.json.Stringify` writes with `writeJsonStr`, for a frame
+/// built with Stringify. Stringify alone writes a string that is not UTF-8 as
+/// an array of numbers, or copies its bytes into the frame.
+pub const FrameString = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(self: FrameString, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+        try jw.beginWriteRaw();
+        try writeJsonStr(self.bytes, jw.writer);
+        jw.endWriteRaw();
+    }
+};
+
+/// A `std.json.Value` that `std.json.Stringify` writes with every string and
+/// field name through `writeJsonStr`.
+pub const FrameValue = struct {
+    value: std.json.Value,
+
+    pub fn jsonStringify(self: FrameValue, jw: *std.json.Stringify) std.json.Stringify.Error!void {
+        switch (self.value) {
+            .string => |text| try jw.write(FrameString{ .bytes = text }),
+            .array => |array| {
+                try jw.beginArray();
+                for (array.items) |item| try jw.write(FrameValue{ .value = item });
+                try jw.endArray();
+            },
+            .object => |object| {
+                try jw.beginObject();
+                var fields = object.iterator();
+                while (fields.next()) |entry| {
+                    try jw.beginObjectFieldRaw();
+                    try writeJsonStr(entry.key_ptr.*, jw.writer);
+                    jw.endObjectFieldRaw();
+                    try jw.write(FrameValue{ .value = entry.value_ptr.* });
+                }
+                try jw.endObject();
+            },
+            else => try jw.write(self.value),
+        }
+    }
+};
+
+/// Writes `value` as JSON for a frame, every string through `writeJsonStr`.
+pub fn writeJsonValue(value: std.json.Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try std.json.Stringify.value(FrameValue{ .value = value }, .{}, w);
 }
 
 /// Writes JSON a caller built into a frame. Frames are newline-delimited, and
@@ -253,7 +330,7 @@ fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
     if (exceedsValueDepth(value)) return error.NestingTooDeep;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try writeJsonValue(value, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -579,6 +656,42 @@ test "writeJsonStr writes each byte that is not part of valid UTF-8 as the text 
         defer parsed.deinit();
         try std.testing.expectEqualStrings(case.text, parsed.value);
     }
+}
+
+test "a frame built with std.json.Stringify writes its strings and field names through writeJsonStr" {
+    const alloc = std.testing.allocator;
+    var object: std.json.ObjectMap = .empty;
+    defer object.deinit(alloc);
+    var items: std.json.Array = .init(alloc);
+    defer items.deinit();
+    try items.append(.{ .string = "cut \xe2\x82" });
+    try items.append(.{ .integer = 7 });
+    try object.put(alloc, "name\xff", .{ .array = items });
+    try object.put(alloc, "ok", .{ .string = "caf\xc3\xa9" });
+    const frame = try std.json.Stringify.valueAlloc(alloc, .{
+        .path = FrameString{ .bytes = "d\xffr" },
+        .value = FrameValue{ .value = .{ .object = object } },
+    }, .{});
+    defer alloc.free(frame);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(frame));
+    try std.testing.expectEqualStrings(
+        "{\"path\":\"d\\\\xffr\",\"value\":{\"name\\\\xff\":[\"cut \\\\xe2\\\\x82\",7],\"ok\":\"caf\xc3\xa9\"}}",
+        frame,
+    );
+
+    // A value that is valid UTF-8 gives the same bytes as std.json.Stringify alone.
+    var valid: std.json.ObjectMap = .empty;
+    defer valid.deinit(alloc);
+    try valid.put(alloc, "k\"\n", .{ .string = "\xf0\x9f\x98\x80\t" });
+    try valid.put(alloc, "n", .{ .float = 1.5 });
+    try valid.put(alloc, "b", .{ .bool = true });
+    try valid.put(alloc, "z", .null);
+    var ours: std.Io.Writer.Allocating = .init(alloc);
+    defer ours.deinit();
+    try writeJsonValue(.{ .object = valid }, &ours.writer);
+    const theirs = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = valid }, .{});
+    defer alloc.free(theirs);
+    try std.testing.expectEqualStrings(theirs, ours.written());
 }
 
 /// The text a frame string carries for `bytes`: each valid UTF-8 sequence as
