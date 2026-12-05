@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const review_contract = @import("review_contract.zig");
 const types = @import("shared").types;
 const text_utils = @import("shared").text_utils;
@@ -1252,8 +1253,8 @@ const NoticeCapture = struct {
         return arena.print("{s} {s}", .{ label, call.name });
     }
 
-    fn permissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
-        return arena.dupe(u8, "");
+    fn permissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
+        return .{ .path = try arena.dupe(u8, "") };
     }
 
     fn execute(
@@ -1369,8 +1370,8 @@ const StreamCapture = struct {
     fn noopDescribeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
-    fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
-        return arena.dupe(u8, "");
+    fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
+        return .{ .path = try arena.dupe(u8, "") };
     }
     fn noopExecute(_: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
         return .{ .model_output = "" };

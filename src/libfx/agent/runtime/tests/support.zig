@@ -9,6 +9,7 @@ const types = @import("shared").types;
 const route_recovery_status = @import("../../route_recovery_status.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
+const call_permission = permissions.call_permission;
 const fake_disk = @import("fake_disk.zig");
 pub const context_fixtures = @import("context_fixtures.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
@@ -595,6 +596,14 @@ pub const FakeAgentRuntimeDeps = struct {
     execute_timeout_started_ms: std.ArrayList(?i64) = .empty,
     permission_target: []const u8 = "/tmp/workspace/file.txt",
     resolve_permission_target: bool = false,
+    /// Whether the fake host's walk finds the permission target to be a folder.
+    permission_target_is_folder: bool = false,
+    /// The fake disk turns the target from a file into a folder, or from a
+    /// folder into a file, after this many walks, as a disk that changes
+    /// between the permission check and the grant does.
+    permission_target_flips_after_walks: ?usize = null,
+    /// How many times the engine asked the fake host to walk a call's target.
+    permission_target_walks: usize = 0,
     /// How the fake host resolves paths on disk: a call's paths, a file
     /// change's targets, and a file's identity. Engine tests use the
     /// stand-ins in fake_disk.zig; a host-side twin of an engine test sets
@@ -1526,7 +1535,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (permission_index < self.permission_errors.len) {
             if (self.permission_errors[permission_index]) |err| return err;
         }
-        return .{
+        const outcome: command_admission.PermissionOutcome = .{
             .decision = decision,
             .execution_authority = execution_authority,
             .human_approval = if (permission_index < self.permission_human_approvals.len)
@@ -1541,6 +1550,9 @@ pub const FakeAgentRuntimeDeps = struct {
             .feedback = if (feedback.len == 0) null else try arena.dupe(u8, feedback),
             .auto_review_result = auto_review_result,
         };
+        // The answer holds its epoch now; a refresh lands before its grant is recorded.
+        self.refreshBeforeRecord();
+        return outcome;
     }
 
     fn testVisionPathAuthority(
@@ -1695,17 +1707,19 @@ pub const FakeAgentRuntimeDeps = struct {
         self.refresh_count += 1;
     }
 
-    fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
+    fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.refreshBeforeRecord();
+        self.permission_target_walks += 1;
         if (self.permission_target_failure) |failure| {
             if (std.mem.eql(u8, failure.call_id, call.id)) return failure.err;
         }
+        const flipped = if (self.permission_target_flips_after_walks) |walks| self.permission_target_walks > walks else false;
+        const is_folder = self.permission_target_is_folder != flipped;
         if (self.resolve_permission_target) {
-            if (try permissions.staticPermissionTargetForCall(arena, call)) |target| return target;
-            return arena.dupe(u8, call.name);
+            if (try permissions.staticPermissionTargetForCall(arena, call)) |target| return .{ .path = target, .is_folder = is_folder };
+            return .{ .path = try arena.dupe(u8, call.name), .is_folder = is_folder };
         }
-        return arena.dupe(u8, self.permission_target);
+        return .{ .path = try arena.dupe(u8, self.permission_target), .is_folder = is_folder };
     }
 
     fn execute(

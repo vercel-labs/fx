@@ -78,7 +78,6 @@ src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_capabilitie
 src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/gateway/token_pass_team.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/agent/runtime/tool_admission.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/tools/shell/shell.zig
 src/libfx/agent/runtime/tool_contracts.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/core/execution/managed_execution.zig

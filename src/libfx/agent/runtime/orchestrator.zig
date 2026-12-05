@@ -3025,6 +3025,7 @@ const LiveTargetFailure = struct {
 
 fn resolveLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
+    walks: ?*runtime_tool_admission.CallTargetWalks,
     arena: Allocator,
     call: ToolCall,
     workspace_root: []const u8,
@@ -3032,16 +3033,17 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
-        const failure = (try deps.describeTargetFailure(arena, call, err)) orelse return err;
-        debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
-        return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
+    const target = target_override orelse walked: {
+        const answer = if (walks) |known|
+            known.get(deps, call, advertised_dynamic_tool_names)
+        else
+            deps.permission_target_for_call(deps.ctx, arena, call, advertised_dynamic_tool_names);
+        const walked_target = answer catch |err| {
+            const failure = (try deps.describeTargetFailure(arena, call, err)) orelse return err;
+            debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
+            return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
+        };
+        break :walked walked_target.path;
     };
     const target_kind = try call_permission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
@@ -9383,6 +9385,7 @@ fn processQueuedPromptLoop(
     var local_grants = local_grants_ptr.*;
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
+    var call_target_walks: runtime_tool_admission.CallTargetWalks = .{ .alloc = arena };
     var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = deps };
     var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
     // A replacement tool output is cut to the same limit as the tool's own output.
@@ -13323,7 +13326,7 @@ fn processQueuedPromptLoop(
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
                     else
-                        runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
+                        runtime_tool_admission.requestToolPermissionTraced(deps, &call_target_walks, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
                             if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                             break :blk null;
                         };
@@ -13404,8 +13407,8 @@ fn processQueuedPromptLoop(
                     }
 
                     if (decision == .always) {
-                        const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
+                        const target = try call_target_walks.get(deps, parallel_call, advertised_dynamic_tool_names);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -14216,6 +14219,7 @@ fn processQueuedPromptLoop(
             var live_authority = if (deps.live_tool_authority != null) live: {
                 const resolved = switch (try resolveLiveToolAuthority(
                     deps,
+                    &call_target_walks,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
@@ -14371,6 +14375,7 @@ fn processQueuedPromptLoop(
                 (if (prepared_file_mutation) |*prepared|
                     runtime_tool_admission.requestPreparedFileMutationPermissionTraced(
                         deps,
+                        &call_target_walks,
                         arena,
                         execution_call,
                         prepared,
@@ -14385,6 +14390,7 @@ fn processQueuedPromptLoop(
                 else
                     runtime_tool_admission.requestToolPermissionTraced(
                         deps,
+                        &call_target_walks,
                         call_allocator,
                         execution_call,
                         review_context,
@@ -14446,8 +14452,12 @@ fn processQueuedPromptLoop(
                 !permission_result.decision.isDenied() and
                 deps.live_tool_authority != null)
             {
+                // After the prompt, the target is walked again, fresh: a target
+                // that fails now settles the call with no effect. This walk is
+                // not kept, so the grant still reads the first walk.
                 const refreshed = switch (try resolveLiveToolAuthority(
                     deps,
+                    null,
                     arena,
                     tool_call,
                     config.workspace_root,
@@ -14480,6 +14490,7 @@ fn processQueuedPromptLoop(
                     return error.MissingToolExecutionAuthority;
                 const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
                     deps,
+                    &call_target_walks,
                     call_allocator,
                     execution_call,
                     review_context,
@@ -14788,13 +14799,13 @@ fn processQueuedPromptLoop(
                             &local_grants,
                             config.workspace_root,
                             tool_call,
-                            target.canonical_path,
+                            .{ .path = target.canonical_path, .is_folder = target.identity.kind == .directory },
                             permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
-                    const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
+                    const target = try call_target_walks.get(deps, tool_call, advertised_dynamic_tool_names);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target, permission_outcome.human_approval.shell_epoch);
                 }
             }
 
@@ -16184,6 +16195,7 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
 
     const plain_res = try resolveLiveToolAuthority(
         &deps,
+        null,
         arena,
         .{
             .id = "call-run",
@@ -16198,6 +16210,7 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
 
     const lookup_res = try resolveLiveToolAuthority(
         &deps,
+        null,
         arena,
         .{
             .id = "call-lookup",

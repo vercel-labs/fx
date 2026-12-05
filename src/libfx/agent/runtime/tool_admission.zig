@@ -11,7 +11,6 @@ const route_recovery_status = @import("../route_recovery_status.zig");
 const workspace_path = @import("shared").workspace_path;
 const debug_trace = @import("shared").debug_trace;
 const file_mutation_contract = @import("../../tools/tools.zig").file_mutation_contract;
-const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
 const file_mutation_preparation = @import("../file_mutation_preparation.zig");
 const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
@@ -943,6 +942,45 @@ fn dynamicToolReviewSchema(
     return null;
 }
 
+/// The host's answer about each call's permission target, walked once for
+/// the call and kept for the turn: the trace class, the live authority and
+/// the grant all read the same answer.
+pub const CallTargetWalks = struct {
+    /// Lives as long as the turn; it holds the answers.
+    alloc: Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        call_id: []const u8,
+        call_name: []const u8,
+        arguments_hash: u64,
+        answer: anyerror!call_permission.PermissionTarget,
+    };
+
+    pub fn get(
+        self: *CallTargetWalks,
+        hooks: *const AgentRuntimeDeps,
+        call: ToolCall,
+        advertised_dynamic_tool_names: []const []const u8,
+    ) anyerror!call_permission.PermissionTarget {
+        const arguments_hash = std.hash.Wyhash.hash(0, call.arguments_json);
+        for (self.entries.items) |entry| {
+            if (entry.arguments_hash == arguments_hash and std.mem.eql(u8, entry.call_id, call.id) and std.mem.eql(u8, entry.call_name, call.name)) return entry.answer;
+        }
+        const answer: anyerror!call_permission.PermissionTarget = if (hooks.permission_target_for_call(hooks.ctx, self.alloc, call, advertised_dynamic_tool_names)) |target|
+            target
+        else |err|
+            err;
+        try self.entries.append(self.alloc, .{
+            .call_id = try self.alloc.dupe(u8, call.id),
+            .call_name = try self.alloc.dupe(u8, call.name),
+            .arguments_hash = arguments_hash,
+            .answer = answer,
+        });
+        return answer;
+    }
+};
+
 /// Records, for `/trace`, a hold the turn's review cache returned for `call`
 /// with no new review. Its arguments stand in for the reviewed action. The
 /// record goes through the host's trace sink.
@@ -978,6 +1016,7 @@ fn traceRisk(risk: review_verdict.Risk) trace_records.AutoReviewRisk {
 
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
+    walks: ?*CallTargetWalks,
     arena: Allocator,
     call: ToolCall,
     review_turn: review_contract.ReviewTurnContext,
@@ -990,7 +1029,7 @@ pub fn requestToolPermissionTraced(
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
+    const target_class = classifyPermissionTarget(hooks, walks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
@@ -1007,6 +1046,7 @@ pub fn requestToolPermissionTraced(
 
 pub fn requestPreparedFileMutationPermissionTraced(
     hooks: *const AgentRuntimeDeps,
+    walks: ?*CallTargetWalks,
     arena: Allocator,
     call: ToolCall,
     prepared: *file_mutation_preparation.PreparedFileMutationCall,
@@ -1018,7 +1058,7 @@ pub fn requestPreparedFileMutationPermissionTraced(
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
+    const target_class = classifyPermissionTarget(hooks, walks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const request = hooks.request_prepared_file_mutation_permission orelse {
         return permissionErrorOutcome(
@@ -1089,11 +1129,15 @@ fn tracePermissionOutcome(
     }
 }
 
-fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8, workspace_root: []const u8) []const u8 {
+fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, walks: ?*CallTargetWalks, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8, workspace_root: []const u8) []const u8 {
     if (file_mutation_contract.isToolName(call.name)) return "unknown";
-    const target = hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names) catch |err| {
+    const answer = if (walks) |known|
+        known.get(hooks, call, advertised_dynamic_tool_names)
+    else
+        hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names);
+    const target = (answer catch |err| {
         return if (err == error.PathOutsideWorkspace) "true" else "unknown";
-    };
+    }).path;
     const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
     if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
     return if (workspace_path.pathInside(workspace_root, path_part)) "false" else "true";
@@ -1154,16 +1198,18 @@ pub fn applyInitialSessionGrants(
     local_grants: *std.ArrayList(PermissionGrant),
     workspace_root: []const u8,
     call: ToolCall,
-    target_path: []const u8,
+    target: call_permission.PermissionTarget,
     shell_epoch: u64,
 ) !void {
-    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
-        workspace_root,
-        hooks.tool_registry,
+    // The folder fact comes from the walk that produced the approved target.
+    const grants = try permissions.suggestedSessionGrants(
         arena,
-        call,
-        target_path,
+        workspace_root,
+        try call_permission.permissionNameForCallWithRegistry(hooks.tool_registry, arena, call),
+        target.path,
+        try call_permission.permissionTargetKindForCallWithRegistry(hooks.tool_registry, arena, call),
         shell_epoch,
+        target.is_folder,
     );
     for (grants) |grant| {
         try appendLocalGrant(arena, local_grants, grant);

@@ -45,6 +45,7 @@ const permission_auto_classifier = @import("../../../../host/permissions/auto_cl
 const permission_prompter = @import("../../../permissions/permissions.zig").permission_prompter;
 const permission_request = @import("../../../permissions/permissions.zig").permission_request;
 const permissions = @import("../../../permissions/permissions.zig");
+const call_permission = permissions.call_permission;
 const auto_classifier_context = @import("../auto_classifier_context.zig");
 
 const test_support = @import("support.zig");
@@ -6608,7 +6609,7 @@ test "initial session grants follow active registry metadata" {
         &local_grants,
         "/tmp/workspace",
         .{ .id = "provider-glob", .name = "provider_glob", .arguments_json = "{\"pattern\":\"*\"}" },
-        "/tmp/workspace/src",
+        .{ .path = "/tmp/workspace/src" },
         shell_snapshot.processOwner().approvalEpoch(),
     );
 
@@ -8356,13 +8357,13 @@ test "child target failures settle the batch before and after permission without
         provider_error: ?anyerror = null,
         target_error: anyerror = error.NotDir,
 
-        fn target(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
+        fn target(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
             const hooks: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
             const self: *@This() = @fieldParentPtr("hooks", hooks);
             if (std.mem.eql(u8, call.id, "bad-target") and self.provider_error == null and
                 (!self.after_permission or hooks.permission_index > 0))
                 return self.target_error;
-            return arena.dupe(u8, "/tmp/workspace/file.txt");
+            return .{ .path = try arena.dupe(u8, "/tmp/workspace/file.txt") };
         }
 
         fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
@@ -8721,6 +8722,103 @@ test "an always answer to a shell command stores the epoch it was answered in wh
     const stored = hooks.propagated_grants.items[0];
     try std.testing.expectEqual(@as(u64, 0), stored.shell_epoch);
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.propagated_grants.items, "run_command", stored.target_path));
+}
+
+const FolderChangeApproval = struct {
+    walks: usize,
+    executed: usize,
+    failed: usize,
+    grant_tool: []const u8,
+    grant_target: []const u8,
+    grant_count: usize,
+};
+
+/// An always answer to a read outside the workspace while the fake disk turns
+/// the read's target from a file into a folder, or from a folder into a file,
+/// after the first walk of that target. The grant must follow the target as
+/// the walk the person approved saw it: a file grants its parent folder, a
+/// folder its own tree, never what a later walk finds.
+fn folderChangeApproval(alloc: std.mem.Allocator, live: bool, starts_as_folder: bool) !FolderChangeApproval {
+    const call = toolCall("outside_read", "read_file", "{\"path\":\"/outside/data/report\"}");
+    const calls = [_]ToolCall{call};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(std.testing.allocator, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{.always};
+    hooks.permission_target = "/outside/data/report";
+    hooks.permission_target_is_folder = starts_as_folder;
+    hooks.permission_target_flips_after_walks = 1;
+    var authority = AskingChildAuthority{ .tool = call.name };
+    if (live) hooks.live_tool_authority = .{ .context = &authority, .resolve_fn = AskingChildAuthority.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    const grants = hooks.propagated_grants.items;
+    return .{
+        .walks = hooks.permission_target_walks,
+        .executed = hooks.executed_names.items.len,
+        .failed = hooks.failed_names.items.len,
+        .grant_count = grants.len,
+        .grant_tool = if (grants.len > 0) try alloc.dupe(u8, grants[0].tool_name) else "",
+        .grant_target = if (grants.len > 0) try alloc.dupe(u8, grants[0].target_path) else "",
+    };
+}
+
+fn expectMainFolderChangeGrant(starts_as_folder: bool, grant_target: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const approval = try folderChangeApproval(arena_state.allocator(), false, starts_as_folder);
+
+    // One host walk for the call, up to and including the grant.
+    try std.testing.expectEqual(@as(usize, 1), approval.walks);
+    try std.testing.expectEqual(@as(usize, 1), approval.executed);
+    try std.testing.expectEqual(@as(usize, 1), approval.grant_count);
+    try std.testing.expectEqualStrings("read", approval.grant_tool);
+    try std.testing.expectEqualStrings(grant_target, approval.grant_target);
+}
+
+/// A subagent's live authority walks the target again, fresh, after the
+/// prompt, and keeps nothing from that walk. The call still runs on the path
+/// the person approved: the engine settles a fresh walk that fails, not one
+/// whose folder fact changed. That does not widen what the person approved:
+/// `read_file` on a folder fails in the tool, and the host's identity check
+/// guards file changes.
+fn expectChildFolderChangeGrant(starts_as_folder: bool, grant_target: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const approval = try folderChangeApproval(arena_state.allocator(), true, starts_as_folder);
+
+    // The kept walk, and the live authority's fresh walk after the prompt.
+    try std.testing.expectEqual(@as(usize, 2), approval.walks);
+    try std.testing.expectEqual(@as(usize, 1), approval.grant_count);
+    try std.testing.expectEqualStrings("read", approval.grant_tool);
+    try std.testing.expectEqualStrings(grant_target, approval.grant_target);
+    try std.testing.expectEqual(@as(usize, 1), approval.executed);
+    try std.testing.expectEqual(@as(usize, 0), approval.failed);
+}
+
+test "an always grant for a file that becomes a folder keeps the file's parent folder" {
+    try expectMainFolderChangeGrant(false, "/outside/data/**");
+}
+
+test "an always grant for a folder that becomes a file keeps the folder's own tree" {
+    try expectMainFolderChangeGrant(true, "/outside/data/report/**");
+}
+
+test "a subagent's fresh walk of a file that became a folder never feeds its always grant" {
+    try expectChildFolderChangeGrant(false, "/outside/data/**");
+}
+
+test "a subagent's fresh walk of a folder that became a file never feeds its always grant" {
+    try expectChildFolderChangeGrant(true, "/outside/data/report/**");
 }
 
 test "a subagent's always approval of an image path stores the session grant" {
@@ -10668,7 +10766,7 @@ test "2019_T3: applyInitialSessionGrants stores terminal grant for shell interac
             .name = "shell",
             .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
         },
-        workspace,
+        .{ .path = workspace, .is_folder = true },
         0,
     );
     try std.testing.expectEqual(@as(usize, 1), local_grants.items.len);
@@ -11668,9 +11766,9 @@ test "FXC-2576: a live-authority target failure shows plain text live, in ACP, a
     const Probe = struct {
         hooks: FakeAgentRuntimeDeps,
 
-        fn target(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
+        fn target(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
             if (std.mem.eql(u8, call.id, "bad-target")) return error.NotDir;
-            return arena.dupe(u8, "/tmp/workspace/file.txt");
+            return .{ .path = try arena.dupe(u8, "/tmp/workspace/file.txt") };
         }
 
         fn resolve(_: *anyopaque, _: std.mem.Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {

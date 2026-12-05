@@ -3668,13 +3668,13 @@ fn dynamicMcpToolAvailable(registry: tool_dispatch.Registry, name: []const u8, a
     return has(raw_ctx, name, access);
 }
 
-fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !tool_admission.PermissionTarget {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         try ctx.toolContext(arena),
         advertised_dynamic_tool_names,
     );
-    return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
+    return tool_admission.permissionTargetAnswer(try tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call));
 }
 
 /// The id a client knows the call by. Out of memory reaches the caller. Any

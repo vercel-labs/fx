@@ -3659,6 +3659,16 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) !
     );
 }
 
+pub const PermissionTarget = call_permission.PermissionTarget;
+
+/// A host's answer to `Socket.permission_target_for_call`: the target its
+/// walk resolved, and whether that target names an existing folder, read
+/// with it. The engine keeps this answer for the call, so a grant covers the
+/// same folder fact the person saw when they approved.
+pub fn permissionTargetAnswer(path: []const u8) PermissionTarget {
+    return .{ .path = path, .is_folder = permission_targets.namesExistingFolder(path) };
+}
+
 /// Resolves the target used only for inherited live-authority checks. A
 /// missing existing-path target still needs an authority decision before the
 /// tool itself can return its ordinary structured failure.

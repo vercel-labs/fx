@@ -6,6 +6,7 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../../core/auth/auth_runtime.zig");
 const session_codec = @import("../../session/session.zig").session_codec;
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const review_contract = @import("review_contract.zig");
 const model_capabilities = @import("../../../core/config/model_capabilities.zig");
 const model_provider = @import("../../../core/config/model_provider.zig");
@@ -328,7 +329,13 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
-    permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// Walks the target a call acts on and says whether it names an existing
+    /// folder, both from that one walk. The engine keeps the answer for the
+    /// call (`tool_admission.CallTargetWalks`): an "always" grant reads it, so
+    /// the grant follows the target as the person's check saw it. Only a
+    /// subagent's live authority walks again after the prompt, and keeps
+    /// nothing from that walk.
+    permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!call_permission.PermissionTarget,
     /// Resolves on disk the paths a ready call acts on: a captured command's
     /// working folder, or a builtin file tool's paths. The engine reads only
     /// the canonical paths it gets back, to choose the folder rules the call

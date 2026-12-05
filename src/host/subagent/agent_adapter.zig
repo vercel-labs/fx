@@ -1280,14 +1280,14 @@ fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolC
     return arena.print("{s}: {s}", .{ label, action });
 }
 
-fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
+fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !tool_admission.PermissionTarget {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
-    return tool_admission.permissionTargetForLiveAuthority(
+    return tool_admission.permissionTargetAnswer(try tool_admission.permissionTargetForLiveAuthority(
         tool_ctx.admissionInput(),
         arena,
         call,
-    );
+    ));
 }
 
 fn executeToolCall(raw: *anyopaque, request: agent_runtime.ToolExecutionRequest) !agent_runtime.ToolExecutionResult {

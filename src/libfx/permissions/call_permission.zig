@@ -12,6 +12,16 @@ const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contr
 const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
+
+/// The host's answer to "what does this call act on?"
+/// (`Socket.permission_target_for_call`): the permission target, and whether
+/// it names an existing folder, both from the one walk the host made. A grant
+/// uses that same answer, so it never covers more than the target the person
+/// approved.
+pub const PermissionTarget = struct {
+    path: []const u8,
+    is_folder: bool = false,
+};
 const PermissionGrant = types.PermissionGrant;
 const ToolCall = types.ToolCall;
 

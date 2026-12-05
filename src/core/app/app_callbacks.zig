@@ -1229,10 +1229,10 @@ pub fn Bindings(comptime App: type) type {
             return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
         }
 
-        fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !tool_admission.PermissionTarget {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.permissionTargetForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names);
+            return tool_admission.permissionTargetAnswer(try app.permissionTargetForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names));
         }
 
         fn agentExecuteToolCall(
