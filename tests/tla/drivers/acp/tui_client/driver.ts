@@ -84,6 +84,7 @@ const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
 const EXIT_ID = "tui_client_exit_1";
 const INVALID_ID = "tui_client_invalid_1";
+const MALFORMED_ID = "tui_client_malformed_1";
 const DENIED_ID = "tui_client_denied_1";
 const STREAM_ID = "tui_client_stream_1";
 const SUBAGENT_ID = "tui_client_subagent_1";
@@ -129,6 +130,11 @@ async function replies(landerWorking: Promise<void>) {
     helpers.fakeGatewayToolCall(EXIT_ID, "shell", { action: "run", command: "sh out.sh", yield_time_ms: 30_000 }),
     // A zero time limit is an invalid field, so the shell refuses the request before it runs.
     helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
+    // A read whose arguments are not JSON, which fx blocks before it runs: its card says so.
+    helpers.fakeGatewaySse([
+      { type: "tool-call", toolCallId: MALFORMED_ID, toolName: "read_file", input: "{\"path\":" },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
     // The settings' deny rule refuses every glob.
     helpers.fakeGatewayToolCall(DENIED_ID, "glob_files", { pattern: "*.md" }),
     // Starts lander, whose work never ends by itself, so the status call after it names it.
@@ -478,6 +484,12 @@ try {
       failed = true;
       console.log(`${side}: the previews say ${JSON.stringify(previews)}, not two failed results`);
     } else console.log(`${side}: the previews say ${JSON.stringify(previews)}`);
+    // The read whose arguments are not JSON: its card says they were not, on both sides.
+    const integrity = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.argumentIntegrity).filter((value) => value !== undefined);
+    if (JSON.stringify(integrity) !== JSON.stringify(["malformedJson"])) {
+      failed = true;
+      console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}, not one malformedJson`);
+    } else console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}`);
     // The streamed read's row names the label the provider gave it when its arguments ended.
     const labels = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.providerLabel).filter((value) => value !== undefined);
     if (!labels.includes("note.txt")) {

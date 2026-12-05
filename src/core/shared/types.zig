@@ -518,6 +518,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// rows and its start target read with `local_arguments_json`, as core
         /// does. Borrowed for this push only.
         local_display_target: ?[]const u8 = null,
+        /// Whether the call's arguments were JSON and an object, as the call
+        /// has it: a blocked call's arguments become "{}" and keep it, so
+        /// only this says that core words no start row for the call.
+        argument_integrity: ToolArgumentIntegrity = .valid,
     },
     progress: struct {
         id: ToolLifecycleId,

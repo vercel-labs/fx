@@ -5918,6 +5918,7 @@ pub fn dupeToolLifecycleEvent(
                 .display_target = display_target,
                 .local_display_target = local_display_target,
                 .resolved_display_target = resolved_display_target,
+                .argument_integrity = started.argument_integrity,
             } };
         },
         .progress => |progress| blk: {

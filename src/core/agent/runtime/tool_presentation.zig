@@ -1380,6 +1380,7 @@ pub noinline fn startToolVisibleLifecycle(
         .mcp_tool_available = mcp_tool_available,
         .display_target = masked_display_target,
         .local_display_target = display_target,
+        .argument_integrity = call.argument_integrity,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{

@@ -243,6 +243,7 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 .target = started.target,
                 .mcp_tool_available = started.mcp_tool_available,
                 .display_target = started.display_target,
+                .argument_integrity = started.argument_integrity,
             });
         },
         .terminal => |terminal| {
@@ -358,6 +359,8 @@ pub const CardPresentation = struct {
     invoked_tool: ?[]const u8 = null,
     /// The label the model's provider gave a provisional card's call, masked.
     label_value: ?[]const u8 = null,
+    /// Whether the call's arguments were JSON and an object.
+    argument_integrity: types.ToolArgumentIntegrity = .valid,
 };
 
 /// How a call ended, as the facts `sh.fx/toolCall`'s `outcome` carries,
@@ -418,14 +421,18 @@ fn toolSubagent(arena: Allocator, facts: ?types.SubagentOutcomeFacts) Allocator.
 
 // A client words a card from these names, so the spec and its schema list
 // each one a card's outcome can carry.
-test "sh-fx.md and its schema name every kind, reason and cause of a tool card's outcome, and every kind of record it reopened" {
+test "sh-fx.md and its schema name every kind, reason and cause of a tool card's outcome, every kind of record it reopened, and each integrity of its arguments" {
     const spec = @embedFile("../spec/sh-fx.md");
     const schema = @embedFile("../spec/sh-fx.schema.json");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    inline for (.{ types.ToolOutcomeKind, types.ToolOutcomeReason, types.TerminalFailurePresentation, types.NotExecutedCause, types.OpenedRecord.Kind }) |Enum| {
+    inline for (.{ types.ToolOutcomeKind, types.ToolOutcomeReason, types.TerminalFailurePresentation, types.NotExecutedCause, types.OpenedRecord.Kind, types.ToolArgumentIntegrity }) |Enum| {
         for (std.enums.values(Enum)) |value| {
+            // A card leaves out its arguments' integrity when they are valid.
+            if (comptime Enum == types.ToolArgumentIntegrity) {
+                if (value == .valid) continue;
+            }
             // A cancelled shell action is the kind `cancelled`, with no reason.
             if (comptime Enum == types.TerminalFailurePresentation) {
                 if (value == .cancelled) continue;
@@ -487,10 +494,12 @@ fn toolPresentation(arena: Allocator, call: ToolCall, card: CardPresentation) Al
         .display_target = card.display_target,
         .invoked_tool = card.invoked_tool,
         .provider_label = card.label_value,
+        .argument_integrity = if (card.argument_integrity == .valid) null else try camelName(arena, @tagName(card.argument_integrity)),
     };
     const known = presentation.provisional or presentation.activity != null or presentation.group != null or presentation.replaces != null or
         presentation.target != null or presentation.path != null or presentation.placement != null or presentation.mcp_tool_available or
-        presentation.display_target != null or presentation.invoked_tool != null or presentation.provider_label != null;
+        presentation.display_target != null or presentation.invoked_tool != null or presentation.provider_label != null or
+        presentation.argument_integrity != null;
     return if (known) presentation else null;
 }
 

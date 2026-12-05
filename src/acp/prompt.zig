@@ -9894,6 +9894,80 @@ test "only the client that lists sh.fx/toolPresentation gets the saved names and
     try std.testing.expectEqualStrings(expected, outcomes.items);
 }
 
+// Pins whether a call's arguments were valid on its card: only the client
+// that lists `sh.fx/toolPresentation` gets `argumentIntegrity` on the card of a
+// call whose arguments were not JSON or not an object, so it draws no start
+// row, as fx's terminal does not. A valid call's card leaves it out, and the
+// other clients' bytes do not change.
+test "only the client that lists sh.fx/toolPresentation gets a card's argument integrity, when the arguments are not valid" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    // A blocked call keeps its integrity, and its arguments become "{}".
+    const calls = [_]ToolCall{
+        .{ .id = "call_1", .name = "read_file", .arguments_json = "{}", .argument_integrity = .malformed_json },
+        .{ .id = "call_2", .name = "read_file", .arguments_json = "{}", .argument_integrity = .non_object_json },
+        .{ .id = "call_3", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" },
+    };
+    for (calls) |call| {
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, call, null, &.{});
+    }
+
+    const owner = owner_wire.bytes.items;
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, owner, "\"sessionUpdate\":\"tool_call\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "\"toolCallId\":\"call_1\",\"name\":\"read_file\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "\"argumentIntegrity\":\"malformedJson\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "\"argumentIntegrity\":\"nonObjectJson\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, owner, "argumentIntegrity"));
+    // The valid call's card has none.
+    const valid_card = owner[std.mem.find(u8, owner, "\"toolCallId\":\"call_3\"") orelse return error.TestExpectedCard ..];
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, valid_card[0 .. std.mem.findScalar(u8, valid_card, '\n') orelse valid_card.len], "argumentIntegrity"));
+    for (&wires) |*wire| {
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, wire.bytes.items, "\"sessionUpdate\":\"tool_call\""));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, wire.bytes.items, "argumentIntegrity"));
+    }
+}
+
 // Pins that a reopened record's target and a card's target mask a command
 // the same way, with `maskSecrets`, for the owner and in the followers'
 // `rawInput`: an assignment such as `--token=v` and a key with a known prefix
