@@ -10,6 +10,7 @@
 //! `fx ask`, a subagent's run) makes its `AgentCapability`, and the bridge
 //! opens one `Capability` for each request.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const io_mod = @import("../shared/io.zig");
@@ -61,9 +62,9 @@ fn parseRoomWaitMs(text: ?[]const u8) u32 {
 /// Says how long `ms` is: in minutes or seconds when it is a whole number of
 /// them, else in milliseconds.
 pub fn formatWait(ms: u32, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (ms % 60_000 == 0) return writer.print("{d} minute{s}", .{ ms / 60_000, if (ms == 60_000) "" else "s" });
-    if (ms % 1000 == 0) return writer.print("{d} s", .{ms / 1000});
-    return writer.print("{d} ms", .{ms});
+    if (ms % 60_000 == 0) return fmt_rt.print(writer, "{d} minute{s}", .{ ms / 60_000, if (ms == 60_000) "" else "s" });
+    if (ms % 1000 == 0) return fmt_rt.print(writer, "{d} s", .{ms / 1000});
+    return fmt_rt.print(writer, "{d} ms", .{ms});
 }
 
 pub const CallOutcome = struct {

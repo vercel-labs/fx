@@ -11,6 +11,7 @@
 //! (RunNeedsAdmission). A run does not need an earlier open, so compaction
 //! strands nothing (RunWorksWhenAllowed).
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const tool_presentation = @import("../../core/tooling/tool_presentation.zig");
 const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
@@ -283,7 +284,8 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
     switch (description) {
         .definition => |definition| {
             if (definition.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
-            return .{ .success = try ctx.allocator.print(
+            return .{ .success = try fmt_rt.allocPrint(
+                ctx.allocator,
                 "{s}\nRun it with toolbox run: \"{s}\" and arguments matching this schema.",
                 .{ definition.json, input.target },
             ) };
@@ -305,7 +307,8 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     const capability = ctx.mcp_call_capability orelse return null;
     if (try smallServerTools(ctx, input.target)) |page| {
         defer ctx.allocator.free(page);
-        return .{ .success = try ctx.allocator.print(
+        return .{ .success = try fmt_rt.allocPrint(
+            ctx.allocator,
             "Tools of MCP server {s}, each with its arguments:\n{s}\n" ++
                 "Run one with toolbox run: its name and arguments matching its schema.",
             .{ input.target, page },
@@ -318,7 +321,8 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     const flag = ctx.cancel_flag orelse &cancel;
     const listed = capability.lookup(arena, .{ .list = input.target }, flag) catch |err| return try lookupError(ctx, input.target, err);
     if (listed.status != .ok) return null;
-    return .{ .success = try ctx.allocator.print(
+    return .{ .success = try fmt_rt.allocPrint(
+        ctx.allocator,
         "Tools of MCP server {s}, one per line with what it does:\n{s}\n" ++
             "Search this server for the tools you need, with toolbox search and server \"{s}\", which gives their arguments. " ++
             "Then run one with toolbox run. Or open one tool by its name.",
@@ -442,7 +446,7 @@ fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8)
         try w.writeAll(",\"resource\":");
         try text_utils.writeJsonCompact(resource, w);
     }
-    if (input.offset) |offset| try w.print(",\"offset\":{d}", .{offset});
+    if (input.offset) |offset| try fmt_rt.print(w, ",\"offset\":{d}", .{offset});
     try w.writeByte('}');
 }
 
