@@ -126,6 +126,10 @@ fn claimOrHold(claim: i32) void {
 pub fn saveAndStop() usize {
     // This thread ends fx after the save, so it must never hold for it.
     close_latch.enterClose();
+    // From the save on, no process starts: the core's doors hold on the
+    // latch that `closeActive` sets, and the MCP engine, which cannot read
+    // it, refuses its server starts.
+    mcp_host.refuseServerStartsForClose();
     const saved = request_recovery.RequestRecovery.closeActive();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});

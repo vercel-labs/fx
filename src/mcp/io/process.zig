@@ -32,7 +32,16 @@ const everyone = struct {
     var mutex: std.Io.Mutex = .init;
     var list: std.DoublyLinkedList = .{};
     var exiting: std.atomic.Value(bool) = .init(false);
+    /// No server starts any more (`refuseStarts`).
+    var refusing: std.atomic.Value(bool) = .init(false);
 };
+
+/// For a program that is closing: no server starts from now on, and a start
+/// fails with `error.ProgramClosing`. The servers already running go on
+/// until `signalAllForExit`. Safe from any thread.
+pub fn refuseStarts() void {
+    everyone.refusing.store(true, .seq_cst);
+}
 
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
@@ -53,6 +62,7 @@ pub fn signalAllForExit(io: std.Io) void {
 pub fn resetExitForTest() void {
     if (comptime !@import("builtin").is_test) @compileError("resetExitForTest is test-only");
     everyone.exiting.store(false, .seq_cst);
+    everyone.refusing.store(false, .seq_cst);
 }
 
 /// The helper that stops what is left of the servers once the program is
@@ -206,7 +216,7 @@ pub const Incoming = union(enum) {
     timeout,
 };
 
-pub const SpawnError = std.process.SpawnError || std.Io.ConcurrentError;
+pub const SpawnError = std.process.SpawnError || std.Io.ConcurrentError || error{ProgramClosing};
 
 /// How a process ended: its exit code, or the signal that ended it.
 pub const Exit = union(enum) { code: u8, signal: u8 };
@@ -536,6 +546,7 @@ pub const Process = struct {
 
     fn spawn(p: *Process, generation: core.Generation) SpawnError!void {
         std.debug.assert(p.stdin == null);
+        if (everyone.refusing.load(.seq_cst)) return error.ProgramClosing;
         helper.start(p.io);
         const stdin = try p.gpa.create(Stdin);
         const child = std.process.spawn(p.io, .{

@@ -29,10 +29,13 @@ var running: std.atomic.Value(u32) = .init(0);
 
 const stop_poll_ms: u32 = 5;
 
-/// Counts a command before it spawns. Once the close stopped the commands,
-/// the command never starts: the thread holds as `leave` does, and fails
+/// Counts a command before it spawns. Once a close saved, the command never
+/// starts: the thread holds until the closer ends fx. One that got past the
+/// hold before the save is counted, so the close's stop reaches it; and
+/// once the close stopped the commands it holds as `leave` does, and fails
 /// only where nothing holds, as in a test.
 pub fn enter() error{CancelledBeforeExecution}!void {
+    close_latch.holdWhileClosing("command_start");
     _ = running.fetchAdd(1, .seq_cst);
     // After the count, so a `waitGone` either waits for this command or the
     // `stop` is seen here.

@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
+const close_latch = @import("close_latch.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -32,6 +33,8 @@ pub const Options = struct {
 /// Fails with `error.Canceled`, and starts no child, once fx is ending.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.RunError!std.process.RunResult {
     const deadline = options.timeout.toDeadline(io);
+    // Once a close saved, no helper starts (`close_latch`).
+    close_latch.holdWhileClosing("helper_start");
     try enter(io);
     defer leave(io);
 
@@ -54,9 +57,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         unlist(slot);
         child.kill(io);
     };
-    // An ending signal or `stopAll` that came between the spawn and the list
-    // missed this group (`ProcessGroup.tla` `PromptStop`).
-    if (stopBegun()) killGroup(pid);
+    // An ending signal, `stopAll`, or a close's save that came between the
+    // spawn and the list missed this group (`ProcessGroup.tla` `PromptStop`).
+    if (stopBegun() or close_latch.isClosing()) killGroup(pid);
     if (builtin.is_test) if (test_after_listing) |hook| hook(pid);
 
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;

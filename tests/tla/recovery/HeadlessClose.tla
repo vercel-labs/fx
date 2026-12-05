@@ -18,9 +18,10 @@
 (* so one action sends them all: the turn's next request, the same request *)
 (* sent again once a refresh got a new sign-in after the gateway refused   *)
 (* the first (the auth replay), and the safety review of a reply's tools.  *)
-(* Every hook runs at one place too (`hooks_host` `Runtime.dispatchOn`),   *)
-(* so one action runs the hooks before each send and before the tools. A   *)
-(* running tool can send on its own, as web_fetch does, and a turn ends    *)
+(* Every hook process starts at one place too (`hooks_host` `process.run`),*)
+(* and a step's matching hooks run one after another, so one action runs   *)
+(* the next hook before each send and before the tools. A running tool can *)
+(* send on its own, as web_fetch does, and a turn ends                     *)
 (* where every host saves its end (`session_adapter` `Session.commitTurn`).*)
 (* The process ends in one of these ways:                                  *)
 (* - Interrupt: SIGINT. In `fx ask` a Ctrl+C cancels the turn, as Esc      *)
@@ -28,7 +29,7 @@
 (*   outside and is a close, as in the interactive app.                    *)
 (* - Close: SIGTERM or SIGHUP, and in `fx acp` the end of its input while  *)
 (*   a turn runs. The closer, which the interactive app shares, takes      *)
-(*   four steps: its handler takes the signal and wakes the closer        *)
+(*   four steps: its handler takes the signal and wakes the closer         *)
 (*   thread; that thread saves every request in flight marked clean        *)
 (*   (RequestRecovery.closeActive); it stops every process fx started,     *)
 (*   the running tools' commands included, and waits for them; then it     *)
@@ -73,7 +74,7 @@ Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "no_latch", "latch_skips_record_only", "replay_skips_hold",
          "exit_checks_latch_only", "eof_skips_claim", "review_skips_hold",
          "hook_skips_hold", "tool_send_skips_hold", "late_end_skips_hold",
-         "close_skips_stop", "stopped_tool_saves"}
+         "close_skips_stop", "stopped_tool_saves", "chain_skips_hold"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -96,7 +97,7 @@ VARIABLES
     closing,  \* "no", or the close the closer has begun (its save is done)
     stepped,  \* the turn sent, ran a hook, or started a tool after the
               \* close's save
-    hooked,   \* the hooks of the turn's coming step ran
+    hooked,   \* how many hooks of the turn's coming step ran, of Chain
     reviewed, \* the safety review of the reply's tools answered
     ended,    \* "no", or how the process ended
     endedIn,  \* the phase the process was in when it ended
@@ -106,6 +107,9 @@ VARIABLES
 
 \* The steps beside the turn's sends and tools.
 beside == <<hooked, reviewed>>
+
+\* The matching hooks of one step, which run one after another.
+Chain == 2
 
 \* The processes fx started, and the close's stop of them.
 processes == <<procs, stopRan>>
@@ -148,7 +152,7 @@ TypeOK ==
     /\ stepped \in BOOLEAN
     /\ ended \in Ends
     /\ endedIn \in Phases
-    /\ hooked \in BOOLEAN
+    /\ hooked \in 0..Chain
     /\ reviewed \in BOOLEAN
     /\ procs \in {"none", "running", "stopped"}
     /\ stopRan \in BOOLEAN
@@ -166,7 +170,7 @@ Init ==
     /\ stepped = FALSE
     /\ ended = "no"
     /\ endedIn = "idle"
-    /\ hooked = FALSE
+    /\ hooked = 0
     /\ reviewed = FALSE
     /\ procs = "none"
     /\ stopRan = FALSE
@@ -188,10 +192,16 @@ SendHeld(kind) ==
     /\ ~(kind = "replay" /\ Bug = "replay_skips_hold")
     /\ ~(kind = "review" /\ Bug = "review_skips_hold")
 
-\* The hold at the one place every hook runs. hook_skips_hold plants fx
-\* before it, where the hooks before a send and before the tools ran after
-\* the save.
-HookHeld == Held /\ Bug # "hook_skips_hold"
+\* The hold at the one place every hook process starts, before each hook
+\* of a chain. hook_skips_hold plants fx before the hooks held, where the
+\* hooks before a send and before the tools ran after the save;
+\* chain_skips_hold plants fx where only a step's first hook held, so the
+\* next hook of a chain whose first one ended after the save ran (#4263's
+\* deep review, bug 1).
+HookHeld ==
+    /\ Held
+    /\ Bug # "hook_skips_hold"
+    /\ ~(Bug = "chain_skips_hold" /\ hooked > 0)
 
 \* Every model request leaves here. The next request's record goes in the
 \* write before its send; a request that starts after the close's save is
@@ -202,7 +212,7 @@ SendModel(kind) ==
     /\ ~claimed
     /\ ~SendHeld(kind)
     /\ CanSend(kind)
-    /\ hooked
+    /\ hooked = Chain
     /\ phase' = "send"
     /\ sent' = IF kind = "next" THEN sent + 1 ELSE sent
     /\ replayed' = (kind = "replay")
@@ -210,19 +220,19 @@ SendModel(kind) ==
     /\ closed' = IF kind = "next" THEN Closing /\ Bug = "latch_skips_record_only" ELSE closed
     /\ rec' = IF kind = "next" /\ SavesRecords /\ ~closed' THEN "send" ELSE rec
     /\ stepped' = (stepped \/ Closing)
-    /\ hooked' = FALSE
+    /\ hooked' = 0
     /\ reviewed' = FALSE
     /\ UNCHANGED <<taken, claimed, closing, ended, endedIn, processes>>
 
-\* The hooks of the turn's coming step run: PreModelRequest before a send,
-\* and PostModelRequest and PreToolUse before the reply's tools.
+\* The next hook of the turn's coming step runs: PreModelRequest before a
+\* send, and PostModelRequest and PreToolUse before the reply's tools.
 Hook ==
     /\ ended = "no"
     /\ ~claimed
     /\ ~HookHeld
-    /\ ~hooked
+    /\ hooked < Chain
     /\ CanSend("next") \/ CanSend("replay") \/ phase = "reply"
-    /\ hooked' = TRUE
+    /\ hooked' = hooked + 1
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
                    closing, ended, endedIn, reviewed, processes>>
@@ -234,7 +244,7 @@ Review ==
     /\ ~claimed
     /\ ~SendHeld("review")
     /\ phase = "reply"
-    /\ hooked
+    /\ hooked = Chain
     /\ ~reviewed
     /\ reviewed' = TRUE
     /\ stepped' = (stepped \/ Closing)
@@ -271,7 +281,7 @@ StartTools ==
     /\ reviewed
     /\ phase' = "tool"
     /\ stepped' = (stepped \/ Closing)
-    /\ hooked' = FALSE
+    /\ hooked' = 0
     /\ reviewed' = FALSE
     /\ procs' \in {"none", "running"}
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,

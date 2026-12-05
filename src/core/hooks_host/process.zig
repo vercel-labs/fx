@@ -8,7 +8,9 @@ const io_mod = @import("../shared/io.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const test_markers = @import("../shared/test_markers.zig");
 
 /// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
@@ -40,6 +42,10 @@ pub fn run(
         if (flag.load(.acquire)) return .cancelled;
     }
 
+    // Every hook process starts here, so once a close saved, none starts:
+    // not even the next hook of a chain whose first one ended after the save
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    close_latch.holdWhileClosing("hook_start");
     // A hook that would be past the registry's size does not start. The check is only a hint: `add` decides below.
     if (!live_groups.hasRoom()) return refuseFull(alloc, request.argv);
 
@@ -75,6 +81,18 @@ pub fn run(
         _ = reap(io, &child, &refused_tasks);
         return refuseFull(alloc, request.argv);
     };
+    // A close that saved between the hold above and the registration may
+    // have stopped the hook groups already and missed this one, so it stops
+    // here, before it reads its input.
+    if (close_latch.isClosing()) {
+        stopGroup(pid, request.argv[0], "a close saved as it started");
+        closeChildPipes(io, &child);
+        var closing_tasks: std.Io.Group = .init;
+        _ = reap(io, &child, &closing_tasks);
+        live_groups.remove(slot);
+        close_latch.holdWhileClosing("hook_start");
+        return .cancelled;
+    }
 
     const stdin_file = child.stdin.?;
     child.stdin = null;
@@ -451,6 +469,54 @@ test "a hook reads its input and both streams come back" {
     try std.testing.expectEqual(@as(u8, 3), exited.code);
     try std.testing.expectEqualStrings("hello", exited.stdout);
     try std.testing.expectEqualStrings("err", exited.stderr);
+}
+
+test "no hook process starts once a close saved" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const dir_path = try io_mod.dirRealpathAlloc(alloc, dir.dir, ".");
+    defer alloc.free(dir_path);
+    const marker = try std.Io.Dir.path.join(alloc, &.{ dir_path, "ran" });
+    defer alloc.free(marker);
+    const script = try alloc.print("touch '{s}'", .{marker});
+    defer alloc.free(script);
+
+    // The close saved before this hook, the second of a chain, reached its
+    // start: it holds there and never runs until the latch goes.
+    close_latch.close();
+    const Hook = struct {
+        fn start(a: std.mem.Allocator, hook_io: std.Io, hook_env: *const std.process.Environ.Map, argv: []const []const u8, done: *std.atomic.Value(bool)) void {
+            const result = run(a, hook_io, hook_env, live_groups.newOwner(), .{
+                .argv = argv,
+                .stdin = "",
+                .cwd = "/tmp",
+                .env = &.{},
+                .timeout_ms = 5000,
+                .stdout_limit = 1024,
+                .stderr_limit = 1024,
+                .cancel = null,
+            }) catch return;
+            freeResult(a, result);
+            done.store(true, .seq_cst);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const argv = [_][]const u8{ "/bin/sh", "-c", script };
+    const thread = try std.Thread.spawn(.{}, Hook.start, .{ alloc, io, &env, &argv, &done });
+    // A failed yield only makes this wait look again sooner.
+    while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
+    const ran_while_closing = test_markers.pathExists(marker);
+    const returned_while_closing = done.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    try std.testing.expect(!ran_while_closing);
+    try std.testing.expect(!returned_while_closing);
 }
 
 test "hook environment adds AI_AGENT and the request entries win" {

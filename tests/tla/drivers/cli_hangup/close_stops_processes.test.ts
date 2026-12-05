@@ -3,10 +3,11 @@
 //
 // TLC checks the model first: under headless-close-ask.cfg ToolsStopped and
 // StoppedToolUnsaved hold, close-skips-stop (fx before this change, where the
-// close stopped only the helper groups fx lists) breaks ToolsStopped, and
-// stopped-tool-saves breaks StoppedToolUnsaved. Each real run then starts a
-// process that writes `started`, sleeps, and writes `finished`, closes fx by
-// SIGTERM while it runs, and holds the closer after its stop
+// close stopped only the helper groups fx lists) breaks ToolsStopped,
+// stopped-tool-saves breaks StoppedToolUnsaved, and chain-skips-hold breaks
+// NoStepAfterClose. Each real run then starts a process that writes
+// `started`, sleeps, and writes `finished`, closes fx by SIGTERM while it
+// runs, and holds the closer after its stop
 // (FX_TEST_CLOSER_FINISH_HELD). `finished` never appears, while the closer
 // holds or after fx ended (ToolsStopped), for:
 //
@@ -14,6 +15,9 @@
 //   and a hook; and a stdio MCP server that a call waits on, which is gone
 //   while the closer holds;
 // - `fx acp` and the interactive app: a foreground shell command.
+//
+// A second hook of a chain whose first one runs at the save never starts
+// (#4263's deep review, bug 1).
 //
 // A foreground command or an MCP call the close stopped saves no result: the
 // log keeps the call running, so the next launch tells the model it may have
@@ -91,6 +95,7 @@ test("the model's CloseStop verdicts", async () => {
   expect(design.violated).toBeNull();
   expect((await run("skip", "headless-close-mutation-close-skips-stop.cfg")).violated).toBe("ToolsStopped");
   expect((await run("saves", "headless-close-mutation-stopped-tool-saves.cfg")).violated).toBe("StoppedToolUnsaved");
+  expect((await run("chain", "headless-close-mutation-chain-skips-hold.cfg")).violated).toBe("NoStepAfterClose");
 }, TIMEOUT * 3);
 
 type Kind = "foreground" | "background" | "tty" | "hook" | "mcp";
@@ -355,6 +360,77 @@ for (const kind of ["foreground", "background", "tty", "hook", "mcp"] as const) 
     await closeAcross("ask", kind);
   }, TIMEOUT * 3);
 }
+
+// #4263's deep review, bug 1 (HeadlessClose.tla NoStepAfterClose, mutant
+// chain_skips_hold): two PreModelRequest hooks match one step. The first
+// starts before the close and is still running when the close saves; the
+// second must never start, whether the first ends or the close's stop ends it.
+test("fx ask starts no next hook of a chain once its close saved", async () => {
+  const helpers = await targetHelpers();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-close-stops-hook-chain-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(join(workspace, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {}, experimental: { hooks: true } }));
+  const firstReady = join(root, "first-ready");
+  const firstRelease = join(root, "first-release");
+  const hookLog = join(root, "hooks.log");
+  const held = join(root, "closer-held");
+  const release = join(root, "closer-release");
+  const trace = join(root, "trace.log");
+  const first = `touch ${shellQuote(firstReady)}; while [ ! -f ${shellQuote(firstRelease)} ]; do sleep 0.02; done; echo first >> ${shellQuote(hookLog)}`;
+  const second = `echo second >> ${shellQuote(hookLog)}`;
+  writeFileSync(
+    join(workspace, ".fx", "hooks.json"),
+    JSON.stringify({ hooks: { PreModelRequest: [{ hooks: [{ type: "command", command: first }, { type: "command", command: second }] }] } }),
+  );
+  const env = {
+    HOME: home,
+    AI_GATEWAY_API_KEY: "fake-close-stops-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    NO_COLOR: "1",
+  };
+  execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
+  const gateway = helpers.startDynamicFakeGateway(async () => helpers.fakeGatewayFinalText("MUST_NOT_SEND"));
+  try {
+    const child = spawn(binary, ["ask", "--permission-mode", "auto", "Say hello across the close."], {
+      cwd: workspace,
+      env: testEnvironment({
+        ...env,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TRACE_LOG: trace,
+        FX_TEST_CLOSER_FINISH_HELD: held,
+        FX_TEST_CLOSER_FINISH_RELEASE: release,
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const started = fromChild(child);
+    await within(eventually(() => existsSync(firstReady), TIMEOUT), "the first hook to start");
+    process.kill(child.pid!, "SIGTERM");
+    await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save and stop");
+    // The first hook may end now; the second must not start.
+    writeFileSync(firstRelease, "");
+    const secondRan = await eventually(() => lines(hookLog).includes("second"), 3_000);
+    const holds = lines(trace).some((line) => line.includes("event=close_hold step=hook_start"));
+    writeFileSync(release, "");
+    const end = await within(started.exited, "the closer to end fx");
+    mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
+    writeFileSync(join(artifacts, "close-stops-processes", "ask-hook-chain.trace.log"), lines(trace).join("\n"));
+    expect({ rule: "NoStepAfterClose", secondRan, holds }).toEqual({ rule: "NoStepAfterClose", secondRan: false, holds: true });
+    expect(end.signal).toBe("SIGTERM");
+    expect(started.stderr()).not.toContain("panic");
+  } finally {
+    if (!existsSync(firstRelease)) writeFileSync(firstRelease, "");
+    if (!existsSync(release)) writeFileSync(release, "");
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
 
 test("fx acp's close stops a running foreground command", async () => {
   await closeAcross("acp", "foreground");

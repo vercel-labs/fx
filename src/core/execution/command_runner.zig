@@ -5,6 +5,7 @@ const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
 const command_stop = @import("command_stop.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -1858,6 +1859,9 @@ pub fn spawnDetachedSession(
     environ_map: ?*const std.process.Environ.Map,
 ) !std.process.Child {
     if (comptime !supports_foreground_session) return error.OperationUnsupported;
+    // Once a close saved, no session starts, as no command does
+    // (`command_stop.enter`).
+    close_latch.holdWhileClosing("command_session");
     const executable = try foregroundSessionExecutable(scratch);
     var helper_argv: std.ArrayList([]const u8) = .empty;
     try helper_argv.appendSlice(scratch, &.{ executable, foreground_session_token, "none" });

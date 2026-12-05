@@ -18,6 +18,7 @@ const io_mod = @import("../shared/io.zig");
 const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const close_latch = @import("../shared/close_latch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1025,6 +1026,9 @@ const SupportedRegistry = struct {
         if (!isSupported()) {
             return self.failure(.start, .unsupported_host, null);
         }
+        // Once a close saved, no terminal starts. This thread holds no lock
+        // the close's own end of the terminals takes.
+        close_latch.holdWhileClosing("terminal_start");
         const persistence = request.persistence orelse
             return self.failure(.start, .authority_denied, null);
 

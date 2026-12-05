@@ -24,6 +24,7 @@ pub const Notice = runtime_mod.Notice;
 pub const Status = runtime_mod.Status;
 pub const signalServersForExit = runtime_mod.signalServersForExit;
 pub const stopServersForClose = runtime_mod.stopServersForClose;
+pub const refuseServerStartsForClose = runtime_mod.refuseServerStartsForClose;
 pub const resetServersExitForTest = runtime_mod.resetServersExitForTest;
 pub const waitRetired = runtime_mod.waitRetired;
 pub const retiredGoneWithin = runtime_mod.retiredGoneWithin;

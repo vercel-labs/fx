@@ -83,6 +83,13 @@ pub fn stopServersForClose() void {
     owner_client.endEveryConnection(io_mod.getIo());
 }
 
+/// For a close, as its save begins: no stdio server starts in this process
+/// from then on. The ones running stop with `stopServersForClose`.
+pub fn refuseServerStartsForClose() void {
+    if (comptime host_target.is_wasm) return;
+    mcp.stdio.refuseStarts();
+}
+
 /// Test-only: after a test that signalled the servers for exit and went on.
 pub fn resetServersExitForTest() void {
     if (comptime !builtin.is_test) @compileError("resetServersExitForTest is test-only");
