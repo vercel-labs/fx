@@ -138,6 +138,16 @@ test.skipIf(!tmuxAvailable())(
     await session.sendKeys("Escape");
     await session.waitForText("Cancelled", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
+    // fx writes the turn's interruption after the screen shows it: wait for it before the TUI closes.
+    const saveDeadline = Date.now() + 30_000;
+    const interrupted = () => readdirSync(storeRoot(root.home)).some((name) => {
+      const log = join(storeRoot(root.home), name, "log.jsonl");
+      return existsSync(log) && readFileSync(log, "utf8").includes("\"turn_interrupted\"");
+    });
+    while (!interrupted()) {
+      if (Date.now() > saveDeadline) throw new Error("fx never saved the turn's interruption");
+      await Bun.sleep(100);
+    }
     await session.kill();
 
     const saved = savedCalls(root.home, root.root);
