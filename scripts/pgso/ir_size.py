@@ -11,6 +11,7 @@
     ir_size.py --libllvm <libLLVM.dylib> dropped-outputs <in.bc>
     ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
     ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
+    ir_size.py --libllvm <libLLVM.dylib> opt-size <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
 
@@ -126,6 +127,12 @@ no-outline adds `nooutline` to the defined functions listed one per line in
 the --functions file. The IR outliner and llc's machine outliner both skip
 such functions, so their code stays in place instead of moving into shared
 helpers elsewhere in the binary. It fails when no listed function is defined.
+
+opt-size adds `optsize` (never `minsize`) to the defined functions listed one
+per line in the --functions file. Linux uses it before profile use on the cold
+startup functions whose profile records were removed, so they compile for size
+at -Os without minsize codegen or cold-memops rewriting. It fails when no
+listed function is defined.
 
 Every command prints a JSON summary on stdout and exits nonzero when the
 input cannot be read. outline-helpers also fails when no allocator free helper
@@ -2073,6 +2080,23 @@ def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions
     return {"pass": "no-outline", "listed_functions": len(names), "marked_functions": marked}
 
 
+def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
+    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    ctx, mod = llvm.load(source)
+    optsize = llvm.kind("optsize")
+    marked = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn) and llvm.name(fn) in names:
+            llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, optsize, 0))
+            marked += 1
+        fn = llvm.NextFunction(fn)
+    if marked == 0:
+        raise PassError(f"no function listed in {functions} is defined")
+    llvm.save(mod, output)
+    return {"pass": "opt-size", "listed_functions": len(names), "marked_functions": marked}
+
+
 def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     named = 0
@@ -2238,6 +2262,7 @@ def main(argv: list[str] | None = None) -> int:
             "dropped-outputs",
             "minsize-functions",
             "no-outline",
+            "opt-size",
             "name-functions",
             "cold-memops",
         ),
@@ -2249,8 +2274,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
-    if (args.functions is None) == (args.command == "no-outline"):
-        parser.error("--functions goes with no-outline, and only with it")
+    if (args.functions is None) == (args.command in ("no-outline", "opt-size")):
+        parser.error("--functions goes with no-outline and opt-size, and only with them")
     if args.min_bytes is not None and args.command != "cold-memops":
         parser.error("--min-bytes goes only with cold-memops")
     try:
@@ -2261,6 +2286,8 @@ def main(argv: list[str] | None = None) -> int:
             summary = dropped_outputs(llvm, args.source)
         elif args.command == "no-outline":
             summary = no_outline(llvm, args.source, args.output, args.functions)
+        elif args.command == "opt-size":
+            summary = opt_size(llvm, args.source, args.output, args.functions)
         elif args.command == "cold-memops":
             min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
             summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)

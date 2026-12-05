@@ -1573,11 +1573,62 @@ print('{{}}')""",
             (self.paths.profiles / "merged-before-startup-exemption.profdata").read_bytes(),
         )
         self.assertEqual("startup.cold\nstartup.hot\nstartup.inlined\nstartup.shared\n", self.paths.startup_order.read_text())
+        self.assertEqual("startup.cold\n", self.paths.startup_exempt.read_text())
+        self.assertEqual(sha256_file(self.paths.startup_exempt), evidence["startup_exempt_sha256"])
         probe = self.paths.candidate / f"{self.paths.binary_name}.startup-probe.bc"
         opt_line = next(line for line in actions.read_text().splitlines() if line.startswith("opt "))
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
+
+    def test_apply_profile_marks_exempt_startup_functions_optsize_and_leaves_macos_unchanged(self) -> None:
+        actions = self.root / "optsize-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        self.paths.startup_order.write_text("startup.cold\nstartup.shared\n")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+            opt_size_functions=self.paths.startup_exempt,
+            no_outline_functions=self.paths.startup_order,
+        )
+
+        lines = actions.read_text().splitlines()
+        self.assertIn("opt-size", lines[0].split())
+        self.assertIn(str(self.paths.startup_exempt), lines[0].split())
+        self.assertTrue(lines[1].startswith("opt "))
+        staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
+        self.assertIn(str(staged), lines[1].split())
+        self.assertFalse(staged.exists())
+        self.assertEqual(b"BC\xc0\xdesame bitcode", self.paths.bitcode.read_bytes())
+        self.assertIn("no-outline", lines[2].split())
+        self.assertIn(str(self.paths.startup_order), lines[2].split())
+
+        # macOS sets STARTUP_SCENARIOS = (), passing neither opt_size_functions nor no_outline_functions.
+        mac_actions = self.root / "mac-actions.log"
+        mac_paths = PipelinePaths.create(self.root / "mac-run")
+        mac_toolchain = self.profile_use_toolchain(mac_actions)
+        mac_paths.bitcode.write_bytes(b"BC\xc0\xdemac bitcode")
+        mac_paths.merged_profile.write_bytes(b"profile")
+        self.assertEqual((), macos.STARTUP_SCENARIOS)
+
+        apply_profile(
+            mac_toolchain,
+            mac_paths,
+            sha256_file(mac_paths.bitcode),
+            opt_size_functions=mac_paths.startup_exempt if macos.STARTUP_SCENARIOS else None,
+            no_outline_functions=mac_paths.startup_order if macos.STARTUP_SCENARIOS else None,
+        )
+
+        mac_lines = mac_actions.read_text().splitlines()
+        self.assertTrue(mac_lines[0].startswith("opt "))
+        self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
+        self.assertFalse(any("opt-size" in line for line in mac_lines))
+        self.assertFalse(any("no-outline" in line for line in mac_lines))
 
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(
