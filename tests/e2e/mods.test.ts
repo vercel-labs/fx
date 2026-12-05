@@ -2716,6 +2716,36 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider to a connection whose base_url changed on disk after startup names the change and keeps the provider", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.settings.provider = "gateway";
+      f.save();
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      f.settings.providers.local.base_url = `${f.settings.providers.local.base_url}/moved`;
+      f.save();
+
+      await session.sendLiteral("/provider ");
+      await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
+      for (let i = 0; i < 4; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      const pane = await session.waitForText("custom connection changed", TIMEOUT_MS);
+      expect(pane).toContain("after fx started");
+      expect(pane).not.toContain("session was saved");
+      expect(pane).not.toContain("temporarily unavailable");
+      expect(pane).toContain("The current provider is unchanged.");
+      expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/provider refuses a configured switch while a built-in provider preparation is pending, and changes nothing", async () => {
     let catalogArrived!: () => void;
     const catalogRequested = new Promise<void>((resolve) => { catalogArrived = resolve; });

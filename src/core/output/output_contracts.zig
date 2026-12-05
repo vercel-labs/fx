@@ -2715,19 +2715,19 @@ pub const ModelListSnapshot = struct {
         for (connections, 0..) |connection, i| {
             if (i > 0) try w.writeByte(',');
             try w.writeAll("{\"name\":");
-            try std.json.Stringify.value(connection.name, .{}, w);
+            try text_utils.writeJsonCompact(connection.name, w);
             try w.writeAll(",\"source\":\"");
             try w.writeAll(if (connection.mod_name == null) "settings" else "mod");
             try w.writeAll("\",\"mod\":");
             if (connection.mod_name) |mod| {
-                try std.json.Stringify.value(mod, .{}, w);
+                try text_utils.writeJsonCompact(mod, w);
             } else {
                 try w.writeAll("null");
             }
             try w.writeAll(",\"ids\":[");
             for (connection.ids, 0..) |id, j| {
                 if (j > 0) try w.writeByte(',');
-                try std.json.Stringify.value(id, .{}, w);
+                try text_utils.writeJsonCompact(id, w);
             }
             try w.writeAll("]}");
         }
