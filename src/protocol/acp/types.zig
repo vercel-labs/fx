@@ -337,6 +337,8 @@ pub const ToolPresentation = struct {
     placement: ?[]const u8 = null,
     /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call.
     mcp_tool_available: bool = false,
+    /// The display target fx resolved for the call, with its secrets masked, whenever it has one.
+    display_target: ?[]const u8 = null,
 };
 
 /// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
@@ -353,6 +355,11 @@ fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, firs
             try w.writeAll("\"" ++ field ++ "\":");
             try writeJsonStr(value, w);
         }
+    }
+    if (presentation.display_target) |value| {
+        try w.writeAll(if (wrote_any) ",\"displayTarget\":" else "\"displayTarget\":");
+        wrote_any = true;
+        try writeJsonStr(value, w);
     }
     if (presentation.mcp_tool_available) try w.writeAll(if (wrote_any) ",\"mcpToolAvailable\":true" else "\"mcpToolAvailable\":true");
 }

@@ -239,6 +239,7 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 .replaces = started.reconciles_provisional_call_id,
                 .target = started.target,
                 .mcp_tool_available = started.mcp_tool_available,
+                .display_target = started.display_target,
             });
         },
         .terminal => |terminal| {
@@ -313,6 +314,8 @@ pub const CardPresentation = struct {
     target: ?[]const u8 = null,
     /// The call's tool is a dynamic tool the step offered that the host's MCP host had.
     mcp_tool_available: bool = false,
+    /// The display target the host resolved for the call, masked, as core names it.
+    display_target: ?[]const u8 = null,
 };
 
 /// How a call ended, as the facts `sh.fx/toolCall`'s `outcome` carries,
@@ -418,9 +421,11 @@ fn toolPresentation(arena: Allocator, call: ToolCall, card: CardPresentation) Al
         .path = call.resolved_display_target,
         .placement = if (call.command_placement) |placement| @tagName(placement) else null,
         .mcp_tool_available = card.mcp_tool_available,
+        .display_target = card.display_target,
     };
     const known = presentation.provisional or presentation.activity != null or presentation.group != null or presentation.replaces != null or
-        presentation.target != null or presentation.path != null or presentation.placement != null or presentation.mcp_tool_available;
+        presentation.target != null or presentation.path != null or presentation.placement != null or presentation.mcp_tool_available or
+        presentation.display_target != null;
     return if (known) presentation else null;
 }
 

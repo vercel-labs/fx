@@ -1310,10 +1310,11 @@ pub noinline fn startToolVisibleLifecycle(
     var masked_call = call;
     masked_call.arguments_json = redacted_arguments;
     if (call.resolved_display_target) |value| masked_call.resolved_display_target = try text_utils.maskSecrets(arena, value);
+    const masked_display_target = if (display_target) |value| try text_utils.maskSecrets(arena, value) else null;
     const target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
         .tool_registry = hooks.tool_registry,
         .call = masked_call,
-        .display_target = if (display_target) |value| try text_utils.maskSecrets(arena, value) else null,
+        .display_target = masked_display_target,
         .command_placement = call.command_placement,
     }) else null;
     // The leader TUI's own row keeps the target as the call has it; no message writes it.
@@ -1337,6 +1338,7 @@ pub noinline fn startToolVisibleLifecycle(
         .local_target = local_target,
         .local_arguments_json = call.arguments_json,
         .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        .display_target = masked_display_target,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{

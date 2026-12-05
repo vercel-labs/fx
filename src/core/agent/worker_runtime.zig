@@ -5889,6 +5889,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (local_target) |value| alloc.free(value);
             const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
             errdefer if (local_arguments_json) |value| alloc.free(value);
+            const display_target = if (started.display_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (display_target) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5903,6 +5905,7 @@ pub fn dupeToolLifecycleEvent(
                 .local_target = local_target,
                 .local_arguments_json = local_arguments_json,
                 .mcp_tool_available = started.mcp_tool_available,
+                .display_target = display_target,
             } };
         },
         .progress => |progress| blk: {
@@ -5982,6 +5985,7 @@ pub fn freeToolLifecycleEvent(
             if (started.target) |target| alloc.free(@constCast(target));
             if (started.local_target) |target| alloc.free(@constCast(target));
             if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
+            if (started.display_target) |target| alloc.free(@constCast(target));
         },
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
