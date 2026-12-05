@@ -423,7 +423,7 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
 
         files = unit_test_shards.test_files(repo / "src")
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text({"alpha/a": 1}))
-        with self.assertRaisesRegex(PgsoError, "out of date"):
+        with self.assertRaisesRegex(PgsoError, "leaves out"):
             unit_tests.shard_filters(repo, (1, 2))
 
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
