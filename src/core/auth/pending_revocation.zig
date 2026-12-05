@@ -614,6 +614,19 @@ pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) bool {
     return keepIn(alloc, .of(source), tokens);
 }
 
+/// Keeps a sign-out's tokens without a lease, for when no request sends them
+/// now, such as when fx exits. The next `retry`, in this process or another,
+/// sends them. Returns whether they were kept; when they were not, the debug
+/// trace says why. Not for `.mcp`.
+pub fn keepUnleased(alloc: Allocator, source: Source, tokens: Tokens) bool {
+    const place: Place = .of(source);
+    keepAt(alloc, place, tokens, io_mod.milliTimestamp(), null) catch |err| {
+        debug_trace.logf("auth", "sign-out not kept source={t} err={s}", .{ place.source, @errorName(err) });
+        return false;
+    };
+    return true;
+}
+
 /// `keep`, at `place`.
 pub fn keepIn(alloc: Allocator, place: Place, tokens: Tokens) bool {
     const now_ms = io_mod.milliTimestamp();

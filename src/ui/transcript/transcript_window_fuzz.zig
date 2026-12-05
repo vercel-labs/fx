@@ -234,23 +234,12 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
     try driveCore(FuzzDraws{ .smith = smith });
 }
 
-/// A fuzz corpus entry: the draws `driveCore` reads, one little-endian u64
-/// each, as the fuzzer's input format holds them.
-fn corpusOf(comptime values: []const u64) []const u8 {
-    comptime {
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, index| std.mem.writeInt(u64, bytes[index * 8 ..][0..8], value, .little);
-        const final = bytes;
-        return &final;
-    }
-}
-
 test "the transcript window keeps the model's laws on arbitrary event sequences" {
     try std.testing.fuzz({}, fuzzCore, .{
         .corpus = &(.{
-            // A saved session, window 2: a turn with two blocks, a save, a
-            // compaction, the turn's end, then Ctrl+O scrolled older to the log.
-            comptime corpusOf(&.{ 1, 0, 0, 1, 12, 0, 4, 0, 4, 1, 6, 2, 7, 1, 11, 12, 1, 14, 1, 1 }),
+            // The draws `driveCore` reads, in order. A saved session, window 2: a turn with two blocks, a
+            // save, a compaction, the turn's end, then Ctrl+O scrolled older to the log.
+            comptime @import("fuzz_seed").sequence(.{ 1, 0, 0, 1, 12, 0, 4, 0, 4, 1, 6, 2, 7, 1, 11, 12, 1, 14, 1, 1 }),
         } ++ @import("fuzz_corpus").transcript_window.*),
     });
 }

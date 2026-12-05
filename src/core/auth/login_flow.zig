@@ -501,14 +501,21 @@ pub fn traceTeamCheck(index: usize, team: Team, tries: u8) void {
     const row = index + 1;
     switch (team.state) {
         .usable, .unchecked => {},
-        .refused => |refused| sign_in_trace.record(.team_check, true, "team={d} outcome=refused reason={t} http_status={d} tries={d}", .{ row, refused.reason, refused.http_status, tries }),
-        .busy => |busy| sign_in_trace.record(.team_check, true, "team={d} outcome=busy reason=passing http_status={d} tries={d}", .{ row, busy.http_status, tries }),
-        .needs_team_sign_in => |needs| sign_in_trace.record(.team_check, true, "team={d} outcome={s} reason={s} http_status=0 tries=0", .{
+        .refused => |refused| recordTeamCheck("team={d} outcome=refused reason={t} http_status={d} tries={d}", .{ row, refused.reason, refused.http_status, tries }),
+        .busy => |busy| recordTeamCheck("team={d} outcome=busy reason=passing http_status={d} tries={d}", .{ row, busy.http_status, tries }),
+        .needs_team_sign_in => |needs| recordTeamCheck("team={d} outcome={s} reason={s} http_status=0 tries=0", .{
             row,
             if (needs.saml) "needs_sso" else "needs_sign_in",
             limitedReason(team.listed.limited_by),
         }),
     }
+}
+
+/// Writes one `traceTeamCheck` row to the sign-in ring and to the debug
+/// trace, so `fx teams`, which has no `/trace`, keeps it in `FX_TRACE_LOG`.
+fn recordTeamCheck(comptime fmt: []const u8, args: anytype) void {
+    sign_in_trace.record(.team_check, true, fmt, args);
+    debug_trace.logf("auth", "team check " ++ fmt, args);
 }
 
 fn limitedReason(limited_by: team_readiness.LimitedBy) []const u8 {
@@ -769,6 +776,60 @@ fn addTeamToDevice(alloc: Allocator, device: *oauth.DeviceAuthorization, team_id
     device.verification_uri_complete = url;
 }
 
+/// The tokens of a sign-in that fx dropped after a cancel. The provider
+/// granted them, so the caller revokes them. Every field is owned.
+pub const DiscardedSignIn = struct {
+    access_token: []u8,
+    refresh_token: ?[]u8,
+    /// The fx login's issuer, or empty for a subscription.
+    issuer: []u8,
+    client_id: []u8,
+
+    pub fn copy(alloc: Allocator, access_token: []const u8, refresh_token: ?[]const u8, issuer: []const u8, client_id: []const u8) Allocator.Error!DiscardedSignIn {
+        const access = try alloc.dupe(u8, access_token);
+        errdefer secret.zeroAndFree(alloc, access);
+        const refresh = if (refresh_token) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (refresh) |value| secret.zeroAndFree(alloc, value);
+        const owned_issuer = try alloc.dupe(u8, issuer);
+        errdefer alloc.free(owned_issuer);
+        return .{ .access_token = access, .refresh_token = refresh, .issuer = owned_issuer, .client_id = try alloc.dupe(u8, client_id) };
+    }
+
+    /// The tokens a completion holds, or null when it holds none, such as a
+    /// team sign-in that already revoked its login.
+    fn ofCompletion(alloc: Allocator, completion: *const SignInCompletion) Allocator.Error!?DiscardedSignIn {
+        return switch (completion.*) {
+            .vercel => |selection| if (selection.session) |session|
+                try copy(alloc, session.access_token, session.refresh_token, session.issuer, session.client_id)
+            else
+                null,
+            .chatgpt => |session| try copy(alloc, session.access_token, session.refresh_token, "", ""),
+            .grok => |session| try copy(alloc, session.access_token, session.refresh_token, "", ""),
+            .google => |account| try copy(alloc, account.access_token, account.refresh_token, "", account.client_id),
+        };
+    }
+
+    /// What `pending_revocation` keeps to revoke these tokens for `source`,
+    /// or null when they cannot be revoked: every source needs the refresh
+    /// token. The result borrows from `self`.
+    pub fn keptTokens(self: *const DiscardedSignIn, source: pending_revocation.Source) ?pending_revocation.Tokens {
+        const refresh = self.refresh_token orelse return null;
+        return switch (source) {
+            .fx_login => .{ .refresh_token = refresh, .access_token = self.access_token, .issuer = self.issuer, .client_id = self.client_id },
+            .codex, .grok, .google => .{ .refresh_token = refresh },
+            .mcp => null,
+        };
+    }
+
+    pub fn deinit(self: *DiscardedSignIn, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.access_token);
+        if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        alloc.free(self.issuer);
+        alloc.free(self.client_id);
+        self.* = undefined;
+    }
+};
+
 pub const SignInRuntime = struct {
     const Self = @This();
 
@@ -789,6 +850,13 @@ pub const SignInRuntime = struct {
     /// that waits for this sign-in can tell the login it saved, before its
     /// team is chosen, from one another fx process saved. Guarded by `mutex`.
     saved_token_digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
+    /// A token the poll got after a cancel (`LoginPollDeps.granted_after_cancel`).
+    /// Only the worker writes it, until `cancel` joins the worker.
+    granted_after_cancel: ?oauth.TokenSet = null,
+    /// The tokens of the sign-in that a cancel dropped, until
+    /// `takeDiscarded`. Only the worker writes it, until `cancel` joins the
+    /// worker.
+    discarded: ?DiscardedSignIn = null,
 
     /// Starts an fx login sign-in. On native hosts the issuer discovery and
     /// device-code request run on the sign-in worker, so the input loop never
@@ -910,6 +978,7 @@ pub const SignInRuntime = struct {
             if (deps.deinit_ctx) |deinit_ctx| deinit_ctx(deps.ctx, alloc);
             return false;
         }
+        self.dropDiscarded(alloc);
         self.state = .polling;
         self.failure = null;
         self.flow = prepared;
@@ -918,6 +987,7 @@ pub const SignInRuntime = struct {
         self.poll_state = poll_state;
         self.deps = deps;
         self.deps.poll.cancel_flag = &self.cancel_requested;
+        self.deps.poll.granted_after_cancel = &self.granted_after_cancel;
         self.cancel_requested.store(false, .seq_cst);
         self.mutex.unlock(io_mod.getIo());
 
@@ -955,8 +1025,72 @@ pub const SignInRuntime = struct {
         _ = self.cancel(alloc);
         if (self.completion) |*selection| selection.deinit(alloc);
         self.completion = null;
+        self.dropDiscarded(alloc);
         self.failure = null;
         self.state = .idle;
+    }
+
+    /// Hands over the tokens of the sign-in that a cancel dropped, for the
+    /// caller to revoke. Call it after `cancel`, which ends the worker.
+    pub fn takeDiscarded(self: *Self) ?DiscardedSignIn {
+        const discarded = self.discarded;
+        self.discarded = null;
+        return discarded;
+    }
+
+    /// Keeps the tokens of the sign-in that a cancel dropped, without a lease,
+    /// so the next `fx login`, `fx logout`, or TUI start revokes them. For a
+    /// caller that exits next, such as a CLI sign-in. Call it after `cancel`.
+    pub fn keepDiscarded(self: *Self, alloc: Allocator, source: pending_revocation.Source) void {
+        var discarded = self.takeDiscarded() orelse return;
+        defer discarded.deinit(alloc);
+        if (comptime host_target.is_wasm) return;
+        const tokens = discarded.keptTokens(source) orelse {
+            debug_trace.logf("auth", "cancelled sign-in tokens not kept source={t} reason=unrevocable", .{source});
+            return;
+        };
+        const kept = pending_revocation.keepUnleased(alloc, source, tokens);
+        debug_trace.logf("auth", "cancelled sign-in tokens kept to revoke later source={t} kept={}", .{ source, kept });
+    }
+
+    fn dropDiscarded(self: *Self, alloc: Allocator) void {
+        if (self.granted_after_cancel) |*token| token.deinit(alloc);
+        self.granted_after_cancel = null;
+        if (self.discarded) |*discarded| {
+            debug_trace.logf("auth", "sign-in dropped granted tokens reason=not_taken", .{});
+            discarded.deinit(alloc);
+        }
+        self.discarded = null;
+    }
+
+    /// Keeps a copy of a token set's secrets that a cancel dropped, for the
+    /// caller to revoke. On the worker.
+    fn keepDiscardedToken(self: *Self, alloc: Allocator, flow: *const PreparedLogin, token: *const oauth.TokenSet) void {
+        if (self.discarded != null or token.access_token.len == 0) return;
+        self.discarded = DiscardedSignIn.copy(alloc, token.access_token, token.refresh_token, flow.metadata.issuer, flow.client_id) catch {
+            debug_trace.logf("auth", "sign-in dropped granted tokens after cancel reason=out_of_memory", .{});
+            return;
+        };
+        debug_trace.logf("auth", "sign-in kept granted tokens after cancel to revoke them", .{});
+    }
+
+    /// `keepDiscardedToken` for a completion, which holds the tokens once
+    /// the provider's completion took them out of the token set.
+    fn keepDiscardedCompletion(self: *Self, alloc: Allocator, completion: *const SignInCompletion) void {
+        if (self.discarded != null) return;
+        self.discarded = DiscardedSignIn.ofCompletion(alloc, completion) catch {
+            debug_trace.logf("auth", "sign-in dropped granted tokens after cancel reason=out_of_memory", .{});
+            return;
+        };
+        if (self.discarded != null) debug_trace.logf("auth", "sign-in kept granted tokens after cancel to revoke them", .{});
+    }
+
+    /// Moves the token the poll got after a cancel into `discarded`.
+    fn keepGrantedAfterCancel(self: *Self, alloc: Allocator, flow: *const PreparedLogin) void {
+        var token = self.granted_after_cancel orelse return;
+        self.granted_after_cancel = null;
+        defer token.deinit(alloc);
+        self.keepDiscardedToken(alloc, flow, &token);
     }
 
     pub fn snapshot(self: *const Self) SignInSnapshot {
@@ -1100,6 +1234,7 @@ pub const SignInRuntime = struct {
             &prompt,
             self.deps.poll,
         ) catch |err| {
+            self.keepGrantedAfterCancel(alloc, flow);
             self.publishFailure(err);
             return;
         };
@@ -1130,6 +1265,7 @@ pub const SignInRuntime = struct {
             self.deps.poll,
             poll_state,
         ) catch |err| {
+            self.keepGrantedAfterCancel(alloc, flow);
             self.publishFailure(err);
             return;
         };
@@ -1150,6 +1286,7 @@ pub const SignInRuntime = struct {
         };
         if (self.cancel_requested.load(.seq_cst)) {
             debug_trace.logf("auth", "sign-in discarded token after cancel", .{});
+            self.keepDiscardedToken(alloc, flow, token);
             return;
         }
         var transport: oauth_transport.Cancellable = .{ .inner = self.deps.oauth_transport, .cancel_flag = &self.cancel_requested };
@@ -1161,6 +1298,8 @@ pub const SignInRuntime = struct {
             flow.client_id,
             token,
         ) catch |err| {
+            // A completion that a cancel stopped leaves the tokens in `token`.
+            if (self.cancel_requested.load(.seq_cst)) self.keepDiscardedToken(alloc, flow, token);
             self.publishFailure(err);
             return;
         };
@@ -1170,6 +1309,7 @@ pub const SignInRuntime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .polling or self.cancel_requested.load(.seq_cst)) {
             debug_trace.logf("auth", "sign-in discarded session after cancel state={t}", .{self.state});
+            self.keepDiscardedCompletion(alloc, &completion);
             return;
         }
         self.deps.save(self.deps.ctx, alloc, completion) catch |err| {
@@ -1331,14 +1471,19 @@ fn completeTeamSignIn(
     sign_in_trace.record(.team_sso, !team_readiness.savesNewLogin(plan), "outcome=signed_in plan={t}", .{plan});
     if (team_readiness.savesNewLogin(plan)) return .{ .vercel = selection };
 
-    var session = selection.session.?;
-    selection.session = null;
-    defer session.deinit(alloc);
-    revokeLoggedOutSession(alloc, transport, session) catch |err| {
+    revokeLoggedOutSession(alloc, transport, selection.session.?) catch |err| {
         if (err == error.OutOfMemory) return err;
-        debug_trace.logf("auth", "team sign-in login not revoked err={s}", .{@errorName(err)});
+        // A cancel stops the revocation too, so the session stays in the
+        // completion, and the sign-in hands it to its caller to revoke.
+        if (context.cancel_flag.load(.seq_cst)) return .{ .vercel = selection };
+        // A revocation that could work later is kept for the next start.
+        const kept = pending_revocation.retryable(err) and pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(selection.session.?));
+        debug_trace.logf("auth", "team sign-in login not revoked err={s} kept={}", .{ @errorName(err), kept });
         sign_in_trace.record(.team_sso, true, "outcome=revoke_failed", .{});
     };
+    var session = selection.session.?;
+    selection.session = null;
+    session.deinit(alloc);
     return .{ .vercel = selection };
 }
 
@@ -1408,10 +1553,20 @@ pub fn runLogin(
     );
     defer token.deinit(alloc);
 
-    var teams = try fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer);
+    // Until the session takes the tokens, a cancel, a hang-up, or a team list
+    // that fails leaves a granted login that nothing saves: keep it for the
+    // next fx login, fx logout, or start to revoke, as a stopped subscription
+    // sign-in does.
+    var teams = fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer) catch |err| {
+        keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
+        return err;
+    };
     defer freeTeams(alloc, &teams);
     const saved_team = savedLoginTeam(alloc, teams.items);
-    const selected_team_index = try selectTeam(alloc, teams.items, if (saved_team) |team| team.id else null);
+    const selected_team_index = selectTeam(alloc, teams.items, if (saved_team) |team| team.id else null) catch |err| {
+        keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
+        return err;
+    };
     const selected_team = if (selected_team_index) |index| &teams.items[index] else null;
 
     const now_ms = io_mod.milliTimestamp();
@@ -1429,6 +1584,20 @@ pub fn runLogin(
         debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
         return signInPersistenceError(err);
     };
+}
+
+/// Keeps a granted fx login that `runLogin` stops before it saves, unleased,
+/// so the next fx login, fx logout, or TUI start revokes it at once
+/// (`pending_revocation.keepUnleased`).
+fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []const u8, client_id: []const u8, err: anyerror) void {
+    const refresh = token.refresh_token orelse return;
+    const kept = pending_revocation.keepUnleased(alloc, .fx_login, .{
+        .refresh_token = refresh,
+        .access_token = token.access_token,
+        .issuer = issuer,
+        .client_id = client_id,
+    });
+    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
 }
 
 /// The team a new fx login starts on, so signing in again keeps the person's
@@ -1778,6 +1947,9 @@ pub const LoginPollDeps = struct {
     is_cancelled: *const fn (?*anyopaque) bool = neverCancelled,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     request_timeout_ms: i64 = poll_request_timeout_ms,
+    /// Where a token the provider granted after a cancel goes, so its owner
+    /// can revoke it. Null drops it.
+    granted_after_cancel: ?*?oauth.TokenSet = null,
 };
 
 const LoginPollState = struct {
@@ -1866,6 +2038,13 @@ fn pollTokenStep(
         .success => |token| {
             if (pollCancelled(deps)) {
                 var owned = token;
+                if (deps.granted_after_cancel) |slot| {
+                    if (slot.* == null) {
+                        slot.* = owned;
+                        debug_trace.logf("auth", "sign-in poll kept granted token after cancel to revoke it", .{});
+                        return error.Cancelled;
+                    }
+                }
                 owned.deinit(alloc);
                 debug_trace.logf("auth", "sign-in poll discarded granted token after cancel", .{});
                 return error.Cancelled;
@@ -3689,6 +3868,10 @@ test "a team page over the first cap is asked for again with the full cap, and o
 const TeamSignInTransport = struct {
     teams_body: []const u8,
     revocations: usize = 0,
+    /// When set, a revocation sets this flag and fails, as Esc during it does.
+    cancel_on_revoke: ?*std.atomic.Value(bool) = null,
+    /// When set, a revocation fails with it, as a lost connection does.
+    revoke_error: ?anyerror = null,
 
     fn provider(self: *TeamSignInTransport) oauth_transport.Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -3702,6 +3885,11 @@ const TeamSignInTransport = struct {
             "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"https://vercel.test/revoke\"}"
         else if (std.mem.endsWith(u8, request.url, "/revoke")) body: {
             self.revocations += 1;
+            if (self.cancel_on_revoke) |flag| {
+                flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+            if (self.revoke_error) |err| return err;
             break :body "{}";
         } else return error.UnexpectedTestRequest;
         return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
@@ -3782,6 +3970,113 @@ test "a team sign-in checks its own team first, so a team past the list's checks
         }
     }
     try std.testing.expectEqual(@as(usize, 1), target_rows);
+}
+
+test "a team sign-in cancelled during its revocation leaves its login to the caller to revoke" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var transport: TeamSignInTransport = .{
+        .teams_body =
+        \\{"teams":[{"id":"team_saml","slug":"playground","name":"Playground","saml":{"enforced":true}}]}
+        ,
+        .cancel_on_revoke = &cancel_flag,
+    };
+    // AI Gateway refuses the team for the new login, so fx revokes it.
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} };
+    const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    defer TeamSignInContext.deinit(context, alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+
+    try std.testing.expect(transport.revocations > 0);
+    const session = completion.vercel.session orelse return error.TestExpectedSessionForCaller;
+    try std.testing.expectEqualStrings("access", session.access_token);
+}
+
+test "a team sign-in whose revocation fails keeps the login for the next start to revoke" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var transport: TeamSignInTransport = .{
+        .teams_body =
+        \\{"teams":[{"id":"team_saml","slug":"playground","name":"Playground","saml":{"enforced":true}}]}
+        ,
+        .revoke_error = error.ConnectionRefused,
+    };
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} };
+    const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    defer TeamSignInContext.deinit(context, alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+
+    try std.testing.expect(completion.vercel.session == null);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"refresh"});
+}
+
+test "a CLI sign-in keeps the tokens a cancel dropped, unleased, for the next start to revoke" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    runtime.discarded = try DiscardedSignIn.copy(alloc, "granted-access", "granted-refresh", "", "");
+    runtime.keepDiscarded(alloc, .codex);
+    try std.testing.expect(runtime.takeDiscarded() == null);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.codex), &.{"granted-refresh"});
+
+    // No lease holds it back, so a retry in this very process sends it.
+    const Revoker = struct {
+        sent: usize = 0,
+        fn run(raw: *const anyopaque, _: Allocator, tokens: pending_revocation.Tokens) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            try std.testing.expectEqualStrings("granted-refresh", tokens.refresh_token);
+            self.sent += 1;
+        }
+    };
+    var revoker: Revoker = .{};
+    const outcome = pending_revocation.retry(alloc, .codex, .{ .context = &revoker, .run = Revoker.run }, null);
+    try std.testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try std.testing.expectEqual(@as(usize, 1), revoker.sent);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.codex), &.{});
+}
+
+test "dropped sign-in tokens without a refresh token cannot be kept to revoke" {
+    const alloc = std.testing.allocator;
+    var without_refresh = try DiscardedSignIn.copy(alloc, "access", null, "https://vercel.test", "client");
+    defer without_refresh.deinit(alloc);
+    try std.testing.expect(without_refresh.keptTokens(.fx_login) == null);
+    var with_refresh = try DiscardedSignIn.copy(alloc, "access", "refresh", "https://vercel.test", "client");
+    defer with_refresh.deinit(alloc);
+    const fx_login = with_refresh.keptTokens(.fx_login).?;
+    try std.testing.expectEqualStrings("access", fx_login.access_token);
+    try std.testing.expectEqualStrings("https://vercel.test", fx_login.issuer);
+    try std.testing.expectEqualStrings("", with_refresh.keptTokens(.grok).?.access_token);
+    try std.testing.expect(with_refresh.keptTokens(.mcp) == null);
 }
 
 test "a team check that fails waits for every other check of its batch before it returns" {
@@ -4276,6 +4571,65 @@ test "VT-8(b) cancelling sign-in during an in-flight poll publishes and saves no
     try std.testing.expectEqual(@as(usize, 0), state.save_count.load(.seq_cst));
     try std.testing.expect(runtime.thread == null);
     try std.testing.expect(runtime.flow == null);
+}
+
+test "a sign-in cancelled after the provider granted its tokens hands them over to revoke" {
+    const alloc = std.testing.allocator;
+    const Where = enum { poll, completion_stopped, after_completion };
+    const Cancels = struct {
+        where: Where,
+        cancel: *std.atomic.Value(bool),
+        done: std.atomic.Value(bool) = .init(false),
+        save_count: std.atomic.Value(usize) = .init(0),
+
+        fn of(raw: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw.?));
+        }
+
+        fn poll(raw: ?*anyopaque, poll_alloc: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            const self = of(raw);
+            // The person presses Esc while the provider grants the tokens.
+            if (self.where == .poll) {
+                self.cancel.store(true, .seq_cst);
+                self.done.store(true, .seq_cst);
+            }
+            return .{ .success = try testTokenSet(poll_alloc) };
+        }
+
+        fn complete(raw: ?*anyopaque, complete_alloc: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+            const self = of(raw);
+            defer self.done.store(true, .seq_cst);
+            self.cancel.store(true, .seq_cst);
+            if (self.where == .completion_stopped) return error.Cancelled;
+            return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
+        }
+
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+            _ = of(raw).save_count.fetchAdd(1, .seq_cst);
+        }
+    };
+    for ([_]Where{ .poll, .completion_stopped, .after_completion }) |where| {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        var cancels: Cancels = .{ .where = where, .cancel = &runtime.cancel_requested };
+        try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
+            .ctx = &cancels,
+            .poll = .{ .ctx = &cancels, .poll_device_token = Cancels.poll },
+            .complete = Cancels.complete,
+            .save = Cancels.save,
+        }));
+        try std.testing.expect(waitForAtomic(&cancels.done, 2000));
+        _ = runtime.cancel(alloc);
+
+        var discarded = runtime.takeDiscarded() orelse return error.TestExpectedDiscardedTokens;
+        defer discarded.deinit(alloc);
+        try std.testing.expectEqualStrings("access", discarded.access_token);
+        try std.testing.expectEqualStrings("refresh", discarded.refresh_token.?);
+        try std.testing.expectEqualStrings("https://vercel.test", discarded.issuer);
+        try std.testing.expectEqualStrings("client", discarded.client_id);
+        try std.testing.expect(runtime.takeDiscarded() == null);
+        try std.testing.expectEqual(@as(usize, 0), cancels.save_count.load(.seq_cst));
+    }
 }
 
 test "VT-8(c) cancelled sign-in is reaped before a second flow completes" {

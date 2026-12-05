@@ -45,6 +45,11 @@ NAMED_FILES = (
     "src/core/mods/pins.zig",
     "src/core/mods/manifest.zig",
     "src/core/tooling/toolbox.zig",
+    "src/core/shared/net_proxy.zig",
+    "src/core/shared/ipv6_loopback.zig",
+    "src/mcp/host.zig",
+    "src/core/shared/net_connect.zig",
+    "src/tools/web/http_fetch.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -117,7 +122,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -613,6 +618,37 @@ class ScanTests(unittest.TestCase):
                 repo.write({f"{folder}/plan.zig": '    // std.debug.print in a note\ntest "x" {\n    std.debug.print("x", .{});\n}\n'})
                 self.assertEqual(0, repo.check(name).returncode)
 
+    def test_code_before_the_first_test_on_its_line_is_above_the_tests(self) -> None:
+        # The deep review of #4260: the scan dropped the whole line where the
+        # first top-level test starts, so the code before it went unchecked.
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            for text, shown in (
+                ('var bad: u32 = 0; test "t" {}\n', 'var bad: u32 = 0; test "t" {}'),
+                ('const std = @import("std");\nconst io = std.Io; test "t" {}\n', 'const io = std.Io; test "t" {}'),
+            ):
+                with self.subTest(name, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({f"{folder}/plan.zig": text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
+            # Code in the test or after it on that line is the test's. The
+            # test starts at a byte, so text of many bytes for each character
+            # before it moves it on no further.
+            for text in (
+                'const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n',
+                'test "t" {} var late: u8 = 0;\n',
+                'const std = @import("std");\nconst s = "' + "\u00e9" * 30 + '"; test "t" { _ = std.Io; }\n',
+            ):
+                with self.subTest(name, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({f"{folder}/plan.zig": text})
+                    result = repo.check(name)
+                    self.assertEqual(0, result.returncode, result.stderr)
+
     def test_the_indexer_never_starts_a_process(self) -> None:
         repo = Repo(self)
         repo.write({"src/core/indexer/walk.zig": 'test "x" {\n    // fork(\n}\n', "src/tools/filesystem/glob_files.zig": "const c = std.process.Child;\n"})
@@ -620,6 +656,29 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/core/indexer/walk.zig:2:     // fork(", result.stderr)
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
+
+
+    def test_a_request_opened_past_net_proxy_open_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/gateway/send.zig": "fn send(client: *Client) !void {\n    var req = try client.request(.POST, uri, .{});\n    _ = try client.fetch(.{ .location = .{ .url = url } });\n    _ = posix.system.connect(fd, &addr, len);\n    try std.Io.net.HostName.lookup(host, io, &queue, .{});\n    try std.posix.connect(fd, addr, len);\n    var other = try client.request(verb, uri, .{}, .{});\n    _ = try writer.request(out, id, \"tools/list\", meta);\n}\n",
+                "src/core/shared/net_proxy.zig": "    return client.request(method, uri, through);\n",
+                "src/gateway/fake.zig": 'test "x" {\n    return client.request(method, uri, options);\n}\n',
+            }
+        )
+        result = repo.check("request-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/gateway/send.zig:2:     var req = try client.request(.POST, uri, .{});", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:3:     _ = try client.fetch(.{ .location = .{ .url = url } });", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:4:     _ = posix.system.connect(fd, &addr, len);", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:5:     try std.Io.net.HostName.lookup(host, io, &queue, .{});", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:6:     try std.posix.connect(fd, addr, len);", result.stderr)
+        self.assertIn(b"src/gateway/send.zig:7:     var other = try client.request(verb, uri, .{}, .{});", result.stderr)
+        # Another function named request, such as the MCP wire writer's, is no HTTP request.
+        self.assertNotIn(b"send.zig:8:", result.stderr)
+        self.assertNotIn(b"net_proxy.zig:", result.stderr)
+        self.assertNotIn(b"fake.zig", result.stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):
@@ -682,6 +741,10 @@ class NameFrontDoorTests(unittest.TestCase):
             "through a constant after a union field": 'const toolbox = @import("../tooling/toolbox.zig");\nconst U = union {\n    a: u8,\n    const tn = toolbox.tool_name;\n    fn f(n: []const u8) bool {\n        return std.mem.eql(u8, n, tn);\n    }\n};\n',
             "through an import after a field of the file": 'a: u8,\nconst tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
             "through a var with an alignment": 'const toolbox = @import("../tooling/toolbox.zig");\nvar own align(8) = toolbox.tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own);\n}\n',
+            # The deep review of #4260 found the ones below missed: a
+            # destructuring declaration declared no names.
+            "through the first name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = b;\n    return std.mem.eql(u8, n, a);\n}\n',
+            "through the last name of a destructuring var": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, var b = .{ "x", tb.tool_name };\n    _ = a;\n    _ = &b;\n    return std.mem.eql(u8, n, b);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
@@ -714,6 +777,9 @@ class NameFrontDoorTests(unittest.TestCase):
             "an import bound in another function": 'fn a(n: []const u8) bool {\n    const tb = @import("../tooling/toolbox.zig");\n    return tb.isCall(n);\n}\nfn b(tb: anytype, n: []const u8) bool {\n    const target = tb.tool_name;\n    return std.mem.eql(u8, n, target);\n}\n',
             "a constant bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8, n: []const u8) bool {\n    const copy = tn;\n    return std.mem.eql(u8, n, copy);\n}\n',
             "an eql that is not std's": 'const other = struct {\n    fn eql(comptime T: type, a: []const T, b: []const T) bool {\n        return a.len == b.len;\n    }\n};\nfn f(n: []const u8) bool {\n    return other.eql(u8, n, "toolbox");\n}\n',
+            # Each name of a destructuring declaration takes the element at
+            # its place, and only that one.
+            "another name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = a;\n    return std.mem.eql(u8, n, b);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):

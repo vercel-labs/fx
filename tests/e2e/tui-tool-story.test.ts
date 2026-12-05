@@ -210,6 +210,27 @@ const ARRAY_AND_PATTERN_WORDS: StoryStep[] = [
   { at: 5, text: "All five are done." },
 ];
 
+// zsh with extendedglob reads `x\ a=` and `1a=` as no assignment, so the
+// `(#qN)` after each is a glob qualifier whose `#` starts no comment, and ls
+// runs after it. bash rejects both lines, so their rows may show a failure.
+const NO_ARRAY_NAMES: StoryStep[] = [
+  { at: 0, calls: [sh("echo x\\ a=(#qN); ls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo 1a=(#qN); ls -la")] },
+  { at: 2, text: "Both names are done." },
+];
+
+// A blank or an operator that a `\` quotes is part of the word, so the `#` of
+// `x\ #y` and `x\;#y` starts no comment, and zsh with extendedglob reads the
+// `(#qN)` after `x\ ` and `x\;` as a glob qualifier. ls runs after each; bash
+// rejects the last two lines, so their rows may show a failure.
+const ESCAPED_DELIMITERS: StoryStep[] = [
+  { at: 0, calls: [sh("echo x\\ #notacomment; ls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo x\\;#notacomment; ls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("echo x\\ (#qN); ls -la")] },
+  { at: 3, text: "Case 4 next.", calls: [sh("echo x\\;(#qN); ls -la")] },
+  { at: 4, text: "All four words are done." },
+];
+
 // A `(` after a comment that ends in `\`, which opens a subshell in
 // arithmetic's `$( )`, and bash extglob patterns that hold only a blank, whose
 // `#` after the `)` starts no comment. bash runs echo, then ls.
@@ -1399,6 +1420,72 @@ test.skipIf(!tmuxAvailable() || !SHELL_TOOL_RUNS_BASH_4)(
     });
     sessions.push(resumed);
     await resumed.waitForText("All five are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a name after a quoted blank or with a digit first opens no array, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(NO_ARRAY_NAMES, {
+      prompt: "print the words",
+      finalText: "Both names are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `(#qN)` is a glob qualifier, so each row names echo, then ls,
+      // whether or not this shell runs it, and neither shows the command as
+      // written; a shell that refuses the line may quote it in its error.
+      expect(namedSteps(lines)).toEqual(Array(2).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
+      expect(rows.some((line) => line.includes("#qN"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both names are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a blank or an operator that a \\ quotes starts no comment or subshell after it, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ESCAPED_DELIMITERS, {
+      prompt: "print the words",
+      finalText: "All four words are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` and `(#qN)` is part of its word, so each row names echo,
+      // then ls, whether or not this shell runs it, and none shows the words
+      // after the `#`; a shell that refuses the line may quote it in its error.
+      expect(namedSteps(lines)).toEqual(Array(4).fill("echo, ls"));
+      const rows = withoutShellErrors(lines).filter((line) => line.startsWith("● "));
+      expect(rows.some((line) => line.includes("#qN") || line.includes("notacomment"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All four words are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,

@@ -521,6 +521,70 @@ test("fx logout google --disconnect posts refresh token to /revoke with no DPoP 
   expect(existsSync(revocationsPath)).toBe(false);
 }, TIMEOUT);
 
+test("fx logout google revokes the Google sign-outs that an earlier disconnect kept", async () => {
+  const home = createIsolatedTestHome("fx-google-logout-kept-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "kept@example.com", sub: "sub-kept" });
+  cleanups.push(() => google.stop());
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  google.setRevokeStatus(503);
+  const disconnect = await runFx(["logout", "google", "--disconnect"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(disconnect.code).toBe(0);
+  const revocationsPath = join(home, ".fx", "google-revocations.json");
+  expect(existsSync(revocationsPath)).toBe(true);
+  const failedCalls = google.revokeCalls.length;
+
+  google.setRevokeStatus(200);
+  const logout = await runFx(["logout", "google"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(logout.code).toBe(0);
+  expect(logout.stdout).toContain("No Google API key found.");
+  expect(google.revokeCalls.length).toBe(failedCalls + 1);
+  expect(google.revokeCalls.at(-1)!.token).toBe("1//fake-refresh-1");
+  expect(existsSync(revocationsPath)).toBe(false);
+}, TIMEOUT);
+
+test("fx logout google --disconnect with no saved session revokes the Google sign-outs that an earlier disconnect kept", async () => {
+  const home = createIsolatedTestHome("fx-google-disconnect-kept-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "kept-disconnect@example.com", sub: "sub-kept-disconnect" });
+  cleanups.push(() => google.stop());
+
+  const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+  expect((await login.closePromise).code).toBe(0);
+
+  google.setRevokeStatus(503);
+  const failed = await runFx(["logout", "google", "--disconnect"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(failed.code).toBe(0);
+  const revocationsPath = join(home, ".fx", "google-revocations.json");
+  expect(existsSync(revocationsPath)).toBe(true);
+  const failedCalls = google.revokeCalls.length;
+
+  google.setRevokeStatus(200);
+  const again = await runFx(["logout", "google", "--disconnect"], {
+    env: { HOME: home, ...google.env },
+    timeoutMs: TIMEOUT,
+  });
+  expect(again.code).toBe(0);
+  expect(again.stdout).toContain("No Google Account session found.");
+  expect(google.revokeCalls.length).toBe(failedCalls + 1);
+  expect(google.revokeCalls.at(-1)!.token).toBe("1//fake-refresh-1");
+  expect(existsSync(revocationsPath)).toBe(false);
+}, TIMEOUT);
+
 tmuxTest(
   "TUI /provider shows Sign in with Google (AI Ultra) before and Google AI Ultra plan with email after sign-in",
   async () => {

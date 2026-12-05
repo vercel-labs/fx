@@ -153,6 +153,7 @@ pub const Model = struct {
 
 pub const Error = ModelError || error{
     StoreFailed,
+    SessionPersistenceUncertain,
     NothingToCompact,
     EmptySummary,
     /// The compacted conversation code built breaks its own shape, a bug; it
@@ -330,7 +331,7 @@ fn foldable(previous: Compacted) bool {
 /// its rules, status and open entries still in force, word for word, the
 /// skills and MCP tools used, and of a turn it left in progress the user
 /// messages and exact text. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous);
     try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
@@ -1001,9 +1002,10 @@ fn tokens(texts: []const []const u8) usize {
 
 /// Saves one record unchanged. A number is never saved twice with different
 /// content.
-fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, OutOfMemory }!void {
+fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!void {
     compacted_records.save(alloc, store, id, content) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
         else => {
             trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
             return error.StoreFailed;

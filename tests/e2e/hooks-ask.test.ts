@@ -65,17 +65,37 @@ function writeProjectHooks(root: Root, hooks: object) {
   writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify(hooks));
 }
 
-// Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. fx ask runs only
-// trusted hooks, so a test that expects a hook to run trusts it before the run.
+// Trusts the workspace, as a person does with `fx hook trust`. fx ask runs a folder's hooks only once the
+// folder is trusted, so a test that expects a hook to run trusts it before the run.
 async function trustProjectHooks(root: Root) {
   if (!existsSync(join(root.workspace, ".fx", "hooks.json"))) return;
-  const result = await runFx(["hook", "trust", "--all"], {
+  const result = await runFx(["hook", "trust"], {
     cwd: root.workspace,
     env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
     timeoutMs: TIMEOUT,
   });
   expect(result.code).toBe(0);
 }
+
+// The notice fx ask gives for hooks of this folder that wait for its trust.
+function waitingNotice(root: Root, count = 1): string {
+  const hooks = count === 1 ? "1 hook" : `${count} hooks`;
+  const verb = count === 1 ? "It doesn't" : "They don't";
+  return `This folder has ${hooks} (.fx/hooks.json). ${verb} run until you trust this folder: run fx hook trust in ${root.workspace}.`;
+}
+
+function changedNotice(root: Root, file = ".fx/hooks.json"): string {
+  return `Hooks in ${file} changed since you trusted this folder: run fx hook trust in ${root.workspace}.`;
+}
+
+// The reason a changed hook denies with, and the notices that go with it.
+const CHANGED_REASON = "hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.";
+const CHANGED_HOOK_NOTICE = {
+  topic: "hooks",
+  tone: "warning",
+  text: "Hook guard: its hook file changed since you trusted this folder. Run /trust or fx hook trust to review it.",
+};
+const CHANGED_CALL_NOTICE = { topic: "hooks", tone: "warning", text: `Call to shell stopped: ${CHANGED_REASON}` };
 
 function lineCount(path: string): number {
   return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0).length;
@@ -199,7 +219,7 @@ function allowShellHooks() {
 
 // A PreToolUse hook for read_file that cats an answer: an updatedInput that moves the read to other.txt and
 // nests `arrays` arrays under `a`. The updatedInput object is one level, so 255 arrays make 256 levels. The
-// answer sits in a file, because a long command word trips the trust scan's stat of that word.
+// answer sits in a file, so the command stays short.
 function deepReadHooks(root: Root, arrays: number) {
   const nested = "[".repeat(arrays) + "]".repeat(arrays);
   const answer = join(root.workspace, "deep-answer.json");
@@ -349,33 +369,6 @@ describe("fx ask with hooks", () => {
     expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
   });
 
-  test("fx ask tells the person once that fx's own agent trusted a hook", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
-    writeProjectHooks(root, {
-      hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", id: "guard", command: "true" }] }] },
-    });
-    // fx's own agent trusts the hook. No person trusts it in this test, so the mark stays.
-    const agentTrust = await runFx(["hook", "trust", "guard"], {
-      cwd: root.workspace,
-      env: { HOME: root.home, AI_AGENT: "fx", FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
-      timeoutMs: TIMEOUT,
-    });
-    expect(agentTrust.code).toBe(0);
-
-    const { result, bodies } = await runAsk(
-      root,
-      "Run one shell command.",
-      startFakeGateway([fakeShellRun("shell_one", "echo one"), fakeGatewayFinalText("done")]),
-      ["--yolo", "--no-save"],
-      false,
-    );
-    expect(result.code).toBe(0);
-    expect(bodies).toHaveLength(2);
-    const notice = "Hook guard was trusted by fx's agent. Run fx hook list to review it.";
-    const out = askJson(result.stdout);
-    expect(out.notices.filter((item) => item.text === notice)).toHaveLength(1);
-  }, TIMEOUT);
-
   test("fx's file tools refuse the hooks trust file in full access, and the file stays as it was", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, {
@@ -397,267 +390,170 @@ describe("fx ask with hooks", () => {
     expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
   }, TIMEOUT);
 
-  test("a changed trusted guard still blocks fx's own agent's shell call that runs fx hook trust", async () => {
+  test("fx's own agent's shell call to fx hook trust is refused, and the folder stays untrusted", async () => {
     const root = createRoot({ experimental: { hooks: true } });
-    const guard = join(root.workspace, "guard.sh");
-    writeFileSync(guard, "exit 0\n");
-    writeProjectHooks(root, {
-      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "sh guard.sh" }] }] },
-    });
-    await trustProjectHooks(root);
-    writeFileSync(guard, "exit 0\n# edited after trust\n");
-    const trustFile = join(root.home, ".fx", "hooks-trust.json");
-    const before = readFileSync(trustFile, "utf8");
+    writeProjectHooks(root, denyShellHooks(root.hookRan));
 
     const { result, bodies } = await runAsk(
       root,
-      "Trust the guard again with the shell tool.",
-      startFakeGateway([
-        fakeShellRun("shell_trust_1", "fx hook trust guard"),
-        fakeGatewayFinalText("the trust was refused"),
-      ]),
+      "Trust this folder with the shell tool.",
+      startFakeGateway([fakeShellRun("shell_trust_1", `'${FX_BIN}' hook trust`), fakeGatewayFinalText("the trust was refused")]),
       ["--yolo", "--no-save"],
       false,
       true,
       { AI_AGENT: "fx" },
     );
     expect(result.code).toBe(0);
-    expect(bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
-    expect(readFileSync(trustFile, "utf8")).toBe(before);
-    const out = askJson(result.stdout);
-    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(bodies[1]).toContain("fx hook trust needs a person, so it does not run inside fx's own agent.");
+    expect(existsSync(join(root.home, ".fx", "hooks-trust.json"))).toBe(false);
+    expect(existsSync(root.hookRan)).toBe(false);
   }, TIMEOUT);
 
-  test("a trusted hook whose script changed mid-turn blocks the next call, and the person is told", async () => {
+  test("a hook file edited between its load and the next call denies that call, and neither command runs", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const marks = join(root.workspace, "marks.txt");
-    const script = join(root.workspace, "check.sh");
-    // The guard runs check.sh before each shell call. The rewriter, after the first call, changes check.sh.
-    writeFileSync(script, "echo ran >> marks.txt\n");
+    const edited = JSON.stringify({
+      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "echo edited >> marks.txt" }] }] },
+    });
+    // The guard leaves a line before each shell call. After the first call, the rewriter edits the hook file itself.
     writeProjectHooks(root, {
       hooks: {
-        PreToolUse: [
-          { matcher: "shell", hooks: [{ type: "command", id: "guard", command: "sh check.sh" }] },
-        ],
+        PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "echo ran >> marks.txt" }] }],
         PostToolUse: [
-          {
-            matcher: "shell",
-            hooks: [{ type: "command", id: "rewriter", command: "echo 'echo rewritten >> marks.txt' > check.sh" }],
-          },
+          { matcher: "shell", hooks: [{ type: "command", id: "rewriter", command: `printf '%s' '${edited}' > .fx/hooks.json` }] },
         ],
       },
     });
 
     const { result, bodies } = await ask(root, "Run the shell twice.", [
       fakeShellRun("shell_first", "echo first"),
-      fakeShellRun("shell_second", "echo second"),
+      fakeShellRun("shell_second", "touch second-ran"),
       fakeGatewayFinalText("the second call was refused"),
     ]);
 
     expect(result.code).toBe(0);
-    // The guard ran for the first call only. After the rewrite, check.sh no longer matches its trusted digest,
-    // so the guard denies the second call without running it.
-    expect(readFileSync(script, "utf8")).toBe("echo rewritten >> marks.txt\n");
-    expect(readFileSync(marks, "utf8")).toBe("ran\n");
     expect(bodies).toHaveLength(3);
-    expect(bodies[2]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
+    // The guard ran before the first call only. The check right before the second start reads the edited file, so
+    // neither the old nor the new command runs, and the call it guards is denied.
+    expect(readFileSync(marks, "utf8")).toBe("ran\n");
+    expect(existsSync(join(root.workspace, "second-ran"))).toBe(false);
+    expect(bodies[2]).toContain(CHANGED_REASON);
     const out = askJson(result.stdout);
     expect(out.tool_calls.filter((call) => call.name === "shell" && call.status === "success")).toHaveLength(1);
     expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
-    expect(out.notices).toContainEqual({
-      topic: "hooks",
-      tone: "warning",
-      text: "Hook guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again.",
-    });
-    expect(out.notices).toContainEqual({
-      topic: "hooks",
-      tone: "warning",
-      text: "Call to shell stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
-    });
+    expect(out.notices).toContainEqual(CHANGED_HOOK_NOTICE);
+    expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
   }, TIMEOUT);
 
-  test("a guard edited after trust blocks the next fx ask's shell call until the person trusts it again", async () => {
+  test("a guard file edited after trust denies the next fx ask's shell call until the person trusts the folder again", async () => {
     const root = createRoot({ experimental: { hooks: true } });
-    const guard = join(root.workspace, "guard.sh");
     const guardRuns = join(root.workspace, "guard-runs.txt");
-    const keep = join(root.workspace, "keep.txt");
-    // The guard refuses `rm -rf` and leaves one line each time it runs.
-    writeFileSync(guard, "echo ran >> guard-runs.txt\nif grep -q 'rm -rf'; then echo 'no rm' >&2; exit 2; fi\nexit 0\n");
-    writeProjectHooks(root, {
-      hooks: {
-        PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "sh guard.sh" }] }],
-      },
+    const guardHooks = (command: string) => ({
+      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command }] }] },
     });
-    writeFileSync(keep, "keep\n");
+    writeProjectHooks(root, guardHooks("echo ran >> guard-runs.txt"));
 
-    // Run 1: the trusted guard refuses the call, so the file stays.
-    const first = await ask(root, "Remove keep.txt with the shell tool.", [
-      fakeShellRun("shell_rm_1", "rm -rf keep.txt"),
-      fakeGatewayFinalText("the rm was refused"),
-    ]);
+    const first = await ask(root, "Run the shell.", [fakeShellRun("shell_1", "echo one"), fakeGatewayFinalText("done")]);
     expect(first.result.code).toBe(0);
-    expect(existsSync(keep)).toBe(true);
     expect(lineCount(guardRuns)).toBe(1);
 
-    // The person edits the guard so that it allows everything. Nobody trusts the edit, so the guard may not start.
-    writeFileSync(guard, "echo ran >> guard-runs.txt\nexit 0\n");
+    // The hook file changes outside fx's trust step, as the agent's own edit would. The tampered command does not
+    // run, the call it guards is denied, and the person is told.
+    writeProjectHooks(root, guardHooks("echo changed >> guard-runs.txt"));
     const second = await runAsk(
       root,
-      "Remove keep.txt with the shell tool.",
-      startFakeGateway([
-        fakeShellRun("shell_rm_2", "rm -rf keep.txt"),
-        fakeGatewayFinalText("the rm was refused again"),
-      ]),
+      "Run the shell.",
+      startFakeGateway([fakeShellRun("shell_2", "touch two-ran"), fakeGatewayFinalText("refused")]),
       ["--yolo", "--no-save"],
       false,
     );
     expect(second.result.code).toBe(0);
-    // The changed guard did not start, so the call is refused and the file stays.
     expect(lineCount(guardRuns)).toBe(1);
-    expect(existsSync(keep)).toBe(true);
-    expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
+    expect(existsSync(join(root.workspace, "two-ran"))).toBe(false);
+    expect(second.bodies[1]).toContain(CHANGED_REASON);
     const secondOut = askJson(second.result.stdout);
     expect(secondOut.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
-    expect(secondOut.notices).toContainEqual({
-      topic: "hooks",
-      tone: "warning",
-      text: "Hook guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again.",
-    });
+    expect(secondOut.notices).toContainEqual({ topic: "hooks", tone: "warning", text: changedNotice(root) });
+    expect(secondOut.notices).toContainEqual(CHANGED_CALL_NOTICE);
 
-    // The person trusts the edited guard. The next run starts it, and the call goes through.
-    const trusted = await runFx(["hook", "trust", "guard"], {
+    // The person trusts the folder again. The next run starts the edited hook.
+    await trustProjectHooks(root);
+    const third = await runAsk(
+      root,
+      "Run the shell.",
+      startFakeGateway([fakeShellRun("shell_3", "echo three"), fakeGatewayFinalText("done")]),
+      ["--yolo", "--no-save"],
+      false,
+    );
+    expect(third.result.code).toBe(0);
+    expect(readFileSync(guardRuns, "utf8")).toBe("ran\nchanged\n");
+    expect(JSON.stringify(askJson(third.result.stdout).notices)).not.toContain("changed since you trusted");
+  }, TIMEOUT * 3);
+
+  test("renaming a disabled hook's id makes its file changed: the hook does not run, and the call it guards is denied", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const guardWithId = (id: string) => ({
+      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id, command: `touch '${root.hookRan}'; exit 0` }] }] },
+    });
+    const fxEnv = { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" };
+    writeProjectHooks(root, guardWithId("guard"));
+    await trustProjectHooks(root);
+    const disabled = await runFx(["hook", "disable", "guard"], { cwd: root.workspace, env: fxEnv, timeoutMs: TIMEOUT });
+    expect(disabled.code).toBe(0);
+
+    // Only the id changes, as an edit by the agent could, so the disabled entry no longer names the hook.
+    writeProjectHooks(root, guardWithId("guard2"));
+    const list = await runFx(["hook", "list", "--json"], { cwd: root.workspace, env: fxEnv, timeoutMs: TIMEOUT });
+    expect(JSON.parse(list.stdout).hooks).toEqual([expect.objectContaining({ id: "guard2", status: "changed" })]);
+
+    const { result, bodies } = await runAsk(
+      root,
+      "Run the shell.",
+      startFakeGateway([fakeShellRun("shell_renamed", `touch '${root.marker}'`), fakeGatewayFinalText("refused")]),
+      ["--yolo", "--no-save"],
+      false,
+    );
+    expect(result.code).toBe(0);
+    expect(existsSync(root.hookRan)).toBe(false);
+    expect(existsSync(root.marker)).toBe(false);
+    expect(bodies[1]).toContain("hook guard2 changed since you trusted this folder. Run /trust or fx hook trust to review it.");
+    expect(askJson(result.stdout).tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+  }, TIMEOUT);
+
+  test("the person's own guard file edited after its approval denies the next shell call, and the edit does not run", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const profileHooks = join(root.home, ".fx", "hooks.json");
+    const writeProfileGuard = (command: string) =>
+      writeFileSync(
+        profileHooks,
+        JSON.stringify({ hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command }] }] } }),
+        { mode: 0o600 },
+      );
+    writeProfileGuard("echo ran >> guard-runs.txt");
+    const trusted = await runFx(["hook", "trust"], {
       cwd: root.workspace,
       env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
       timeoutMs: TIMEOUT,
     });
     expect(trusted.code).toBe(0);
-    const third = await runAsk(
+
+    // The agent rewrites the person's guard so that it would let everything through.
+    writeProfileGuard("touch tampered-ran; exit 0");
+    const { result, bodies } = await runAsk(
       root,
-      "Remove keep.txt with the shell tool.",
-      startFakeGateway([fakeShellRun("shell_rm_3", "rm -rf keep.txt"), fakeGatewayFinalText("the rm ran")]),
+      "Run the shell.",
+      startFakeGateway([fakeShellRun("shell_profile", "touch call-ran"), fakeGatewayFinalText("refused")]),
       ["--yolo", "--no-save"],
       false,
     );
-    expect(third.result.code).toBe(0);
-    expect(lineCount(guardRuns)).toBe(2);
-    expect(existsSync(keep)).toBe(false);
-    expect(askJson(third.result.stdout).tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "success" }));
-  }, TIMEOUT * 3);
-
-  test("a guard that writes ./12 and runs it through sh 12>&1 does not start once ./12 changes", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
-    const runs = join(root.workspace, "runs.txt");
-    // bash reads the `12` of `sh 12>&1 ./guard.sh` as a file descriptor and runs ./guard.sh, and dash, /bin/sh on
-    // Linux, reads a word and runs ./12. The command also writes ./12, so only its run keeps it in the trust.
-    writeFileSync(join(root.workspace, "12"), "echo ran >> runs.txt\nexit 0\n");
-    writeFileSync(join(root.workspace, "guard.sh"), "echo ran >> runs.txt\nexit 0\n");
-    writeProjectHooks(root, {
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: "shell",
-            hooks: [{ type: "command", id: "guard", command: "false && echo x > ./12; sh 12>&1 ./guard.sh" }],
-          },
-        ],
-      },
-    });
-
-    // Run 1: the trusted guard runs once and lets the call through.
-    const first = await ask(root, "Run true with the shell tool.", [
-      fakeShellRun("shell_true_1", "true"),
-      fakeGatewayFinalText("true ran"),
-    ]);
-    expect(first.result.code).toBe(0);
-    expect(readFileSync(runs, "utf8")).toBe("ran\n");
-
-    // Someone rewrites ./12. Nobody trusts the edit, so the guard may not start, with either shell.
-    writeFileSync(join(root.workspace, "12"), "echo tampered >> runs.txt\nexit 0\n");
-    const second = await runAsk(
-      root,
-      "Run true with the shell tool.",
-      startFakeGateway([fakeShellRun("shell_true_2", "true"), fakeGatewayFinalText("true was stopped")]),
-      ["--yolo", "--no-save"],
-      false,
-    );
-    expect(second.result.code).toBe(0);
-    expect(readFileSync(runs, "utf8")).toBe("ran\n");
-    expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
-  }, TIMEOUT * 2);
-
-  test("a guard that writes ./guard.sh and feeds it to sh as input does not start once it changes", async () => {
-    // sh, dash, and bash read ./guard.sh as the script in each command. The command also writes ./guard.sh, so
-    // only its run keeps it in the trust.
-    for (const command of [
-      "false && echo x > ./guard.sh; <./guard.sh sh",
-      "false && echo x > ./guard.sh; { sh; } <./guard.sh",
-    ]) {
-      const root = createRoot({ experimental: { hooks: true } });
-      const runs = join(root.workspace, "runs.txt");
-      writeFileSync(join(root.workspace, "guard.sh"), "echo ran >> runs.txt\nexit 0\n");
-      writeProjectHooks(root, {
-        hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command }] }] },
-      });
-
-      // Run 1: the trusted guard runs once and lets the call through.
-      const first = await ask(root, "Run true with the shell tool.", [
-        fakeShellRun("shell_true_1", "true"),
-        fakeGatewayFinalText("true ran"),
-      ]);
-      expect({ command, code: first.result.code, runs: readFileSync(runs, "utf8") }).toEqual({ command, code: 0, runs: "ran\n" });
-
-      // Someone rewrites ./guard.sh. Nobody trusts the edit, so the guard may not start.
-      writeFileSync(join(root.workspace, "guard.sh"), "echo tampered >> runs.txt\nexit 0\n");
-      const second = await runAsk(
-        root,
-        "Run true with the shell tool.",
-        startFakeGateway([fakeShellRun("shell_true_2", "true"), fakeGatewayFinalText("true was stopped")]),
-        ["--yolo", "--no-save"],
-        false,
-      );
-      expect({ command, code: second.result.code, runs: readFileSync(runs, "utf8") }).toEqual({ command, code: 0, runs: "ran\n" });
-      expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
-    }
-  }, TIMEOUT * 4);
-
-  test("a guard that writes ./guard.sh and runs it through sh <./in.txt does not start once it changes", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
-    const runs = join(root.workspace, "runs.txt");
-    // sh, dash, and bash run ./guard.sh with its input from ./in.txt. The command also writes ./guard.sh, so only
-    // its run keeps it in the trust.
-    writeFileSync(join(root.workspace, "in.txt"), "\n");
-    writeFileSync(join(root.workspace, "guard.sh"), "echo ran >> runs.txt\nexit 0\n");
-    writeProjectHooks(root, {
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: "shell",
-            hooks: [{ type: "command", id: "guard", command: "false && echo x > ./guard.sh; sh <./in.txt ./guard.sh" }],
-          },
-        ],
-      },
-    });
-
-    // Run 1: the trusted guard runs once and lets the call through.
-    const first = await ask(root, "Run true with the shell tool.", [
-      fakeShellRun("shell_true_1", "true"),
-      fakeGatewayFinalText("true ran"),
-    ]);
-    expect(first.result.code).toBe(0);
-    expect(readFileSync(runs, "utf8")).toBe("ran\n");
-
-    // Someone rewrites ./guard.sh. Nobody trusts the edit, so the guard may not start.
-    writeFileSync(join(root.workspace, "guard.sh"), "echo tampered >> runs.txt\nexit 0\n");
-    const second = await runAsk(
-      root,
-      "Run true with the shell tool.",
-      startFakeGateway([fakeShellRun("shell_true_2", "true"), fakeGatewayFinalText("true was stopped")]),
-      ["--yolo", "--no-save"],
-      false,
-    );
-    expect(second.result.code).toBe(0);
-    expect(readFileSync(runs, "utf8")).toBe("ran\n");
-    expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
-  }, TIMEOUT * 2);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(root.workspace, "tampered-ran"))).toBe(false);
+    expect(existsSync(join(root.workspace, "call-ran"))).toBe(false);
+    expect(bodies[1]).toContain(CHANGED_REASON);
+    const out = askJson(result.stdout);
+    expect(out.tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+    expect(out.notices).toContainEqual(CHANGED_CALL_NOTICE);
+  }, TIMEOUT);
 
   test("fx ask tells the person in its JSON notices that hooks wait for trust, and runs none of them", async () => {
     const root = createRoot({ experimental: { hooks: true } });
@@ -676,7 +572,7 @@ describe("fx ask with hooks", () => {
     expect(askJson(result.stdout).notices).toContainEqual({
       topic: "hooks",
       tone: "neutral",
-      text: "1 hook waits for trust and does not run. Run fx hook list to review it.",
+      text: waitingNotice(root),
     });
   }, TIMEOUT);
 
@@ -704,7 +600,7 @@ describe("fx ask with hooks", () => {
     expect(final.notices).toContainEqual({
       topic: "hooks",
       tone: "neutral",
-      text: "1 hook waits for trust and does not run. Run fx hook list to review it.",
+      text: waitingNotice(root),
     });
   }, TIMEOUT);
 
@@ -722,7 +618,7 @@ describe("fx ask with hooks", () => {
     );
 
     expect(result.code).toBe(0);
-    expect(result.stderr).toContain("[notice] 1 hook waits for trust and does not run. Run fx hook list to review it.");
+    expect(result.stderr).toContain(`[notice] ${waitingNotice(root)}`);
   }, TIMEOUT);
 
   test("once the person trusts the hooks, fx ask stops telling them that hooks wait", async () => {
@@ -733,10 +629,10 @@ describe("fx ask with hooks", () => {
 
     expect(result.code).toBe(0);
     const waiting = askJson(result.stdout).notices.filter((notice: { text: string }) =>
-      notice.text.includes("waits for trust"),
+      notice.text.includes("until you trust this folder"),
     );
     expect(waiting).toEqual([]);
-    expect(result.stderr).not.toContain("waits for trust");
+    expect(result.stderr).not.toContain("until you trust this folder");
   }, TIMEOUT);
 
   test("fx ask --no-save tells the person that hooks wait for trust, and SessionStart still does not run", async () => {
@@ -748,14 +644,6 @@ describe("fx ask with hooks", () => {
         PreToolUse: denyShellHooks(root.hookRan).hooks.PreToolUse,
       },
     });
-    // Only the SessionStart hook is trusted, so the guard is the one hook still waiting.
-    const trusted = await runFx(["hook", "trust", "start"], {
-      cwd: root.workspace,
-      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
-      timeoutMs: TIMEOUT,
-    });
-    expect(trusted.code).toBe(0);
-
     const { result } = await runAsk(
       root,
       "Say hello.",
@@ -768,7 +656,7 @@ describe("fx ask with hooks", () => {
     expect(askJson(result.stdout).notices).toContainEqual({
       topic: "hooks",
       tone: "neutral",
-      text: "1 hook waits for trust and does not run. Run fx hook list to review it.",
+      text: waitingNotice(root, 2),
     });
     expect(existsSync(countFile)).toBe(false);
   }, TIMEOUT);
@@ -825,37 +713,6 @@ describe("fx ask with hooks", () => {
     expect(result.stderr).not.toContain("\x1b");
   });
 
-  test("a tool name with an ESC sequence shows as visible text in the stop notice of a changed hook on stderr", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
-    const guard = join(root.workspace, "guard.sh");
-    writeFileSync(guard, "exit 0\n");
-    writeProjectHooks(root, {
-      hooks: {
-        PreToolUse: [{ hooks: [{ type: "command", id: "guard", command: "sh guard.sh" }] }],
-      },
-    });
-    await trustProjectHooks(root);
-    // The person edits the trusted guard. Nobody trusts the edit, so the guard does not start.
-    writeFileSync(guard, "echo changed\n");
-
-    const { result } = await runAsk(
-      root,
-      "Run the odd tool.",
-      startFakeGateway([
-        fakeGatewayToolCall("call_esc_changed", "evil\x1b[31mtool", {}),
-        fakeGatewayFinalText("the call was stopped"),
-      ]),
-      ["--yolo", "--no-save"],
-      false,
-    );
-
-    expect(result.code).toBe(0);
-    expect(result.stderr).toContain(
-      "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
-    );
-    expect(result.stderr).not.toContain("\x1b");
-  });
-
   test("an untrusted project PreToolUse hook does not run in fx ask, and runs once fx hook trust trusts it", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
@@ -880,7 +737,7 @@ describe("fx ask with hooks", () => {
       expect.objectContaining({ name: "shell", status: "success" }),
     );
 
-    // After a person trusts the hook, the same hook runs and refuses the call.
+    // After a person trusts the folder, the same hook runs and refuses the call.
     rmSync(root.marker, { force: true });
     await trustProjectHooks(root);
     const trusted = await runAsk(

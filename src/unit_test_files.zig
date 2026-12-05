@@ -94,6 +94,7 @@ test {
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
+    _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_host_config_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
@@ -429,6 +430,7 @@ test {
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/journal.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
+    _ = @import("core/runner/vercel/setup_retry.zig");
     _ = @import("core/runner/vercel/stream.zig");
     _ = @import("core/runner/vercel/sync.zig");
     _ = @import("core/runner/vercel/transport.zig");

@@ -1526,6 +1526,90 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
+    "fx login grok whose terminal closes after the grant keeps the tokens for the next start to revoke",
+    async () => {
+      const home = createIsolatedTestHome();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let userinfoAsked!: () => void;
+      const asked = new Promise<void>((resolve) => { userinfoAsked = resolve; });
+      const grok = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${grok.port}`;
+          // fx builds the sign-in page from the issuer: /oauth2/authorize.
+          if (url.pathname.endsWith("/authorize")) {
+            const callback = new URL(url.searchParams.get("redirect_uri")!);
+            callback.searchParams.set("code", "grok-code");
+            callback.searchParams.set("state", url.searchParams.get("state")!);
+            return Response.redirect(callback.toString(), 302);
+          }
+          if (url.pathname === "/token") {
+            return Response.json({ access_token: "grok-granted-access", refresh_token: "grok-granted-refresh", expires_in: 3600 });
+          }
+          if (url.pathname === "/userinfo") {
+            // xAI granted the tokens; fx asks for the account while its terminal closes.
+            userinfoAsked();
+            await held;
+            return Response.json({ sub: "acct_grok_cli" });
+          }
+          return Response.json({ authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token` });
+        },
+      });
+      // fx opens the sign-in page with `open` or `xdg-open`; these log it.
+      const bin = join(home, "opener-bin");
+      mkdirSync(bin, { recursive: true });
+      const opened = join(home, "opened.log");
+      for (const name of ["open", "xdg-open"]) {
+        writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\nexit 0\n`);
+        chmodSync(join(bin, name), 0o700);
+      }
+      try {
+        // A needle fx never prints: the helper closes the terminal at its
+        // 8 s deadline, well after the grant.
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["login", "grok"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          env: {
+            HOME: home,
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: undefined,
+            FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grok.port}`,
+            FX_TEST_GROK_TOKEN_URL: `http://127.0.0.1:${grok.port}/token`,
+            FX_TEST_GROK_USERINFO_URL: `http://127.0.0.1:${grok.port}/userinfo`,
+          },
+        });
+        const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
+        await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
+        // The browser follows the page to fx's callback; its answer can wait.
+        fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
+        // fx must ask for the account before its terminal closes.
+        const first = await Promise.race([asked.then(() => "userinfo"), run.then(() => "exit")]);
+        expect(first).toBe("userinfo");
+        const result = await run;
+        expect(result).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(false);
+        // The granted refresh token stays kept, for the next fx login, fx logout, or start to revoke.
+        expect(readFileSync(join(home, ".fx", "grok-revocations.json"), "utf8")).toContain("grok-granted-refresh");
+      } finally {
+        release();
+        grok.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
     "fx teams with stdin closed exits 129 with empty stderr and does not pick a team",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-hangup-")));
@@ -3407,6 +3491,67 @@ describe("cli: resumed token calibration", () => {
   // The provider's count the run's first request was calibrated with, as
   // its compaction decision traces it: "null" when it had none.
   const firstPriorInputTokens = (trace: string) => trace.match(/event=decision .*?prior_input_tokens=(\S+)/)?.[1];
+
+  // fx ask binds its AI Gateway connection pool whatever provider it starts
+  // on, so a resumed gateway session reuses one connection, as the terminal
+  // and fx acp do.
+  test(
+    "fx ask --resume of an AI Gateway session from a profile on another provider retries on one gateway connection",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      const unavailable = new Response(JSON.stringify({ error: { message: "provider temporarily unavailable" } }), {
+        status: 503,
+        headers: { "content-type": "application/json", "retry-after": "0" },
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("POOL_SEED_DONE"),
+        unavailable,
+        fakeGatewayFinalText("POOL_RESUME_DONE"),
+      ]);
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-pool-key",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const ask = async (args: string[], prompt: string) => {
+        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        return JSON.parse(stdout) as { session_id: string; answer?: string };
+      };
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ models: { gateway: FAKE_GATEWAY_MODEL }, session_titles: false }));
+        const first = await ask([], "Seed the gateway session.");
+        const seeded = gateway.completionConnectionCount();
+        // The profile now starts on another provider; the resumed session
+        // stays on AI Gateway.
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.4" }, session_titles: false }));
+        const resumed = await ask(["--resume", first.session_id], "Continue on the gateway.");
+        expect(JSON.stringify(resumed)).toContain("POOL_RESUME_DONE");
+        expect(gateway.requests).toHaveLength(3);
+        // The 503 and its retry share one connection.
+        expect(gateway.completionConnectionCount() - seeded).toBe(1);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT * 2,
+  );
 
   test(
     "fx ask --resume starts uncalibrated after a compaction that kept a turn and a failed request",
@@ -10044,6 +10189,8 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(pty.output()).not.toContain("Select a Vercel team");
       expect(pty.output()).not.toContain("Team [");
       expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      // Vercel granted the login before the team list; fx keeps it for the next start to revoke.
+      expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("picker-refresh-token");
     } finally {
       await pty?.dispose();
       issuer.stop();
@@ -10309,6 +10456,8 @@ describe("fx login Token Pass status", () => {
       expect(r.stderr).toContain("fx login: Vercel teams could not be loaded");
       expect(r.stdout).not.toContain("Signed in to Vercel.");
       expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      // The new login that fx did not save is kept for the next start to revoke.
+      expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("cli-refresh-token");
     } finally {
       gateway.stop();
       issuer.stop();

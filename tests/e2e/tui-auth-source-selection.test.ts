@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
@@ -547,8 +548,9 @@ function startFakeOAuth(
     /** Serves the team list in pages of this size, newest first, with
      * `pagination.next` for the `until` of the next page, as /v2/teams does. */
     teamsPageSize?: number;
-    /** The team list for a bearer token, so a SAML step-up can lift `limited`. */
-    teamsFor?: (authorization: string | null) => FakeTeam[];
+    /** The team list for a bearer token, so a SAML step-up can lift `limited`.
+     * A promise holds the answer until it settles. */
+    teamsFor?: (authorization: string | null) => FakeTeam[] | Promise<FakeTeam[]>;
     /** Each sign-in gets its own device code, and the token endpoint answers
      * authorization_pending until this approves the code, as a person does
      * in the browser. */
@@ -653,7 +655,7 @@ function startFakeOAuth(
         case "/v2/teams":
           if (options.teamsDelayMs) await Bun.sleep(options.teamsDelayMs);
           if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
-          if (options.teamsFor) return Response.json({ teams: options.teamsFor(request.headers.get("authorization")) });
+          if (options.teamsFor) return Response.json({ teams: await options.teamsFor(request.headers.get("authorization")) });
           if (options.teamsPageSize) {
             const all = options.teams ?? [];
             // Team i was created at (all.length - i), so the list is newest first.
@@ -737,10 +739,12 @@ function startFakeChatGptOAuth(
     contentType: string | null;
     body: string | null;
   }> = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const body = url.pathname === "/chatgpt/responses" || url.pathname === "/chatgpt/token" ||
           url.pathname === "/oauth/revoke"
@@ -803,7 +807,7 @@ function startFakeChatGptOAuth(
         );
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake OAuth server stopped"),
   });
   const baseUrl = `http://127.0.0.1:${server.port}`;
   return {
@@ -833,6 +837,7 @@ function startFakeChatGptOAuth(
     },
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -5107,12 +5112,14 @@ tmuxTest(
         },
       }),
     );
-    const trustRes = await runFx(["hook", "trust", "model-waiter"], {
+    // The person trusts the folder, which turns on its one hook.
+    const trustRes = await runFx(["hook", "trust", "--json"], {
       cwd: workspace,
       env: { HOME: home, AI_AGENT: undefined },
       timeoutMs: TIMEOUT,
     });
     expect(trustRes.code).toBe(0);
+    expect(JSON.parse(trustRes.stdout).trusted).toEqual(["model-waiter"]);
 
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
@@ -5246,10 +5253,10 @@ async function startRefusedCards(
   mkdirSync(join(workspace, ".fx"), { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
   writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
-  for (const id of ids) {
-    const trusted = await runFx(["hook", "trust", id], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
-    expect(trusted.code).toBe(0);
-  }
+  // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
+  const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+  expect(trusted.code).toBe(0);
+  expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   const tracePath = join(home, "trace.log");
@@ -5503,8 +5510,10 @@ tmuxTest(
         },
       }),
     );
-    const trusted = await runFx(["hook", "trust", "first-close-post"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    // The person trusts the folder, which turns on its one hook.
+    const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
     expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(["first-close-post"]);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     const tracePath = join(home, "trace.log");
@@ -11298,10 +11307,56 @@ tmuxTest(
 );
 
 tmuxTest(
+  "leaving /login while its team list loads redraws the provider rows when the late list is dropped, with no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-redraw-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teamsDelayMs: 2_000,
+      teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) => pane.includes("oauth") && pane.includes("api-key"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("loading teams...", TIMEOUT);
+
+    // Left leaves the team column before its list arrives. No other key is
+    // sent: the late list is dropped, and the provider rows replace the
+    // loading line on their own.
+    await session.sendKeys("Left");
+    await session.waitForPane(
+      (pane) =>
+        pane.includes("vercel") &&
+        pane.includes("codex") &&
+        pane.includes("grok") &&
+        !pane.includes("loading teams..."),
+      TIMEOUT,
+    );
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "keys in /login while its team list loads act on no row and fx keeps running",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-keys-"));
     stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
@@ -11310,7 +11365,9 @@ tmuxTest(
     });
     writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
 
-    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      FX_TRACE_SCOPES: "auth,provider",
+    });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/login");
     await session.waitForPane(
@@ -11354,6 +11411,10 @@ tmuxTest(
     await session.sendKeys("Escape");
     await session.sendKeys("C-u");
     await session.waitForComposer(TIMEOUT);
+    // Each ignored key names itself in the trace, so a dropped key is visible.
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("provider picker ignored navigate reason=loading_teams");
+    expect(trace).toContain("provider picker ignored tab reason=loading_teams");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -12938,15 +12999,17 @@ function fakeBrowserOpener(testHome: string): { env: Record<string, string>; log
  * Labs Team, which the old one could use, as a real step-up did.
  * `newLoginAnswer`: what AI Gateway answers for Internal Playground with the
  * new login once the sign-in lifts its limit. */
-async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, newLoginAnswer: number | "ok" = "ok") {
+async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, newLoginAnswer: number | "ok" = "ok", newLoginTeamsHeld?: Promise<void>) {
   let approved = false;
   const newLogin = (authorization: string | null) => authorization === `Bearer ${ACQUIRED_LOGIN_TOKEN}`;
   const limitedFor = (authorization: string | null) => !(ssoLiftsLimit && newLogin(authorization));
   const labsLimitedFor = (authorization: string | null) => labsLost && newLogin(authorization);
-  const teamsFor = (authorization: string | null): FakeTeam[] => [
+  const teamsNow = (authorization: string | null): FakeTeam[] => [
     limitedFor(authorization) ? { ...PLAYGROUND, limited: true, limitedBy: ["scope"], saml: { enforced: true } } : { ...PLAYGROUND, saml: { enforced: true } },
     labsLimitedFor(authorization) ? { ...LABS, limited: true, limitedBy: ["scope"], saml: { enforced: true } } : LABS,
   ];
+  const teamsFor = (authorization: string | null): FakeTeam[] | Promise<FakeTeam[]> =>
+    newLoginTeamsHeld && newLogin(authorization) ? newLoginTeamsHeld.then(() => teamsNow(authorization)) : teamsNow(authorization);
   const tempHome = mkdtempSync(join(tmpdir(), "fx-team-sso-opener-"));
   const opener = fakeBrowserOpener(tempHome);
   const started = await startTeamReadiness(
@@ -12954,7 +13017,7 @@ async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, new
       team_playground: (authorization) => (limitedFor(authorization) ? 401 : newLogin(authorization) ? newLoginAnswer : "ok"),
       team_labs: (authorization) => (labsLimitedFor(authorization) ? 401 : "ok"),
     },
-    teamsFor(null),
+    teamsNow(null),
     PLAYGROUND.id,
     { teamsFor, approveDeviceCode: () => approved },
     [],
@@ -13129,6 +13192,81 @@ tmuxTest("Esc during the SSO sign-in stops it, and a late approval changes nothi
   }
 }, 60_000);
 
+/** The fx login's revocations at the fake issuer: each one's token kind and
+ * whether it named a token the issuer granted. */
+function loginRevocations(): Array<{ tokenTypeHint: string; validForm: boolean }> {
+  return oauth!.requests.filter((request) => request.path === "/oauth/revoke").map((request) => (request as { revocation?: { tokenTypeHint: string; validForm: boolean } }).revocation!);
+}
+
+/** Esc while fx lists the teams with a login Vercel just granted: fx keeps
+ * the old login and revokes the new one at the issuer, without a notice. */
+async function cancelGrantedSignIn(approve: () => void, authPath: string, beforeAuth: string | null, release: () => void): Promise<void> {
+  await session!.waitForText("TEST-CODE", TIMEOUT);
+  approve();
+  await session!.waitForPane(() => oauth!.requests.some((request) => request.path === "/v2/teams" && request.authorization === `Bearer ${ACQUIRED_LOGIN_TOKEN}`), TIMEOUT);
+  await session!.sendKeys("Escape");
+  // The composer shows under the sign-in box too, so wait for the box to go
+  // before the team list answers, or the sign-in could finish first.
+  await session!.waitForPane((pane) => !pane.includes("TEST-CODE"), TIMEOUT);
+  await session!.waitForComposer(TIMEOUT);
+  release();
+  await session!.waitForPane(() => loginRevocations().length >= 2, TIMEOUT);
+  expect(loginRevocations().map((revocation) => revocation.tokenTypeHint).sort()).toEqual(["access_token", "refresh_token"]);
+  expect(loginRevocations().every((revocation) => revocation.validForm)).toBe(true);
+  if (beforeAuth === null) expect(existsSync(authPath)).toBe(false);
+  else expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  // Nothing stays kept once the issuer confirmed both revocations.
+  const kept = join(home!, ".fx", "auth-revocations.json");
+  await session!.waitForPane(() => !existsSync(kept) || !readFileSync(kept, "utf8").includes("acquired-refresh-token"), TIMEOUT);
+  const transcript = collapsedText(await session!.captureFullScrollback());
+  expect(transcript).not.toContain("remote revocation could not be confirmed");
+  expect(transcript).not.toContain("Signed in to Vercel.");
+  expect(transcript).not.toContain("Changed Vercel team");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}
+
+tmuxTest("Esc after Vercel granted an SSO sign-in revokes that new login and keeps the old one", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const { approve, authPath, beforeAuth, tempHome } = await startPlaygroundCase(true, false, "ok", held);
+  try {
+    await openTeamColumnFromLogin("labs-team");
+    await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
+    await session!.sendKeys("Up");
+    await session!.sendKeys("Enter");
+    await cancelGrantedSignIn(approve, authPath, beforeAuth, release);
+  } finally {
+    release();
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
+tmuxTest("Esc after Vercel granted a /login revokes the new login", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-login-cancel-granted-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let approved = false;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teamsFor: async () => { await held; return [SAVED_TEAM]; },
+    approveDeviceCode: () => approved,
+  });
+  try {
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await cancelGrantedSignIn(() => { approved = true; }, join(home, ".fx", "auth.json"), null, release);
+  } finally {
+    release();
+  }
+}, 60_000);
+
 tmuxTest("a team whose model list comes back unreadable is busy, not refused", async () => {
   const { authPath } = await startTeamReadiness({ team_saved: ["garbled"], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
@@ -13170,12 +13308,13 @@ tmuxTest("/login opens on a saved team past the first 128 teams and keeps it on 
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
-/** `fx teams` on a saved team that AI Gateway answers 503 for. */
-async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
+/** `fx teams` on a saved team that AI Gateway answers `status` (503 by
+ * default) for. */
+async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503) {
   home = mkdtempSync(join(tmpdir(), "fx-cli-teams-busy-"));
   gateway = startFakeGateway([], {
     models: (request) => new URL(request.url).searchParams.get("teamId") === "team_busy"
-      ? new Response("unavailable", { status: 503 })
+      ? new Response("unavailable", { status })
       : [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
   });
   oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
@@ -13208,8 +13347,9 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
     timeoutMs: TIMEOUT,
   });
   // The pick's own check keeps the HTTP status in the trace.
-  const traced = readFileSync(tracePath, "utf8").includes("team catalog failed category=gateway_unavailable http_status=503");
-  return { result, authPath, beforeAuth, settingsPath, traced };
+  const trace = readFileSync(tracePath, "utf8");
+  const traced = trace.includes("team catalog failed category=gateway_unavailable http_status=503");
+  return { result, authPath, beforeAuth, settingsPath, traced, trace };
 }
 
 test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
@@ -13221,6 +13361,16 @@ test("fx teams switches to a team AI Gateway is only busy for, with a warning", 
   expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
   expect(savedTeamId(authPath)).toBe("team_busy");
   expect(savedCredentialSource(home!)).toBe("fx_login");
+}, 60_000);
+
+test("fx teams writes the list check's refusal to FX_TRACE_LOG", async () => {
+  const { result, authPath, trace } = await runTeamsOnBusyTeam("gateway", 403);
+  // The list refuses the saved team, so Enter takes the team AI Gateway serves.
+  expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(result.stdout).toContain("Busy Team (busy-team) (no access");
+  expect(savedTeamId(authPath)).toBe("team_ok");
+  // The row names the team by its place in the list, never by its id or name.
+  expect(trace).toContain("team check team=1 outcome=refused reason=no_access http_status=403 tries=1");
 }, 60_000);
 
 test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {

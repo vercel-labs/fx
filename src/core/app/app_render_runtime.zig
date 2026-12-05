@@ -290,6 +290,17 @@ fn buildPendingCardProjection(
     };
 }
 
+/// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+fn hookStatusText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime @hasField(App, "hook_job")) {
+        const text = app.hook_job.statusText();
+        if (text.len > 0) return text;
+    }
+    if (comptime @hasField(App, "folder_trust")) return app.folder_trust.statusText();
+    return "";
+}
+
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
@@ -1104,7 +1115,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
-                .hook_status = if (comptime @hasField(App, "hook_job")) app.hook_job.statusText() else "",
+                .hook_status = hookStatusText(app),
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text

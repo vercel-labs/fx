@@ -1559,6 +1559,45 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
     });
   }, TIMEOUT * 3);
 
+  test("a user check answered 503 once is sent again, and the command runs remote", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      setup.api.faults.setupStatus = { user: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo after-retry", runner: "remote" }),
+        async (fixture) => {
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(run.elicitations).toHaveLength(1);
+          const users = setup.api.log.filter((entry) => entry.route === "user");
+          expect(users.map((entry) => entry.status).slice(0, 2)).toEqual([503, 200]);
+          const texts = toolTexts(fixture.gateway);
+          expect(texts).not.toContain("remote setup failed");
+          expect(texts).toContain("after-retry");
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("a create of fx-sandbox answered 503 is sent once and refused, and nothing runs", async () => {
+    await withSetup({ teams: [fakeTeam] }, async (setup) => {
+      setup.api.faults.setupStatus = { createProject: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo never", runner: "remote" }),
+        async (fixture) => {
+          await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
+          expect(toolTexts(fixture.gateway)).toContain("could not create project `fx-sandbox` (HTTP 503)");
+          expect(execEvents(fixture)).toEqual([]);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
   test("consent in repo A asks again in repo B, and a destination change asks again", async () => {
     await withSetup({ teams: [teamWithSandbox(fakeTeam), teamWithSandbox(fakeSecondTeam)] }, async (setup) => {
       await withSandboxFixture(
@@ -2899,6 +2938,50 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.code).toBe(0);
     expect(readFileSync(join(repo, "build.log"), "utf8")).toBe("changed\n");
     expect(result.stderr).toBe(ranLine(1));
+  }, TIMEOUT * 2);
+
+  // 70,000,000 bytes is past the 64 MiB limit on one file brought back (67,108,864 bytes).
+  const writeBigFile = (path: string) => `head -c 70000000 /dev/zero > ${path}`;
+
+  test("an ignored file over 64 MiB that was never pushed stays in the sandbox with no note (V9, N8)", async () => {
+    const repo = makeRepo("ignored-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await runRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`);
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(ranLine(0));
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("a file over 64 MiB that would come back stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("big");
+    git(repo, ["init", "-q"]);
+    try {
+      const result = await runRemote(repo, writeBigFile("big.bin"));
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "big.bin"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("an ignored file over 64 MiB under a bring-back root stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("root-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await spawnRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`, [], ["zig-out/bin"]).result;
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
   }, TIMEOUT * 2);
 
   test("a file changed on the Mac during the run stays as the Mac has it, and N9 counts it (V9, AC-12)", async () => {
