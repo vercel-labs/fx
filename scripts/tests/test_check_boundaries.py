@@ -612,6 +612,37 @@ class ScanTests(unittest.TestCase):
                 repo.write({f"{folder}/plan.zig": '    // std.debug.print in a note\ntest "x" {\n    std.debug.print("x", .{});\n}\n'})
                 self.assertEqual(0, repo.check(name).returncode)
 
+    def test_code_before_the_first_test_on_its_line_is_above_the_tests(self) -> None:
+        # The deep review of #4260: the scan dropped the whole line where the
+        # first top-level test starts, so the code before it went unchecked.
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            for text, shown in (
+                ('var bad: u32 = 0; test "t" {}\n', 'var bad: u32 = 0; test "t" {}'),
+                ('const std = @import("std");\nconst io = std.Io; test "t" {}\n', 'const io = std.Io; test "t" {}'),
+            ):
+                with self.subTest(name, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({f"{folder}/plan.zig": text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
+            # Code in the test or after it on that line is the test's. The
+            # test starts at a byte, so text of many bytes for each character
+            # before it moves it on no further.
+            for text in (
+                'const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n',
+                'test "t" {} var late: u8 = 0;\n',
+                'const std = @import("std");\nconst s = "' + "\u00e9" * 30 + '"; test "t" { _ = std.Io; }\n',
+            ):
+                with self.subTest(name, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({f"{folder}/plan.zig": text})
+                    result = repo.check(name)
+                    self.assertEqual(0, result.returncode, result.stderr)
+
     def test_the_indexer_never_starts_a_process(self) -> None:
         repo = Repo(self)
         repo.write({"src/core/indexer/walk.zig": 'test "x" {\n    // fork(\n}\n', "src/tools/filesystem/glob_files.zig": "const c = std.process.Child;\n"})
@@ -681,6 +712,10 @@ class NameFrontDoorTests(unittest.TestCase):
             "through a constant after a union field": 'const toolbox = @import("../tooling/toolbox.zig");\nconst U = union {\n    a: u8,\n    const tn = toolbox.tool_name;\n    fn f(n: []const u8) bool {\n        return std.mem.eql(u8, n, tn);\n    }\n};\n',
             "through an import after a field of the file": 'a: u8,\nconst tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
             "through a var with an alignment": 'const toolbox = @import("../tooling/toolbox.zig");\nvar own align(8) = toolbox.tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own);\n}\n',
+            # The deep review of #4260 found the ones below missed: a
+            # destructuring declaration declared no names.
+            "through the first name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = b;\n    return std.mem.eql(u8, n, a);\n}\n',
+            "through the last name of a destructuring var": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, var b = .{ "x", tb.tool_name };\n    _ = a;\n    _ = &b;\n    return std.mem.eql(u8, n, b);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
@@ -713,6 +748,9 @@ class NameFrontDoorTests(unittest.TestCase):
             "an import bound in another function": 'fn a(n: []const u8) bool {\n    const tb = @import("../tooling/toolbox.zig");\n    return tb.isCall(n);\n}\nfn b(tb: anytype, n: []const u8) bool {\n    const target = tb.tool_name;\n    return std.mem.eql(u8, n, target);\n}\n',
             "a constant bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8, n: []const u8) bool {\n    const copy = tn;\n    return std.mem.eql(u8, n, copy);\n}\n',
             "an eql that is not std's": 'const other = struct {\n    fn eql(comptime T: type, a: []const T, b: []const T) bool {\n        return a.len == b.len;\n    }\n};\nfn f(n: []const u8) bool {\n    return other.eql(u8, n, "toolbox");\n}\n',
+            # Each name of a destructuring declaration takes the element at
+            # its place, and only that one.
+            "another name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = a;\n    return std.mem.eql(u8, n, b);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):

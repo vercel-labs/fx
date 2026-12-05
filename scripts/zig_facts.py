@@ -48,6 +48,25 @@ class EqlCall:
 
 
 @dataclass(frozen=True)
+class Test:
+    """One top-level test: its first and last lines, and the byte it starts
+    at."""
+
+    first: int
+    last: int
+    start: int
+
+
+@dataclass(frozen=True)
+class Global:
+    """One container-level var: its line, and the byte its declaration
+    starts at."""
+
+    line: int
+    start: int
+
+
+@dataclass(frozen=True)
 class Facts:
     """What Zig reads in one file. `error` is set when Zig cannot parse it or
     rejects an @import path in it, and the other facts are then empty."""
@@ -55,8 +74,8 @@ class Facts:
     path: str
     error: str | None
     imports: tuple[tuple[int, str], ...] = ()
-    tests: tuple[tuple[int, int], ...] = ()
-    globals: tuple[int, ...] = ()
+    tests: tuple[Test, ...] = ()
+    globals: tuple[Global, ...] = ()
     eql: tuple[EqlCall, ...] = ()
     code: str | None = None
 
@@ -75,10 +94,12 @@ def zon_string(output: str, name: str) -> str | None:
     return None if match is None else string_value(match.group(1))
 
 
-# How long `zig env` and the one build of the tool may take. A Zig that
-# hangs, such as on a cache folder it cannot use, fails the check instead.
+# How long `zig env`, the one build of the tool, and one run of it may take.
+# A Zig that hangs, such as on a cache folder it cannot use, or a read that
+# waits, fails the check instead.
 ZIG_ENV_SECONDS = 60
 BUILD_SECONDS = 900
+READ_SECONDS = 300
 
 
 def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
@@ -105,14 +126,18 @@ def tool() -> Path:
     if env.returncode != 0:
         raise FactsError(f"zig env failed with status {env.returncode}: {reason(env.stderr)}")
     output = env.stdout.decode("utf-8", "surrogateescape")
-    cache, version = zon_string(output, "global_cache_dir"), zon_string(output, "version")
-    if cache is None or version is None:
+    named, version = zon_string(output, "global_cache_dir"), zon_string(output, "version")
+    if named is None or version is None:
         raise FactsError("zig env names no global cache folder or version")
+    # Zig reads a relative ZIG_GLOBAL_CACHE_DIR from the folder it runs in,
+    # this one, so the folder is fixed here once, and the build is told it:
+    # a build run elsewhere would read it from there instead.
+    cache = Path(os.path.abspath(named))
     try:
         key = hashlib.sha256(SOURCE.read_bytes() + b"\0" + version.encode("utf-8", "surrogateescape")).hexdigest()[:16]
     except OSError as error:
         raise FactsError(f"cannot read {SOURCE}: {error.strerror or error}") from None
-    binary = Path(cache) / "fx-zig-facts" / key / "zig_facts"
+    binary = cache / "fx-zig-facts" / key / "zig_facts"
     if not binary.is_file():
         try:
             binary.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +145,22 @@ def tool() -> Path:
             # same time never runs half a binary.
             with tempfile.TemporaryDirectory(dir=binary.parent) as scratch:
                 built = Path(scratch) / "zig_facts"
-                result = zig_run([zig, "build-exe", "-O", "ReleaseSafe", str(SOURCE), f"-femit-bin={built}"], BUILD_SECONDS, cwd=REPOSITORY)
+                # The build runs in its scratch folder with both caches named,
+                # so it writes nothing in the repository or the folder the
+                # check runs from.
+                command = [
+                    zig,
+                    "build-exe",
+                    "-O",
+                    "ReleaseSafe",
+                    str(SOURCE),
+                    f"-femit-bin={built}",
+                    "--global-cache-dir",
+                    str(cache),
+                    "--cache-dir",
+                    str(Path(scratch) / "cache"),
+                ]
+                result = zig_run(command, BUILD_SECONDS, cwd=scratch)
                 if result.returncode != 0:
                     raise FactsError(f"zig build-exe {SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
                 os.replace(built, binary)
@@ -142,7 +182,10 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
         output = Path(scratch) / "facts"
         listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in names))
         command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else [])
-        result = subprocess.run(command, capture_output=True)
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=READ_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise FactsError(f"{SOURCE.name} did not finish in {READ_SECONDS} s") from None
         if result.returncode != 0:
             raise FactsError(f"{SOURCE.name} failed with status {result.returncode}: {reason(result.stderr)}")
         lines = output.read_bytes().splitlines()
@@ -157,8 +200,8 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
             path,
             None,
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
-            tests=tuple((first, last) for first, last in entry["tests"]),
-            globals=tuple(entry["globals"]),
+            tests=tuple(Test(first, last, start) for first, last, start in entry["tests"]),
+            globals=tuple(Global(line, start) for line, start in entry["globals"]),
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
                 for number, in_test, values in entry["eql"]

@@ -81,9 +81,9 @@ class NoReach:
 class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`, and none declares a container-level variable, mutable
-    global state, when `globals` is set: above each file's first top-level
-    test when `until_test` is set, and in its code only, outside comments and
-    strings, when `code_only` is set."""
+    global state, when `globals` is set: before each file's first top-level
+    test, on its line too, when `until_test` is set, and in its code only,
+    outside comments and strings, when `code_only` is set."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
@@ -430,13 +430,19 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     tree.load(sources, code=rule.code_only)
     for source in sources:
         facts = tree.facts_of(source, code=rule.code_only)
-        lines = tree.text(source).split("\n")
-        # The code view keeps every line break, so its lines are the file's.
-        searched = facts.code.split("\n") if rule.code_only and facts.code is not None else lines
-        end = facts.tests[0][0] - 1 if rule.until_test and facts.tests else len(lines)
-        hits = {number for number, line in enumerate(searched[:end], start=1) if any(pattern.search(line) for pattern in patterns)}
+        text = tree.text(source)
+        lines = text.split("\n")
+        # The code view keeps every byte in its place, so its bytes and lines
+        # are the file's.
+        searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
+        # Above the tests is every byte before the first top-level test, so
+        # code on its line before it counts too.
+        first_test = facts.tests[0].start if facts.tests else None
+        end = first_test if rule.until_test and first_test is not None else len(searched)
+        above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
+        hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
-            hits |= {number for number in facts.globals if number <= end}
+            hits |= {variable.line for variable in facts.globals if variable.start < end}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
 
