@@ -30,10 +30,10 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
 
     emitThemesPack(b, wf, w);
     emitReviewPolicy(b, wf, w);
-    emitSingleFile(b, wf, w, "bring_back", "src/core/runner/vercel/bring_back.sh");
+    emitSingleFile(b, wf, w, "bring_back", "src/core/runner/vercel/bring_back_script.txt");
     emitPack(b, wf, w, "shell_capture", &.{
-        "src/core/terminal/capture_zsh.sh",
-        "src/core/terminal/capture_bash.sh",
+        "src/core/terminal/capture_zsh_script.txt",
+        "src/core/terminal/capture_bash_script.txt",
     });
 
     const root_file = wf.add("cold_blobs.zig", generated.written());

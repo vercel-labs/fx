@@ -1113,6 +1113,6 @@ test "the runner launch is /bin/sh -c with the exec text unchanged, without a lo
 }
 
 test "shell_resolver capture scripts inflate byte for byte" {
-    try std.testing.expectEqualStrings(@embedFile("capture_zsh.sh"), cold_blob.shell_capture.slice(0));
-    try std.testing.expectEqualStrings(@embedFile("capture_bash.sh"), cold_blob.shell_capture.slice(1));
+    try std.testing.expectEqualStrings(@embedFile("capture_zsh_script.txt"), cold_blob.shell_capture.slice(0));
+    try std.testing.expectEqualStrings(@embedFile("capture_bash_script.txt"), cold_blob.shell_capture.slice(1));
 }

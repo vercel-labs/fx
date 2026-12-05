@@ -2173,5 +2173,5 @@ test "a lock timeout ends the bring-back with its busy detail, and the pending r
 }
 
 test "bring_back raw template inflates byte for byte" {
-    try std.testing.expectEqualStrings(@embedFile("bring_back.sh"), cold_blob.bring_back.get());
+    try std.testing.expectEqualStrings(@embedFile("bring_back_script.txt"), cold_blob.bring_back.get());
 }
