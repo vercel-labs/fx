@@ -26,7 +26,7 @@ pub export fn __pgso_inflate_once(
                 state.store(2, .release);
                 return;
             },
-            else => unreachable,
+            else => @trap(),
         }
     }
 }
@@ -36,9 +36,10 @@ noinline fn inflateRaw(dst: []u8, src: []const u8) void {
     var input = std.Io.Reader.fixed(src);
     var decompress = flate.Decompress.init(&input, .raw, &.{});
     var output = std.Io.Writer.fixed(dst);
-    const written = decompress.reader.streamRemaining(&output) catch unreachable;
-    std.debug.assert(written == dst.len);
-    std.debug.assert(output.end == dst.len);
+    // Use `@trap` rather than `catch unreachable` so a corrupt payload never
+    // formats `@errorName` from inside the error-name inflater itself.
+    const written = decompress.reader.streamRemaining(&output) catch @trap();
+    if (written != dst.len or output.end != dst.len) @trap();
 }
 
 fn testDeflateRaw(alloc: std.mem.Allocator, plain: []const u8) ![]u8 {

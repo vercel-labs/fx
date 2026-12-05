@@ -2722,7 +2722,7 @@ class CompressPgsoBlobsTests(LlvmCase):
         subprocess.run([str(LLVM_BIN / "llvm-as"), str(driver_ll), "-o", str(driver_bc)], check=True)
 
         linked_bc = self.root / "e2e_linked.bc"
-        subprocess.run([str(llvm_link), str(inflate_bc), str(driver_bc), "-o", str(linked_bc)], check=True)
+        subprocess.run([str(llvm_link), str(driver_bc), str(inflate_bc), "-o", str(linked_bc)], check=True)
 
         r1, over_bc = self.run_pass("overlay-constants", linked_bc)
         self.assertEqual(0, r1.returncode, r1.stderr)
