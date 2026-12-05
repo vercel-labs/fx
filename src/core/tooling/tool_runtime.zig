@@ -12,6 +12,7 @@ const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const child_env = @import("../child_env/child_env.zig");
+const session_layout = @import("../session/session_layout.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -304,9 +305,12 @@ pub const Context = struct {
     agent_trace: ?agent_stream_provider.AgentTrace = null,
 
     /// The identity of the programs the tools start: `program_identity`, or
-    /// else the agent's own session, which is then the chat.
+    /// else the agent's own session, which is then the chat. Every agent's
+    /// programs also get the outer fx's chat (`session_layout.outerChat`).
     pub fn programIdentity(self: Context) child_env.Identity {
-        return self.program_identity orelse .{ .session_id = self.lifecycle_scope.session_id };
+        var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
+        identity.parent_session_id = session_layout.outerChat();
+        return identity;
     }
 
     /// Projects only the borrowed capabilities consumed by admission.

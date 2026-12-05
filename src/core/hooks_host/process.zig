@@ -14,6 +14,7 @@ const close_latch = @import("../shared/close_latch.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const test_markers = @import("../shared/test_markers.zig");
 const child_env = @import("../child_env/child_env.zig");
+const session_layout = @import("../session/session_layout.zig");
 
 /// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
@@ -56,9 +57,9 @@ pub fn run(
             else => return .{ .spawn_failed = try alloc.dupe(u8, "fx could not read its environment") },
         };
     defer env.deinit();
-    // No identity here, so a session id fx inherited from an outer fx is
-    // removed; the hooks engine's own entries, set next, give the event's.
-    try child_env.apply(&env, .{});
+    // Only the outer fx's chat here, so the session id fx inherited from that
+    // fx is removed; the hooks engine's own entries, set next, give the event's.
+    try child_env.apply(&env, .{ .parent_session_id = session_layout.outerChat() });
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
     // The door lists the group at once, so a signal handler or a close can
