@@ -5,7 +5,10 @@
 // never gets it. A turn that ends on its own with the steer untaken is not
 // reachable from the plain SDK (no yield without a journal, and a steer during
 // a reply is taken), so the core tests cover that case.
-// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now]
+// In withdraw-after-cancel mode the host takes the untaken steer back before
+// the next turn: withdraw_steer answers withdrawn, and no turn runs it
+// (sh-fx.md "Host steering").
+// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now,withdraw-after-cancel]
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -77,18 +80,22 @@ async function scenario(mode) {
 
   const turn = agent.prompt("start work");
   let steer = null;
+  let steerId = null;
   for await (const event of turn) {
     if (!steer && event.type === "text_delta" && event.delta === "before") {
-      steer = turn.steer(STEER).then(
+      const sent = turn.steer(STEER);
+      steerId = sent.id;
+      steer = sent.then(
         (value) => ({ outcome: "resolved", value }),
         (error) => ({ outcome: "rejected", message: error.message }),
       );
-      if (mode === "cancel-now") turn.cancel();
+      turn.cancel();
     }
   }
   const first = await turn.result;
   const steerOutcome = await steer;
   assert.ok(steer, `${mode}: the steer was never sent`);
+  const withdrawResult = mode === "withdraw-after-cancel" ? await turn.withdraw(steerId) : null;
 
   const next = agent.prompt("next please");
   let nextText = "";
@@ -103,20 +110,28 @@ async function scenario(mode) {
     mode,
     firstStopReason: first.stopReason,
     steerOutcome: steerOutcome.outcome,
+    withdrawResult,
     steerRequests,
     nextRequestHasSteer: lastBody.includes(STEER),
     requests: bodies.length,
   };
   console.log(JSON.stringify(report));
   assert.equal(steerOutcome.outcome, "resolved", `${mode}: the steer settles as accepted`);
-  assert.ok(steerRequests > 0, `${mode}: no model request carried the steer, so the steer was lost`);
-  assert.ok(report.nextRequestHasSteer, `${mode}: the next turn's request does not carry the steer`);
+  if (mode === "withdraw-after-cancel") {
+    assert.equal(withdrawResult, "withdrawn", `${mode}: no turn took the steer, so the withdraw takes it back`);
+    assert.equal(steerRequests, 0, `${mode}: a model request carried the withdrawn steer`);
+  } else {
+    assert.ok(steerRequests > 0, `${mode}: no model request carried the steer, so the steer was lost`);
+    assert.ok(report.nextRequestHasSteer, `${mode}: the next turn's request does not carry the steer`);
+  }
 
   await agent.close();
   server.close();
 }
 
-const modes = (process.argv[3] ?? "cancel-now").split(",");
+const known = new Set(["cancel-now", "withdraw-after-cancel"]);
+const modes = (process.argv[3] ?? [...known].join(",")).split(",");
+for (const mode of modes) if (!known.has(mode)) throw new Error(`unknown mode: ${mode}`);
 for (const mode of modes) await scenario(mode);
 clearTimeout(watchdog);
 console.log(`${backend}: test-plain-steer-next-turn passed`);
