@@ -14711,7 +14711,7 @@ test "handleKernelSteer refuses each bad steer with its code and text, and answe
     const not_open = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"hi\"}");
     try expectRefused(not_open, "\"code\":-32600", "No prompt is running");
 
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
     try expectRefused(
         try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"\"}"),
         "\"code\":-32602",
@@ -14742,7 +14742,7 @@ test "handleKernelSteer refuses each bad steer with its code and text, and answe
         "Steering text exceeds the 64 KiB limit",
     );
 
-    try session.steering.enqueueInput(alloc, "first", "in_1");
+    try session.turn.steering.enqueueInput(alloc, "first", "in_1");
     try expectRefused(
         try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"again\",\"id\":\"in_1\"}"),
         "\"code\":-32602",
@@ -14754,7 +14754,7 @@ test "handleKernelSteer refuses each bad steer with its code and text, and answe
     try std.testing.expect(std.mem.find(u8, accepted, "\"error\"") == null);
 
     // A full queue refuses the next steer. Fill it with steers until one is refused.
-    while (session.steering.enqueue(alloc, "x")) |_| {} else |_| {}
+    while (session.turn.steering.enqueue(alloc, "x")) |_| {} else |_| {}
     try expectRefused(
         try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"one more\"}"),
         "\"code\":-32600",
@@ -14782,8 +14782,8 @@ test "handleKernelHandoff marks the open turn's steering for handoff and answers
     var value = try acceptedInputTestSession(alloc, "s-handoff", null);
     value.journal = .{ .writer = &state.writer };
     const session = try openSession(&state, value, null);
-    session.steering.open(alloc);
-    try std.testing.expect(!session.steering.handoffPending());
+    session.turn.steering.open(alloc);
+    try std.testing.expect(!session.turn.steering.handoffPending());
 
     const handoff = jsonrpc.Message{
         .id = .{ .integer = 4 },
@@ -14792,7 +14792,7 @@ test "handleKernelHandoff marks the open turn's steering for handoff and answers
     };
     try handleKernelHandoff(&state, arena, &handoff);
     try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"result\":null") != null);
-    try std.testing.expect(session.steering.handoffPending());
+    try std.testing.expect(session.turn.steering.handoffPending());
 
     const before = frames.bytes.items.len;
     const unknown = jsonrpc.Message{
