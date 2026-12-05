@@ -14976,12 +14976,13 @@ test "a turn end that the close overtakes before it takes the session's lock is 
         // The refused end holds its thread until fx ends (`holdIfRefused`).
         var ending = EndOnThread{ .session = s, .end = end };
         const held = try ending.start();
-        defer _ = ending.finish() catch {};
+        defer ending.finish();
         try testing.expect(held);
         try testing.expectEqual(@as(usize, 1), Close.marked);
         try testing.expect(s.turn_open);
         try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
-        try testing.expectError(error.TurnEndHeld, ending.finish());
+        ending.finish();
+        try testing.expectError(error.TurnEndHeld, ending.result);
     }
 }
 
@@ -15051,7 +15052,7 @@ test "a resumed continuation that fails after the close began its marks, before 
     close_latch.beginMarks();
     var ending = EndOnThread{ .session = c, .end = .failed_continuation };
     try testing.expect(try ending.start());
-    defer _ = ending.finish() catch {};
+    defer ending.finish();
     try testing.expect(c.turn_open);
     try testing.expect(!c.turn_stale);
     // The refused drop holds once the session's lock is free, so the close
@@ -15059,7 +15060,8 @@ test "a resumed continuation that fails after the close began its marks, before 
     try testing.expectEqual(@as(usize, 1), closeOpenTurns());
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
     try testing.expectEqual(marks_before + 1, try countItems(t.store.manager, id, closing_type));
-    try ending.finish();
+    ending.finish();
+    try ending.result;
 }
 
 test "after the close's marks, closing a session whose turn is open holds and writes nothing" {
@@ -15147,18 +15149,20 @@ test "a session the close's marks skip still refuses an unfinished end: one busy
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, busy.id(), closing_type));
     var cancelling = EndOnThread{ .session = busy, .end = .cancel };
     try testing.expect(try cancelling.start());
-    defer _ = cancelling.finish() catch {};
+    defer cancelling.finish();
     try testing.expect(busy.turn_open);
     // The other session had no open turn to mark. A turn it starts after the
     // marks does not end unfinished either.
     try later.appendProgress(user, .{}, .{});
     var dropping = EndOnThread{ .session = later, .end = .drop };
     try testing.expect(try dropping.start());
-    defer _ = dropping.finish() catch {};
+    defer dropping.finish();
     try testing.expect(later.turn_open);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, later.id(), superseded_type));
-    try testing.expectError(error.TurnEndHeld, cancelling.finish());
-    try testing.expectError(error.TurnEndHeld, dropping.finish());
+    cancelling.finish();
+    dropping.finish();
+    try testing.expectError(error.TurnEndHeld, cancelling.result);
+    try testing.expectError(error.TurnEndHeld, dropping.result);
 }
 
 test "a turn end and the close's mark race: one comes first under the session's lock, never both" {
@@ -22124,13 +22128,12 @@ const EndOnThread = struct {
         return !self.returned.load(.seq_cst);
     }
 
-    /// Ends every hold, as only a test can, waits for the end, and returns
-    /// its result. A second call returns the same result.
-    fn finish(self: *EndOnThread) anyerror!void {
+    /// Ends every hold, as only a test can, and waits for the end, whose
+    /// result is then in `result`. A second call does nothing more.
+    fn finish(self: *EndOnThread) void {
         close_latch.resetForTest();
         if (self.thread) |thread| thread.join();
         self.thread = null;
-        return self.result;
     }
 };
 
