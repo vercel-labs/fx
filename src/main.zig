@@ -11099,6 +11099,8 @@ test "closing a subagent whose slot thread does not let go closes its session bu
     };
     try App.AgentsAppRuntime.visit(&app, child, opened, Attach.run);
     try std.testing.expect(child.agent.session_persistence.v2 != null);
+    // The subagent keeps its prompt cache warm while it waits.
+    try std.testing.expect(child.agent.session.cacheWarmer() != null);
 
     // The run's slot thread holds the subagent's worker and never lets go.
     child.bound.hold();
@@ -11107,9 +11109,12 @@ test "closing a subagent whose slot thread does not let go closes its session bu
     App.AgentsAppRuntime.dropHosted(&app, child);
 
     // It left the list and its session is closed, but its agent is not freed,
-    // since the slot thread may still read its worker.
+    // since the slot thread may still read its worker. Its warmer is closed,
+    // so no ping goes out for a closed subagent or after fx frees the
+    // providers its pings use.
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
     try std.testing.expect(child.agent.session_persistence.v2 == null);
+    try std.testing.expect(child.agent.session.cache_warmer == null);
     try std.testing.expect(child.agent.role == .subagent);
 
     // Once the slot lets go, the shutdown frees what the close kept.
