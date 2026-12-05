@@ -22,6 +22,7 @@ const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
 const prompt_handler = @import("prompt.zig");
+const catalog_update = @import("catalog_update.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
@@ -573,41 +574,20 @@ fn writeNewSessionResponse(
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
     setObserverHooks(state, observer_hooks);
-    try server.refreshModelCatalogForOptions(state);
+    // The reply never waits for the catalog; `catalog_update` sends what
+    // its load changes.
+    catalog_update.takeLanded(state);
+    var options: std.Io.Writer.Allocating = .init(alloc);
+    defer options.deinit();
+    try writeConfigOptions(&options.writer, state, activeConfigChoice(state));
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
     try out.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try writeProviderConfigOption(&out.writer, state.active_session.?.provider, state.configured_providers.definitions);
-        try out.writer.writeAll(",");
-    }
-    try writeModelConfigOption(
-        &out.writer,
-        state.active_session.?.model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try writeModeConfigOption(
-        &out.writer,
-        state.cfg.mode_registry,
-        state.active_session.?.mode,
-    );
-    if (effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeFastConfigOption(&out.writer, current);
-    }
-    if (ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeUltrafastConfigOption(&out.writer, current);
-    }
-    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
+    try out.writer.writeAll(",\"configOptions\":");
+    try out.writer.writeAll(options.writer.buffered());
+    try out.writer.writeAll(",\"modes\":{\"currentModeId\":");
     try writeJsonStr(state.active_session.?.mode, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.cfg.mode_registry);
@@ -619,6 +599,7 @@ fn writeNewSessionResponse(
 
     try sendAvailableCommandsForState(state, alloc, session_id);
     prompt_handler.sendStartupNotes(state, session_id);
+    catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -1244,38 +1225,19 @@ fn writeLoadSessionResponse(
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
-    try server.refreshModelCatalogForOptions(state);
+    // The reply never waits for the catalog; `catalog_update` sends what
+    // its load changes.
+    catalog_update.takeLanded(state);
+    var options: std.Io.Writer.Allocating = .init(alloc);
+    defer options.deinit();
+    var choice = activeConfigChoice(state);
+    choice.model = model;
+    try writeConfigOptions(&options.writer, state, choice);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try writeProviderConfigOption(&out.writer, state.active_session.?.provider, state.configured_providers.definitions);
-        try out.writer.writeAll(",");
-    }
-    try writeModelConfigOption(
-        &out.writer,
-        model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try writeModeConfigOption(
-        &out.writer,
-        state.cfg.mode_registry,
-        state.active_session.?.mode,
-    );
-    if (effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeFastConfigOption(&out.writer, current);
-    }
-    if (ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeUltrafastConfigOption(&out.writer, current);
-    }
-    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
+    try out.writer.writeAll("{\"configOptions\":");
+    try out.writer.writeAll(options.writer.buffered());
+    try out.writer.writeAll(",\"modes\":{\"currentModeId\":");
     try writeJsonStr(state.active_session.?.mode, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.cfg.mode_registry);
@@ -1285,6 +1247,7 @@ fn writeLoadSessionResponse(
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
     prompt_handler.sendStartupNotes(state, state.active_session.?.session_id);
+    catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
 }
 
 fn freshAcpState(
@@ -2328,6 +2291,50 @@ fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
         day.getMinutesIntoHour(),
         day.getSecondsIntoMinute(),
     });
+}
+
+/// What the config options show as chosen.
+pub const ConfigChoice = struct {
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    mode: []const u8,
+};
+
+/// The active session's choices, or the server's before a session opens.
+pub fn activeConfigChoice(state: *const server.ServerState) ConfigChoice {
+    const active = if (state.active_session) |*session| session else return .{
+        .provider = state.provider,
+        .model = state.selected_model,
+        .mode = state.cfg.mode_registry.default_mode_id,
+    };
+    return .{ .provider = active.provider, .model = active.model, .mode = active.mode };
+}
+
+/// Writes the `configOptions` array from what fx holds now, for every reply
+/// and update that lists them. The model option lists the loaded catalog
+/// only when it is the chosen provider's; otherwise it lists the chosen model.
+pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice: ConfigChoice) !void {
+    try w.writeByte('[');
+    if (comptime !host_target.is_wasm) {
+        try writeProviderConfigOption(w, choice.provider, state.configured_providers.definitions);
+        try w.writeAll(",");
+    }
+    try writeModelConfigOption(w, choice.model, state.capability_resolver.catalogEntriesFor(choice.provider));
+    try w.writeAll(",");
+    try writeModeConfigOption(w, state.cfg.mode_registry, choice.mode);
+    if (effortConfigState(state)) |config| {
+        try w.writeAll(",");
+        try writeEffortConfigOption(w, config.efforts, config.current);
+    }
+    if (fastConfigState(state)) |current| {
+        try w.writeAll(",");
+        try writeFastConfigOption(w, current);
+    }
+    if (ultrafastConfigState(state)) |current| {
+        try w.writeAll(",");
+        try writeUltrafastConfigOption(w, current);
+    }
+    try w.writeByte(']');
 }
 
 pub fn writeModelConfigOption(
@@ -3508,6 +3515,130 @@ test "ACP session tests refresh the model catalog without AI Gateway" {
         @as(?model_catalog.FailureCategory, .transport),
         state.capability_resolver.downFailure(),
     );
+}
+
+test "ACP session/new on a reader with no file to wait on, as libfx's, answers before the catalog and sends its update after the reply" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // The catalog answers only once the test saw the reply.
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, a: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            input.connected.?.store(true, .release);
+            const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } };
+            self.released.waitTimeout(io_mod.getIo(), limit) catch return .{ .failure = .{ .category = .runtime } };
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            for ([_][]const u8{ "test/model", "test/later-model" }) |id| {
+                const owned_id = try a.dupe(u8, id);
+                errdefer a.free(owned_id);
+                const model_type = try a.dupe(u8, "language");
+                errdefer a.free(model_type);
+                try entries.append(a, .{ .id = owned_id, .model_type = model_type });
+            }
+            return .{ .catalog = entries };
+        }
+    };
+    // Every line fx writes; the reply releases the catalog.
+    const Capture = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+        catalog: *HeldCatalog,
+
+        fn write(raw: ?*anyopaque, line: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.bytes.appendSlice(self.alloc, line);
+            if (std.mem.startsWith(u8, line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\"")) self.catalog.released.set(io_mod.getIo());
+        }
+    };
+    const NoInput = struct {
+        fn read(_: ?*anyopaque, _: []u8) usize {
+            return 0;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var unused = try tmp.dir.createFile(io, "unused.jsonl", .{ .read = true });
+    defer unused.close(io);
+
+    var catalog: HeldCatalog = .{};
+    // Set before `state.deinit` joins the load, so a failed check never hangs.
+    defer catalog.released.set(io);
+    var capture: Capture = .{ .alloc = arena, .catalog = &catalog };
+    var reader = jsonrpc.Reader.initCallback(null, NoInput.read);
+    defer reader.deinit();
+    var state = try initAcpSessionTestState(arena, workspace_path, unused);
+    defer state.deinit();
+    state.cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    state.writer = jsonrpc.Writer.initCallback(&capture, Capture.write);
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.input_reader = &reader;
+    // A reader with no file gets no wake, as libfx's.
+    catalog_update.openWake(&state, &reader);
+    try std.testing.expect(!state.catalog_wake.isOpen());
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+    try handleNewSession(&state, arena, &msg);
+
+    var reply_at: ?usize = null;
+    var update_at: ?usize = null;
+    var lines = std.mem.splitScalar(u8, capture.bytes.items, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| : (index += 1) {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, line, .{});
+        const object = parsed.value.object;
+        if (object.get("id")) |id| if (id == .integer and id.integer == 1) {
+            reply_at = index;
+            // The reply lists the session's own model only.
+            const options = object.get("result").?.object.get("configOptions").?.array.items;
+            try std.testing.expectEqualStrings("[{\"value\":\"test/model\",\"name\":\"test/model\"}]", try modelOptionsJson(arena, options));
+        };
+        const params = object.get("params") orelse continue;
+        const update = params.object.get("update") orelse continue;
+        const kind = update.object.get("sessionUpdate") orelse continue;
+        if (!std.mem.eql(u8, kind.string, "config_option_update")) continue;
+        try std.testing.expect(update_at == null);
+        update_at = index;
+        const options = update.object.get("configOptions").?.array.items;
+        try std.testing.expectEqualStrings(
+            "[{\"value\":\"test/model\",\"name\":\"test/model\"},{\"value\":\"test/later-model\",\"name\":\"test/later-model\"}]",
+            try modelOptionsJson(arena, options),
+        );
+    }
+    // Not lost, and after the reply.
+    try std.testing.expect(reply_at != null);
+    try std.testing.expect(update_at != null);
+    try std.testing.expect(reply_at.? < update_at.?);
+}
+
+fn modelOptionsJson(alloc: Allocator, options: []const std.json.Value) ![]const u8 {
+    for (options) |option| {
+        if (!std.mem.eql(u8, option.object.get("id").?.string, "model")) continue;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        try std.json.Stringify.value(option.object.get("options").?, .{}, &out.writer);
+        return out.writer.buffered();
+    }
+    return error.NoModelOption;
 }
 
 test "ACP project MCP loading expands workspace environment templates" {

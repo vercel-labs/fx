@@ -711,6 +711,48 @@ class AcpReadTimeoutError extends Error {
   }
 }
 
+function isConfigOptionUpdate(message: any): boolean {
+  return message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update";
+}
+
+// Every `config_option_update` fx wrote, in order, with its line's place
+// among everything fx wrote.
+function configOptionUpdates(client: AcpClient): Array<{ at: number; params: any }> {
+  return client.rawLines.flatMap((line, at) => {
+    const message = JSON.parse(line);
+    return isConfigOptionUpdate(message) ? [{ at, params: message.params }] : [];
+  });
+}
+
+function replyLine(client: AcpClient, id: number): number {
+  return client.rawLines.findIndex((line) => {
+    const message = JSON.parse(line);
+    return message.id === id && (message.result !== undefined || message.error !== undefined);
+  });
+}
+
+function optionValues(configOptions: any[], id: string): string[] | undefined {
+  return configOptions.find((option: any) => option.id === id)?.options.map((option: any) => option.value);
+}
+
+// The config options fx last gave the client for `sessionId`: the setup
+// reply's, or the latest config_option_update after it. Waits until `ready`
+// holds, such as once they list the model catalog the test serves.
+async function settledConfigOptions(
+  client: AcpClient,
+  sessionId: string,
+  replyOptions: any[],
+  ready: (options: any[]) => boolean,
+  timeoutMs = 8_000,
+): Promise<any[]> {
+  const latest = () => configOptionUpdates(client)
+    .filter((update) => update.params.sessionId === sessionId)
+    .at(-1)?.params.update.configOptions ?? replyOptions;
+  await waitForCondition("the config options to list the model catalog", () => ready(latest()), timeoutMs);
+  return latest();
+}
+
+
 class AcpClient {
   private proc: ChildProcess;
   private buffer: string = "";
@@ -822,7 +864,7 @@ class AcpClient {
   }
 
   drainBufferedMessages(): any[] {
-    return this.queue.drain().map((line) => JSON.parse(line));
+    return this.queue.drain().map((line) => JSON.parse(line)).filter((message) => !isConfigOptionUpdate(message));
   }
 
   send(msg: object): void {
@@ -863,8 +905,14 @@ class AcpClient {
   }
 
   async readLine(timeoutMs = 10_000): Promise<object> {
-    const line = await this.queue.next(timeoutMs, () => new AcpReadTimeoutError());
-    const message = JSON.parse(line) as any;
+    // fx sends a config_option_update when the model catalog lands after a
+    // setup reply, at no fixed place among the other lines, so a read skips
+    // it. Tests read it from rawLines (`configOptionUpdates`).
+    let message: any;
+    do {
+      const line = await this.queue.next(timeoutMs, () => new AcpReadTimeoutError());
+      message = JSON.parse(line);
+    } while (isConfigOptionUpdate(message));
     if (typeof message.id === "number" || typeof message.id === "string") {
       if (this.pendingNewSessions.delete(message.id)) {
         if (message.error === undefined && typeof message.result?.sessionId === "string") {
@@ -2594,8 +2642,245 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // How long a session/new, session/load or session/resume reply may take
+  // while the model catalog is still on its way. The replies take a few ms,
+  // and the catalog below answers 1.5 s late, so a reply that waits for it
+  // misses this by far. A fx built with -Dsanitize-thread=true keeps
+  // ThreadSanitizer's symbols and runs several times slower.
+  let setupReplyBudget: number | undefined;
+  function setupReplyMs(): number {
+    setupReplyBudget ??= readFileSync(FX_BIN).includes("__tsan_init") ? 750 : 150;
+    return setupReplyBudget;
+  }
+
+  const LATE_CATALOG_MODEL = "provider/late-catalog-model";
+  const lateCatalog = [
+    { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+    { id: LATE_CATALOG_MODEL, type: "language", tags: ["tool-use"] },
+  ];
+
+  // A gateway whose model list answers `delayMs` late, fails with `status`, or
+  // waits for `release()` while `held` is set.
+  function startLateCatalogGateway(text: string) {
+    let releases: Array<() => void> = [];
+    const control = {
+      delayMs: 0,
+      status: undefined as number | undefined,
+      held: false,
+      release() {
+        for (const release of releases) release();
+        releases = [];
+      },
+    };
+    const gateway = startDynamicFakeGateway(_raw => finalText(text), {
+      models: async () => {
+        if (control.held) await new Promise<void>((resolve) => { releases.push(resolve); });
+        if (control.delayMs > 0) await Bun.sleep(control.delayMs);
+        if (control.status !== undefined) return Response.json({ error: { message: "model list unavailable" } }, { status: control.status });
+        return lateCatalog;
+      },
+    });
+    return Object.assign(control, { gateway });
+  }
+
+  // Saves a chat with one turn on a catalog that answers at once, and returns its id.
+  async function saveChatForCatalogTests(root: ReturnType<typeof createIsolatedRoot>, late: ReturnType<typeof startLateCatalogGateway>): Promise<string> {
+    late.delayMs = 0;
+    const saver = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+    try {
+      await saver.request("initialize", { protocolVersion: 1 }, 1);
+      const saved = await saver.request("session/new", { mcpServers: [] }, 2) as any;
+      sendPrompt(saver, 3, "Save this chat.");
+      expect((await readResponse(saver, 3)).result.stopReason).toBe("end_turn");
+      return saved.result.sessionId as string;
+    } finally {
+      await saver.close();
+    }
+  }
+
+  for (const method of ["session/load", "session/resume", "session/new"] as const) {
+    test(
+      `ACP answers ${method} at once while the model catalog is on its way, then sends the full list once in a config_option_update`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_LATE_CATALOG_UPDATE_OK");
+        const root = createIsolatedRoot("fx-acp-catalog-update-");
+        try {
+          const sessionId = method === "session/new" ? undefined : await saveChatForCatalogTests(root, late);
+          late.delayMs = 1_500;
+          const modelRequestsBefore = late.gateway.modelRequests.length;
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const params = sessionId === undefined ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
+          const sentAt = Date.now();
+          const reply = await client.request(method, params, 2, 8_000) as any;
+          const replyMs = Date.now() - sentAt;
+          expect([method, reply.error]).toEqual([method, undefined]);
+          expect([method, replyMs < setupReplyMs()]).toEqual([method, true]);
+          // The reply lists what fx has: the session's own model.
+          const model = reply.result.configOptions.find((option: any) => option.id === "model");
+          expect([method, model.currentValue, optionValues(reply.result.configOptions, "model")]).toEqual([method, FAKE_GATEWAY_MODEL, [FAKE_GATEWAY_MODEL]]);
+          expect(configOptionUpdates(client)).toEqual([]);
+
+          await waitForCondition(`${method}: the catalog update`, () => configOptionUpdates(client!).length > 0, 8_000);
+          const [update] = configOptionUpdates(client);
+          const activeId = sessionId ?? reply.result.sessionId;
+          expect([method, update!.params.sessionId]).toEqual([method, activeId]);
+          // It comes after the reply it changes.
+          expect([method, update!.at > replyLine(client, 2)]).toEqual([method, true]);
+          const options = update!.params.update.configOptions;
+          expect([method, optionValues(options, "model")]).toEqual([method, [FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]]);
+          expect([method, options.find((option: any) => option.id === "model").currentValue]).toEqual([method, FAKE_GATEWAY_MODEL]);
+          expect([method, optionValues(options, "effort")]).toEqual([method, ["auto", "low", "high"]]);
+          // The update lists every option the reply did, not only the model.
+          const updatedIds = options.map((option: any) => option.id);
+          expect([method, reply.result.configOptions.filter((option: any) => !updatedIds.includes(option.id))]).toEqual([method, []]);
+
+          // One update: a request fx reads after it gets its reply with no
+          // update before it.
+          const listed = await client.request("session/list", { cwd: root.workspace }, 3, 8_000) as any;
+          expect([method, listed.error]).toEqual([method, undefined]);
+          expect([method, configOptionUpdates(client).length]).toEqual([method, 1]);
+          // The process fetched the catalog once.
+          expect([method, late.gateway.modelRequests.length - modelRequestsBefore]).toEqual([method, 1]);
+          expect([method, client.stderr]).toEqual([method, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const failure of ["HTTP 500", "a refused connection"] as const) {
+    test(
+      `ACP answers session/load and session/new at once when the model list fails with ${failure}, and sends no config_option_update`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_FAILED_CATALOG_OK");
+        const root = createIsolatedRoot("fx-acp-catalog-failed-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        // A port nothing listens on: a server that ended gave it back.
+        const closed = Bun.serve({ port: 0, fetch: () => new Response("") });
+        const closedPort = closed.port;
+        closed.stop(true);
+        try {
+          const sessionId = await saveChatForCatalogTests(root, late);
+          for (const method of ["session/load", "session/new"] as const) {
+            rmSync(tracePath, { force: true });
+            const env: Record<string, string | undefined> = { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" };
+            if (failure === "HTTP 500") {
+              late.delayMs = 300;
+              late.status = 500;
+            } else {
+              env.FX_GATEWAY_BASE_URL = `http://127.0.0.1:${closedPort}`;
+            }
+            client = await AcpClient.create({ cwd: root.workspace, env });
+            await client.request("initialize", { protocolVersion: 1 }, 1);
+            const params = method === "session/new" ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
+            const sentAt = Date.now();
+            const reply = await client.request(method, params, 2, 8_000) as any;
+            expect([method, Date.now() - sentAt < setupReplyMs()]).toEqual([method, true]);
+            expect([method, reply.error, optionValues(reply.result.configOptions, "model")]).toEqual([method, undefined, [FAKE_GATEWAY_MODEL]]);
+            // fx took the failure, so a request it reads after that is answered
+            // after anything the failure would send.
+            await waitForCondition(`${method}: the failed catalog`, () => trace().includes("model catalog refresh failed"), 8_000);
+            const listed = await client.request("session/list", { cwd: root.workspace }, 3, 8_000) as any;
+            expect([method, listed.error]).toEqual([method, undefined]);
+            expect([method, configOptionUpdates(client)]).toEqual([method, []]);
+            expect([method, client.stderr]).toEqual([method, ""]);
+            await client.close();
+            client = undefined;
+            late.status = undefined;
+          }
+        } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
-    "ACP answers initialize, session/list, and requests it rejects before the model catalog arrives, and session/new waits for it",
+    "ACP lists a model catalog it already has in the session/new and session/load reply, and sends no config_option_update",
+    async () => {
+      const late = startLateCatalogGateway("ACP_LOADED_CATALOG_OK");
+      const root = createIsolatedRoot("fx-acp-catalog-loaded-");
+      try {
+        const sessionId = await saveChatForCatalogTests(root, late);
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        // The first session gets the catalog in its reply or in one update.
+        const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        if (optionValues(first.result.configOptions, "model")!.length === 1) {
+          await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+        }
+        const updatesBefore = configOptionUpdates(client).length;
+        const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
+        expect(optionValues(created.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(optionValues(loaded.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        expect((await client.request("session/list", { cwd: root.workspace }, 5) as any).error).toBeUndefined();
+        expect(configOptionUpdates(client).length).toBe(updatesBefore);
+        expect(late.gateway.modelRequests.length).toBe(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP sends no config_option_update for a catalog that a session/set_config_option reply already listed",
+    async () => {
+      const late = startLateCatalogGateway("ACP_SET_OPTION_CATALOG_OK");
+      const root = createIsolatedRoot("fx-acp-catalog-set-option-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      try {
+        late.held = true;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+        expect(optionValues(created.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL]);
+        // A reply that lists models still waits for the catalog it needs.
+        const mode = created.result.configOptions.find((option: any) => option.id === "mode").currentValue;
+        client.send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { configId: "mode", value: mode } });
+        await waitForCondition("session/set_config_option to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+        late.held = false;
+        late.release();
+        const set = await readResponse(client, 3, 8_000);
+        expect(set.error).toBeUndefined();
+        expect(optionValues(set.result.configOptions, "model")).toEqual([FAKE_GATEWAY_MODEL, LATE_CATALOG_MODEL]);
+        expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+        expect(configOptionUpdates(client)).toEqual([]);
+        expect(client.stderr).toBe("");
+      } finally {
+        late.release();
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP answers initialize, session/list, requests it rejects, and session/new before the model catalog arrives, then lists the catalog in a config_option_update",
     async () => {
       const root = createIsolatedRoot("fx-acp-catalog-late-");
       const tracePath = join(root.root, "trace.log");
@@ -2628,17 +2913,13 @@ describe("acp: model-independent", () => {
         expect(badLoad.error).toBeDefined();
         expect(trace()).not.toContain("model catalog first load wait started");
 
-        let repliedAt = 0;
-        const created = (client.request("session/new", { mcpServers: [] }, 3) as Promise<any>)
-          .then((reply) => { repliedAt = Date.now(); return reply; });
-        await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
-        const releasedAt = Date.now();
+        const reply = await client.request("session/new", { mcpServers: [] }, 3, 1_000) as any;
+        expect(reply.error).toBeUndefined();
+        expect(trace()).not.toContain("model catalog first load wait started");
         releaseCatalog();
-        const reply = await created;
-        expect(repliedAt).toBeGreaterThanOrEqual(releasedAt);
-        // The reply lists what the catalog says of the model.
-        const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
-        expect(effort.options.map((option: any) => option.value)).toEqual(["auto", "low", "high"]);
+        // The update lists what the catalog says of the model.
+        const settled = await settledConfigOptions(client, reply.result.sessionId, reply.result.configOptions, (options) => optionValues(options, "effort")?.join() === "auto,low,high");
+        expect(optionValues(settled, "effort")).toEqual(["auto", "low", "high"]);
         // The start fetched the catalog once.
         expect(gateway.modelRequests.length).toBe(1);
         expect(client.stderr).toBe("");
@@ -2792,15 +3073,15 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP answers a session/new that waits for the model catalog at once on EOF or its $/cancel_request, also behind more than 64 KiB of other lines, not another request's, then the requests sent during the wait",
+    "ACP answers a session/set_config_option that waits for the model catalog at once on EOF or its $/cancel_request, also behind more than 64 KiB of other lines, not another request's, then the requests sent during the wait",
     async () => {
-      const held = startHeldCatalogGateway("ACP_SESSION_NEW_CATALOG_WAIT_OK");
+      const held = startHeldCatalogGateway("ACP_SET_OPTION_CATALOG_WAIT_OK");
       const roots: string[] = [];
       try {
         const ways = ["$/cancel_request", "$/cancel_request behind 150 KiB of other lines", "EOF", "another request's $/cancel_request, then EOF"] as const;
         for (const way of ways) {
           const cancels = way.startsWith("$/cancel_request");
-          const root = createIsolatedRoot("fx-acp-session-new-catalog-wait-");
+          const root = createIsolatedRoot("fx-acp-set-option-catalog-wait-");
           roots.push(root.root);
           const tracePath = join(root.root, "trace.log");
           const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
@@ -2810,8 +3091,12 @@ describe("acp: model-independent", () => {
             env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
           });
           await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
-          client.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { mcpServers: [] } });
-          await waitForCondition(`${way}: session/new to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+          // session/new answers before the catalog; a reply that lists its
+          // models after a change waits for it.
+          const created = await client.request("session/new", { mcpServers: [] }, 5, 8_000) as any;
+          const mode = created.result.configOptions.find((option: any) => option.id === "mode").currentValue;
+          client.send({ jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { configId: "mode", value: mode } });
+          await waitForCondition(`${way}: session/set_config_option to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
           // Read during the wait, and answered after it.
           client.send({ jsonrpc: "2.0", id: 3, method: "session/list", params: { cwd: root.workspace } });
           const sentAt = Date.now();
@@ -2835,17 +3120,19 @@ describe("acp: model-independent", () => {
           }
           expect([way, Date.now() - sentAt < catalogWaitReplyMs()]).toEqual([way, true]);
           expect([way, answered.map((message) => message.id)]).toEqual([way, [2, 3]]);
-          expect([way, answered[0].error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
+          // The option is set by the time the wait starts, so the reply is
+          // the usual one, with the models fx has.
+          expect([way, answered[0].error, optionValues(answered[0].result?.configOptions ?? [], "model")]).toEqual([way, undefined, [FAKE_GATEWAY_MODEL]]);
           expect([way, answered[1].error, Array.isArray(answered[1].result?.sessions)]).toEqual([way, undefined, true]);
           expect([way, trace().includes("input watch: the waiting request was cancelled")]).toEqual([way, cancels]);
           expect([way, trace().includes("input watch: the input ended")]).toEqual([way, !cancels]);
           expect([way, trace().includes("input watch stopped")]).toEqual([way, false]);
           if (cancels) {
-            // The load goes on, and the next session/new takes it.
+            // The load goes on, and the next reply that lists models takes it.
             held.held = false;
             held.release();
-            const created = await client.request("session/new", { mcpServers: [] }, 4, 8_000) as any;
-            expect([way, typeof created.result?.sessionId]).toEqual([way, "string"]);
+            const set = await client.request("session/set_config_option", { configId: "mode", value: mode }, 4, 8_000) as any;
+            expect([way, optionValues(set.result?.configOptions ?? [], "effort")]).toEqual([way, ["auto", "low", "high"]]);
           }
           expect([way, client.stderr]).toEqual([way, ""]);
           await client.close();
@@ -2864,13 +3151,11 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP answers a session/load or session/resume that waits for the model catalog at once on EOF, its $/cancel_request or a session/cancel of its session, not another session's",
+    "ACP answers a session/load or session/resume at once while the model catalog is held, and ends at once on EOF while it waits for the catalog",
     async () => {
       const held = startHeldCatalogGateway("ACP_SAVED_CHAT_CATALOG_WAIT_OK");
-      const root = createIsolatedRoot("fx-acp-saved-chat-catalog-cancel-");
-      const tracePath = join(root.root, "trace.log");
-      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
-      const env = { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" };
+      const root = createIsolatedRoot("fx-acp-saved-chat-catalog-eof-");
+      const env = fakeGatewayEnv(root, held.gateway);
       try {
         held.held = false;
         client = await AcpClient.create({ cwd: root.workspace, env });
@@ -2883,33 +3168,25 @@ describe("acp: model-independent", () => {
         client = undefined;
 
         for (const method of ["session/load", "session/resume"]) {
-          for (const way of ["$/cancel_request", "session/cancel", "EOF", "another session's session/cancel, then EOF"] as const) {
+          for (const way of ["EOF", "a session/cancel of the chat, then EOF"] as const) {
             const label = `${method}, ${way}`;
             held.held = true;
-            rmSync(tracePath, { force: true });
+            const modelRequestsBefore = held.gateway.modelRequests.length;
             client = await AcpClient.create({ cwd: root.workspace, env });
             await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
-            client.send({ jsonrpc: "2.0", id: 2, method, params: { sessionId, cwd: root.workspace, mcpServers: [] } });
-            await waitForCondition(`${label}: the chat to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+            await waitForCondition(`${label}: the catalog request`, () => held.gateway.modelRequests.length > modelRequestsBefore);
             const sentAt = Date.now();
-            if (way === "session/cancel") {
-              client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
-            } else if (way === "$/cancel_request") {
-              client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 2 } });
-            } else {
-              if (way !== "EOF") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "another-session" } });
-              client.endStdin();
-              expect([label, await client.waitForExit(8_000)]).toEqual([label, 0]);
-            }
-            const reply = await readResponse(client, 2, 8_000);
-            expect([label, Date.now() - sentAt < catalogWaitReplyMs()]).toEqual([label, true]);
-            // The chat is open by the time the wait starts, so the reply is
-            // the usual one, with the models fx has.
+            const reply = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 8_000) as any;
+            expect([label, Date.now() - sentAt < setupReplyMs()]).toEqual([label, true]);
             const model = reply.result?.configOptions?.find((option: any) => option.id === "model");
             expect([label, reply.error, model?.currentValue]).toEqual([label, undefined, FAKE_GATEWAY_MODEL]);
-            const cancelled = way === "$/cancel_request" || way === "session/cancel";
-            expect([label, trace().includes("input watch: the waiting request was cancelled")]).toEqual([label, cancelled]);
-            expect([label, trace().includes("input watch: the input ended")]).toEqual([label, !cancelled]);
+            // fx reads the input while it waits for the catalog's update.
+            if (way !== "EOF") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+            const closedAt = Date.now();
+            client.endStdin();
+            expect([label, await client.waitForExit(8_000)]).toEqual([label, 0]);
+            expect([label, Date.now() - closedAt < catalogWaitReplyMs()]).toEqual([label, true]);
+            expect([label, configOptionUpdates(client)]).toEqual([label, []]);
             expect([label, client.stderr]).toEqual([label, ""]);
             await client.close();
             client = undefined;
@@ -2949,20 +3226,19 @@ describe("acp: model-independent", () => {
         const savedBefore = savedSessionIds(root.home);
         expect(savedBefore).toEqual([sessionId]);
 
-        // Another fx opens the chat while the catalog is held; its cancel
-        // gets the usual reply.
+        // Another fx opens the chat while the catalog is held, and answers at
+        // once. Nothing chose its start model, so a session/new waits for the
+        // catalog, whose Token Pass marks can choose it.
         held.held = true;
         rmSync(tracePath, { force: true });
-        client = await AcpClient.create({ cwd: root.workspace, env });
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...env, FX_MODEL: undefined } });
         await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
-        client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
-        await waitForCondition("session/load to wait for the catalog", () => waits() === 1);
-        client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 2 } });
-        expect((await readResponse(client, 2, 8_000)).error).toBeUndefined();
+        expect((await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 8_000) as any).error).toBeUndefined();
+        expect(waits()).toBe(0);
 
-        // A session/new waits for the same load, and its cancel answers it.
+        // The session/new waits for the load, and its cancel answers it.
         client.send({ jsonrpc: "2.0", id: 3, method: "session/new", params: { mcpServers: [] } });
-        await waitForCondition("session/new to wait for the catalog", () => waits() === 2);
+        await waitForCondition("session/new to wait for the catalog", () => waits() === 1);
         const sentAt = Date.now();
         client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
         const cancelled = await readResponse(client, 3, 8_000);
@@ -3229,7 +3505,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP session/load and session/resume of a saved chat wait for the catalog's first load",
+    "ACP session/load and session/resume of a saved chat answer before the catalog's first load ends and list what it says in a config_option_update",
     async () => {
       const root = createIsolatedRoot("fx-acp-catalog-saved-chat-wait-");
       const tracePath = join(root.root, "trace.log");
@@ -3267,12 +3543,13 @@ describe("acp: model-independent", () => {
           rmSync(tracePath, { force: true });
           client = await AcpClient.create({ cwd: root.workspace, env });
           await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
-          const opened = client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as Promise<any>;
-          await waitForCondition(`${method} to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+          await waitForCondition(`${method}: the catalog request`, () => catalogRequests === 1);
+          const reply = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 8_000) as any;
+          expect([method, reply.error]).toEqual([method, undefined]);
+          expect([method, trace().includes("model catalog first load wait started")]).toEqual([method, false]);
           releaseCatalog();
-          const reply = await opened;
-          const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
-          expect([method, effort.options.map((option: any) => option.value)]).toEqual([method, ["auto", "low", "high"]]);
+          const settled = await settledConfigOptions(client, sessionId, reply.result.configOptions, (options) => optionValues(options, "effort")?.join() === "auto,low,high");
+          expect([method, optionValues(settled, "effort")]).toEqual([method, ["auto", "low", "high"]]);
           expect([method, catalogRequests]).toEqual([method, 1]);
           expect(client.stderr).toBe("");
           await client.close();
@@ -5015,7 +5292,9 @@ describe("acp: model-independent", () => {
         await client.request("session/set_mode", { modeId: "auto" }, 3);
         const sessionId = created.result.sessionId as string;
 
-        const advertised = created.result.configOptions.find((option: any) => option.id === "effort");
+        // The reply lists the catalog's efforts when it has arrived, or an update does.
+        const settled = await settledConfigOptions(client, sessionId, created.result.configOptions, (options) => optionValues(options, "effort")?.join() === "auto,low,high");
+        const advertised = settled.find((option: any) => option.id === "effort");
         expect(advertised).toBeDefined();
         expect(advertised.category).toBe("thought_level");
         expect(advertised.type).toBe("select");
@@ -5055,8 +5334,8 @@ describe("acp: model-independent", () => {
           7,
         ) as any;
         expect(loaded.error).toBeUndefined();
-        expect(loaded.result.configOptions.find((option: any) => option.id === "effort").currentValue)
-          .toBe("high");
+        const reloaded = await settledConfigOptions(client, sessionId, loaded.result.configOptions, (options) => optionValues(options, "effort")?.join() === "auto,low,high");
+        expect(reloaded.find((option: any) => option.id === "effort").currentValue).toBe("high");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -6537,7 +6816,8 @@ describe("acp: model-independent", () => {
           env: fakeGatewayEnv(root, gateway),
         });
         await startAutoSession(client);
-        expect(gateway.modelRequests).toHaveLength(1);
+        // The catalog's load started at initialize; the session does not wait for it.
+        await waitForCondition("the catalog request", () => gateway.modelRequests.length === 1);
 
         const result = await runPrompt(client, submitted, 60_000);
 
@@ -21942,6 +22222,8 @@ describe("acp: model catalog authentication", () => {
           }
           expect(initialized.error).toBeUndefined();
           const resp = await client.request("session/new", {}, 2) as any;
+          // The reply lists the catalog when it has arrived, or an update does.
+          const settled = await settledConfigOptions(client, resp.result.sessionId, resp.result.configOptions, (options) => optionValues(options, "model")!.length > 1 || !scenario.expectPrivate);
           expect(gateway.modelRequests).toHaveLength(1);
           const modelRequest = gateway.modelRequests[0]!;
           expect(modelRequest.headers.get("authorization")).toBe(
@@ -21952,7 +22234,7 @@ describe("acp: model catalog authentication", () => {
           );
           expect(modelRequest.headers.get("x-vercel-ai-gateway-team")).toBeNull();
 
-          const modelOpt = resp.result.configOptions.find((o: any) => o.id === "model");
+          const modelOpt = settled.find((o: any) => o.id === "model");
           expect(modelOpt).toBeDefined();
           const optionsText = JSON.stringify(modelOpt.options);
           if (scenario.expectPrivate) {

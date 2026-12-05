@@ -43,6 +43,10 @@ export class Acp {
   private waiters: Array<(line: string) => void> = [];
   private closed = false;
   private nextId = 1;
+  // The configOptions of each config_option_update, by session. fx sends one
+  // when the model catalog lands after a setup reply, at no fixed place
+  // among the other lines.
+  private readonly configUpdates = new Map<string, any[]>();
   stderr = "";
   readonly exited: Promise<number>;
 
@@ -61,6 +65,12 @@ export class Acp {
         this.buffer = parts.pop() ?? "";
         for (const line of parts) {
           if (!line.trim()) continue;
+          const message = JSON.parse(line);
+          if (message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update") {
+            this.log({ dir: "in-update", sessionId: message.params.sessionId });
+            this.configUpdates.set(message.params.sessionId, message.params.update.configOptions);
+            continue;
+          }
           const waiter = this.waiters.shift();
           if (waiter) waiter(line);
           else this.lines.push(line);
@@ -83,6 +93,17 @@ export class Acp {
     });
     if (!line) throw new Error(`fx acp exited: ${this.stderr}`);
     return JSON.parse(line);
+  }
+
+  /** The options the client shows for `sessionId` once `ready` holds: the reply's, or a later update's. */
+  async settledOptions(sessionId: string, replyOptions: any[] | undefined, ready: (options: any[]) => boolean): Promise<any[] | undefined> {
+    const latest = () => this.configUpdates.get(sessionId) ?? replyOptions;
+    const deadline = Date.now() + 20_000;
+    while (!ready(latest() ?? [])) {
+      if (this.closed || Date.now() > deadline) return latest();
+      await Bun.sleep(10);
+    }
+    return latest();
   }
 
   async call(method: string, params: Record<string, unknown>): Promise<any> {
