@@ -1317,13 +1317,6 @@ pub noinline fn startToolVisibleLifecycle(
         .display_target = masked_display_target,
         .command_placement = call.command_placement,
     }) else null;
-    // The leader TUI's own row keeps the target as the call has it; no message writes it.
-    const local_target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
-        .tool_registry = hooks.tool_registry,
-        .call = call,
-        .display_target = display_target,
-        .command_placement = call.command_placement,
-    }) else null;
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .presentation_group_id = presentation_group_id,
@@ -1335,10 +1328,10 @@ pub noinline fn startToolVisibleLifecycle(
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
         .target = target,
-        .local_target = local_target,
         .local_arguments_json = call.arguments_json,
         .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         .display_target = masked_display_target,
+        .local_display_target = display_target,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{

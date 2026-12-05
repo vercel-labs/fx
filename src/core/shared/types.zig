@@ -440,14 +440,11 @@ pub const ToolLifecycleEvent = union(enum) {
         command_placement: ?CommandPlacement = null,
         /// What the call works on, as core's shared presentation names it
         /// (`tool_presentation.plainActionTarget`), with control bytes
-        /// written as visible text. Borrowed for this push only.
+        /// written as visible text. The leader TUI names its own, with the
+        /// secrets the call has, from `local_arguments_json` and
+        /// `local_display_target` with the same function. Borrowed for this
+        /// push only.
         target: ?[]const u8 = null,
-        /// Local to the leader TUI's own screen, never encoded: `target` with
-        /// its secrets as the call has them, which the TUI's own row and
-        /// Ctrl+O show, as they did before `target` was masked. No message
-        /// writes it, as no message writes the reply's staged source.
-        /// Borrowed for this push only.
-        local_target: ?[]const u8 = null,
         /// Local to the leader TUI's own screen, never encoded: the call's
         /// arguments as the call has them, with their secrets, for the row text
         /// the TUI builds from the card's facts with its own describe hooks, as

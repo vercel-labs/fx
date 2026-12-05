@@ -5885,12 +5885,14 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (arguments_json) |value| alloc.free(value);
             const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
             errdefer if (target) |value| alloc.free(value);
-            const local_target = if (started.local_target) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (local_target) |value| alloc.free(value);
             const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
             errdefer if (local_arguments_json) |value| alloc.free(value);
             const display_target = if (started.display_target) |value| try alloc.dupe(u8, value) else null;
             errdefer if (display_target) |value| alloc.free(value);
+            const local_display_target = if (started.local_display_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_display_target) |value| alloc.free(value);
+            const resolved_display_target = if (started.resolved_display_target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (resolved_display_target) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5902,10 +5904,11 @@ pub fn dupeToolLifecycleEvent(
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
                 .target = target,
-                .local_target = local_target,
                 .local_arguments_json = local_arguments_json,
                 .mcp_tool_available = started.mcp_tool_available,
                 .display_target = display_target,
+                .local_display_target = local_display_target,
+                .resolved_display_target = resolved_display_target,
             } };
         },
         .progress => |progress| blk: {
@@ -5983,9 +5986,10 @@ pub fn freeToolLifecycleEvent(
             }
             freeMcpToolName(alloc, started.mcp_tool);
             if (started.target) |target| alloc.free(@constCast(target));
-            if (started.local_target) |target| alloc.free(@constCast(target));
             if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
             if (started.display_target) |target| alloc.free(@constCast(target));
+            if (started.local_display_target) |target| alloc.free(@constCast(target));
+            if (started.resolved_display_target) |target| alloc.free(@constCast(target));
         },
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
