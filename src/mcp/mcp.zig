@@ -52,7 +52,7 @@ pub const engine = @import("engine.zig");
 pub const Host = @import("host.zig").Host;
 
 /// Step trace format shared by the I/O layer, the dev tools, and the Bun bridge.
-pub const trace = @import("io/trace.zig");
+pub const trace = @import("../libfx/mcp/core/core.zig").trace;
 
 /// Pure protocol machines, one per unit. Public so the dev labs and the
 /// Bun driver can exercise them directly; fx itself uses the engine API.

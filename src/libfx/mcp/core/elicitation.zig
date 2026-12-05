@@ -9,7 +9,7 @@
 //! TLA+ model: `tests/tla/mcp/Elicitation.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 /// Elicitations the host holds or that wait for their completion.
 pub const max_pending = 16;

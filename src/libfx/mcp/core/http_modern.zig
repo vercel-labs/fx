@@ -8,7 +8,7 @@
 //! TLA+ model: `tests/tla/mcp/HttpModern.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 /// A `tools/call` may change things on the server, so it is never re-sent
 /// after a broken stream. Everything else is re-issued.

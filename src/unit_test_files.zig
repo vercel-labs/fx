@@ -529,6 +529,7 @@ test {
     _ = @import("libfx/mcp/core/request.zig");
     _ = @import("libfx/mcp/core/stdio_conn.zig");
     _ = @import("libfx/mcp/core/subscription.zig");
+    _ = @import("libfx/mcp/core/trace.zig");
     _ = @import("libfx/mcp/elicitation.zig");
     _ = @import("libfx/mcp/elicitation_interaction.zig");
     _ = @import("libfx/mcp/features/tools.zig");
@@ -653,7 +654,6 @@ test {
     _ = @import("mcp/io/http.zig");
     _ = @import("mcp/io/lines.zig");
     _ = @import("mcp/io/process.zig");
-    _ = @import("mcp/io/trace.zig");
     _ = @import("mcp/server.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("protocol/acp/types.zig");

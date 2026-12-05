@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const request = @import("request.zig");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 pub const Phase = enum { idle, connecting, ready, backoff, failed };
 pub const Handle = u32;

@@ -11,7 +11,7 @@
 //! TLA+ model: `tests/tla/mcp/Catalog.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 pub const Era = enum { modern, legacy };
 pub const Cache = enum { none, fresh, stale };

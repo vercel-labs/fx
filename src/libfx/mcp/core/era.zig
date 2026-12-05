@@ -9,7 +9,7 @@
 //! TLA+ model: `tests/tla/mcp/Era.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 const wire = @import("../protocol/protocol.zig").wire;
 
 pub const max_preferred = 8;

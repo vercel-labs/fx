@@ -132,17 +132,6 @@ src/libfx/lib.zig -> src/host/tools/web_fetch_runtime.zig
 src/libfx/lib.zig -> src/host/tools/web_search_contract.zig
 src/libfx/lib.zig -> src/host/tools/web_search_policy.zig
 src/libfx/lib.zig -> src/host/tools/web_search_runtime.zig
-src/libfx/mcp/core/auth.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/catalog.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/elicitation.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/engine.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/era.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/http_legacy.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/http_modern.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/mrtr.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/request.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/stdio_conn.zig -> src/mcp/io/trace.zig
-src/libfx/mcp/core/subscription.zig -> src/mcp/io/trace.zig
 src/libfx/mcp/features/tools.zig -> src/core/images/image_data.zig
 src/libfx/mcp/selected_schema.zig -> src/core/config/context_limits.zig
 src/libfx/mcp/tool_result.zig -> src/core/images/image_data.zig

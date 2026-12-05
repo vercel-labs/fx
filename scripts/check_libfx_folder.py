@@ -60,19 +60,7 @@ CLOSED: dict[str, str] = {
 }
 # The imports of a closed folder that stay until their slice removes them.
 # The slice that removes the last entry leaves this list empty.
-CLOSED_STILL_ALLOWED: dict[str, str] = {
-    "src/libfx/mcp/core/auth.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/catalog.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/elicitation.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/engine.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/era.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/http_legacy.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/http_modern.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/mrtr.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/request.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/stdio_conn.zig -> src/mcp/io/trace.zig": "L18f",
-    "src/libfx/mcp/core/subscription.zig -> src/mcp/io/trace.zig": "L18f",
-}
+CLOSED_STILL_ALLOWED: dict[str, str] = {}
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
