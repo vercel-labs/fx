@@ -2171,7 +2171,7 @@ test "a check holds at the process door once a close saved" {
             const probe = ProcessProbe.create(alloc, "held", &.{ "/bin/sh", "-c", "exit 0" }, null) catch return;
             defer alloc.destroy(probe);
             probe.spawn(&waiters, null);
-            _ = wait(io_mod.milliTimestamp() + 5_000, null, &.{probe}, &waiters, null);
+            _ = wait(io_mod.milliTimestamp() + 5_000, null, &.{probe}, &waiters, null, &terminal_open);
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(HeldCheck.run, .{}));
