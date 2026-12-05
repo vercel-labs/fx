@@ -212,13 +212,19 @@ pub fn decide(store: *const Store, owner: Owner, folder_trusted: bool, source: S
     return if (std.mem.eql(u8, &approved, &now)) .runs else .changed;
 }
 
-/// The hash of what a hook file's hooks of `layer` do: the `hook.hash` of each, in file order. An edit elsewhere in
-/// the file, such as another setting in `.claude/settings.json`, leaves it as it was, and any added, removed, or edited
-/// hook changes it.
+/// The hash of a hook file's hooks of `layer`: the id and the `hook.hash` of each, in file order. `hook.hash` leaves
+/// the id out, since a hook with no id takes its id from it, so the id goes in here: `fx hook disable` names a hook by
+/// its id, and a renamed hook must not slip past that. Each id is written after its length, so two hooks' ids cannot
+/// run together. An edit elsewhere in the file, such as another setting in `.claude/settings.json`, leaves the hash as
+/// it was, and any added, removed, renamed, or edited hook changes it.
 pub fn hooksSha256(file_hooks: []const hooks.config.Hook, layer: hooks.config.Layer) Hash {
     var hasher = Sha256.init(.{});
     for (file_hooks) |*hook| {
         if (hook.layer != layer) continue;
+        var id_len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id_len, hook.id.len, .little);
+        hasher.update(&id_len);
+        hasher.update(hook.id);
         hasher.update(&hook.hash);
     }
     var out: Hash = undefined;
@@ -901,6 +907,37 @@ test "a hook file's hash follows its hooks of one layer, and not its other setti
     try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(more.hooks, .claude_project)));
     // Hooks of another layer in the same file do not count.
     try std.testing.expectEqualSlices(u8, &hooksSha256(&.{}, .claude_project), &hooksSha256(base.hooks, .project));
+}
+
+test "a hook file's hash changes when a hook's id is renamed or removed, since fx hook disable names hooks by id" {
+    const alloc = std.testing.allocator;
+    const named = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard\",\"command\":\"./guard.sh\"}]}]}}";
+    const renamed = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"guard2\",\"command\":\"./guard.sh\"}]}]}}";
+    const unnamed = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"./guard.sh\"}]}]}}";
+    // The id moves from one hook to the other: the same set of ids, in a different order.
+    const pair = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"a\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"b\",\"command\":\"y\"}]}]}}";
+    const swapped = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"b\",\"command\":\"x\"},{\"type\":\"command\",\"id\":\"a\",\"command\":\"y\"}]}]}}";
+    const options: hooks.config.ParseOptions = .{ .layer = .project, .report_unknown_keys = false };
+
+    var base = try hooks.config.parse(alloc, named, options);
+    defer base.deinit(alloc);
+    var other_id = try hooks.config.parse(alloc, renamed, options);
+    defer other_id.deinit(alloc);
+    var no_id = try hooks.config.parse(alloc, unnamed, options);
+    defer no_id.deinit(alloc);
+    var first = try hooks.config.parse(alloc, pair, options);
+    defer first.deinit(alloc);
+    var second = try hooks.config.parse(alloc, swapped, options);
+    defer second.deinit(alloc);
+
+    const hash = hooksSha256(base.hooks, .project);
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(other_id.hooks, .project)));
+    try std.testing.expect(!std.mem.eql(u8, &hash, &hooksSha256(no_id.hooks, .project)));
+    try std.testing.expect(!std.mem.eql(u8, &hooksSha256(first.hooks, .project), &hooksSha256(second.hooks, .project)));
+    // The same file parsed again gives the same hash.
+    var again = try hooks.config.parse(alloc, named, options);
+    defer again.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &hash, &hooksSha256(again.hooks, .project));
 }
 
 test "untrusting a folder forgets it and its own files' approvals, and keeps the person's" {

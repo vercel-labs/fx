@@ -827,6 +827,24 @@ describe("fx mcp", () => {
     expect(profile.stderr).toBe("fx mcp remove: --profile was removed; use --global\nusage: fx mcp remove [--global | --project] NAME\n");
   });
 
+  test("fx's own agent cannot approve a project server, by name or with --all, and may still reject one", async () => {
+    const root = createRoot(undefined, { mcpServers: { docs: { command: "node", args: ["docs.js"] }, web: { command: "node", args: ["web.js"] } } });
+    const settingsFile = join(root.home, ".fx", "settings.json");
+    const agent = (...args: string[]) => runFx(["mcp", ...args], { cwd: root.workspace, env: { ...root.env, AI_AGENT: "fx" }, timeoutMs: 20_000 });
+
+    for (const args of [["approve", "docs"], ["approve", "--all"]]) {
+      const refused = await agent(...args);
+      expect(refused.code).toBe(1);
+      expect(refused.stdout).toBe("");
+      expect(refused.stderr).toBe("fx mcp approve needs a person, so it does not run inside fx's own agent.\n");
+      expect(readFileSync(settingsFile, "utf8")).toBe("{}");
+    }
+    // Taking trust away is not refused.
+    const rejected = await agent("reject", "web");
+    expect(rejected.code).toBe(0);
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces[root.workspace]).toEqual({ disabledMcpjsonServers: ["web"] });
+  });
+
   test("approve and reject say exactly what they trust", async () => {
     const root = createRoot(
       { mcpServers: { mine: { command: "x" } } },

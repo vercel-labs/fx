@@ -490,6 +490,36 @@ describe("fx ask with hooks", () => {
     expect(JSON.stringify(askJson(third.result.stdout).notices)).not.toContain("changed since you trusted");
   }, TIMEOUT * 3);
 
+  test("renaming a disabled hook's id makes its file changed: the hook does not run, and the call it guards is denied", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const guardWithId = (id: string) => ({
+      hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id, command: `touch '${root.hookRan}'; exit 0` }] }] },
+    });
+    const fxEnv = { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" };
+    writeProjectHooks(root, guardWithId("guard"));
+    await trustProjectHooks(root);
+    const disabled = await runFx(["hook", "disable", "guard"], { cwd: root.workspace, env: fxEnv, timeoutMs: TIMEOUT });
+    expect(disabled.code).toBe(0);
+
+    // Only the id changes, as an edit by the agent could, so the disabled entry no longer names the hook.
+    writeProjectHooks(root, guardWithId("guard2"));
+    const list = await runFx(["hook", "list", "--json"], { cwd: root.workspace, env: fxEnv, timeoutMs: TIMEOUT });
+    expect(JSON.parse(list.stdout).hooks).toEqual([expect.objectContaining({ id: "guard2", status: "changed" })]);
+
+    const { result, bodies } = await runAsk(
+      root,
+      "Run the shell.",
+      startFakeGateway([fakeShellRun("shell_renamed", `touch '${root.marker}'`), fakeGatewayFinalText("refused")]),
+      ["--yolo", "--no-save"],
+      false,
+    );
+    expect(result.code).toBe(0);
+    expect(existsSync(root.hookRan)).toBe(false);
+    expect(existsSync(root.marker)).toBe(false);
+    expect(bodies[1]).toContain("hook guard2 changed since you trusted this folder. Run /trust or fx hook trust to review it.");
+    expect(askJson(result.stdout).tool_calls).toContainEqual(expect.objectContaining({ name: "shell", status: "error" }));
+  }, TIMEOUT);
+
   test("the person's own guard file edited after its approval denies the next shell call, and the edit does not run", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const profileHooks = join(root.home, ".fx", "hooks.json");

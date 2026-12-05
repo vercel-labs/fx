@@ -745,9 +745,12 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
     if (listed.refusal) |refusal| {
         return writeHookFailure(alloc, ctx, json, "hook_trust", "FolderRefused", folder_trust.refusalText(refusal));
     }
+    // The trust file can turn unreadable after the command's first read; then the step trusts nothing, not even the
+    // servers in .mcp.json.
+    if (listed.trust_refused) return writeTrustStepFailure(alloc, ctx, json, "hook_trust", error.TrustRefused);
     const has_mcp = projectMcpExists(arena, ctx.workspace_root);
     if (!listed.isEmpty()) {
-        _ = folder_trust.apply(alloc, home, &listed, ctx.agent_is_fx) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
+        _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
     }
     if (has_mcp) {
         var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .approve_all);
@@ -783,7 +786,7 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
 /// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
 /// that choice.
 fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
-    const removed = folder_trust.untrust(alloc, home, ctx.workspace_root, ctx.agent_is_fx) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
+    const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
     var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);
     defer attempt.deinit(arena);
     const mcp = switch (attempt) {
@@ -801,10 +804,6 @@ fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, 
 fn writeTrustStepFailure(alloc: Allocator, ctx: Context, json: bool, kind: []const u8, err: folder_trust.ApplyError) !u8 {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.TrustNeedsPerson => writeHookFailure(alloc, ctx, json, kind, "TrustNeedsPerson", if (std.mem.eql(u8, kind, "hook_untrust"))
-            "fx hook untrust needs a person, so it does not run inside fx's own agent."
-        else
-            "fx hook trust needs a person, so it does not run inside fx's own agent."),
         error.TrustRefused => writeHookFailure(alloc, ctx, json, kind, "TrustFileRefused", "The trust file was refused: fx could not read it"),
         error.TrustFileBusy => writeHookFailure(alloc, ctx, json, kind, "TrustFileBusy", "the trust file is busy; try again"),
         error.HooksChanged => writeHookFailure(alloc, ctx, json, kind, "HooksChanged", "a hook file changed while fx read it; run the command again"),
@@ -1179,4 +1178,46 @@ test "fx's own agent is refused trust, untrust, and disable before the home or a
     // A person's trust reads the home and the workspace, so it needs the settings.
     try std.testing.expect(needsSettings(&.{"trust"}, false));
     try std.testing.expect(needsSettings(&.{ "enable", "lint" }, true));
+}
+
+test "the trust step refuses a trust file it cannot read before it trusts any .mcp.json server" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    // The trust file turns unreadable after the command's first read: the step itself must still refuse it.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "not json" });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
+    const ctx: Context = .{
+        .gpa = alloc,
+        .out = &out.writer,
+        .err = &err.writer,
+        .home = home,
+        .workspace_root = workspace,
+        .hooks_enabled = true,
+        .agent_is_fx = false,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const trust_file = try hooks_host.trust.path(alloc, home);
+    defer alloc.free(trust_file);
+    try std.testing.expectEqual(exit_failure, try runHookTrust(alloc, ctx, arena_state.allocator(), true, home, trust_file, .json));
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"code\":\"TrustFileRefused\"") != null);
+    // Nothing was trusted: no settings file, so no .mcp.json flag.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}));
 }
