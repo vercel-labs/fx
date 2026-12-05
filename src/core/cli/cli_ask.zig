@@ -5897,10 +5897,8 @@ fn testProcessQueuedPromptChecksExecOnlyTerminal(_: *agent_runtime.Agent, deps: 
         if (std.mem.eql(u8, function.name, "shell")) break function;
     } else return error.TestExpectedEqual;
     // The process-only shell is flat and leaves out the terminal fields.
-    try std.testing.expectEqualStrings("action", advertised_shell.input_schema.properties[0].name);
-    for (advertised_shell.input_schema.properties) |property| {
-        try std.testing.expect(!std.mem.eql(u8, property.name, "tty"));
-    }
+    try std.testing.expectEqualStrings("action", advertised_shell.input_schema.propertyName(0));
+    try std.testing.expect(!advertised_shell.input_schema.hasProperty("tty"));
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "action=interact") != null);
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "tty") == null);
     try std.testing.expectEqualStrings(builtin_tools.web_search.description, cfg.custom_tool_guidance);

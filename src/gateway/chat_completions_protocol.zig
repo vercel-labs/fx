@@ -1144,17 +1144,17 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
 }
 
 const test_functions = [_]model_tool_schema.FunctionSchema{
-    .{ .name = "read_file", .description = "Read a file.", .input_schema = .{
+    .{ .name = "read_file", .description = "Read a file.", .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &.{.{ .name = "path", .json_type = .string }},
         .required = &.{"path"},
         .additional_properties = false,
-    } },
-    .{ .name = "shell", .description = "Run a command.", .input_schema = .{
+    }) },
+    .{ .name = "shell", .description = "Run a command.", .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &.{.{ .name = "request", .json_type = .object, .shape = &.{ .object = &.{
             .properties = &.{.{ .name = "command", .json_type = .string }},
             .required = &.{"command"},
         } } }},
-    } },
+    }) },
 };
 
 fn test_request() stream_provider.RequestData {
