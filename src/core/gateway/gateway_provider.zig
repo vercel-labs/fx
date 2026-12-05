@@ -174,6 +174,10 @@ pub const CapabilityResolver = struct {
     abandoned_loads: ?*CatalogLoad = null,
     /// Why the last refresh failed, until one loads.
     last_failure: ?model_catalog.FailureCategory = null,
+    /// Counts each change of the catalog's owner: a load starts, is abandoned,
+    /// or an adopted list replaces the catalog. It only grows, so a result
+    /// from an older generation never installs.
+    generation: u64 = 0,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
         if (self.pending_load) |load| load.discard(alloc);
@@ -263,6 +267,7 @@ pub const CapabilityResolver = struct {
         attempt_ms: i64,
         result: model_catalog.FetchResult,
     ) model_capabilities.ResolveError!void {
+        self.generation += 1;
         const access_changed = self.accessChanged(provider, requested);
         const loaded = switch (result) {
             .loaded => |loaded| loaded,
@@ -323,10 +328,14 @@ pub const CapabilityResolver = struct {
         if (comptime builtin.single_threaded) return;
         if (!provider.reports_connection or self.pending_load != null) return;
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
-        self.pending_load = CatalogLoad.start(alloc, provider, input) catch |err| {
+        self.generation += 1;
+        const load = CatalogLoad.start(alloc, provider, input, self.generation) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
             return;
         };
+        // Nothing runs a load whose thread could not start, so it is not left pending.
+        if (load.spawn_failure != null) return load.discard(alloc);
+        self.pending_load = load;
     }
 
     /// Whether the first load runs, from `startLoad` or a wait that was
@@ -367,7 +376,7 @@ pub const CapabilityResolver = struct {
             defer unlockOptional(lock);
             return self.refreshIfDue(alloc, provider, input);
         }
-        var ticket = (try self.beginRefresh(alloc, lock, provider, input, wait_ms)) orelse return;
+        var ticket = (try self.beginRefresh(alloc, lock, provider, input, wait_ms, true)) orelse return;
         return self.completeRefresh(alloc, lock, &ticket);
     }
 
@@ -401,7 +410,7 @@ pub const CapabilityResolver = struct {
         input: model_catalog.FetchInput,
     ) model_capabilities.ResolveError!void {
         if (comptime builtin.single_threaded) return self.refreshIfDue(alloc, provider, input);
-        var ticket = (try self.beginRefresh(alloc, null, provider, input, 0)) orelse return;
+        var ticket = (try self.beginRefresh(alloc, null, provider, input, 0, false)) orelse return;
         self.forgetRefresh(&ticket);
     }
 
@@ -414,13 +423,21 @@ pub const CapabilityResolver = struct {
         cancel_flag: ?*std.atomic.Value(bool),
         /// "first load" or "refresh", read under the catalog lock when the ticket is made.
         kind: []const u8 = "refresh",
+        /// The generation the ticket was made in. A result installs only while it is current.
+        generation: u64 = 0,
+        /// The caller's request, borrowed until `completeRefresh` returns. It is
+        /// set only when no load object exists, so the caller runs the fetch itself.
+        input: ?model_catalog.FetchInput = null,
     };
 
     /// Starts the due refresh, or joins the first load in flight for the same
     /// provider and access, and returns the caller's ticket. Null when nothing is
-    /// due, or when a refresh is already in flight and the list is loaded: that
-    /// caller answers from the list it has. The
-    /// caller holds `lock` only while this runs (null when it holds it already).
+    /// due, when a refresh is in flight and the list is loaded (the caller answers
+    /// from the list it has), or when `run_inline` is false and the load's thread
+    /// cannot start (nothing would run it). The caller holds `lock` only while this
+    /// runs (null when it holds it already). A load whose thread cannot start is
+    /// run by its requester in `completeRefresh`, on the requester's thread, with
+    /// no lock held.
     pub fn beginRefresh(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -428,6 +445,7 @@ pub const CapabilityResolver = struct {
         provider: model_catalog.Provider,
         input: model_catalog.FetchInput,
         wait_ms: i64,
+        run_inline: bool,
     ) model_capabilities.ResolveError!?RefreshTicket {
         lockOptional(lock);
         defer unlockOptional(lock);
@@ -443,21 +461,29 @@ pub const CapabilityResolver = struct {
             // at once. Only a cold load is joined: its list does not exist yet.
             if (self.state != .idle) return null;
             load.waiters += 1;
-            return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
+            return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation };
         }
-        const load = CatalogLoad.start(alloc, provider, input) catch |err| {
-            debug_trace.logf("gateway", "model catalog load not started err={s}", .{@errorName(err)});
-            return .{ .load = null, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
-        };
+        self.generation += 1;
+        const started = CatalogLoad.start(alloc, provider, input, self.generation);
+        const failure: ?anyerror = if (started) |made| made.spawn_failure else |err| err;
+        if (failure) |err| {
+            if (!run_inline) {
+                if (started) |made| made.discard(alloc) else |_| {}
+                return null;
+            }
+            debug_trace.logf("gateway", "model catalog {s} runs inline err={s}", .{ kind, @errorName(err) });
+        }
+        const load = started catch return .{ .load = null, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = self.generation, .input = input };
         load.waiters = 1;
         self.pending_load = load;
-        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
+        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation };
     }
 
     /// Waits for the ticket's load with no lock held, then installs its result
-    /// under `lock` if it is still the pending load. A load not started (or not
-    /// finished in time) is a transport failure, as before; a cancelled wait
-    /// leaves the load running for the next call.
+    /// under `lock`, unless a newer generation has started since the ticket was
+    /// made. A load whose thread could not start is run here, on the caller's
+    /// thread, as the requester's own fetch. A cancelled wait leaves the load
+    /// running for the next call.
     pub fn completeRefresh(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -465,10 +491,16 @@ pub const CapabilityResolver = struct {
         ticket: *RefreshTicket,
     ) model_capabilities.ResolveError!void {
         const load = ticket.load orelse {
+            const result = model_catalog.fetchWithPublicFallback(ticket.provider, alloc, ticket.input.?);
             lockOptional(lock);
             defer unlockOptional(lock);
-            return self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), failedTransport(ticket.requested));
+            if (ticket.generation != self.generation) {
+                discardFetchResult(alloc, result);
+                return;
+            }
+            return self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), result);
         };
+        if (load.thread == null) load.fetch(alloc, ticket.cancel_flag orelse &load.cancel_requested);
         var cancelled = false;
         var timed_out = false;
         if (!load.finished.load(.acquire)) debug_trace.logf("gateway", "model catalog {s} wait started", .{ticket.kind});
@@ -491,12 +523,13 @@ pub const CapabilityResolver = struct {
         load.waiters -= 1;
         if (cancelled) return error.Cancelled;
         if (timed_out) {
+            if (load.generation != self.generation) return;
             const waited_ms = model_catalog.clockMs() - load.started_ms;
-            if (self.pending_load == load) self.abandonPendingLoad();
+            self.abandonPendingLoad();
             debug_trace.logf("gateway", "model catalog {s} abandoned before it connected waited_ms={d}", .{ ticket.kind, waited_ms });
             return self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, failedTransport(ticket.requested));
         }
-        if (self.pending_load != load) return;
+        if (load.generation != self.generation) return;
         self.pending_load = null;
         load.next = self.abandoned_loads;
         self.abandoned_loads = load;
@@ -524,6 +557,7 @@ pub const CapabilityResolver = struct {
 
     /// Cancels the pending load and keeps it until it ends, unadopted.
     fn abandonPendingLoad(self: *CapabilityResolver) void {
+        self.generation += 1;
         const load = self.pending_load orelse return;
         // A connected load runs to its own end: only one that has not connected is cancelled.
         if (!load.connected.load(.acquire)) load.cancel_requested.store(true, .seq_cst);
@@ -686,6 +720,8 @@ const load_poll_ns = 2 * std.time.ns_per_ms;
 var test_load_poll_ns: ?u64 = null;
 /// Makes `CatalogLoad.start` fail as a thread that cannot start does (tests only).
 pub var test_load_spawn_fails: bool = false;
+/// Makes `CatalogLoad.start` fail as an allocation does (tests only).
+var test_load_start_fails: bool = false;
 /// Waits `CapabilityResolver.completeRefresh` began while its load still ran.
 var test_load_waits_while_running: std.atomic.Value(u32) = .init(0);
 /// Set when a wait in `CapabilityResolver.waitLoadPoll` returned `Canceled`.
@@ -729,6 +765,18 @@ fn loadPollNs() u64 {
     return load_poll_ns;
 }
 
+/// Frees the catalog a fetch loaded when its result is not installed.
+fn discardFetchResult(alloc: Allocator, result: model_catalog.FetchResult) void {
+    switch (result) {
+        .loaded => |loaded| {
+            var catalog = loaded.catalog;
+            debug_trace.logf("gateway", "model catalog load discarded entries={d}", .{catalog.items.len});
+            model_catalog.freeModelCatalog(alloc, &catalog);
+        },
+        .failed => {},
+    }
+}
+
 /// A catalog load on a thread of its own. It owns copies of the access and
 /// endpoint, because the caller's credential can be replaced while the load
 /// runs, and its own cancel and connection flags.
@@ -736,6 +784,8 @@ const CatalogLoad = struct {
     provider: model_catalog.Provider,
     input: model_catalog.FetchInput,
     started_ms: i64,
+    /// The catalog generation the load starts in: it installs only while current.
+    generation: u64,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     /// Set by the provider once the load's request has a connection.
     connected: std.atomic.Value(bool) = .init(false),
@@ -744,14 +794,20 @@ const CatalogLoad = struct {
     done: std.Io.Event = .unset,
     /// Set before `finished`; owns any loaded catalog.
     result: model_catalog.FetchResult = undefined,
-    thread: std.Thread = undefined,
+    /// Null when the thread could not start: the requester runs the fetch itself.
+    thread: ?std.Thread = null,
+    spawn_failure: ?anyerror = null,
     /// The next load in `CapabilityResolver.abandoned_loads`.
     next: ?*CatalogLoad = null,
     /// Callers waiting on this load, counted under the catalog lock. A load is
     /// not freed while one waits.
     waiters: u32 = 0,
 
-    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput) !*CatalogLoad {
+    /// Makes a load for `input` and starts its thread. A thread that cannot start
+    /// leaves the load unstarted, with `spawn_failure` set; only a failed
+    /// allocation is an error.
+    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput, generation: u64) !*CatalogLoad {
+        if (builtin.is_test and test_load_start_fails) return error.OutOfMemory;
         const load = try alloc.create(CatalogLoad);
         errdefer alloc.destroy(load);
         const endpoint = try alloc.dupe(u8, input.endpoint);
@@ -768,14 +824,29 @@ const CatalogLoad = struct {
                 .connected = &load.connected,
             },
             .started_ms = model_catalog.clockMs(),
+            .generation = generation,
         };
-        if (builtin.is_test and test_load_spawn_fails) return error.SystemResources;
-        load.thread = try std.Thread.spawn(.{}, run, .{ load, alloc });
+        if (builtin.is_test and test_load_spawn_fails) {
+            load.spawn_failure = error.SystemResources;
+            return load;
+        }
+        load.thread = std.Thread.spawn(.{}, run, .{ load, alloc }) catch |err| {
+            load.spawn_failure = err;
+            return load;
+        };
         return load;
     }
 
     fn run(self: *CatalogLoad, alloc: Allocator) void {
-        self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, self.input);
+        self.fetch(alloc, self.input.cancel_flag);
+    }
+
+    /// Runs the fetch on the calling thread and publishes its result. A run by
+    /// the requester takes the requester's cancel flag, so a cancel reaches it.
+    fn fetch(self: *CatalogLoad, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) void {
+        var input = self.input;
+        input.cancel_flag = cancel_flag;
+        self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, input);
         self.finished.store(true, .release);
         // Safe: the waiter frees the load only after joining this thread.
         self.done.set(io_mod.getIo());
@@ -789,15 +860,8 @@ const CatalogLoad = struct {
     /// Cancels the load, waits for it, and frees it with anything it loaded.
     fn discard(self: *CatalogLoad, alloc: Allocator) void {
         self.cancel_requested.store(true, .seq_cst);
-        self.thread.join();
-        switch (self.result) {
-            .loaded => |loaded| {
-                var catalog = loaded.catalog;
-                debug_trace.logf("gateway", "model catalog load discarded entries={d}", .{catalog.items.len});
-                model_catalog.freeModelCatalog(alloc, &catalog);
-            },
-            .failed => {},
-        }
+        if (self.thread) |thread| thread.join();
+        if (self.finished.load(.acquire)) discardFetchResult(alloc, self.result);
         self.destroy(alloc);
     }
 
@@ -1456,6 +1520,37 @@ test "a catalog load started early for another provider is left by that provider
     try resolver.refreshIfDue(alloc, otherInlineProvider(&own), input);
     try std.testing.expectEqual(@as(usize, 1), own.calls);
     try expectEarlyLoadLeft(alloc, &resolver, &early, input);
+}
+
+test "a catalog load that cannot be made is fetched by the request that needs it" {
+    const alloc = std.testing.allocator;
+    var fake = FakeCatalog{ .outcome = .ready };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+    test_load_start_fails = true;
+    defer test_load_start_fails = false;
+    var ticket = (try resolver.beginRefresh(alloc, null, otherInlineProvider(&fake), input, 60_000, true)).?;
+    try resolver.completeRefresh(alloc, null, &ticket);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), resolver.catalogEntries().?.len);
+}
+
+test "a catalog load from an older generation installs nothing" {
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    var own = FakeCatalog{ .outcome = .ready };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    var ticket = (try resolver.beginRefresh(alloc, null, gated.provider(), input, 60_000, true)).?;
+    // An adopted list starts a newer generation while the load is in flight.
+    var owned = try testCatalogOf(alloc, &.{"provider/adopted"});
+    resolver.adoptOwnedCatalog(alloc, otherInlineProvider(&own), .host_managed, &owned);
+    gated.released.store(true, .seq_cst);
+    try resolver.completeRefresh(alloc, null, &ticket);
+    try std.testing.expectEqualStrings("provider/adopted", resolver.catalogEntries().?[0].id);
 }
 
 test "a catalog load started early for another provider is left when that provider's catalog is adopted" {

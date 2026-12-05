@@ -8468,7 +8468,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
-    try startModelCatalogRefreshLocked(state, target_session);
+    // A provider change needs the new provider's list refreshed; any other change
+    // already waited for its due refresh before the settings lock.
+    if (std.mem.eql(u8, config_id, "provider")) try startModelCatalogRefreshLocked(state, target_session);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -8504,16 +8506,18 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
 
+/// Logs that a session's catalog refresh is skipped while its subagents work.
+/// Every refresh path that skips calls this, so each skip is logged once.
+fn traceRefreshSkipped(active: *const ActiveSessionState) void {
+    debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+}
+
 /// The wait a config change makes before its settings lock: a due refresh of a
 /// list already loaded, which the reply then lists. A provider switch needs no
 /// list of the key it leaves, and a cold load is not joined: with no list yet,
 /// the reply answers from the catalog as it stands.
 fn loadDueCatalogForConfig(state: *ServerState, active: *ActiveSessionState, config_id: []const u8) model_capabilities.ResolveError!void {
     if (std.mem.eql(u8, config_id, "provider")) return;
-    lockCatalog(state.host);
-    const loaded = state.host.capability_resolver.state == .ready;
-    unlockCatalog(state.host);
-    if (!loaded) return;
     try loadCatalogForSession(state, active);
 }
 
@@ -8527,7 +8531,7 @@ pub fn loadCatalogForSession(state: *ServerState, active: *ActiveSessionState) m
     if (state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
     if (active.subagent_host) |subagents| if (!subagents.quiet()) {
-        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+        traceRefreshSkipped(active);
         return;
     };
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -8542,6 +8546,7 @@ pub fn loadCatalogForSession(state: *ServerState, active: *ActiveSessionState) m
             provider,
             catalogFetchInput(state, active, &cancel_flag),
             gateway_provider.catalog_connect_wait_ms,
+            true,
         )) orelse return;
     };
     try state.host.capability_resolver.completeRefresh(state.alloc, &state.host.catalog_mutex, &ticket);
@@ -8574,7 +8579,7 @@ pub fn startModelCatalogRefreshLocked(state: *ServerState, active: *const Active
     // prompt.zig), so a refresh frees nothing it reads. The refresh is skipped
     // while the session's subagents work, and it is due again when they end.
     if (active.subagent_host) |subagents| if (!subagents.quiet()) {
-        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+        traceRefreshSkipped(active);
         return;
     };
     var cancel_flag = std.atomic.Value(bool).init(false);

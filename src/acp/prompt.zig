@@ -7760,7 +7760,7 @@ test "a config change joins a cold catalog load in flight and lists its models" 
     var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
     defer reply.buf.deinit(alloc);
     second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
-    var config = ConfigForCatalogTest{ .state = &second, .session_id = second_session.session_id, .config_id = "mode", .value = "auto" };
+    var config = ConfigForCatalogTest{ .state = &second, .session_id = second_session.session_id, .config_id = "fast", .value = "false" };
     const config_thread = try std.Thread.spawn(.{}, ConfigForCatalogTest.run, .{&config});
     const answered_during_load = awaitFlagForCatalogTest(&config.done, 2_000);
     gated.release.store(true, .seq_cst);
