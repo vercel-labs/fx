@@ -156,16 +156,39 @@ pub const State = struct {
     /// Whether the open paste ends at `now_ms` because no bytes came for too
     /// long. Each check that finds new bytes since the last one moves the
     /// paste's clock to `now_ms`, so the clock follows the bytes however the
-    /// caller reads and settles them. A paste that ended waits for nothing,
-    /// unless the next block's start marker has begun.
+    /// caller reads and settles them.
     pub fn stalled(self: *State, now_ms: i64) bool {
         if (!self.active() or !endsWhenStalled(self.owner)) return false;
-        if (self.boundary == .end_candidate and !self.awaitsContinuation()) return false;
+        if (self.boundary == .end_candidate) return false;
+        return self.quietFor(now_ms, paste_stall_ms);
+    }
+
+    /// Whether a paste that ended, followed so far only by the start of a
+    /// start marker, has had no bytes for too long. Its own text came whole,
+    /// so every owner stops waiting then and keeps it
+    /// (`stopAwaitingContinuation`).
+    pub fn continuationStalled(self: *State, now_ms: i64) bool {
+        if (!self.active() or self.boundary != .end_candidate or !self.awaitsContinuation()) return false;
+        return self.quietFor(now_ms, paste_stall_ms);
+    }
+
+    /// Ends the wait for a start marker after the end marker. The bytes it
+    /// matched stay counted as dropped suffix, so the next settlement
+    /// finishes the paste. Returns whether the paste was waiting.
+    pub fn stopAwaitingContinuation(self: *State) bool {
+        if (self.boundary != .end_candidate or !self.awaitsContinuation()) return false;
+        self.continuation_match_len = 0;
+        return true;
+    }
+
+    /// Whether no bytes came for `quiet_ms` up to `now_ms`. A check that
+    /// finds new bytes since the last one moves the clock to `now_ms`.
+    fn quietFor(self: *State, now_ms: i64, quiet_ms: i64) bool {
         if (self.seen_bytes != self.seen_bytes_at_last) {
             self.noteStarted(now_ms);
             return false;
         }
-        return now_ms - self.last_bytes_ms >= paste_stall_ms;
+        return now_ms - self.last_bytes_ms >= quiet_ms;
     }
 
     pub fn ingestDecodedSlice(
@@ -872,7 +895,55 @@ test "a cut-off start marker that the next delivery breaks is counted as suffix"
     try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 4 } }, state.settleDeliveryEpoch());
 }
 
-test "a cut-off start marker with nothing after it stalls the paste" {
+test "a cut-off start marker with nothing after it ends its wait and keeps the paste" {
+    for ([_]Owner{ .composer, .question_freeform, .approval_amendment, .auth_code }) |owner| {
+        var state: State = .{};
+        defer state.deinit(std.testing.allocator);
+        // A secret's buffer takes its whole limit up front.
+        state.begin(owner, 64);
+        state.noteStarted(0);
+        for ("one" ++ paste_end_marker ++ paste_start_marker[0..2]) |byte| {
+            try state.consumeByte(std.testing.allocator, byte);
+        }
+        try std.testing.expect(!state.continuationStalled(10));
+        try std.testing.expect(!state.continuationStalled(10 + paste_stall_ms - 1));
+        try std.testing.expect(state.continuationStalled(10 + paste_stall_ms));
+        // A paste that ended is never dropped as stalled.
+        try std.testing.expect(!state.stalled(10 + paste_stall_ms));
+
+        // The paste itself ended, so it is kept, and the marker's bytes are
+        // the suffix that the notice counts.
+        try std.testing.expect(state.stopAwaitingContinuation());
+        try std.testing.expectEqualStrings("one", state.buffer.items);
+        try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 2 } }, state.settleDeliveryEpoch());
+    }
+}
+
+test "a paste still capturing never ends a continuation wait" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    try state.consumeByte(std.testing.allocator, 'x');
+    try std.testing.expect(!state.continuationStalled(10));
+    try std.testing.expect(!state.continuationStalled(10 + paste_stall_ms));
+}
+
+test "a cut-off start marker keeps its wait while bytes come" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    state.noteStarted(0);
+    for ("one" ++ paste_end_marker ++ paste_start_marker[0..2]) |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.continuationStalled(10));
+    try state.consumeByte(std.testing.allocator, paste_start_marker[2]);
+    try std.testing.expect(!state.continuationStalled(10 + paste_stall_ms));
+    try std.testing.expect(state.continuationStalled(10 + 2 * paste_stall_ms));
+}
+
+test "the stall check leaves a wait for a cut-off start marker alone" {
     var state: State = .{};
     defer state.deinit(std.testing.allocator);
     state.begin(.composer, std.math.maxInt(usize));
@@ -881,8 +952,22 @@ test "a cut-off start marker with nothing after it stalls the paste" {
         try state.consumeByte(std.testing.allocator, byte);
     }
     try std.testing.expect(!state.stalled(10));
-    try std.testing.expect(!state.stalled(10 + paste_stall_ms - 1));
-    try std.testing.expect(state.stalled(10 + paste_stall_ms));
+    try std.testing.expect(!state.stalled(10 + paste_stall_ms));
+    try std.testing.expect(state.stopAwaitingContinuation());
+    try std.testing.expectEqualStrings("one", state.buffer.items);
+    try std.testing.expectEqual(Settlement{ .finish = .{ .dropped_suffix_bytes = 2 } }, state.settleDeliveryEpoch());
+}
+
+test "a paste that awaits no start marker has no wait to stop" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    try state.consumeByte(std.testing.allocator, 'x');
+    try std.testing.expect(!state.stopAwaitingContinuation());
+    for (paste_end_marker ++ "\r") |byte| {
+        try state.consumeByte(std.testing.allocator, byte);
+    }
+    try std.testing.expect(!state.stopAwaitingContinuation());
 }
 
 test "a finished paste never stalls" {

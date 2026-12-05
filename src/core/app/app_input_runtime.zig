@@ -215,6 +215,13 @@ pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     };
 }
 
+/// The input limits `App` sets, or the defaults.
+pub fn inputLimitsForApp(comptime App: type) paste_framing.InputLimits {
+    if (comptime @hasDecl(App, "input_limits")) return App.input_limits;
+    if (comptime @hasDecl(App, "input_byte_limit")) return paste_framing.InputLimits.single(App.input_byte_limit);
+    return paste_framing.default_input_limits;
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -675,6 +682,20 @@ pub fn Runtime(comptime App: type) type {
             expireEscClearArm(app, now);
             expireEscapeInterruptArm(app, agent, now);
             try endStalledPaste(app, now);
+            try endStalledContinuation(app, agent, now);
+        }
+
+        /// Finishes a paste whose end marker came, followed only by the
+        /// start of a start marker that never finished, such as an Esc
+        /// pressed right after the paste. Its text came whole, so it is
+        /// kept, and those bytes are dropped as input in the read that ended
+        /// the paste.
+        fn endStalledContinuation(app: *App, agent: *AppAgent, now: i64) !void {
+            if (!app.input_runtime.paste.continuationStalled(now)) return;
+            if (terminalInputWaiting(app)) return;
+            const stopped = app.input_runtime.paste.stopAwaitingContinuation();
+            std.debug.assert(stopped);
+            try settleTerminalPasteDeliveryEpochWithLimits(app, agent, inputLimitsForApp(App));
         }
 
         /// Ends a paste that has had no bytes for a while: its end marker is

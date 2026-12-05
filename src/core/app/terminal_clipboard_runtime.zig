@@ -21,11 +21,7 @@ const text_scalar = @import("../input/text_scalar.zig");
 const paste_event_denied_notice =
     "The terminal blocked fx from reading the clipboard, so fx turned off paste events. Paste again.";
 
-fn inputLimitsForApp(comptime App: type) paste_framing.InputLimits {
-    if (comptime @hasDecl(App, "input_limits")) return App.input_limits;
-    if (comptime @hasDecl(App, "input_byte_limit")) return paste_framing.InputLimits.single(App.input_byte_limit);
-    return paste_framing.default_input_limits;
-}
+const inputLimitsForApp = app_input_runtime.inputLimitsForApp;
 
 pub fn Runtime(comptime App: type) type {
     return struct {

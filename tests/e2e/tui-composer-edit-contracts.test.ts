@@ -805,6 +805,38 @@ tmuxTest(
 );
 
 tmuxTest(
+  "Esc in the same read as a finished paste keeps the paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from({ length: 400 }, (_, index) => `esc after paste line ${String(index).padStart(5, "0")}`);
+    const body = lines.join("\n");
+    // An Esc could begin the start marker of a next block, so fx waits for
+    // more bytes; none come.
+    writeRawBytes(active, `\x1b[200~${body}\x1b[201~\x1b`);
+    const tracePath = join(root!, "trace.log");
+    const settled = /paste suffix dropped|reason=stalled/;
+    const started = Date.now();
+    while (!settled.test(readFileSync(tracePath, "utf8")) && Date.now() - started < TIMEOUT) {
+      await Bun.sleep(25);
+    }
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).toContain("paste suffix dropped owner=composer bytes=1 reason=same_delivery_as_end_marker");
+    expect(trace).not.toContain("reason=stalled");
+
+    await active.waitForText(SUFFIX_IGNORED_NOTICE, TIMEOUT);
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    expect(await active.capturePane()).not.toContain("The paste stopped before it finished");
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "direct multiline paste reaches Gateway with boundary whitespace intact",
   async () => {
     const active = await startFx(true);
