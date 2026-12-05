@@ -102,7 +102,8 @@ fn readParsed(arena: Allocator, workspace_root: []const u8, profile: *const conf
         else => return project.unreadable(arena, try arena.print("not a regular file fx can read ({s})", .{@errorName(err)})),
     };
     defer file.close(io);
-    const bytes = io_mod.readFileToEnd(arena, &file, project.max_bytes) catch |err| switch (err) {
+    // The helper refuses a file of the limit it gets, and a file of exactly `max_bytes` is allowed.
+    const bytes = io_mod.readFileToEnd(arena, &file, project.max_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return project.unreadable(arena, std.fmt.comptimePrint("larger than {d} KiB", .{project.max_bytes / 1024})),
         else => return project.unreadable(arena, try arena.print("could not be read ({s})", .{@errorName(err)})),
@@ -167,6 +168,36 @@ test "a project file reached through a symlink, a symlinked .fx folder, or a fil
         try testing.expectEqual(@as(usize, 0), (try layer.projectFor(arena, root, &profile)).rules.len);
         const note = (try layer.takeNote(arena, root)).?;
         try testing.expect(std.mem.startsWith(u8, note, "fx: ignored .fx/sandbox.json: "));
+    }
+}
+
+test "a project file of exactly the size limit is read, and one byte more is ignored" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const layer = try Layer.create(testing.allocator);
+    defer layer.destroy();
+    const profile: config.Config = .{};
+    const rule_text = "{\"rules\":[{\"command\":\"zig *\",\"runner\":\"remote\"}]}";
+
+    for ([_]struct { name: []const u8, size: usize, rules: usize }{
+        .{ .name = "at-limit", .size = project.max_bytes, .rules = 1 },
+        .{ .name = "over-limit", .size = project.max_bytes + 1, .rules = 0 },
+    }) |case| {
+        const body = try arena.alloc(u8, case.size);
+        @memset(body, ' ');
+        @memcpy(body[0..rule_text.len], rule_text);
+        try writeProjectFile(tmp.dir, case.name, body);
+        const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, case.name);
+        try testing.expectEqual(case.rules, (try layer.projectFor(arena, root, &profile)).rules.len);
+        const note = try layer.takeNote(arena, root);
+        if (case.rules == 1) {
+            try testing.expect(note == null);
+        } else {
+            try testing.expectEqualStrings("fx: ignored .fx/sandbox.json: larger than 64 KiB", note.?);
+        }
     }
 }
 
