@@ -2739,6 +2739,31 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider vercel, Down, Space, Enter switches to the vercel connection and does not open the Vercel methods", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      addSettingsConnection(f, "vercel");
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider vercel");
+      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.sendKeys("Down");
+      await session.sendKeys("Space");
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("vercel");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/status after a switch from the gateway to an auth-free connection names the configured provider, not AI_GATEWAY_API_KEY", async () => {
     const f = connectionsFixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;
@@ -2866,6 +2891,7 @@ describe("mod connections in fx models and fx provider", () => {
       expect(pane).not.toContain("session was saved");
       expect(pane).not.toContain("temporarily unavailable");
       expect(pane).toContain("The current provider is unchanged.");
+      expect(pane).toContain("changed in ~/.fx/settings.json or its mod");
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
     } finally {
       if (session) await session.kill();

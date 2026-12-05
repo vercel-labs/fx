@@ -323,30 +323,48 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// What Space does in the picker: type a space, consume it, or submit the row.
+        const SpaceAction = enum { types, consumed, submits };
+
         /// Space advances only when the exact typed token opens another column
         /// with no side effects: a provider that has a method column, or the
-        /// `api-key` method (its next column is local). Everything that acts
-        /// (switching, OAuth, saving) stays on Enter, so a reflexive space
-        /// never commits and never touches the network.
-        pub fn advanceOnSpace(app: *App) !bool {
-            if (comptime !supported(App)) return false;
-            if (columnStatus(app) != null) return false;
-            if (!hasQuery(app)) return false;
-            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
-            if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return false;
-            if (std.mem.trim(u8, query.query, " \t").len == 0) return false;
+        /// `api-key` method (its next column is local). A highlighted connection
+        /// takes the space and changes nothing, so the text keeps its name.
+        /// Everything that acts (switching, OAuth, saving) stays on Enter, so a
+        /// reflexive space never commits and never touches the network.
+        fn spaceAction(app: *App) SpaceAction {
+            if (comptime !supported(App)) return .types;
+            if (columnStatus(app) != null) return .types;
+            if (!hasQuery(app)) return .types;
+            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return .types;
+            if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return .types;
+            if (std.mem.trim(u8, query.query, " \t").len == 0) return .types;
 
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
-            const index = typedIndex(app, query, &column) orelse return false;
+            const index = typedIndex(app, query, &column) orelse return .types;
             switch (query.stage) {
-                .provider => if (!providerRowOpensMethods(column.provider_rows[index])) return false,
-                .method => {
-                    if (provider_picker_catalog.parseMethod(column.labels[index]) != .api_key) return false;
+                .provider => switch (column.provider_rows[index]) {
+                    .configured => {
+                        debug_trace.logf("provider", "provider picker ignored space reason=connection_row", .{});
+                        return .consumed;
+                    },
+                    .builtin => if (!providerRowOpensMethods(column.provider_rows[index])) return .types,
                 },
-                .team, .key_source, .api_key => return false,
+                .method => {
+                    if (provider_picker_catalog.parseMethod(column.labels[index]) != .api_key) return .types;
+                },
+                .team, .key_source, .api_key => return .types,
             }
-            return try submit(app);
+            return .submits;
+        }
+
+        pub fn advanceOnSpace(app: *App) !bool {
+            return switch (spaceAction(app)) {
+                .types => false,
+                .consumed => true,
+                .submits => try submit(app),
+            };
         }
 
         /// Enter: open the next column, or hand the completed choice to the
@@ -1449,6 +1467,34 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
         rt.navigate(&app, 1, list_window.default_max_picker_rows);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
     }
+}
+
+test "Space on a highlighted connection named vercel is consumed and keeps the text and the highlight" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 1);
+    defs[0] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel");
+    const picker = &app.input_runtime.picker;
+    picker.provider_column_index = 1;
+
+    try std.testing.expectEqual(rt.SpaceAction.consumed, rt.spaceAction(&app));
+    try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
 }
 
 test "Tab on a highlighted connection named vercel keeps that connection highlighted" {
