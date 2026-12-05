@@ -10,18 +10,22 @@
 (* the review's budget, two minutes from its first failure, would pass.    *)
 (* A sign-in failure, a refused request, or a content filter ends the     *)
 (* review at once. A review with no decision asks the person when a       *)
-(* person answers the host's prompts (the terminal, an ACP client), and   *)
-(* holds the action otherwise (fx ask, a subagent its parent's model      *)
-(* answers). The agent may try a held action again, and it gets a new    *)
-(* review until the turn has spent its reviews. Esc ends a wait.          *)
+(* person answers the host's prompts (the terminal, an ACP client), goes  *)
+(* to the parent when a subagent's parent answers its prompts, and holds  *)
+(* the action otherwise (fx ask). The parent lets it run only through its *)
+(* own permission check, which a fresh review clears or a person above it *)
+(* approves (tests/tla/subagent/ParentApproval.tla), and it may refuse.   *)
+(* The agent may try a held action again, and it gets a new review until  *)
+(* the turn has spent its reviews. Esc ends a wait.                       *)
 (*                                                                         *)
 (* Time is counted in wait units: Waits are the lengths one wait may      *)
 (* take, and Budget is how many units one review may wait in all.         *)
 (*                                                                         *)
-(* Design "design" is fx now. "today" is fx before it: one retry, a       *)
-(* silent hold even with a person present, and no second review of the    *)
-(* same action in the turn. Each other Design plants one defect, and the  *)
-(* rule check.sh names must catch it.                                     *)
+(* Design "design" is fx now. "hold_child" is fx before it, which asked   *)
+(* only a person and held a subagent's action in silence. "today" is fx   *)
+(* before both: one retry, a silent hold even with a person present, and  *)
+(* no second review of the same action in the turn. Each other Design     *)
+(* plants one defect, and the rule check.sh names must catch it.          *)
 (*                                                                         *)
 (* tests/tla/drivers/auto_classifier/review-wait.ts runs the built fx     *)
 (* along this model and has ReviewWaitTrace.tla check what it logged.     *)
@@ -34,11 +38,15 @@ CONSTANTS
     MaxTurnReviews,  \* unavailable reviews one turn may make (max_turn_unavailable_reviews)
     Design
 
-Designs == {"design", "today", "retry_permanent", "asks_model", "unbounded",
-            "runs_unavailable", "no_review_again"}
+Designs == {"design", "hold_child", "today", "retry_permanent", "asks_model",
+            "parent_word", "unbounded", "runs_unavailable", "no_review_again"}
+
+\* Who answers the prompts: a person (the terminal, an ACP client), a
+\* subagent's parent, or no one (fx ask).
+Answerers == {"person", "parent", "none"}
 
 VARIABLES
-    person,         \* a person answers the host's prompts
+    answerer,       \* who answers the host's prompts
     phase,
     elapsed,        \* wait units this review spent after its first failure
     sends,          \* sends this review made
@@ -48,23 +56,23 @@ VARIABLES
     heldUnreviewed, \* a held action the agent tried again under the turn's budget got no review
     event           \* the last step, for trace checking
 
-vars == <<person, phase, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed, event>>
+vars == <<answerer, phase, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed, event>>
 
 Phases == {"sending", "waiting", "asking", "held", "caution", "ran", "rejected", "cancelled", "done"}
 
 TypeOK ==
     /\ Design \in Designs
-    /\ person \in BOOLEAN
+    /\ answerer \in Answerers
     /\ phase \in Phases
     /\ elapsed \in Nat
     /\ sends \in Nat
     /\ permanentSeen \in BOOLEAN
     /\ reviews \in Nat
-    /\ approvedBy \in {"none", "reviewer", "person"}
+    /\ approvedBy \in {"none", "reviewer", "person", "model"}
     /\ heldUnreviewed \in BOOLEAN
 
 Init ==
-    /\ person \in BOOLEAN
+    /\ answerer \in Answerers
     /\ phase = "sending"
     /\ elapsed = 0
     /\ sends = 1
@@ -74,12 +82,18 @@ Init ==
     /\ heldUnreviewed = FALSE
     /\ event = "send"
 
+\* Whether a review with no decision is put to the answerer
+\* (tool_admission.zig unavailableReviewAsks).
+Asks ==
+    CASE Design = "today" -> FALSE
+      [] Design = "hold_child" -> answerer = "person"
+      [] Design = "asks_model" -> TRUE
+      [] OTHER -> answerer \in {"person", "parent"}
+
 \* The review ends with no decision.
 Unavailable ==
     /\ reviews' = reviews + 1
-    /\ IF person /\ Design # "today"
-          THEN phase' = "asking" /\ approvedBy' = approvedBy /\ event' = "ask"
-       ELSE IF Design = "asks_model"
+    /\ IF Asks
           THEN phase' = "asking" /\ approvedBy' = approvedBy /\ event' = "ask"
        ELSE IF Design = "runs_unavailable"
           THEN phase' = "ran" /\ approvedBy' = "none" /\ event' = "ran"
@@ -90,13 +104,13 @@ Clear ==
     /\ phase' = "ran"
     /\ approvedBy' = "reviewer"
     /\ event' = "clear"
-    /\ UNCHANGED <<person, elapsed, sends, permanentSeen, reviews, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, heldUnreviewed>>
 
 Caution ==
     /\ phase = "sending"
     /\ phase' = "caution"
     /\ event' = "caution"
-    /\ UNCHANGED <<person, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
 
 \* review_retry.Retry.failed: wait when the wait fits the budget.
 WaitFits(w) ==
@@ -112,7 +126,7 @@ FailTemporary(w) ==
                /\ UNCHANGED <<reviews, approvedBy>>
           ELSE /\ Unavailable
                /\ UNCHANGED elapsed
-    /\ UNCHANGED <<person, sends, permanentSeen, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, sends, permanentSeen, heldUnreviewed>>
 
 FailPermanent ==
     /\ phase = "sending"
@@ -122,7 +136,7 @@ FailPermanent ==
                /\ event' = "fail_temporary"
                /\ UNCHANGED <<reviews, approvedBy>>
           ELSE Unavailable
-    /\ UNCHANGED <<person, elapsed, sends, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, heldUnreviewed>>
 
 \* The wait ended: send again.
 Wake ==
@@ -130,27 +144,49 @@ Wake ==
     /\ phase' = "sending"
     /\ sends' = sends + 1
     /\ event' = "send"
-    /\ UNCHANGED <<person, elapsed, permanentSeen, reviews, approvedBy, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, permanentSeen, reviews, approvedBy, heldUnreviewed>>
 
 \* Esc, through the turn's cancel flag.
 Esc ==
     /\ phase \in {"sending", "waiting"}
     /\ phase' = "cancelled"
     /\ event' = "cancelled"
-    /\ UNCHANGED <<person, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
 
 PersonAllows ==
     /\ phase = "asking"
+    /\ answerer # "parent"
     /\ phase' = "ran"
-    /\ approvedBy' = IF person THEN "person" ELSE "none"
+    /\ approvedBy' = IF answerer = "person" THEN "person" ELSE "none"
     /\ event' = "person_allows"
-    /\ UNCHANGED <<person, elapsed, sends, permanentSeen, reviews, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, heldUnreviewed>>
 
 PersonRejects ==
     /\ phase = "asking"
+    /\ answerer # "parent"
     /\ phase' = "rejected"
     /\ event' = "person_rejects"
-    /\ UNCHANGED <<person, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
+
+\* The parent approves: the exact call runs through its own permission check,
+\* which a fresh review clears or a person above the parent approves
+\* (tool_host.zig answerApproval, tool_runtime.zig checkNestedCall).
+ParentAllows ==
+    /\ phase = "asking"
+    /\ answerer = "parent"
+    /\ \E by \in {"reviewer", "person"} :
+          approvedBy' = IF Design = "parent_word" THEN "model" ELSE by
+    /\ phase' = "ran"
+    /\ event' = "parent_allows"
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, heldUnreviewed>>
+
+\* The parent refuses, or its own check holds the call.
+ParentRefuses ==
+    /\ phase = "asking"
+    /\ answerer = "parent"
+    /\ phase' = "rejected"
+    /\ event' = "parent_refuses"
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
 
 \* The agent waits, then tries the same held action again
 \* (tool_result_errors: "Wait, then try the same action again.").
@@ -167,14 +203,14 @@ TryAgain ==
                /\ event' = "held"
                /\ heldUnreviewed' = (heldUnreviewed \/ reviews < MaxTurnReviews)
                /\ UNCHANGED <<elapsed, sends, permanentSeen, reviews>>
-    /\ UNCHANGED <<person, approvedBy>>
+    /\ UNCHANGED <<answerer, approvedBy>>
 
 \* The agent moves on.
 GiveUp ==
     /\ phase = "held"
     /\ phase' = "done"
     /\ event' = "done"
-    /\ UNCHANGED <<person, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
+    /\ UNCHANGED <<answerer, elapsed, sends, permanentSeen, reviews, approvedBy, heldUnreviewed>>
 
 Next ==
     \/ Clear
@@ -185,6 +221,8 @@ Next ==
     \/ Esc
     \/ PersonAllows
     \/ PersonRejects
+    \/ ParentAllows
+    \/ ParentRefuses
     \/ TryAgain
     \/ GiveUp
 
@@ -194,12 +232,13 @@ Spec == Init /\ [][Next]_vars
 \* An action runs only after a clear or a person's approval (RULES.md R4.2).
 RunsOnlyApproved == phase = "ran" => approvedBy \in {"reviewer", "person"}
 
-\* Only a person sees the prompt for a review with no decision; a model
-\* that answers a subagent's prompts never approves it.
-OnlyPersonAsked == phase = "asking" => person
+\* Only a person, or a parent that answers through its own check, sees the
+\* prompt for a review with no decision.
+OnlyPersonOrParentAsked == phase = "asking" => answerer \in {"person", "parent"}
 
-\* With a person present, a review with no decision never holds silently.
-AsksPerson == phase = "held" => ~person
+\* With a person or a parent to answer, a review with no decision never
+\* holds silently.
+NoSilentHold == phase = "held" => answerer = "none"
 
 \* A failure that cannot pass by waiting is never sent again.
 NoRetryAfterPermanent == phase \in {"sending", "waiting"} => ~permanentSeen
