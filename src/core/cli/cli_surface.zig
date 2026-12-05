@@ -4798,7 +4798,14 @@ fn runSessionDetail(
                 .session_id = io_mod.getenv(child_env.session_id_name),
                 .agent = io_mod.getenv(child_env.agent_name),
             };
-            const id = try child_env.sessionTarget(alloc, identity) orelse {
+            const named = child_env.sessionTarget(alloc, identity) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidSessionId => {
+                    try writeLookupFailure(alloc, deps, "session", err, format);
+                    return .handled_failure;
+                },
+            };
+            const id = named orelse {
                 try writeLookupFailure(alloc, deps, "session", error.NotInFxSession, format);
                 return .handled_failure;
             };
@@ -6353,7 +6360,7 @@ const SessionTargetArgs = struct {
     format: output_contracts.OutputFormat = .text,
     /// Trimmed and non-empty; null when no target was given.
     target: ?[]const u8 = null,
-    /// The target came from `--id`, so `last` is a literal ID.
+    /// The target came from `--id`, so `last` and `current` are literal IDs.
     exact_id: bool = false,
     /// `--tail`, from 1 to `session_tail_max`; only `fx session` takes it.
     tail: ?usize = null,
