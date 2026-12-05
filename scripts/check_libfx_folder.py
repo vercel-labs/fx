@@ -57,13 +57,7 @@ CLOSED: dict[str, str] = {
 }
 # The imports of a closed folder that stay until their slice removes them.
 CLOSED_STILL_ALLOWED: dict[str, str] = {
-    "src/libfx/subagent/authority.zig -> src/core/profiles/profiles.zig": "L18e",
-    "src/libfx/subagent/authority.zig -> src/core/profiles/started_with.zig": "L18e",
-    "src/libfx/subagent/child_state.zig -> src/core/profiles/profiles.zig": "L18e",
-    "src/libfx/subagent/child_state.zig -> src/core/profiles/started_with.zig": "L18e",
-    "src/libfx/subagent/model_contract.zig -> src/core/profiles/profiles.zig": "L18e",
-    "src/libfx/subagent/refusal.zig -> src/core/profiles/profiles.zig": "L18e",
-    "src/libfx/tools/tool_projection.zig -> src/core/profiles/profiles.zig": "L18e",
+    "src/libfx/subagent/authority.zig -> src/host/profiles/profile_loader.zig": "L18e",
 }
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"

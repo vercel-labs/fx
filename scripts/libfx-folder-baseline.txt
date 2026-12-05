@@ -199,17 +199,12 @@ src/libfx/skills/skill_runtime.zig -> src/core/config/context_limits.zig
 src/libfx/skills/skill_runtime.zig -> src/core/mods/mods.zig
 src/libfx/subagent/authority.zig -> src/core/config/tool_placement.zig
 src/libfx/subagent/authority.zig -> src/core/mods/mods.zig
-src/libfx/subagent/authority.zig -> src/core/profiles/profiles.zig
-src/libfx/subagent/authority.zig -> src/core/profiles/started_with.zig
 src/libfx/subagent/authority.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/subagent/child_state.zig -> src/core/profiles/profiles.zig
-src/libfx/subagent/child_state.zig -> src/core/profiles/started_with.zig
+src/libfx/subagent/authority.zig -> src/host/profiles/profile_loader.zig
 src/libfx/subagent/domain.zig -> src/core/config/model_provider.zig
 src/libfx/subagent/execution.zig -> src/core/config/model_provider.zig
 src/libfx/subagent/execution.zig -> src/core/execution/managed_execution.zig
 src/libfx/subagent/execution.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/subagent/model_contract.zig -> src/core/profiles/profiles.zig
-src/libfx/subagent/refusal.zig -> src/core/profiles/profiles.zig
 src/libfx/tools/command_policy.zig -> src/core/shell_command/command_classification.zig
 src/libfx/tools/command_result_mapping.zig -> src/core/execution/command_contract.zig
 src/libfx/tools/shell_result_notice.zig -> src/core/terminal/shell_snapshot.zig
@@ -230,6 +225,5 @@ src/libfx/tools/tool_presentation.zig -> src/core/execution/managed_execution.zi
 src/libfx/tools/tool_presentation.zig -> src/core/terminal/client.zig
 src/libfx/tools/tool_presentation.zig -> src/core/terminal/contracts.zig
 src/libfx/tools/tool_presentation.zig -> src/core/terminal/ui_projection.zig
-src/libfx/tools/tool_projection.zig -> src/core/profiles/profiles.zig
 # Temporary, removed by L18g (src/libfx/model/): the context contract reads the model's context limits.
 src/libfx/workspace/context_contract.zig -> src/core/config/context_limits.zig

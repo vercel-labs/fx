@@ -2,7 +2,7 @@
 //! --profile <name>` or fx's own `main`, and every later one in its own.
 
 const std = @import("std");
-const profiles = @import("../profiles/profiles.zig");
+const profiles = @import("../../host/profiles/profile_loader.zig");
 const tool_set = @import("../../libfx/lib.zig").tool_set;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const io_mod = @import("shared").io;
@@ -371,7 +371,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (workspace_root) |root| app.alloc.free(root);
             var failure: ?[]u8 = null;
             defer if (failure) |message| app.alloc.free(message);
-            agent.profile.replace(app.alloc, io_mod.homeDir(), workspace_root, name, base_prompt, &failure) catch |err| {
+            profiles.replaceHeld(&agent.profile, app.alloc, io_mod.homeDir(), workspace_root, name, base_prompt, &failure) catch |err| {
                 debug_trace.eventf("profile", "profile_failed", .{}, "name={s} reason={s}", .{
                     name,
                     failure orelse @errorName(err),

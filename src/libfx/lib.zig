@@ -49,6 +49,9 @@ pub const host = @import("host/host.zig");
 /// The workspace socket's types: the folders a session may act in and the
 /// context contract.
 pub const workspace = @import("workspace/workspace.zig");
+/// Agent profiles: a profile's type, its rules and its parse. The host reads
+/// the profile files and gives the engine a loaded profile.
+pub const profiles = @import("profiles/profiles.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;

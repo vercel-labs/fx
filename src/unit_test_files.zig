@@ -288,8 +288,6 @@ test {
     _ = @import("core/output/transcript_release.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/output/worker_status.zig");
-    _ = @import("core/profiles/profiles.zig");
-    _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/rex_rename/gate.zig");
     _ = @import("core/rex_rename/plan.zig");
@@ -433,6 +431,7 @@ test {
     _ = @import("host/permissions/permission_targets_twins.zig");
     _ = @import("host/permissions/review_admission_tests.zig");
     _ = @import("host/profiles/permission_mode_pins.zig");
+    _ = @import("host/profiles/profile_loader.zig");
     _ = @import("host/session/prompt_history_store.zig");
     _ = @import("host/subagent/agent_adapter.zig");
     _ = @import("host/subagent/child_capture.zig");
@@ -566,6 +565,8 @@ test {
     _ = @import("libfx/permissions/review_record.zig");
     _ = @import("libfx/permissions/review_retry.zig");
     _ = @import("libfx/permissions/session_permission_state.zig");
+    _ = @import("libfx/profiles/profiles.zig");
+    _ = @import("libfx/profiles/started_with.zig");
     _ = @import("libfx/quiesce/quiesce.zig");
     _ = @import("libfx/recovery/recovery.zig");
     _ = @import("libfx/session/artifact_digest.zig");

@@ -6,9 +6,10 @@ const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const session_store = @import("../session/session.zig").session_store;
 const types = @import("shared").types;
-const profiles = @import("../../core/profiles/profiles.zig");
+const profiles = @import("../profiles/profiles.zig");
 const profile_paths = @import("shared").profile_paths;
-const started_with_mod = @import("../../core/profiles/started_with.zig");
+const started_with_mod = profiles.started_with;
+const profile_loader = @import("../../host/profiles/profile_loader.zig");
 const tool_placement = @import("../../core/config/tool_placement.zig");
 const call_permission = @import("../permissions/permissions.zig").call_permission;
 const toolbox = @import("../tools/tools.zig").toolbox;
@@ -265,7 +266,7 @@ pub const ProfileCache = struct {
         } else {
             var failure: ?[]u8 = null;
             defer if (failure) |message| self.alloc.free(message);
-            held.replace(self.alloc, self.roots.home, self.roots.workspace_root, name, "", &failure) catch |err| {
+            profile_loader.replaceHeld(held, self.alloc, self.roots.home, self.roots.workspace_root, name, "", &failure) catch |err| {
                 const reason = failure orelse @errorName(err);
                 debug_trace.eventf("profile", "profile_failed", .{}, "child={s} name={s} reason={s}", .{ child_id, name, reason });
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -310,7 +311,7 @@ pub const ProfileCache = struct {
                 if (saved.mod_name) |mod_name| {
                     const mods_dir = if (home) |h| try profile_paths.modsDir(arena, h) else null;
                     var failure: ?[]const u8 = null;
-                    if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
+                    if (profile_loader.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
                         profile.prompt = loaded.prompt;
                         profile.prompt_mode = loaded.prompt_mode;
                         prompt = "read";
@@ -323,7 +324,7 @@ pub const ProfileCache = struct {
                 }
             },
             .home, .project => {
-                var roots = try profiles.Roots.init(
+                var roots = try profile_loader.Roots.init(
                     arena,
                     if (saved.source == .home) home else null,
                     if (saved.source == .project) workspace_root else null,
@@ -331,7 +332,7 @@ pub const ProfileCache = struct {
                 // Restore reads only the saved source, never mods.
                 roots.mods_dir = null;
                 var failure: ?[]const u8 = null;
-                if (profiles.load(arena, roots, name, &failure)) |loaded| {
+                if (profile_loader.load(arena, roots, name, &failure)) |loaded| {
                     // With one folder to look in, only a built-in of the same name can answer instead.
                     if (loaded.source == saved.source) {
                         profile.prompt = loaded.prompt;
@@ -1732,9 +1733,9 @@ const LiveHost = struct {
 };
 
 /// What the profile `name` in `roots` set, as a child that starts in it saves.
-fn startedIn(arena: Allocator, roots: profiles.Roots, name: []const u8) !started_with_mod.StartedWith {
+fn startedIn(arena: Allocator, roots: profile_loader.Roots, name: []const u8) !started_with_mod.StartedWith {
     var failure: ?[]const u8 = null;
-    const loaded = try profiles.load(arena, roots, name, &failure);
+    const loaded = try profile_loader.load(arena, roots, name, &failure);
     return started_with_mod.of(&loaded);
 }
 
@@ -1747,10 +1748,10 @@ test "a child keeps what its profile set when the session is resumed in another 
     defer tmp.cleanup();
     // Repository A's `reviewer` reads files and uses GitHub; B's writes files and
     // uses Slack; C has none.
-    try profiles.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/profile.json", "{\"description\": \"Reads\", \"tools\": [\"read_file\"], \"mcp_servers\": [\"github\"]}");
-    try profiles.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/prompt.md", "Review only.");
-    try profiles.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/profile.json", "{\"description\": \"Writes\", \"tools\": [\"write_file\"], \"mcp_servers\": [\"slack\"]}");
-    try profiles.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/prompt.md", "Write freely.");
+    try profile_loader.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/profile.json", "{\"description\": \"Reads\", \"tools\": [\"read_file\"], \"mcp_servers\": [\"github\"]}");
+    try profile_loader.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/prompt.md", "Review only.");
+    try profile_loader.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/profile.json", "{\"description\": \"Writes\", \"tools\": [\"write_file\"], \"mcp_servers\": [\"slack\"]}");
+    try profile_loader.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/prompt.md", "Write freely.");
     try tmp.dir.createDirPath(io_mod.getIo(), "c");
     const repo_a = try io_mod.dirRealpathAlloc(arena, tmp.dir, "a");
     const repo_b = try io_mod.dirRealpathAlloc(arena, tmp.dir, "b");
@@ -1768,7 +1769,7 @@ test "a child keeps what its profile set when the session is resumed in another 
     // saved it, with only the profile's name.
     try registry.appendOneOff(alloc, "saved", work);
     try registry.setProfile(alloc, "saved", "reviewer");
-    try registry.setStartedWith(alloc, "saved", try startedIn(arena, try profiles.Roots.init(arena, null, repo_a), "reviewer"));
+    try registry.setStartedWith(alloc, "saved", try startedIn(arena, try profile_loader.Roots.init(arena, null, repo_a), "reviewer"));
     try registry.appendOneOff(alloc, "named", work);
     try registry.setProfile(alloc, "named", "reviewer");
     try store.save(alloc, registry);
@@ -1853,7 +1854,7 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     // edited, to tighten its mode among other things.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
 
     var host: LiveHost = .{};
@@ -1932,18 +1933,18 @@ test "a saved profile reads its prompt from the folder of the source it started 
     // repository's, and the user's has the name but does not parse. `home-only`
     // is the user's, and the repository's does not parse. The repository's
     // `agent` replaces fx's own, with a prompt.
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Mine\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Mine.");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/profile.json", "{\"description\": \"Theirs\"}");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/prompt.md", "Theirs.");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/shadowed/profile.json", "{not json");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/profile.json", "{\"description\": \"Theirs\"}");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/prompt.md", "Theirs shadowed.");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/home-only/profile.json", "{\"description\": \"Mine\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/home-only/prompt.md", "Mine only.");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/home-only/profile.json", "{not json");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/agent/profile.json", "{\"description\": \"Theirs\", \"prompt\": \"replace\"}");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/agent/prompt.md", "Theirs replaces fx's own.");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Mine\"}");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Mine.");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/profile.json", "{\"description\": \"Theirs\"}");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/prompt.md", "Theirs.");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/shadowed/profile.json", "{not json");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/profile.json", "{\"description\": \"Theirs\"}");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/prompt.md", "Theirs shadowed.");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/home-only/profile.json", "{\"description\": \"Mine\"}");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/home-only/prompt.md", "Mine only.");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/home-only/profile.json", "{not json");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/agent/profile.json", "{\"description\": \"Theirs\", \"prompt\": \"replace\"}");
+    try profile_loader.writeTestFile(tmp.dir, "repo/.fx/agents/agent/prompt.md", "Theirs replaces fx's own.");
     try tmp.dir.createDirPath(io_mod.getIo(), "empty");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
     const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
@@ -1986,14 +1987,14 @@ test "a child started from a mod restores its prompt from that mod only" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Home\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Home prompt.");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/profile.json", "{\"description\": \"Alpha\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v1 prompt.");
-    try profiles.writeTestFile(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/profile.json", "{\"description\": \"Beta\"}");
-    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/prompt.md", "Beta prompt.");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Home\"}");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Home prompt.");
+    try profile_loader.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+    try profile_loader.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/profile.json", "{\"description\": \"Alpha\"}");
+    try profile_loader.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v1 prompt.");
+    try profile_loader.writeTestFile(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
+    try profile_loader.writeTestFile(tmp.dir, "src-beta/agents/reviewer/profile.json", "{\"description\": \"Beta\"}");
+    try profile_loader.writeTestFile(tmp.dir, "src-beta/agents/reviewer/prompt.md", "Beta prompt.");
 
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
@@ -2007,8 +2008,8 @@ test "a child started from a mod restores its prompt from that mod only" {
     try std.testing.expectEqualStrings("Alpha v1 prompt.", (try cache.get("kid-a", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
 
     // Updating `alpha` applies to a subsequent restore.
-    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v2 prompt.");
+    try profile_loader.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+    try profile_loader.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v2 prompt.");
     try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
     try std.testing.expectEqualStrings("Alpha v2 prompt.", (try cache.get("kid-a2", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
 
@@ -2026,7 +2027,7 @@ test "a profile that could not be loaded keeps its message until a load works" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{not json");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{not json");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
@@ -2043,7 +2044,7 @@ test "a profile that could not be loaded keeps its message until a load works" {
     try std.testing.expect((try cache.failureOf(alloc, "other")) == null);
 
     // A load that works removes it.
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{\"description\": \"Fixed\"}");
+    try profile_loader.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{\"description\": \"Fixed\"}");
     _ = try cache.get("kid", "broken", null);
     try std.testing.expect((try cache.failureOf(alloc, "kid")) == null);
 }

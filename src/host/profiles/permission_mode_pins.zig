@@ -6,7 +6,7 @@
 //! L18e, ruling E2); these pins stay byte-equal across that move.
 
 const std = @import("std");
-const profiles = @import("../../core/profiles/profiles.zig");
+const profiles = @import("../../libfx/profiles/profiles.zig");
 const types = @import("shared").types;
 
 const testing = std.testing;

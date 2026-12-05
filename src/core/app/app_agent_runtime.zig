@@ -1,6 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const profiles = @import("../profiles/profiles.zig");
+const profiles = @import("../../host/profiles/profile_loader.zig");
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const runtime_deps = @import("../../libfx/lib.zig").agent_deps;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
