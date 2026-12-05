@@ -1046,7 +1046,11 @@ test "a Codex refresh frees each token once on fuzzed replies" {
         fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes, no }),
         // No rotation and no lifetime: the exp claim stands in for it.
         fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 0 }, yes, yes, fuzz_seed.value(i64, 4102444800) }),
-        // A rotated token whose lifetime added to now nearly overflows, for another account.
+        // A rotated token for the saved account whose lifetime overflows in milliseconds, then one
+        // whose lifetime in milliseconds overflows when added to now: each is refused.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), yes, no }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), yes, no }),
+        // The first for another account, which is refused before its lifetime is read.
         fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), no, no }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);
