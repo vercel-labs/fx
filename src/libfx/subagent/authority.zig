@@ -2148,3 +2148,97 @@ test "a host generation changes when only a grant's shell epoch changes" {
     try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
         hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
 }
+
+/// The engine tests' profile loader (`Socket.load_profile`): it answers with
+/// `answer`, named as asked, or as an unknown profile when it is null, and
+/// records each question.
+const FakeProfileLoader = struct {
+    var answer: ?profiles.Profile = null;
+    var asked: [8]profiles.LoadFrom = undefined;
+    var asked_count: usize = 0;
+
+    fn reset(with: ?profiles.Profile) void {
+        answer = with;
+        asked_count = 0;
+    }
+
+    fn load(arena: Allocator, _: profiles.LoadRoots, name: []const u8, from: profiles.LoadFrom, failure: *?[]const u8) profiles.LoadError!profiles.Profile {
+        if (asked_count < asked.len) asked[asked_count] = from;
+        asked_count += 1;
+        var profile = answer orelse {
+            failure.* = try arena.print("fake: no profile named '{s}'", .{name});
+            return error.ProfileNotFound;
+        };
+        profile.name = try arena.dupe(u8, name);
+        return profile;
+    }
+};
+
+test "a child's profile comes from the host's loader, not the profile files on disk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The home holds a reviewer that writes; the host's loader answers one that reads.
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/agents/reviewer");
+    {
+        var file = try tmp.dir.createFile(io_mod.getIo(), "home/.fx/agents/reviewer/profile.json", .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), "{\"description\": \"Writes\", \"tools\": [\"write_file\"]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    FakeProfileLoader.reset(.{ .name = "", .description = "Reads", .source = .home, .tools = &.{"read_file"} });
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = home, .workspace_root = null }, .loader = FakeProfileLoader.load };
+    defer cache.deinit();
+
+    const profile = try cache.get("child-1", "reviewer", null);
+    try std.testing.expectEqual(@as(usize, 1), profile.tools.?.len);
+    try std.testing.expectEqualStrings("read_file", profile.tools.?[0]);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+    try std.testing.expect(FakeProfileLoader.asked[0] == .any);
+    // Loaded once: the child keeps it, and the loader is not asked again.
+    _ = try cache.get("child-1", "reviewer", null);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+}
+
+test "a saved child's prompt is asked of the loader from its saved source alone, and an answer from elsewhere gives none" {
+    const alloc = std.testing.allocator;
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = "/nonexistent/home", .workspace_root = "/nonexistent/repo" }, .loader = FakeProfileLoader.load };
+    defer cache.deinit();
+    const saved: started_with_mod.StartedWith = .{ .source = .home, .tools = &.{"read_file"} };
+
+    // A profile of the same name from the repository cannot supply the prompt.
+    FakeProfileLoader.reset(.{ .name = "", .description = "Repo", .source = .project, .prompt = "Repo prompt." });
+    const elsewhere = try cache.get("child-a", "reviewer", saved);
+    try std.testing.expectEqualStrings("", elsewhere.prompt);
+    try std.testing.expectEqualStrings("read_file", elsewhere.tools.?[0]);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+    try std.testing.expect(FakeProfileLoader.asked[0] == .home);
+
+    // The saved source's own profile gives its prompt and prompt mode.
+    FakeProfileLoader.reset(.{ .name = "", .description = "Own", .source = .home, .prompt = "Own prompt.", .prompt_mode = .replace });
+    const own = try cache.get("child-b", "reviewer", saved);
+    try std.testing.expectEqualStrings("Own prompt.", own.prompt);
+    try std.testing.expectEqual(profiles.PromptMode.replace, own.prompt_mode);
+    try std.testing.expect(FakeProfileLoader.asked[0] == .home);
+
+    // A child started from a mod asks for that mod alone.
+    FakeProfileLoader.reset(.{ .name = "", .description = "Mod", .source = .mod, .mod_name = "m1", .prompt = "Mod prompt." });
+    const from_mod = try cache.get("child-c", "reviewer", .{ .source = .mod, .mod_name = "m1" });
+    try std.testing.expectEqualStrings("Mod prompt.", from_mod.prompt);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+    try std.testing.expectEqualStrings("m1", FakeProfileLoader.asked[0].mod);
+}
+
+test "with no profile loader, a child's profile gets the answer an unknown profile gets" {
+    const alloc = std.testing.allocator;
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    try std.testing.expectError(error.HostAuthorityUnavailable, cache.get("child-1", "reviewer", null));
+    const reason = (try cache.failureOf(alloc, "child-1")).?;
+    defer alloc.free(reason);
+    try std.testing.expectEqualStrings("no profile named 'reviewer'. Profiles: agent, main", reason);
+    // fx's own profiles still load.
+    const agent = try cache.get("child-2", "agent", null);
+    try std.testing.expectEqual(profiles.Source.builtin, agent.source);
+}
