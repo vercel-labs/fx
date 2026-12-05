@@ -9,6 +9,7 @@
 //! TLA+ model: `tests/tla/shell_command/GitAdmission.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -210,7 +211,7 @@ fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Read
     for (ready.filter_names) |name| {
         for ([_][]const u8{ "clean", "smudge", "process" }) |program| {
             try argv.append(arena, "-c");
-            try argv.append(arena, try arena.print("filter.{s}.{s}=", .{ name, program }));
+            try argv.append(arena, try fmt_rt.allocPrint(arena, "filter.{s}.{s}=", .{ name, program }));
         }
     }
     try appendHooksOff(arena, argv, ready.hook_names);
@@ -477,7 +478,7 @@ fn parseHookNames(arena: Allocator, listing: []const u8) Allocator.Error!HookNam
 fn appendHooksOff(arena: Allocator, argv: *std.ArrayList([]const u8), names: []const []const u8) Allocator.Error!void {
     for (names) |name| {
         try argv.append(arena, "-c");
-        try argv.append(arena, try arena.print("hook.{s}.enabled=false", .{name}));
+        try argv.append(arena, try fmt_rt.allocPrint(arena, "hook.{s}.enabled=false", .{name}));
     }
 }
 
@@ -870,7 +871,7 @@ fn runStoreWith(
                 try argv.appendSlice(arena, &.{ "-p", parent });
             }
             // The `@` form: git rejects a bare small number as an ambiguous date.
-            const date = try arena.print("@{d} +0000", .{commit.unix_seconds});
+            const date = try fmt_rt.allocPrint(arena, "@{d} +0000", .{commit.unix_seconds});
             try base.put("GIT_AUTHOR_DATE", date);
             try base.put("GIT_COMMITTER_DATE", date);
             try input.appendSlice(arena, commit.message);
@@ -956,7 +957,7 @@ fn runStoreWith(
         .gc => "--expire=now",
         // git prunes an object whose modification second is at or before
         // the expiry, so the second before the locks keeps every later one.
-        .gc_locked => |gc| try arena.print("--expire=@{d}", .{gc.locked_unix - 1}),
+        .gc_locked => |gc| try fmt_rt.allocPrint(arena, "--expire=@{d}", .{gc.locked_unix - 1}),
         else => null,
     };
     if (prune_expire != null and outcome.result == .ok) {
@@ -994,7 +995,7 @@ fn listRepositoryWith(
         .tracked => &.{ "ls-files", "-z", "--full-name", "--stage", "-v", "--", ":/" },
         .untracked => &.{ "ls-files", "-z", "--full-name", "--others", "--exclude-standard", "--", ":/" },
     });
-    if (skip_folder) |folder| try argv.append(arena, try arena.print(":(top,literal,exclude){s}", .{folder}));
+    if (skip_folder) |folder| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,literal,exclude){s}", .{folder}));
     return runBounded(arena, argv.items, cwd, base, null, null, limits);
 }
 

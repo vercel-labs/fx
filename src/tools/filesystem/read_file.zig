@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const read_tracker = @import("../../core/workspace/read_tracker.zig");
@@ -78,7 +79,7 @@ fn parseOptionalPositive(alloc: Allocator, object: std.json.ObjectMap, key: []co
     const value = object.get(key) orelse return .missing;
     if (value == .integer and value.integer == 0) return .missing;
     if (value != .integer or value.integer < 1) {
-        return .{ .failure = try alloc.print("read_file field \"{s}\" must be a positive integer", .{key}) };
+        return .{ .failure = try fmt_rt.allocPrint(alloc, "read_file field \"{s}\" must be a positive integer", .{key}) };
     }
     return .{ .value = @intCast(value.integer) };
 }
@@ -155,7 +156,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         tool_dispatch.reportToolResultMemory(ctx, .{
             .model_view_covers_full_file = false,
         });
-        return .{ .success = try ctx.allocator.print(
+        return .{ .success = try fmt_rt.allocPrint(
+            ctx.allocator,
             "<path>{s}</path>\n<content>binary or non-utf8 file omitted ({d} bytes)</content>",
             .{ rel, stat.size },
         ) };
@@ -243,14 +245,15 @@ fn imageToolResult(
             "the image exceeds the 5 MiB encoded attach limit"
         else
             "the image exceeds 8000 pixels per side";
-        return .{ .success = try ctx.allocator.print(
+        return .{ .success = try fmt_rt.allocPrint(
+            ctx.allocator,
             "<path>{s}</path>\n<content>image not attached: {s} ({d} bytes); {s}. Use an available image tool to save a smaller copy to a new file, then read_file the copy. If no image tool is available, ask the user before installing one.</content>",
             .{ rel, mime_type, file_size, reason },
         ) };
     }
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer text.deinit();
-    text.writer.print("<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    fmt_rt.print(&text.writer, "<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
     const encoded = try ctx.allocator.alloc(u8, encoded_len);
     errdefer ctx.allocator.free(encoded);
     _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
@@ -399,11 +402,11 @@ fn formatReadOutput(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    out.writer.print("<path>{s}</path>\n<content>\n", .{rel}) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "<path>{s}</path>\n<content>\n", .{rel}) catch return error.OutOfMemory;
     if (records.len > 0) {
         writeRecords(&out.writer, records) catch return error.OutOfMemory;
     } else if (scan.total_lines > 0 and input.start_line > scan.total_lines) {
-        out.writer.print("... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
     }
 
     const include_sentinel = !modelViewCoversFullFile(input, scan, records.len) or !snapshot_covers_full_file;
@@ -432,9 +435,9 @@ fn writeRecordsWithWidth(writer: *std.Io.Writer, records: []const LineRecord, wi
 
 fn writeTruncationSentinel(writer: *std.Io.Writer, shown_lines: usize, total_lines: usize, snapshot_covers_full_file: bool) !void {
     if (snapshot_covers_full_file) {
-        try writer.print("... [showing {d} of {d} lines; use start_line/line_count to read more.]\n", .{ shown_lines, total_lines });
+        try fmt_rt.print(writer, "... [showing {d} of {d} lines; use start_line/line_count to read more.]\n", .{ shown_lines, total_lines });
     } else {
-        try writer.print("... [showing {d} of at least {d} lines; file snapshot was capped before EOF.]\n", .{ shown_lines, total_lines });
+        try fmt_rt.print(writer, "... [showing {d} of at least {d} lines; file snapshot was capped before EOF.]\n", .{ shown_lines, total_lines });
     }
 }
 

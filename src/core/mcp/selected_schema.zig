@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const context_limits = @import("../config/context_limits.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
@@ -24,7 +25,7 @@ pub const AlwaysLoadedTools = struct {
 /// order they are added. Once one doesn't fit, it and every later one are
 /// only counted, and stay reachable through toolbox.
 pub const AlwaysLoaded = struct {
-    selected: std.ArrayList(tool_mcp_runtime.SelectedTool) = .empty,
+    selected: collections.List(tool_mcp_runtime.SelectedTool) = .empty,
     remaining: usize,
     omitted: usize = 0,
 

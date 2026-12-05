@@ -21,7 +21,6 @@ const transcript_presentation = @import("../output/transcript_presentation.zig")
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
@@ -1065,11 +1064,13 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
 }
 
+/// Writes `bytes` after the bytes the terminal still owes, so they never go
+/// out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
-    shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-        if (terminal_hangup.terminalGone(shell.stdout_file.handle, err)) return error.TerminalHungUp;
-        return err;
-    };
+    switch (shell.writeTerminalBytes(metrics, bytes)) {
+        .complete => {},
+        .partial => |partial| return partial.err,
+    }
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
@@ -1077,8 +1078,6 @@ pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics,
             .{ bytes.len, @errorName(err) },
         );
     }
-    record_tape.recordStdout(bytes);
-    metrics.ansi_bytes += bytes.len;
 }
 
 fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {

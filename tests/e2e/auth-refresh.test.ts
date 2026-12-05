@@ -1195,11 +1195,12 @@ async function inSharedLogin(
 ): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), `fx-shared-login-${name}-`));
   const hooks: { hold?: SharedHold } = {};
-  const world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
+  let world: SharedLoginWorld | undefined;
   try {
+    world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
     await run(world, hooks);
   } finally {
-    world.stop();
+    world?.stop();
     rmSync(home, { recursive: true, force: true });
   }
 }

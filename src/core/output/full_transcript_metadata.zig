@@ -3,6 +3,7 @@
 //! it. Pure formatting; the screen places the lines.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const local_time = @import("../shared/local_time.zig");
 const types = @import("../shared/types.zig");
 
@@ -15,7 +16,7 @@ pub const model_call_topic = "model call";
 pub fn formatClock(buf: []u8, timestamp_ms: i64) ?[]const u8 {
     if (timestamp_ms <= 0) return null;
     const reading = local_time.local(timestamp_ms) orelse return null;
-    return std.mem.print(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ reading.hour, reading.minute, reading.second }) catch null;
+    return fmt_rt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ reading.hour, reading.minute, reading.second }) catch null;
 }
 
 /// `Nov 4 10:42:07`, the local date and clock time of `timestamp_ms`.
@@ -23,7 +24,7 @@ pub fn formatDateClock(buf: []u8, timestamp_ms: i64) ?[]const u8 {
     if (timestamp_ms <= 0) return null;
     const reading = local_time.local(timestamp_ms) orelse return null;
     const month = @tagName(reading.month);
-    return std.mem.print(buf, "{c}{s} {d} {d:0>2}:{d:0>2}:{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{c}{s} {d} {d:0>2}:{d:0>2}:{d:0>2}", .{
         std.ascii.toUpper(month[0]),
         month[1..],
         reading.day,
@@ -47,17 +48,17 @@ pub fn formatLineTime(buf: []u8, timestamp_ms: i64, previous_ms: ?i64) ?[]const 
 /// `0.4 s`, `41.8 s`, `2m 44s`, `1h 3m`.
 pub fn writeDuration(writer: *std.Io.Writer, elapsed_ms: u64) !void {
     if (elapsed_ms < std.time.ms_per_min) {
-        return writer.print("{d}.{d} s", .{ elapsed_ms / std.time.ms_per_s, elapsed_ms % std.time.ms_per_s / 100 });
+        return fmt_rt.print(writer, "{d}.{d} s", .{ elapsed_ms / std.time.ms_per_s, elapsed_ms % std.time.ms_per_s / 100 });
     }
     const seconds = elapsed_ms / std.time.ms_per_s;
-    if (seconds < std.time.s_per_hour) return writer.print("{d}m {d}s", .{ seconds / 60, seconds % 60 });
-    return writer.print("{d}h {d}m", .{ seconds / std.time.s_per_hour, seconds % std.time.s_per_hour / 60 });
+    if (seconds < std.time.s_per_hour) return fmt_rt.print(writer, "{d}m {d}s", .{ seconds / 60, seconds % 60 });
+    return fmt_rt.print(writer, "{d}h {d}m", .{ seconds / std.time.s_per_hour, seconds % std.time.s_per_hour / 60 });
 }
 
 /// `33,542`.
 pub fn writeCount(writer: *std.Io.Writer, count: u64) !void {
     var digits: [20]u8 = undefined;
-    const text = std.mem.print(&digits, "{d}", .{count}) catch unreachable;
+    const text = fmt_rt.bufPrint(&digits, "{d}", .{count}) catch unreachable;
     for (text, 0..) |digit, index| {
         if (index > 0 and (text.len - index) % 3 == 0) try writer.writeByte(',');
         try writer.writeByte(digit);
@@ -88,22 +89,22 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         const failure = record.failure orelse "request failed";
         const cause = retryCause(record);
         if (cause) |words| try writer.writeAll(words) else try writeFailureLabel(writer, failure);
-        if (record.next_try) |try_number| try writer.print(" · retrying (try {d})", .{try_number});
-        try writer.print("\n{s} · {s}", .{ record.provider, model });
-        if (record.served_by) |served_by| try writer.print(" via {s}", .{served_by});
+        if (record.next_try) |try_number| try fmt_rt.print(writer, " · retrying (try {d})", .{try_number});
+        try fmt_rt.print(writer, "\n{s} · {s}", .{ record.provider, model });
+        if (record.served_by) |served_by| try fmt_rt.print(writer, " via {s}", .{served_by});
         if (cause != null) {
             try writer.writeAll(" · ");
             try writeFailureLabel(writer, failure);
         }
         // The server's wait, in its own words: only the first line says
         // whether fx sent the request again, and fx waits 30 s at most.
-        if (record.retry_after_s) |seconds| try writer.print(" · server asked to wait {d} s", .{seconds});
+        if (record.retry_after_s) |seconds| try fmt_rt.print(writer, " · server asked to wait {d} s", .{seconds});
         try writer.writeAll(" · ");
         try writer.writeAll(record.generation_id orelse no_generation_id);
         return;
     }
     try writer.writeAll(model);
-    if (record.served_by) |served_by| try writer.print(" via {s}", .{served_by});
+    if (record.served_by) |served_by| try fmt_rt.print(writer, " via {s}", .{served_by});
     try writer.writeAll(" · ");
     try writeDuration(writer, record.elapsed_ms);
     if (record.input_tokens) |count| {
@@ -114,10 +115,10 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         try writer.writeAll(" · out ");
         try writeCount(writer, count);
     }
-    if (record.recovered_on_try) |try_number| try writer.print(" · recovered on try {d}", .{try_number});
-    try writer.print(" · {s}", .{record.generation_id orelse no_generation_id});
+    if (record.recovered_on_try) |try_number| try fmt_rt.print(writer, " · recovered on try {d}", .{try_number});
+    try fmt_rt.print(writer, " · {s}", .{record.generation_id orelse no_generation_id});
     if (record.outcome == .cancelled) try writer.writeAll(" · cancelled");
-    if (record.purpose != .turn) try writer.print(" ({s})", .{purposeLabel(record.purpose)});
+    if (record.purpose != .turn) try fmt_rt.print(writer, " ({s})", .{purposeLabel(record.purpose)});
 }
 
 /// The status row's words a failed call fx sends again on its own shows in

@@ -59,6 +59,15 @@ pub fn start(scan: Scan) bool {
         debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
         return false;
     };
+    // `wake` runs in `fx ask`'s SIGINT handler, so its write must never
+    // block: on a full pipe it fails at once, and the byte already there
+    // wakes the marker. The read end stays blocking for the marker's wait.
+    setNonBlocking(pipe[1]) catch {
+        debug_trace.logf("session", "event=cancel_marker_unavailable err=FileControlFailed", .{});
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+        return false;
+    };
     const thread = std.Thread.spawn(.{}, markerMain, .{ pipe[0], scan }) catch |err| {
         debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
         _ = std.c.close(pipe[0]);
@@ -101,6 +110,24 @@ pub fn waitMarked(scan: Scan, deadline_ms: i64) bool {
         if (missing.load(.seq_cst) == 0) return true;
         if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
     }
+}
+
+fn setNonBlocking(fd: std.posix.fd_t) error{FileControlFailed}!void {
+    const posix = std.posix;
+    const flags = while (true) {
+        const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @as(usize, @intCast(rc)),
+            .INTR => continue,
+            else => return error.FileControlFailed,
+        }
+    };
+    const nonblock = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
+    while (true) switch (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, flags | nonblock))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.FileControlFailed,
+    };
 }
 
 /// Owns the pipe's read end.
@@ -165,6 +192,20 @@ test "waitMarked waits for a scan after its call and for every mark" {
     try std.testing.expect(waitMarked(TestScan.scan, io_mod.awakeMilliTimestamp() + 10_000));
     try std.testing.expectEqual(@as(usize, 0), TestScan.left.load(.seq_cst));
     try std.testing.expect(TestScan.calls.load(.seq_cst) >= 3);
+}
+
+test "a wake never waits, even on a full pipe, so a signal handler may call it" {
+    resetForTest();
+    defer resetForTest();
+    TestScan.left.store(0, .seq_cst);
+    try std.testing.expect(start(TestScan.scan));
+    const fd = wake_write.load(.seq_cst);
+    const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const nonblock = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    try std.testing.expect(@as(usize, @intCast(rc)) & nonblock != 0);
+    // Far more wakes than a pipe holds return, whatever the marker drained.
+    for (0..200_000) |_| wake();
 }
 
 test "waitMarked without a marker scans on the calling thread" {

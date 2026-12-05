@@ -524,13 +524,24 @@ fn startsRedirectionTarget(command: []const u8, i: usize) bool {
         '<', '>' => true,
         '&' => followsAngle(command, last, "<>"),
         '|' => followsAngle(command, last, ">"),
-        // The `-` of `<<-`.
-        '-' => if (indexBeforeContinuations(command, last)) |lt|
-            command[lt] == '<' and !escapedAt(command, lt) and followsAngle(command, lt, "<")
-        else
-            false,
+        // The `-` of `<<-`. After `<` or `<<<` the `-` is the target, so
+        // `<<<- a=(1)` assigns an array, as bash and zsh read it.
+        '-' => lessThansBefore(command, last) == 2,
         else => false,
     };
+}
+
+/// How many `<` that no `\` quotes come right before `i`, past line
+/// continuations.
+fn lessThansBefore(command: []const u8, i: usize) usize {
+    var count: usize = 0;
+    var at = i;
+    while (indexBeforeContinuations(command, at)) |before| {
+        if (command[before] != '<' or escapedAt(command, before)) break;
+        count += 1;
+        at = before;
+    }
+    return count;
 }
 
 /// Whether the byte before `i`, past line continuations, is one of
@@ -1132,6 +1143,25 @@ test "a redirection's target opens no array, also after blanks" {
     // ends, the name starts a new command, so its `(` opens an array.
     for ([_][]const u8{ "x & a=", "x | a=", "x && a=", "x |& a=", "x; a=", "\\> a=", ">\\  a=" }) |before| {
         std.testing.expect(opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+}
+
+test "the - after a here-string or a < is its target, so the name after it opens an array" {
+    // bash and zsh read `<<<- a=(1)` as the here-string `-` and an array,
+    // and `<- a=(1)` as the file `-` and an array.
+    for ([_][]const u8{ "<<<- a=", "x <<<- a=", "<<<\\\n- a=", "<- a=" }) |before| {
+        std.testing.expect(opensArrayAt(before, before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{before});
+            return err;
+        };
+    }
+    // Only `<<-` takes the `-` into its operator, also after a quoted `<`, a
+    // descriptor, or a line continuation, so its delimiter is the word after.
+    for ([_][]const u8{ "<<- a=", "2<<- a=", "<\\\n<- a=", "\\<<<- a=" }) |before| {
+        std.testing.expect(!opensArrayAt(before, before.len)) catch |err| {
             std.debug.print("before: {s}\n", .{before});
             return err;
         };
