@@ -380,15 +380,43 @@ class ToolTests(unittest.TestCase):
                 shutil.copy(ROOT / "scripts" / name, repository / "scripts" / name)
             run = top / "run"
             run.mkdir()
-            env = {**os.environ, "ZIG_GLOBAL_CACHE_DIR": "rel-cache", "PYTHONPATH": str(repository), "PYTHONDONTWRITEBYTECODE": "1"}
-            env.pop("ZIG_LOCAL_CACHE_DIR", None)
-            program = "from scripts import zig_facts\nprint(zig_facts.tool())\nprint(zig_facts.read_text('const a = @import(\"a.zig\");\\n').imports)\n"
-            result = subprocess.run([sys.executable, "-B", "-c", program], cwd=run, env=env, capture_output=True, timeout=zig_facts.BUILD_SECONDS + 60)
+            # A zig that asks the real one for its settings, and for a build
+            # notes where it runs and what it is told, then writes a stand-in
+            # tool: a real build from nothing would take most of a minute.
+            tools = top / "bin"
+            tools.mkdir()
+            build_log = top / "build.log"
+            (tools / "zig").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = env ]; then exec "$REAL_ZIG" env; fi\n'
+                'printf \'%s\\n\' "$PWD" "$@" > "$BUILD_LOG"\n'
+                'for argument in "$@"; do case "$argument" in -femit-bin=*) out="${argument#-femit-bin=}";; esac; done\n'
+                "printf '#!/bin/sh\\n' > \"$out\" && chmod +x \"$out\"\n"
+            )
+            (tools / "zig").chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                "REAL_ZIG": str(shutil.which("zig")),
+                "BUILD_LOG": str(build_log),
+                "ZIG_GLOBAL_CACHE_DIR": "rel-cache",
+                "PYTHONPATH": str(repository),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            program = "from scripts import zig_facts\nprint(zig_facts.tool())\n"
+            result = subprocess.run([sys.executable, "-B", "-c", program], cwd=run, env=env, capture_output=True, timeout=120)
             self.assertEqual(0, result.returncode, result.stderr)
-            tool, imports = result.stdout.decode().splitlines()
-            self.assertEqual("((1, 'a.zig'),)", imports)
-            self.assertTrue(pathlib.Path(tool).is_absolute(), tool)
-            self.assertTrue(pathlib.Path(tool).resolve().is_relative_to(run / "rel-cache"), tool)
+            tool = pathlib.Path(result.stdout.decode().strip())
+            cache = run / "rel-cache"
+            self.assertTrue(tool.is_absolute(), tool)
+            self.assertTrue(tool.resolve().is_relative_to(cache), tool)
+            self.assertTrue(tool.is_file(), tool)
+            folder, *arguments = build_log.read_text().splitlines()
+            # The build runs in its own scratch folder beside the tool, and is
+            # told the cache folder, so no folder it runs in can change it.
+            self.assertTrue(pathlib.Path(folder).resolve().is_relative_to(tool.resolve().parent), folder)
+            told = [str(pathlib.Path(arguments[i + 1]).resolve()) for i, argument in enumerate(arguments[:-1]) if argument == "--global-cache-dir"]
+            self.assertEqual([str(cache)], told)
             self.assertEqual(["scripts"], sorted(path.name for path in repository.iterdir()))
             self.assertEqual(["rel-cache"], sorted(path.name for path in run.iterdir()))
 
