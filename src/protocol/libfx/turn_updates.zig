@@ -1206,6 +1206,34 @@ fn jsonPrefixWithin(text: []const u8, budget: usize) usize {
     return text.len;
 }
 
+// A result text goes in parts, each cut where its JSON reaches the part's room.
+// writeJsonStr writes a byte that is not UTF-8 as the text \xNN, so the cut
+// counts each byte as writeJsonStr writes it.
+test "a result text's part is cut where writeJsonStr's text reaches the part's room" {
+    const alloc = std.testing.allocator;
+    const texts = [_][]const u8{ "plain text", "a\"b\\c\nd\x01e", "caf\xc3\xa9 \xe2\x9c\x93", "bad \xff byte", "lone \x80 byte", "cut \xe2\x9c", "\xed\xa0\x80 half" };
+    for (texts) |text| {
+        var whole: std.Io.Writer.Allocating = .init(alloc);
+        defer whole.deinit();
+        try writeJsonStr(text, &whole.writer);
+        const body = whole.written()[1 .. whole.written().len - 1];
+        for (0..body.len + 2) |budget| {
+            const cut = jsonPrefixWithin(text, budget);
+            var head: std.Io.Writer.Allocating = .init(alloc);
+            defer head.deinit();
+            try writeJsonStr(text[0..cut], &head.writer);
+            var tail: std.Io.Writer.Allocating = .init(alloc);
+            defer tail.deinit();
+            try writeJsonStr(text[cut..], &tail.writer);
+            // The part fits its room, and the two parts make the whole text's JSON.
+            try std.testing.expect(head.written().len - 2 <= budget);
+            const joined = try std.mem.concat(alloc, u8, &.{ head.written()[1 .. head.written().len - 1], tail.written()[1 .. tail.written().len - 1] });
+            defer alloc.free(joined);
+            try std.testing.expectEqualStrings(body, joined);
+        }
+    }
+}
+
 /// Writes the start of a `tool_call_update` for `tool_call_id` up to its `sh.fx/toolCall` fields.
 fn writeToolCallMetaStart(w: *std.Io.Writer, tool_call_id: []const u8) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
