@@ -659,52 +659,37 @@ pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
     return encoded.bytes;
 }
 
+/// The line a finished `subagent` call's row reads from its result, or null
+/// when the row keeps its plain wording. Caller owns the result.
 pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
-    const scratch = scratch_state.allocator();
-    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => null,
-    };
-    if (result != .object) return null;
-    // A wait, or a status that names no agent, names the subagents its
-    // result lists, so the row reads the same live and after a resume.
-    if (try subagentRoster(call) != null) {
-        if (try resultRoster(scratch, result.object)) |names| {
-            var named = call;
-            named.resolved_display_target = names;
-            return formatSubagentPlainAction(alloc, named, .completed);
-        }
-    }
-    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
-        const delivery = std.meta.stringToEnum(types.SteeringDelivery, value) orelse return null;
-        const ok = result.object.get("ok") orelse return null;
-        if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
-        return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
-    }
-    const pending = result.object.get("pending") orelse return null;
-    if (pending != .bool or !pending.bool) return null;
-    const ok = result.object.get("ok") orelse return null;
-    if (ok != .bool or !ok.bool) return null;
-    return formatSubagentPlainAction(alloc, call, .pending);
+    return subagentStatusLineFromFacts(alloc, call, try subagentResultFacts(scratch_state.allocator(), output));
 }
 
-/// The subagents a successful result lists in `subagents`, joined with ", ",
-/// or null when it lists none. The caller owns the result.
-fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[]u8 {
-    const ok = result.get("ok") orelse return null;
-    if (ok != .bool or !ok.bool) return null;
-    const listed = result.get("subagents") orelse return null;
-    if (listed != .array or listed.array.items.len == 0) return null;
-    const names = try alloc.alloc([]const u8, listed.array.items.len);
-    defer alloc.free(names);
-    for (listed.array.items, names) |name, *slot| {
-        if (name != .string) return null;
-        slot.* = name.string;
+/// `subagentStatusLine` from what the result says (`subagentResultFacts`),
+/// so a front end that has an outcome's facts words the same line: a wait,
+/// or a status that names no agent, names the subagents its result lists,
+/// so the row reads the same live and after a resume; a message names a
+/// delivery fx knows when `ok` agrees with it; and a pending message that
+/// went through says its subagent still runs. Caller owns the result.
+pub fn subagentStatusLineFromFacts(alloc: Allocator, call: ToolCall, facts: types.SubagentOutcomeFacts) Allocator.Error!?[]u8 {
+    if (!std.mem.eql(u8, call.name, "subagent")) return null;
+    if (facts.roster) |names| if (names.len > 0 and try subagentRoster(call) != null) {
+        const joined = try std.mem.join(alloc, ", ", names);
+        defer alloc.free(joined);
+        var named = call;
+        named.resolved_display_target = joined;
+        return formatSubagentPlainAction(alloc, named, .completed);
+    };
+    if (facts.delivery) |delivery| {
+        const ok = facts.ok orelse return null;
+        if (ok != (delivery != .not_applied)) return null;
+        return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
-    return try std.mem.join(alloc, ", ", names);
+    if (!facts.pending or facts.ok != true) return null;
+    return formatSubagentPlainAction(alloc, call, .pending);
 }
 
 /// What a `subagent` call's result says, as the facts its row is worded from,
@@ -836,6 +821,34 @@ test "subagent receipts describe message delivery rather than child completion" 
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"delivery\":\"queued\"}")) == null);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"pending\":true}")) == null);
     try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
+}
+
+test "a front end words a subagent row's line from the outcome's facts alone" {
+    const alloc = std.testing.allocator;
+    const wait: ToolCall = .{ .id = "w", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
+    const message: ToolCall = .{ .id = "m", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"check this\"}" };
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const cases = [_]struct { call: ToolCall, facts: types.SubagentOutcomeFacts, line: ?[]const u8 }{
+        .{ .call = wait, .facts = .{ .ok = true, .roster = &roster }, .line = "waited for reviewer, builder" },
+        .{ .call = wait, .facts = .{ .ok = true, .roster = &.{} }, .line = null },
+        .{ .call = message, .facts = .{ .ok = true, .roster = &roster }, .line = null },
+        .{ .call = message, .facts = .{ .ok = true, .delivery = .queued }, .line = "reviewer feedback queued · check this" },
+        .{ .call = message, .facts = .{ .ok = false, .delivery = .not_applied }, .line = "reviewer feedback not applied · check this" },
+        .{ .call = message, .facts = .{ .ok = false, .delivery = .queued }, .line = null },
+        .{ .call = message, .facts = .{ .delivery = .queued, .pending = true }, .line = null },
+        .{ .call = message, .facts = .{ .ok = true, .pending = true }, .line = "reviewer still running · check this" },
+        .{ .call = message, .facts = .{ .ok = false, .pending = true }, .line = null },
+        .{ .call = message, .facts = .{}, .line = null },
+    };
+    for (cases) |case| {
+        const line = try subagentStatusLineFromFacts(alloc, case.call, case.facts);
+        defer if (line) |value| alloc.free(value);
+        if (case.line) |want| {
+            try std.testing.expectEqualStrings(want, line orelse return error.TestExpectedLine);
+        } else {
+            try std.testing.expect(line == null);
+        }
+    }
 }
 
 test "a refusal's sentence for the model leaves its row's label as its code made it" {

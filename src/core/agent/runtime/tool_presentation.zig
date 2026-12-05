@@ -1643,7 +1643,11 @@ pub fn finishExecutedToolStatus(
             facts.subagent = subagent;
         }
     }
-    const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
+    const subagent_line = if (facts.subagent) |subagent|
+        try tooling_presentation.subagentStatusLineFromFacts(arena, call, subagent)
+    else
+        null;
+    const base_line = if (subagent_line) |line|
         line
     else if (outcome_decision) |decision| blk: {
         const base = try hooks.describe_tool_action_denied(
