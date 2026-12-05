@@ -431,6 +431,14 @@ pub const Session = struct {
         return readLines(session.env.s, gpa, log.file, log.end, from, direction, limit);
     }
 
+    /// The sequence number of the last record, taken under the mutex.
+    pub fn lastSeq(session: *Session) u64 {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        return session.state.last_seq;
+    }
+
     /// An owned copy of the folded state, taken under the mutex.
     pub fn stateCopy(session: *Session, gpa: std.mem.Allocator) error{OutOfMemory}!fold.State {
         const io = session.env.s.io;
