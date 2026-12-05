@@ -448,6 +448,147 @@ const output_limit_problems_shown: usize = 5;
 const trace_tail_bytes: usize = 6 * 1024;
 const trace_max_lines: usize = 80;
 
+const OptText = struct { v: []const u8 };
+const Masked = struct { v: []const u8 };
+const MaybeMasked = struct { v: ?[]const u8 };
+const OptMasked = struct { v: []const u8 };
+const MaskedTool = struct { v: []const u8 };
+const OptMaskedTool = struct { v: []const u8 };
+const NonZeroU64 = struct { v: u64 };
+const TimeMs = struct { v: i64 };
+const OptTimeMs = struct { v: ?i64 };
+const SourceId = struct { v: u64 };
+
+fn boolVal(v: bool) bool {
+    return v;
+}
+fn textVal(v: []const u8) []const u8 {
+    return v;
+}
+fn maybeText(v: ?[]const u8) ?[]const u8 {
+    return v;
+}
+fn optText(v: []const u8) OptText {
+    return .{ .v = v };
+}
+fn maskedVal(v: []const u8) Masked {
+    return .{ .v = v };
+}
+fn maybeMasked(v: ?[]const u8) MaybeMasked {
+    return .{ .v = v };
+}
+fn optMasked(v: []const u8) OptMasked {
+    return .{ .v = v };
+}
+fn maskedToolVal(v: []const u8) MaskedTool {
+    return .{ .v = v };
+}
+fn u64Val(v: u64) u64 {
+    return v;
+}
+fn optU64(v: ?u64) ?u64 {
+    return v;
+}
+fn nzU64(v: u64) NonZeroU64 {
+    return .{ .v = v };
+}
+fn i64Val(v: i64) i64 {
+    return v;
+}
+fn optI64(v: ?i64) ?i64 {
+    return v;
+}
+fn timeMs(v: i64) TimeMs {
+    return .{ .v = v };
+}
+fn optTimeMs(v: ?i64) OptTimeMs {
+    return .{ .v = v };
+}
+fn sourceId(v: u64) SourceId {
+    return .{ .v = v };
+}
+
+const FieldKind = enum(u8) {
+    text,
+    maybe_text,
+    opt_text,
+    masked,
+    maybe_masked,
+    opt_masked,
+    masked_tool,
+    opt_masked_tool,
+    u8,
+    u16,
+    u32,
+    u64,
+    opt_u64,
+    nz_u64,
+    i32,
+    i64,
+    opt_i64,
+    boolean,
+    time,
+    opt_time,
+    source,
+    parsed,
+};
+
+fn fieldKindFor(comptime T: type) FieldKind {
+    return switch (T) {
+        []const u8, []u8, [:0]const u8 => .text,
+        ?[]const u8, ?[]u8, ?[:0]const u8 => .maybe_text,
+        OptText => .opt_text,
+        Masked => .masked,
+        MaybeMasked => .maybe_masked,
+        OptMasked => .opt_masked,
+        MaskedTool => .masked_tool,
+        OptMaskedTool => .opt_masked_tool,
+        u8 => .u8,
+        u16 => .u16,
+        u32 => .u32,
+        u64 => .u64,
+        usize => if (@sizeOf(usize) == 8) .u64 else .u32,
+        ?u64 => .opt_u64,
+        NonZeroU64 => .nz_u64,
+        i32 => .i32,
+        i64 => .i64,
+        ?i64 => .opt_i64,
+        bool => .boolean,
+        TimeMs => .time,
+        OptTimeMs => .opt_time,
+        SourceId => .source,
+        std.json.Value => .parsed,
+        else => @compileError("unsupported trace_report field type: " ++ @typeName(T)),
+    };
+}
+
+fn fieldStream(comptime Row: type) []const u8 {
+    const info = @typeInfo(Row).@"struct";
+    comptime var total: usize = 0;
+    inline for (info.field_names) |fname| total += 4 + fname.len;
+    comptime var out: [total]u8 = undefined;
+    comptime var pos: usize = 0;
+    inline for (info.field_names, info.field_types) |fname, ftype| {
+        const off: u16 = @intCast(@offsetOf(Row, fname));
+        out[pos] = @backingInt(fieldKindFor(ftype));
+        out[pos + 1] = @truncate(off);
+        out[pos + 2] = @truncate(off >> 8);
+        out[pos + 3] = @intCast(fname.len);
+        @memcpy(out[pos + 4 ..][0..fname.len], fname);
+        pos += 4 + fname.len;
+    }
+    const final = out;
+    return &final;
+}
+
+/// Joins `prefix` and `suffix` into `buf` without allocating.
+fn joinKey(buf: []u8, prefix: []const u8, suffix: []const u8) []const u8 {
+    std.debug.assert(prefix.len + suffix.len <= buf.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len..][0..suffix.len], suffix);
+    return buf[0 .. prefix.len + suffix.len];
+}
+
 /// Writes trace records, one JSON object per line. `begin` starts a record
 /// with its `type`, the field helpers add typed fields, and `end` finishes
 /// the line. Every string goes through `text` or `masked`, which make it valid
@@ -465,96 +606,112 @@ const Records = struct {
         return .{ .out = out, .arena = arena, .json = .{ .writer = out } };
     }
 
-    fn begin(self: *Records, comptime record_type: []const u8) !void {
+    noinline fn begin(self: *Records, record_type: []const u8) !void {
         self.json = .{ .writer = self.out };
         try self.json.beginObject();
         try self.json.objectField("type");
         try self.json.write(record_type);
     }
 
-    fn end(self: *Records) !void {
+    noinline fn end(self: *Records) !void {
         try self.json.endObject();
         try self.out.writeByte('\n');
         self.count += 1;
     }
 
-    fn beginObject(self: *Records, name: []const u8) !void {
+    noinline fn beginObject(self: *Records, name: []const u8) !void {
         try self.json.objectField(name);
         try self.json.beginObject();
     }
 
-    fn endObject(self: *Records) !void {
+    noinline fn endObject(self: *Records) !void {
         try self.json.endObject();
     }
 
-    fn beginArray(self: *Records, name: []const u8) !void {
+    noinline fn beginArray(self: *Records, name: []const u8) !void {
         try self.json.objectField(name);
         try self.json.beginArray();
     }
 
-    fn endArray(self: *Records) !void {
+    noinline fn endArray(self: *Records) !void {
         try self.json.endArray();
     }
 
     /// Starts an object inside an array.
-    fn beginItem(self: *Records) !void {
+    noinline fn beginItem(self: *Records) !void {
         try self.json.beginObject();
     }
 
-    fn endItem(self: *Records) !void {
+    noinline fn endItem(self: *Records) !void {
         try self.json.endObject();
     }
 
     /// A string inside an array.
-    fn itemText(self: *Records, value: []const u8) !void {
+    noinline fn itemText(self: *Records, value: []const u8) !void {
         try self.json.write(try validUtf8(self.arena, value));
     }
 
-    fn text(self: *Records, name: []const u8, value: []const u8) !void {
+    noinline fn text(self: *Records, name: []const u8, value: []const u8) !void {
         try self.json.objectField(name);
         try self.json.write(try validUtf8(self.arena, value));
     }
 
     /// Text with obvious secrets replaced by `[redacted]`.
-    fn masked(self: *Records, name: []const u8, value: []const u8) !void {
+    noinline fn masked(self: *Records, name: []const u8, value: []const u8) !void {
         try self.text(name, try text_utils.maskSecretsCutShort(self.arena, value));
     }
 
     /// Text that is left out when it is empty.
-    fn optionalText(self: *Records, name: []const u8, value: []const u8) !void {
+    noinline fn optionalText(self: *Records, name: []const u8, value: []const u8) !void {
         if (value.len > 0) try self.text(name, value);
     }
 
     /// Masked text that is left out when it is empty.
-    fn optionalMasked(self: *Records, name: []const u8, value: []const u8) !void {
+    noinline fn optionalMasked(self: *Records, name: []const u8, value: []const u8) !void {
         if (value.len > 0) try self.masked(name, value);
     }
 
     /// A tool payload masked as `maskToolText` masks it.
-    fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+    noinline fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
         try self.text(name, try maskToolText(self.arena, value));
     }
 
     /// A masked tool payload that is left out when it is empty.
-    fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+    noinline fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
         if (value.len > 0) try self.maskedTool(name, value);
     }
 
-    fn number(self: *Records, name: []const u8, value: anytype) !void {
-        // Text goes through `text`, which makes it valid UTF-8.
-        comptime std.debug.assert(@typeInfo(@TypeOf(value)) == .int or @typeInfo(@TypeOf(value)) == .comptime_int);
+    noinline fn uint(self: *Records, name: []const u8, value: u64) !void {
         try self.json.objectField(name);
         try self.json.write(value);
+    }
+
+    noinline fn int(self: *Records, name: []const u8, value: i64) !void {
+        try self.json.objectField(name);
+        try self.json.write(value);
+    }
+
+    inline fn number(self: *Records, name: []const u8, value: anytype) !void {
+        // Text goes through `text`, which makes it valid UTF-8.
+        const T = @TypeOf(value);
+        const info = @typeInfo(T);
+        comptime std.debug.assert(info == .int or info == .comptime_int);
+        if (info == .comptime_int) {
+            if (value < 0) return self.int(name, @as(i64, value));
+            return self.uint(name, @as(u64, value));
+        }
+        if (info.int.signedness == .signed) return self.int(name, @intCast(value));
+        return self.uint(name, @intCast(value));
     }
 
     /// A value that is already parsed JSON, written under `name` with the same
     /// fields and values.
-    fn parsedValue(self: *Records, name: []const u8, value: std.json.Value) !void {
+    noinline fn parsedValue(self: *Records, name: []const u8, value: std.json.Value) !void {
         try self.json.objectField(name);
         try self.json.write(value);
     }
 
-    fn boolean(self: *Records, name: []const u8, value: bool) !void {
+    noinline fn boolean(self: *Records, name: []const u8, value: bool) !void {
         try self.json.objectField(name);
         try self.json.write(value);
     }
@@ -562,26 +719,110 @@ const Records = struct {
     /// A time as `<name>` (ISO 8601 UTC) and `<name>_ms`; nothing when it is
     /// unknown or outside the years 1970 to 9999. A time can come from a file
     /// on disk, such as the last-shutdown report, so it is checked here.
-    fn time(self: *Records, comptime name: []const u8, ms: i64) !void {
+    noinline fn time(self: *Records, name: []const u8, ms: i64) !void {
         // ISO 8601 writes a year past 9999 with more than four digits, and
         // `formatUtc` overflows on a year past 65535.
         if (ms <= 0 or ms > local_time.max_timestamp_ms) return;
         var buf: [40]u8 = undefined;
         try self.text(name, try formatUtc(&buf, ms));
-        try self.number(name ++ "_ms", ms);
+        var key_buf: [64]u8 = undefined;
+        try self.int(joinKey(&key_buf, name, "_ms"), ms);
     }
 
     /// Writes the source of a call: the parent agent or a subagent.
-    fn source(self: *Records, subagent_id: u64) !void {
+    noinline fn source(self: *Records, subagent_id: u64) !void {
         if (subagent_id == 0) return self.text("source", "parent");
         try self.text("source", "subagent");
-        try self.number("subagent_id", subagent_id);
+        try self.uint("subagent_id", subagent_id);
     }
 
     /// Adds records that a `Buffer` collected.
-    fn appendBuffer(self: *Records, buffer: *Buffer) !void {
+    noinline fn appendBuffer(self: *Records, buffer: *Buffer) !void {
         try self.out.writeAll(buffer.bytes.written());
         self.count += buffer.records.count;
+    }
+
+    noinline fn emitDescs(self: *Records, stream: []const u8, base: [*]const u8) !void {
+        var pos: usize = 0;
+        while (pos < stream.len) {
+            const kind: FieldKind = @fromBackingInt(@intCast(stream[pos]));
+            const off: usize = @as(usize, stream[pos + 1]) | (@as(usize, stream[pos + 2]) << 8);
+            const nlen: usize = stream[pos + 3];
+            const n = stream[pos + 4 ..][0..nlen];
+            pos += 4 + nlen;
+            const p = base + off;
+            switch (kind) {
+                .text => try self.text(n, @as(*align(1) const []const u8, @ptrCast(p)).*),
+                .maybe_text => if (@as(*align(1) const ?[]const u8, @ptrCast(p)).*) |v| try self.text(n, v),
+                .opt_text => try self.optionalText(n, @as(*align(1) const OptText, @ptrCast(p)).v),
+                .masked => try self.masked(n, @as(*align(1) const Masked, @ptrCast(p)).v),
+                .maybe_masked => if (@as(*align(1) const MaybeMasked, @ptrCast(p)).v) |v| try self.masked(n, v),
+                .opt_masked => try self.optionalMasked(n, @as(*align(1) const OptMasked, @ptrCast(p)).v),
+                .masked_tool => try self.maskedTool(n, @as(*align(1) const MaskedTool, @ptrCast(p)).v),
+                .opt_masked_tool => try self.optionalMaskedTool(n, @as(*align(1) const OptMaskedTool, @ptrCast(p)).v),
+                .u8 => try self.uint(n, @as(*align(1) const u8, @ptrCast(p)).*),
+                .u16 => try self.uint(n, @as(*align(1) const u16, @ptrCast(p)).*),
+                .u32 => try self.uint(n, @as(*align(1) const u32, @ptrCast(p)).*),
+                .u64 => try self.uint(n, @as(*align(1) const u64, @ptrCast(p)).*),
+                .opt_u64 => if (@as(*align(1) const ?u64, @ptrCast(p)).*) |v| try self.uint(n, v),
+                .nz_u64 => {
+                    const v = @as(*align(1) const NonZeroU64, @ptrCast(p)).v;
+                    if (v != 0) try self.uint(n, v);
+                },
+                .i32 => try self.int(n, @as(*align(1) const i32, @ptrCast(p)).*),
+                .i64 => try self.int(n, @as(*align(1) const i64, @ptrCast(p)).*),
+                .opt_i64 => if (@as(*align(1) const ?i64, @ptrCast(p)).*) |v| try self.int(n, v),
+                .boolean => try self.boolean(n, @as(*align(1) const bool, @ptrCast(p)).*),
+                .time => try self.time(n, @as(*align(1) const TimeMs, @ptrCast(p)).v),
+                .opt_time => if (@as(*align(1) const OptTimeMs, @ptrCast(p)).v) |v| try self.time(n, v),
+                .source => try self.source(@as(*align(1) const SourceId, @ptrCast(p)).v),
+                .parsed => try self.parsedValue(n, @as(*align(1) const std.json.Value, @ptrCast(p)).*),
+            }
+        }
+    }
+
+    noinline fn emitRecord(self: *Records, record_type: []const u8, stream: []const u8, base: [*]const u8) !void {
+        try self.begin(record_type);
+        try self.emitDescs(stream, base);
+        try self.end();
+    }
+
+    noinline fn emitObject(self: *Records, name: []const u8, stream: []const u8, base: [*]const u8) !void {
+        try self.beginObject(name);
+        try self.emitDescs(stream, base);
+        try self.endObject();
+    }
+
+    noinline fn emitItem(self: *Records, stream: []const u8, base: [*]const u8) !void {
+        try self.beginItem();
+        try self.emitDescs(stream, base);
+        try self.endItem();
+    }
+
+    noinline fn emitProblem(self: *Records, kind: []const u8, stream: []const u8, base: [*]const u8) !void {
+        try beginProblem(self, kind);
+        try self.emitDescs(stream, base);
+        try self.end();
+    }
+
+    inline fn writeFields(self: *Records, row: anytype) !void {
+        return self.emitDescs(comptime fieldStream(@TypeOf(row)), @ptrCast(&row));
+    }
+
+    inline fn writeRecord(self: *Records, record_type: []const u8, row: anytype) !void {
+        return self.emitRecord(record_type, comptime fieldStream(@TypeOf(row)), @ptrCast(&row));
+    }
+
+    inline fn writeObject(self: *Records, name: []const u8, row: anytype) !void {
+        return self.emitObject(name, comptime fieldStream(@TypeOf(row)), @ptrCast(&row));
+    }
+
+    inline fn writeItem(self: *Records, row: anytype) !void {
+        return self.emitItem(comptime fieldStream(@TypeOf(row)), @ptrCast(&row));
+    }
+
+    inline fn writeProblem(self: *Records, kind: []const u8, row: anytype) !void {
+        return self.emitProblem(kind, comptime fieldStream(@TypeOf(row)), @ptrCast(&row));
     }
 };
 
@@ -725,32 +966,29 @@ fn traceLogPath() ?[]const u8 {
 }
 
 fn writeHeader(r: *Records, fx_version: []const u8, now_ms: i64) !void {
-    try r.begin("fx_trace");
-    try r.number("format_version", format_version);
-    try r.text("fx_version", fx_version);
-    try r.text("git_commit", build_options.git_commit);
-    try r.text("update_channel", build_options.update_channel);
-    try r.time("written_at", now_ms);
-    try r.text("notice", notice_text);
-    try r.end();
+    try r.writeRecord("fx_trace", .{
+        .format_version = u64Val(format_version),
+        .fx_version = fx_version,
+        .git_commit = textVal(build_options.git_commit),
+        .update_channel = textVal(build_options.update_channel),
+        .written_at = timeMs(now_ms),
+        .notice = textVal(notice_text),
+    });
 }
 
 /// The `fatal_error` record: the name of the error that ended the session and
 /// the same plain words fx shows for it.
 fn writeFatalError(r: *Records, err: anyerror) !void {
     var words: [128]u8 = undefined;
-    try r.begin("fatal_error");
-    try r.text("error", @errorName(err));
-    try r.text("message", types.plainErrorText(@errorName(err), &words));
-    try r.time("at", io_mod.milliTimestamp());
-    try r.end();
+    try r.writeRecord("fatal_error", .{
+        .@"error" = @errorName(err),
+        .message = types.plainErrorText(@errorName(err), &words),
+        .at = timeMs(io_mod.milliTimestamp()),
+    });
 }
 
 fn writeEnd(r: *Records) !void {
-    const before = r.count;
-    try r.begin("end");
-    try r.number("records", before);
-    try r.end();
+    try r.writeRecord("end", .{ .records = r.count });
 }
 
 fn buildModeName() []const u8 {
@@ -763,15 +1001,15 @@ fn buildModeName() []const u8 {
 }
 
 fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
-    try r.begin("summary");
-    try r.text("os", @tagName(builtin.target.os.tag));
-    try r.text("arch", @tagName(builtin.target.cpu.arch));
-    try r.text("build", buildModeName());
-    try r.text("model", provider_runtime.model(app));
-    try r.boolean("fast_mode", app.fast_mode);
-    try r.text("permission_mode", permission_mode);
-    try r.text("workspace", app.workspace_root);
-    try r.end();
+    try r.writeRecord("summary", .{
+        .os = textVal(@tagName(builtin.target.os.tag)),
+        .arch = textVal(@tagName(builtin.target.cpu.arch)),
+        .build = buildModeName(),
+        .model = provider_runtime.model(app),
+        .fast_mode = app.fast_mode,
+        .permission_mode = permission_mode,
+        .workspace = app.workspace_root,
+    });
 }
 
 /// The worker's state for the report. A crash report reads it only while the
@@ -794,16 +1032,14 @@ fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.m
 fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_report: bool) !void {
     if (workerStateForReport(worker, r.arena, crash_report)) |state| {
         defer state.deinit(r.arena);
-        try r.beginObject("worker");
-        try r.boolean("processing", state.processing);
-        try r.number("queued", state.queued_count);
-        try r.boolean("cancel_requested", state.cancel_requested);
-        if (state.pending_permission_request) |request| try r.masked("pending_permission", request.label);
-        try r.endObject();
+        try r.writeObject("worker", .{
+            .processing = state.processing,
+            .queued = state.queued_count,
+            .cancel_requested = state.cancel_requested,
+            .pending_permission = maybeMasked(if (state.pending_permission_request) |req| req.label else null),
+        });
     } else if (crash_report) {
-        try r.beginObject("worker");
-        try r.text("status", "unavailable");
-        try r.endObject();
+        try r.writeObject("worker", .{ .status = textVal("unavailable") });
     }
     if (pendingQuestionsForReport(worker, r.arena, crash_report)) |questions| {
         defer questions.deinit(r.arena);
@@ -811,10 +1047,10 @@ fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_re
         try r.number("count", questions.entries.len);
         try r.beginArray("questions");
         for (questions.entries[0..@min(questions.entries.len, pending_items_shown)]) |entry| {
-            try r.beginItem();
-            try r.masked("question", entry.question);
-            try r.number("options", entry.options.len);
-            try r.endItem();
+            try r.writeItem(.{
+                .question = maskedVal(entry.question),
+                .options = entry.options.len,
+            });
         }
         try r.endArray();
         try r.endObject();
@@ -849,10 +1085,10 @@ noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !vo
             try r.number("count", images.len);
             try r.beginArray("images");
             for (images[0..@min(images.len, pending_items_shown)]) |image| {
-                try r.beginItem();
-                try r.text("media_type", image.media_type);
-                try r.masked("path", image.path);
-                try r.endItem();
+                try r.writeItem(.{
+                    .media_type = image.media_type,
+                    .path = maskedVal(image.path),
+                });
             }
             try r.endArray();
             try r.endObject();
@@ -860,39 +1096,39 @@ noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !vo
     }
     if (comptime @hasField(App, "context_enabled") and agents.hasAgentField(App, "context_snapshot")) {
         const context_bytes = agent.context_snapshot.modelVisibleBytes();
-        try r.beginObject("project_context");
-        try r.boolean("enabled", app.context_enabled);
-        try r.boolean("loaded", context_bytes.len > 0);
-        try r.number("bytes", context_bytes.len);
-        try r.endObject();
+        try r.writeObject("project_context", .{
+            .enabled = app.context_enabled,
+            .loaded = context_bytes.len > 0,
+            .bytes = context_bytes.len,
+        });
     }
     try r.boolean("fx_trace", envTruthy("FX_TRACE"));
     if (traceLogPath()) |path| try r.masked("trace_log", path);
     if (comptime agents.hasAgentField(App, "stream")) {
         const stream = &agent.stream;
-        try r.beginObject("stream");
-        try r.boolean("active", stream.active);
-        try r.number("chunks", stream.chunks);
-        try r.number("reads", stream.read_count);
-        try r.number("lists", stream.list_count);
-        try r.number("writes", stream.write_count);
-        try r.number("edits", stream.edit_count);
-        try r.number("commands", stream.command_count);
-        try r.number("subagents", stream.subagent_count);
-        if (stream.last_activity_kind) |kind| try r.text("last_activity", @tagName(kind));
-        try r.endObject();
+        try r.writeObject("stream", .{
+            .active = stream.active,
+            .chunks = stream.chunks,
+            .reads = stream.read_count,
+            .lists = stream.list_count,
+            .writes = stream.write_count,
+            .edits = stream.edit_count,
+            .commands = stream.command_count,
+            .subagents = stream.subagent_count,
+            .last_activity = maybeText(if (stream.last_activity_kind) |kind| @tagName(kind) else null),
+        });
     }
-    try r.beginObject("terminal");
-    try r.number("cols", app.shell.layout.cols);
-    try r.number("rows", app.shell.layout.rows);
-    try r.endObject();
-    try r.beginObject("metrics");
-    try r.number("ansi_bytes", app.metrics.ansi_bytes);
-    try r.number("full_redraws", app.metrics.full_redraws);
-    try r.number("debounced_resizes", app.metrics.debounced_resizes);
-    try r.number("footer_updates", app.metrics.footer_line_updates);
-    try r.number("stream_chunks", app.metrics.stream_chunks);
-    try r.endObject();
+    try r.writeObject("terminal", .{
+        .cols = app.shell.layout.cols,
+        .rows = app.shell.layout.rows,
+    });
+    try r.writeObject("metrics", .{
+        .ansi_bytes = app.metrics.ansi_bytes,
+        .full_redraws = app.metrics.full_redraws,
+        .debounced_resizes = app.metrics.debounced_resizes,
+        .footer_updates = app.metrics.footer_line_updates,
+        .stream_chunks = app.metrics.stream_chunks,
+    });
     try r.end();
 }
 
@@ -910,11 +1146,11 @@ fn writeAuthState(r: *Records, app: anytype) !void {
     const App = @TypeOf(app.*);
     if (comptime !@hasField(App, "auth")) return;
     const auth_view = app.auth.view();
-    try r.beginObject("auth");
-    try r.text("source", auth_view.activeSourceLabel());
-    try r.boolean("refreshable", auth_view.refreshable);
-    try r.text("gateway_team", auth_view.gatewayTeamStatus().label());
-    try r.endObject();
+    try r.writeObject("auth", .{
+        .source = auth_view.activeSourceLabel(),
+        .refreshable = auth_view.refreshable,
+        .gateway_team = auth_view.gatewayTeamStatus().label(),
+    });
 }
 
 fn writeProcess(r: *Records, crash_report: bool) !void {
@@ -926,9 +1162,7 @@ fn writeProcess(r: *Records, crash_report: bool) !void {
     // `ps`, so it runs no `ps` and records the memory as unavailable, the object
     // with a `status` that `/trace` gives a section it cannot read.
     if (crash_report) {
-        try r.beginObject("memory");
-        try r.text("status", "unavailable");
-        try r.endObject();
+        try r.writeObject("memory", .{ .status = textVal("unavailable") });
     } else if (processMemorySnapshot(r.arena, pid) catch null) |ps_output| {
         try writeProcessMemory(r, ps_output);
     }
@@ -941,14 +1175,7 @@ fn writeProcessMemory(r: *Records, ps_output: []const u8) !void {
     const trimmed = std.mem.trim(u8, ps_output, " \t\r\n");
     if (trimmed.len == 0) return;
     if (parsePsMemory(trimmed)) |memory| {
-        try r.beginObject("memory");
-        try r.number("pid", memory.pid);
-        try r.number("ppid", memory.ppid);
-        try r.number("rss_kib", memory.rss_kib);
-        try r.number("vsz_kib", memory.vsz_kib);
-        try r.text("elapsed", memory.elapsed);
-        try r.text("stat", memory.stat);
-        try r.endObject();
+        try r.writeObject("memory", memory);
         return;
     }
     try r.beginArray("memory_lines");
@@ -1038,22 +1265,18 @@ noinline fn writeProblems(r: *Records, app: anytype, crash_report: bool) !void {
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
 
-    try r.begin("problems");
-    try r.number("count", p.count);
-    try r.end();
+    try r.writeRecord("problems", .{ .count = p.count });
     try r.appendBuffer(later);
 }
 
-fn beginProblem(p: *Records, comptime kind: []const u8) !void {
+noinline fn beginProblem(p: *Records, kind: []const u8) !void {
     try p.begin("problem");
     try p.text("kind", kind);
 }
 
 /// A crash report whose worker lock is busy says so, in place of the active turn.
 fn writeWorkerUnavailableProblem(p: *Records) !void {
-    try beginProblem(p, "worker_unavailable");
-    try p.text("reason", "lock_busy");
-    try p.end();
+    try p.writeProblem("worker_unavailable", .{ .reason = textVal("lock_busy") });
 }
 
 fn writeActiveTurnProblem(p: *Records, app: anytype, crash_report: bool) !void {
@@ -1064,19 +1287,19 @@ fn writeActiveTurnProblem(p: *Records, app: anytype, crash_report: bool) !void {
     };
     defer snapshot.deinit(p.arena);
     if (!snapshot.processing and !agent.stream.active) return;
-    try beginProblem(p, "active_turn");
-    try p.boolean("processing", snapshot.processing);
-    try p.boolean("stream_active", agent.stream.active);
-    try p.number("queued", snapshot.queued_count);
-    try p.end();
+    try p.writeProblem("active_turn", .{
+        .processing = snapshot.processing,
+        .stream_active = agent.stream.active,
+        .queued = snapshot.queued_count,
+    });
 }
 
 fn writeInterruptedTurnProblem(p: *Records, history: []const types.HistoryTurn) !void {
     const entry = lastInterruptedTurn(history) orelse return;
-    try beginProblem(p, "interrupted_turn");
-    if (entry.tool_call) |call| try p.text("in_flight_tool", traceToolDisplayName(call.name));
-    try p.number("completed_tools", entry.completed_tool_names.len);
-    try p.end();
+    try p.writeProblem("interrupted_turn", .{
+        .in_flight_tool = maybeText(if (entry.tool_call) |call| traceToolDisplayName(call.name) else null),
+        .completed_tools = entry.completed_tool_names.len,
+    });
 }
 
 fn writeSessionTitleProblem(p: *Records, app: anytype) !void {
@@ -1088,11 +1311,11 @@ fn writeSessionTitleProblem(p: *Records, app: anytype) !void {
     if (comptime !@hasField(TitleGeneration, "last")) return;
     const last = &agents.screenAgentOf(app).session_persistence.title_generation.last;
     if (last.status != .failed and last.status != .dropped) return;
-    try beginProblem(p, "session_title");
-    try p.text("status", @tagName(last.status));
-    if (last.reason) |reason| try p.text("reason", @tagName(reason));
-    try p.optionalText("detail", last.detail);
-    try p.end();
+    try p.writeProblem("session_title", .{
+        .status = @tagName(last.status),
+        .reason = maybeText(if (last.reason) |reason| @tagName(reason) else null),
+        .detail = optText(last.detail),
+    });
 }
 
 /// The newest failed calls. They come from the kept failures, not the
@@ -1128,11 +1351,13 @@ fn writeOsErrorProblems(p: *Records) !void {
     }
 }
 
-fn writeOsErrorFields(r: *Records, note: diagnostics.OsError) !void {
-    try r.time("at", note.at_ms);
-    try r.text("call", @tagName(note.call));
-    if (note.errno != 0) try r.number("errno", note.errno);
-    if (note.errnoName()) |name| try r.text("errno_name", try r.arena.print("E{s}", .{name}));
+noinline fn writeOsErrorFields(r: *Records, note: diagnostics.OsError) !void {
+    try r.writeFields(.{
+        .at = timeMs(note.at_ms),
+        .call = @tagName(note.call),
+        .errno = nzU64(note.errno),
+        .errno_name = maybeText(if (note.errnoName()) |name| try r.arena.print("E{s}", .{name}) else null),
+    });
 }
 
 /// The newest failed calls come from the kept failures, not the window, so
@@ -1162,11 +1387,11 @@ fn writeCompactionProblems(p: *Records) !void {
         index -= 1;
         const event = &events[index];
         reported += 1;
-        try beginProblem(p, "compaction");
-        try p.text("event", event.name());
-        if (event.turn_id != 0) try p.number("turn_id", event.turn_id);
-        if (event.detail_len > 0) try p.text("detail", try neutralized(p.arena, event.detail()));
-        try p.end();
+        try p.writeProblem("compaction", .{
+            .event = event.name(),
+            .turn_id = nzU64(event.turn_id),
+            .detail = maybeText(if (event.detail_len > 0) try neutralized(p.arena, event.detail()) else null),
+        });
     }
 }
 
@@ -1193,15 +1418,13 @@ fn writeMcpHostProblems(p: *Records, app: anytype, crash_report: bool) !void {
             .invalid_env => .invalid_env,
             else => if (s.needs_login) .needs_login else continue,
         };
-        try beginProblem(p, "mcp_server");
-        try p.text("issue", @tagName(issue));
-        try p.text("name", s.name);
-        if (s.missing) |variable| try p.text("variable", variable);
-        if (s.last_error) |err| try p.masked("error", err);
-        if (issue == .needs_login) {
-            if (try signInReason(p.arena, app, s.name)) |reason| try p.text("reason", reason);
-        }
-        try p.end();
+        try p.writeProblem("mcp_server", .{
+            .issue = @tagName(issue),
+            .name = s.name,
+            .variable = s.missing,
+            .@"error" = maybeMasked(s.last_error),
+            .reason = if (issue == .needs_login) try signInReason(p.arena, app, s.name) else null,
+        });
     }
 }
 
@@ -1229,10 +1452,10 @@ fn writeModelCatalogProblems(p: *Records) !void {
         index -= 1;
         const event = &events[index];
         reported += 1;
-        try beginProblem(p, "model_catalog");
-        try p.text("event", event.name());
-        try p.optionalText("detail", event.detail());
-        try p.end();
+        try p.writeProblem("model_catalog", .{
+            .event = event.name(),
+            .detail = optText(event.detail()),
+        });
     }
 }
 
@@ -1246,11 +1469,11 @@ fn writeSignInProblems(p: *Records) !void {
     while (index > count -| sign_in_problems_shown) {
         index -= 1;
         const event = &events[index];
-        try beginProblem(p, "sign_in");
-        try p.time("at", event.timestamp_ms);
-        try p.text("event", event.name());
-        try p.optionalText("detail", event.detail());
-        try p.end();
+        try p.writeProblem("sign_in", .{
+            .at = timeMs(event.timestamp_ms),
+            .event = event.name(),
+            .detail = optText(event.detail()),
+        });
     }
 }
 
@@ -1264,20 +1487,20 @@ fn writeOutputLimitProblems(p: *Records) !void {
     while (index > count -| output_limit_problems_shown) {
         index -= 1;
         const stop = &stops[index];
-        try beginProblem(p, "output_limit");
-        try p.text("action", @tagName(stop.action));
-        try p.text("model", stop.model());
-        if (stop.subagent_id != 0) try p.number("subagent_id", stop.subagent_id);
-        try p.number("turn_id", stop.turn_id);
-        try p.number("step_id", stop.step_id);
-        if (stop.outputLimit()) |limit| try p.number("max_output_tokens", limit);
-        if (stop.outputTokens()) |tokens| try p.number("output_tokens", tokens);
-        if (stop.raisedTo()) |limit| try p.number("raised_to", limit);
-        try p.number("complete_tool_calls", stop.complete_calls);
-        try p.number("cut_tool_calls", stop.cut_calls);
-        if (stop.cutTool()) |tool| try p.text("cut_tool", traceToolDisplayName(tool));
-        try p.number("in_a_row", stop.in_a_row);
-        try p.end();
+        try p.writeProblem("output_limit", .{
+            .action = @tagName(stop.action),
+            .model = stop.model(),
+            .subagent_id = nzU64(stop.subagent_id),
+            .turn_id = stop.turn_id,
+            .step_id = stop.step_id,
+            .max_output_tokens = optU64(if (stop.outputLimit()) |v| @as(u64, v) else null),
+            .output_tokens = optU64(if (stop.outputTokens()) |v| @as(u64, v) else null),
+            .raised_to = optU64(if (stop.raisedTo()) |v| @as(u64, v) else null),
+            .complete_tool_calls = stop.complete_calls,
+            .cut_tool_calls = stop.cut_calls,
+            .cut_tool = maybeText(if (stop.cutTool()) |tool| traceToolDisplayName(tool) else null),
+            .in_a_row = stop.in_a_row,
+        });
     }
 }
 
@@ -1517,14 +1740,14 @@ fn writeCompaction(r: *Records) !void {
     for (events[0..count]) |*event| {
         if (event.failed) failed += 1;
     }
-    try r.begin("compaction");
-    try r.number("retained", count);
-    try r.number("failed", failed);
-    try r.number("overwritten_before", if (count > 0) events[0].sequence -| 1 else 0);
-    try r.number("kept_failures", kept_count);
-    // Read after the snapshot, so it is never less than `kept_failures`.
-    try r.number("session_failures", diagnostics.compactionFailureCount());
-    try r.end();
+    try r.writeRecord("compaction", .{
+        .retained = count,
+        .failed = failed,
+        .overwritten_before = if (count > 0) events[0].sequence -| 1 else @as(u64, 0),
+        .kept_failures = kept_count,
+        // Read after the snapshot, so it is never less than `kept_failures`.
+        .session_failures = diagnostics.compactionFailureCount(),
+    });
     for (events[0..count]) |*event| {
         try r.begin("compaction_event");
         try writeCompactionEventFields(r, event);
@@ -1537,19 +1760,21 @@ fn writeCompaction(r: *Records) !void {
     }
 }
 
-fn writeCompactionEventFields(r: *Records, event: *const diagnostics.CompactionEvent) !void {
-    try r.time("at", event.timestamp_ms);
-    try r.number("sequence", event.sequence);
-    try r.text("event", event.name());
-    if (event.turn_id != 0) try r.number("turn_id", event.turn_id);
-    if (event.step_id != 0) try r.number("step_id", event.step_id);
-    if (event.subagent_id != 0) try r.number("subagent_id", event.subagent_id);
-    try r.boolean("failed", event.failed);
+noinline fn writeCompactionEventFields(r: *Records, event: *const diagnostics.CompactionEvent) !void {
     // A detail holds internal counters and names, and for a failed
     // summary request the provider's error text, which was masked when
     // it was recorded (src/core/compactor/trace.zig).
-    if (event.detail_len > 0) try r.text("detail", try neutralized(r.arena, event.detail()));
-    try r.boolean("truncated", event.truncated);
+    try r.writeFields(.{
+        .at = timeMs(event.timestamp_ms),
+        .sequence = event.sequence,
+        .event = event.name(),
+        .turn_id = nzU64(event.turn_id),
+        .step_id = nzU64(event.step_id),
+        .subagent_id = nzU64(event.subagent_id),
+        .failed = event.failed,
+        .detail = maybeText(if (event.detail_len > 0) try neutralized(r.arena, event.detail()) else null),
+        .truncated = event.truncated,
+    });
 }
 
 fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHistoryTurn {
@@ -1593,25 +1818,28 @@ fn writeSessionTitle(r: *Records, app: anytype) !void {
         if (agent.session_title.items.len > 0) try r.masked("title", agent.session_title.items);
     }
     const generation = &agent.session_persistence.title_generation;
-    try r.beginObject("generation");
     if (generation.task) |task| {
-        try r.text("status", "running");
-        try r.text("session", task.session_id);
-        try r.text("model", task.model);
-        if (task.started_at_ms > 0) {
-            const elapsed = io_mod.milliTimestamp() - task.started_at_ms;
-            if (elapsed >= 0) try r.number("elapsed_ms", elapsed);
-        }
+        const elapsed: ?i64 = if (task.started_at_ms > 0) blk: {
+            const d = io_mod.milliTimestamp() - task.started_at_ms;
+            break :blk if (d >= 0) d else null;
+        } else null;
+        try r.writeObject("generation", .{
+            .status = textVal("running"),
+            .session = task.session_id,
+            .model = task.model,
+            .elapsed_ms = optI64(elapsed),
+        });
     } else {
         const last = &generation.last;
-        try r.text("status", @tagName(last.status));
-        try r.optionalText("session", last.sessionId());
-        try r.optionalText("model", last.model());
-        if (last.reason) |reason| try r.text("reason", @tagName(reason));
-        try r.optionalText("detail", last.detail);
-        if (last.elapsed_ms >= 0) try r.number("elapsed_ms", last.elapsed_ms);
+        try r.writeObject("generation", .{
+            .status = @tagName(last.status),
+            .session = optText(last.sessionId()),
+            .model = optText(last.model()),
+            .reason = maybeText(if (last.reason) |reason| @tagName(reason) else null),
+            .detail = optText(last.detail),
+            .elapsed_ms = optI64(if (last.elapsed_ms >= 0) @as(i64, last.elapsed_ms) else null),
+        });
     }
-    try r.endObject();
     try r.end();
 }
 
@@ -1678,15 +1906,17 @@ fn writeSubagents(r: *Records, app: anytype, crash_report: bool) !void {
 
 fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
     try r.begin("subagents");
-    try r.number("open", input.rows.len);
-    try r.number("turns_retained", input.turns.len);
-    try r.number("turns_total", input.turns_total);
-    if (input.registry_error) |err| try r.text("registry_error", @errorName(err));
+    try r.writeFields(.{
+        .open = input.rows.len,
+        .turns_retained = input.turns.len,
+        .turns_total = input.turns_total,
+        .registry_error = maybeText(if (input.registry_error) |err| @errorName(err) else null),
+    });
     if (input.registry_skipped) {
-        try r.beginObject("registry");
-        try r.text("status", "skipped");
-        try r.text("reason", "crash_report");
-        try r.endObject();
+        try r.writeObject("registry", .{
+            .status = textVal("skipped"),
+            .reason = textVal("crash_report"),
+        });
     }
     var unmatched = false;
     for (input.calls, 0..) |call, index| {
@@ -1701,21 +1931,21 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
 
     for (input.rows) |row| {
         try r.begin("subagent");
-        try r.boolean("open", true);
-        try r.optionalText("name", row.name);
-        try r.text("session_id", row.id);
-        try r.text("profile", row.profile);
-        try r.text("state", row.state);
-        if (findTraceChild(input.registry, row.id)) |child| {
-            try r.text("activity", if (child.closing) "closing" else @tagName(child.phase));
-            try r.text("last_outcome", if (child.last_outcome) |outcome| @tagName(outcome) else "none");
-            try writeSubagentText(r, "last_reason", child.last_failure);
-        } else {
-            try r.text("activity", "unknown");
-            try r.text("last_outcome", "unknown");
-        }
-        try r.optionalText("model", row.model);
-        try r.optionalText("effort", row.effort);
+        const child_opt = findTraceChild(input.registry, row.id);
+        try r.writeFields(.{
+            .open = boolVal(true),
+            .name = optText(row.name),
+            .session_id = row.id,
+            .profile = row.profile,
+            .state = row.state,
+            .activity = textVal(if (child_opt) |c| (if (c.closing) "closing" else @tagName(c.phase)) else "unknown"),
+            .last_outcome = textVal(if (child_opt) |c| (if (c.last_outcome) |o| @tagName(o) else "none") else "unknown"),
+        });
+        if (child_opt) |child| try writeSubagentText(r, "last_reason", child.last_failure);
+        try r.writeFields(.{
+            .model = optText(row.model),
+            .effort = optText(row.effort),
+        });
         try writeSubagentText(r, "title", row.title);
         try writeSubagentText(r, "status", row.status);
         try endSubagentRecord(r, input, row.id);
@@ -1730,8 +1960,10 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         if (findTraceRow(input.rows, session_id)) continue;
         if (sessionListedAfter(input.turns, index, session_id)) continue;
         try r.begin("subagent");
-        try r.boolean("open", false);
-        try r.text("session_id", session_id);
+        try r.writeFields(.{
+            .open = boolVal(false),
+            .session_id = session_id,
+        });
         try endSubagentRecord(r, input, session_id);
     }
 }
@@ -1763,10 +1995,10 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
         calls += 1;
         if (call.outcome != .succeeded) not_succeeded += 1;
     }
-    try r.beginObject("tool_calls");
-    try r.number("retained", calls);
-    try r.number("not_succeeded", not_succeeded);
-    try r.endObject();
+    try r.writeObject("tool_calls", .{
+        .retained = calls,
+        .not_succeeded = not_succeeded,
+    });
     try r.end();
 
     var shown: usize = 0;
@@ -1776,26 +2008,29 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
         const turn = &input.turns[index];
         if (!std.mem.eql(u8, turn.sessionId(), session_id)) continue;
         shown += 1;
-        try r.begin("subagent_turn");
-        try r.text("session_id", session_id);
-        try r.source(turn.subagent_id);
-        try r.text("outcome", turn.outcome());
-        try r.optionalText("model", turn.model());
-        try r.optionalText("effort", turn.effort());
-        try r.time("started_at", turn.started_at_ms);
-        if (turn.ended_at_ms != 0) try r.number("duration_ms", @max(turn.ended_at_ms - turn.started_at_ms, 0));
-        try r.end();
+        try r.writeRecord("subagent_turn", .{
+            .session_id = session_id,
+            .source = sourceId(turn.subagent_id),
+            .outcome = turn.outcome(),
+            .model = optText(turn.model()),
+            .effort = optText(turn.effort()),
+            .started_at = timeMs(turn.started_at_ms),
+            .duration_ms = optI64(if (turn.ended_at_ms != 0) @max(turn.ended_at_ms - turn.started_at_ms, 0) else null),
+        });
     }
 }
 
 /// Writes `value` masked and cut, with `<name>_bytes` when it was cut, or
 /// nothing when it is empty.
-fn writeSubagentText(r: *Records, comptime name: []const u8, value: []const u8) !void {
+noinline fn writeSubagentText(r: *Records, name: []const u8, value: []const u8) !void {
     if (value.len == 0) return;
     const masked = try text_utils.maskSecretsCutShort(r.arena, value);
     const kept = text_utils.utf8PrefixByBytes(masked, subagent_text_max_bytes);
     try r.text(name, kept);
-    if (kept.len < masked.len) try r.number(name ++ "_bytes", masked.len);
+    if (kept.len < masked.len) {
+        var key_buf: [64]u8 = undefined;
+        try r.uint(joinKey(&key_buf, name, "_bytes"), masked.len);
+    }
 }
 
 /// `value` with secrets masked, cut to `subagent_text_max_bytes` on a UTF-8
@@ -1834,33 +2069,35 @@ fn subagentIdSeenBefore(calls: []const diagnostics.ToolCallMetric, subagent_id: 
     return false;
 }
 
-fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !void {
-    try r.time("at", call.started_at_ms);
-    try r.text("model", call.model());
-    try r.text("kind", @tagName(call.kind));
-    try r.optionalText("provider", call.providerName());
-    try r.source(call.subagent_id);
-    try r.optionalText("error", call.errorName());
-    if (call.status != 0) try r.number("status", call.status);
-    try r.number("duration_ms", call.duration_ms);
-    try r.number("response_bytes", call.response_bytes);
-    try r.number("input_tokens", call.input_tokens);
-    try r.number("output_tokens", call.output_tokens);
-    if (call.cache_read_tokens) |tokens| try r.number("cache_read_tokens", tokens);
-    if (call.cache_write_tokens) |tokens| try r.number("cache_write_tokens", tokens);
-    if (call.first_output_ms) |ms| try r.number("first_output_ms", ms);
-    if (call.is_web_search) try r.number("web_search_requests", call.web_search_requests);
-    try r.optionalText("stop_reason", call.terminalStopReason());
-    try r.optionalText("provider_stop_reason", call.providerStopReason());
-    if (call.turn_id != 0) try r.number("turn_id", call.turn_id);
-    if (call.step_id != 0) try r.number("step_id", call.step_id);
-    try r.optionalText("generation_id", call.generationId());
-    try r.optionalText("served_by", call.servedBy());
-    try r.optionalText("effort", call.effort());
+noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !void {
     // Gateway text comes from outside fx, so it is masked like tool output.
-    try r.optionalMasked("gateway_error", call.gatewayErrorMessage());
-    try r.optionalMasked("gateway_schema", call.gatewaySchemaDiagnostic());
-    try r.optionalMasked("request_shape", call.gatewayRequestShape());
+    try r.writeFields(.{
+        .at = timeMs(call.started_at_ms),
+        .model = call.model(),
+        .kind = @tagName(call.kind),
+        .provider = optText(call.providerName()),
+        .source = sourceId(call.subagent_id),
+        .@"error" = optText(call.errorName()),
+        .status = nzU64(call.status),
+        .duration_ms = call.duration_ms,
+        .response_bytes = call.response_bytes,
+        .input_tokens = call.input_tokens,
+        .output_tokens = call.output_tokens,
+        .cache_read_tokens = optU64(if (call.cache_read_tokens) |t| @as(u64, t) else null),
+        .cache_write_tokens = optU64(if (call.cache_write_tokens) |t| @as(u64, t) else null),
+        .first_output_ms = optU64(if (call.first_output_ms) |ms| @as(u64, ms) else null),
+        .web_search_requests = optU64(if (call.is_web_search) @as(u64, call.web_search_requests) else null),
+        .stop_reason = optText(call.terminalStopReason()),
+        .provider_stop_reason = optText(call.providerStopReason()),
+        .turn_id = nzU64(call.turn_id),
+        .step_id = nzU64(call.step_id),
+        .generation_id = optText(call.generationId()),
+        .served_by = optText(call.servedBy()),
+        .effort = optText(call.effort()),
+        .gateway_error = optMasked(call.gatewayErrorMessage()),
+        .gateway_schema = optMasked(call.gatewaySchemaDiagnostic()),
+        .request_shape = optMasked(call.gatewayRequestShape()),
+    });
 }
 
 /// Session-wide totals, the per-turn rollup, and whether the bounded ring
@@ -1890,37 +2127,39 @@ noinline fn writeNetwork(r: *Records) !void {
     const complete = count == 0 or lifetime.total_calls <= count;
 
     try r.begin("network");
-    try r.number("retained", count);
-    try r.number("ok", ok_count);
-    try r.number("errors", error_count);
-    if (count > 0) {
-        try r.number("avg_ms", total_ms / count);
-        try r.number("min_ms", min_ms);
-        try r.number("max_ms", max_ms);
-    }
-    try r.beginObject("session");
-    try r.number("calls", lifetime.total_calls);
-    try r.number("ok", lifetime.ok_calls);
-    try r.number("errors", lifetime.error_calls);
-    try r.number("total_ms", lifetime.total_duration_ms);
-    try r.endObject();
-    try r.boolean("complete", complete);
-    if (!complete) try r.time("oldest_retained_at", calls[0].started_at_ms);
-    try r.number("turns_retained", rollup_count);
-    try r.number("turns_evicted", lifetime.evicted_turns);
-    try r.number("kept_failures", kept_count);
-    try r.number("os_errors", diagnostics.osErrorCount());
+    try r.writeFields(.{
+        .retained = count,
+        .ok = ok_count,
+        .errors = error_count,
+        .avg_ms = optU64(if (count > 0) total_ms / count else null),
+        .min_ms = optU64(if (count > 0) @as(u64, min_ms) else null),
+        .max_ms = optU64(if (count > 0) @as(u64, max_ms) else null),
+    });
+    try r.writeObject("session", .{
+        .calls = lifetime.total_calls,
+        .ok = lifetime.ok_calls,
+        .errors = lifetime.error_calls,
+        .total_ms = lifetime.total_duration_ms,
+    });
+    try r.writeFields(.{
+        .complete = complete,
+        .oldest_retained_at = optTimeMs(if (!complete) calls[0].started_at_ms else null),
+        .turns_retained = rollup_count,
+        .turns_evicted = lifetime.evicted_turns,
+        .kept_failures = kept_count,
+        .os_errors = diagnostics.osErrorCount(),
+    });
     try r.end();
 
     for (rollups[0..rollup_count]) |*rollup| {
-        try r.begin("network_turn");
-        try r.number("turn_id", rollup.turn_id);
-        try r.number("calls", rollup.calls);
-        try r.number("errors", rollup.error_calls);
-        try r.number("subagent_calls", rollup.subagent_calls);
-        try r.number("total_ms", rollup.total_duration_ms);
-        try r.time("first_started_at", rollup.first_started_at_ms);
-        try r.end();
+        try r.writeRecord("network_turn", .{
+            .turn_id = rollup.turn_id,
+            .calls = rollup.calls,
+            .errors = rollup.error_calls,
+            .subagent_calls = rollup.subagent_calls,
+            .total_ms = rollup.total_duration_ms,
+            .first_started_at = timeMs(rollup.first_started_at_ms),
+        });
     }
     for (calls[0..count]) |*call| {
         try r.begin("network_call");
@@ -1955,33 +2194,39 @@ fn writeModelCatalog(r: *Records, app: anytype) !void {
     if (comptime @hasField(App, "model_cache")) {
         const snapshot = app.model_cache.snapshotForTrace();
         try r.beginObject("cache");
-        try r.text("state", snapshot.state);
-        try r.number("entries", snapshot.entries);
-        if (snapshot.last_attempt_age_ms) |age_ms| try r.number("last_attempt_age_ms", @max(age_ms, 0));
+        try r.writeFields(.{
+            .state = snapshot.state,
+            .entries = snapshot.entries,
+            .last_attempt_age_ms = optI64(if (snapshot.last_attempt_age_ms) |age_ms| @max(age_ms, 0) else null),
+        });
         if (snapshot.failure_category) |category| {
-            try r.text("failure", category);
-            try r.boolean("retryable", snapshot.failure_retryable);
-            if (snapshot.failure_http_status) |status| try r.number("http_status", @backingInt(status));
-            try r.boolean("anonymous_fallback", snapshot.anonymous_fallback);
+            try r.writeFields(.{
+                .failure = category,
+                .retryable = snapshot.failure_retryable,
+                .http_status = optU64(if (snapshot.failure_http_status) |status| @as(u64, @backingInt(status)) else null),
+                .anonymous_fallback = snapshot.anonymous_fallback,
+            });
         }
         try r.endObject();
     }
     if (comptime @hasDecl(App, "resolvedModelCapabilities")) {
         const model = provider_runtime.model(app);
         const capabilities = app.resolvedModelCapabilities(model);
-        try r.beginObject("selected_model");
-        try r.text("model", model);
-        try r.text("image_input", @tagName(capabilities.image_input_support));
-        try r.boolean("vision", capabilities.supports_vision);
-        try r.boolean("file_input", capabilities.supports_file_input);
-        try r.boolean("tool_use", capabilities.supports_tool_use);
-        if (capabilities.context_window) |window| try r.number("context_window", window);
-        try r.endObject();
+        try r.writeObject("selected_model", .{
+            .model = model,
+            .image_input = @tagName(capabilities.image_input_support),
+            .vision = capabilities.supports_vision,
+            .file_input = capabilities.supports_file_input,
+            .tool_use = capabilities.supports_tool_use,
+            .context_window = optU64(if (capabilities.context_window) |w| @as(u64, w) else null),
+        });
     }
-    try r.number("events", count);
-    try r.number("kept_failures", kept_count);
-    // Read after the snapshot, so it is never less than `kept_failures`.
-    try r.number("session_failures", diagnostics.modelCatalogFailureCount());
+    try r.writeFields(.{
+        .events = count,
+        .kept_failures = kept_count,
+        // Read after the snapshot, so it is never less than `kept_failures`.
+        .session_failures = diagnostics.modelCatalogFailureCount(),
+    });
     try r.end();
 
     for (events[0..count]) |*event| {
@@ -2004,13 +2249,13 @@ fn writeSignIn(r: *Records) !void {
     const kept = try r.arena.alloc(diagnostics.SignInEvent, diagnostics.failed_sign_in_event_capacity);
     const kept_count = diagnostics.snapshotFailedSignInEvents(kept);
 
-    try r.begin("sign_in");
-    try r.number("events", count);
-    // Read after the snapshots, so neither is ever less than what they hold.
-    try r.number("session_events", diagnostics.signInEventCount());
-    try r.number("kept_failures", kept_count);
-    try r.number("session_failures", diagnostics.signInFailureCount());
-    try r.end();
+    try r.writeRecord("sign_in", .{
+        .events = count,
+        // Read after the snapshots, so neither is ever less than what they hold.
+        .session_events = diagnostics.signInEventCount(),
+        .kept_failures = kept_count,
+        .session_failures = diagnostics.signInFailureCount(),
+    });
 
     for (events[0..count]) |*event| {
         try r.begin("sign_in_event");
@@ -2024,22 +2269,31 @@ fn writeSignIn(r: *Records) !void {
     }
 }
 
+noinline fn writeTraceEventFields(
+    r: *Records,
+    timestamp_ms: i64,
+    sequence: u64,
+    name: []const u8,
+    failed: bool,
+    detail: []const u8,
+    truncated: bool,
+) !void {
+    try r.writeFields(.{
+        .at = timeMs(timestamp_ms),
+        .sequence = sequence,
+        .event = name,
+        .failed = failed,
+        .detail = optText(detail),
+        .truncated = truncated,
+    });
+}
+
 fn writeSignInEventFields(r: *Records, event: *const diagnostics.SignInEvent) !void {
-    try r.time("at", event.timestamp_ms);
-    try r.number("sequence", event.sequence);
-    try r.text("event", event.name());
-    try r.boolean("failed", event.failed);
-    try r.optionalText("detail", event.detail());
-    try r.boolean("truncated", event.truncated);
+    try writeTraceEventFields(r, event.timestamp_ms, event.sequence, event.name(), event.failed, event.detail(), event.truncated);
 }
 
 fn writeModelCatalogEventFields(r: *Records, event: *const diagnostics.ModelCatalogEvent) !void {
-    try r.time("at", event.timestamp_ms);
-    try r.number("sequence", event.sequence);
-    try r.text("event", event.name());
-    try r.boolean("failed", event.failed);
-    try r.optionalText("detail", event.detail());
-    try r.boolean("truncated", event.truncated);
+    try writeTraceEventFields(r, event.timestamp_ms, event.sequence, event.name(), event.failed, event.detail(), event.truncated);
 }
 
 fn traceToolDisplayName(tool_name: []const u8) []const u8 {
@@ -2088,29 +2342,59 @@ fn neutralized(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out.written();
 }
 
+const CallSummary = struct {
+    started_at_ms: i64,
+    name: []const u8,
+    outcome: diagnostics.ToolCallOutcome,
+    duration_ms: u32,
+    subagent_id: u64,
+    call_id: []const u8,
+    result: []const u8,
+};
+
 fn writeToolCallFields(r: *Records, call: *const diagnostics.ToolCallMetric) !void {
-    try writeCallFields(r, call, call.result());
+    try writeCallFields(r, .{
+        .started_at_ms = call.started_at_ms,
+        .name = call.name(),
+        .outcome = call.outcome,
+        .duration_ms = call.duration_ms,
+        .subagent_id = call.subagent_id,
+        .call_id = call.callId(),
+        .result = call.result(),
+    });
 }
 
 fn writeFailedToolCallFields(r: *Records, call: *const diagnostics.FailedToolCall) !void {
-    try writeCallFields(r, call, call.result.head());
+    try writeCallFields(r, .{
+        .started_at_ms = call.started_at_ms,
+        .name = call.name(),
+        .outcome = call.outcome,
+        .duration_ms = call.duration_ms,
+        .subagent_id = call.subagent_id,
+        .call_id = call.callId(),
+        .result = call.result.head(),
+    });
 }
 
-/// The fields of a window or a kept call. `result` is the start of its
+/// The fields of a window or a kept call. `call.result` is the start of its
 /// result, where an MCP refusal names its cause.
-fn writeCallFields(r: *Records, call: anytype, result: []const u8) !void {
-    try r.time("at", call.started_at_ms);
-    try r.text("name", traceToolDisplayName(call.name()));
-    try r.text("outcome", @tagName(call.outcome));
-    try r.number("duration_ms", call.duration_ms);
-    try r.source(call.subagent_id);
-    if (call.outcome != .succeeded) {
-        // Why an MCP server refused the call's parameters, so the call doesn't
-        // read as a limit or a crash. `invalidParamsCause` masks it.
-        if (try mcp_tool_result.invalidParamsCause(r.arena, result)) |cause| try r.text("cause", cause);
-    }
+noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
+    // Why an MCP server refused the call's parameters, so the call doesn't
+    // read as a limit or a crash. `invalidParamsCause` masks it.
+    const cause: ?[]const u8 = if (call.outcome != .succeeded)
+        try mcp_tool_result.invalidParamsCause(r.arena, call.result)
+    else
+        null;
     // The provider's ID, the `call_id` of the call's session-log records.
-    try r.optionalText("call_id", call.callId());
+    try r.writeFields(.{
+        .at = timeMs(call.started_at_ms),
+        .name = traceToolDisplayName(call.name),
+        .outcome = @tagName(call.outcome),
+        .duration_ms = call.duration_ms,
+        .source = sourceId(call.subagent_id),
+        .cause = cause,
+        .call_id = optText(call.call_id),
+    });
 }
 
 fn writeOutcomeCounts(r: *Records, counts: []const u64) !void {
@@ -2214,10 +2498,12 @@ noinline fn writeToolCalls(
     try writeOutcomeCounts(r, &lifetime.outcome_counts);
     try r.number("total_ms", lifetime.total_duration_ms);
     try r.endObject();
-    try r.boolean("complete", lifetime.total_calls <= count);
-    try r.number("web_search_retained", provider_count);
-    try r.number("failed_retained", failed.len);
-    try r.boolean("failed_complete", lifetime.failureCount() <= failed.len);
+    try r.writeFields(.{
+        .complete = lifetime.total_calls <= count,
+        .web_search_retained = provider_count,
+        .failed_retained = failed.len,
+        .failed_complete = lifetime.failureCount() <= failed.len,
+    });
     try r.end();
 
     for (calls[0..count]) |*call| {
@@ -2284,12 +2570,12 @@ fn writeRedefinedWordsInCall(
     if (wrote) try r.endArray();
 }
 
-fn writeRedefinedCommand(r: *Records, entry: *const shell_snapshot.RedefinedCommand) !void {
-    try r.beginItem();
-    try r.text("name", entry.name);
-    try r.text("kind", @tagName(entry.kind));
-    if (entry.aliasTarget()) |target| try r.masked("alias_of", target);
-    try r.endItem();
+noinline fn writeRedefinedCommand(r: *Records, entry: *const shell_snapshot.RedefinedCommand) !void {
+    try r.writeItem(.{
+        .name = entry.name,
+        .kind = @tagName(entry.kind),
+        .alias_of = maybeMasked(entry.aliasTarget()),
+    });
 }
 
 /// Whether `word` is a whole word of a tool call's JSON arguments. A JSON
@@ -2321,27 +2607,29 @@ fn isTraceWordSeparator(byte: u8) bool {
 
 /// Writes `<name>` (masked) and `<name>_bytes`, and for a value longer than
 /// the kept bytes, `<name>_omitted_bytes` and `<name>_tail` (masked).
-fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostics.KeptText) !void {
+noinline fn writeKeptText(r: *Records, name: []const u8, kept: *const diagnostics.KeptText) !void {
     if (kept.total_bytes == 0) return;
+    var key_buf: [64]u8 = undefined;
     try r.maskedTool(name, kept.head());
-    try r.number(name ++ "_bytes", kept.total_bytes);
+    try r.uint(joinKey(&key_buf, name, "_bytes"), kept.total_bytes);
     if (kept.omittedBytes() == 0) return;
-    try r.number(name ++ "_omitted_bytes", kept.omittedBytes());
-    try r.optionalMaskedTool(name ++ "_tail", kept.tail());
+    try r.uint(joinKey(&key_buf, name, "_omitted_bytes"), kept.omittedBytes());
+    try r.optionalMaskedTool(joinKey(&key_buf, name, "_tail"), kept.tail());
 }
 
 /// Writes `<name>` (masked), `<name>_bytes`, and `<name>_omitted_bytes` when
 /// the ring kept only the first `body_len` of `total_bytes`.
-fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, body_len: u16, total_bytes: u32) !void {
+noinline fn writeToolPayload(r: *Records, name: []const u8, body: []const u8, body_len: u16, total_bytes: u32) !void {
     if (total_bytes == 0) return;
     // The ring cuts at a byte count; a character it cut in two is left out.
     const kept = if (total_bytes > body_len) withoutCutCharacter(body) else body;
     const masked = try maskToolText(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
+    var key_buf: [64]u8 = undefined;
     try r.text(name, trimmed);
-    try r.number(name ++ "_bytes", total_bytes);
-    if (total_bytes > kept.len) try r.number(name ++ "_omitted_bytes", total_bytes - kept.len);
+    try r.uint(joinKey(&key_buf, name, "_bytes"), total_bytes);
+    if (total_bytes > kept.len) try r.uint(joinKey(&key_buf, name, "_omitted_bytes"), total_bytes - kept.len);
 }
 
 /// `text` without a UTF-8 sequence that a cut at its end left incomplete.
@@ -2399,19 +2687,18 @@ fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator, crash
 /// grants, from a crash report whose authority lock was busy, are written as
 /// unavailable.
 fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
-    try r.begin("permissions");
     const listed = grants orelse {
-        try r.text("status", "unavailable");
-        try r.text("reason", "lock_busy");
-        return r.end();
+        return r.writeRecord("permissions", .{
+            .status = textVal("unavailable"),
+            .reason = textVal("lock_busy"),
+        });
     };
-    try r.number("grants", listed.len);
-    try r.end();
+    try r.writeRecord("permissions", .{ .grants = listed.len });
     for (listed) |grant| {
-        try r.begin("permission_grant");
-        try r.text("tool", traceToolDisplayName(grant.tool_name));
-        try r.masked("target", grant.target_path);
-        try r.end();
+        try r.writeRecord("permission_grant", .{
+            .tool = traceToolDisplayName(grant.tool_name),
+            .target = maskedVal(grant.target_path),
+        });
     }
 }
 
@@ -2434,21 +2721,25 @@ fn writeAutoReviewRecords(
 ) !void {
     const total = counts.reviews + counts.reused;
     try r.begin("auto_reviews");
-    try r.number("reviews", counts.reviews);
-    try r.number("reused", counts.reused);
-    try r.beginObject("outcomes");
-    try r.number("clear", counts.clear);
-    try r.number("caution", counts.caution);
-    try r.number("unavailable", counts.unavailable);
-    try r.number("held", counts.held);
-    try r.number("error", counts.@"error");
-    try r.endObject();
-    try r.number("held_retained", held.len);
+    try r.writeFields(.{
+        .reviews = counts.reviews,
+        .reused = counts.reused,
+    });
+    try r.writeObject("outcomes", .{
+        .clear = counts.clear,
+        .caution = counts.caution,
+        .unavailable = counts.unavailable,
+        .held = counts.held,
+        .@"error" = counts.@"error",
+    });
     // Every review that did not clear, reused holds included, reaches the
     // held ring.
-    try r.boolean("held_complete", total - counts.clear <= held.len);
-    try r.number("recent_retained", recent.len);
-    try r.boolean("recent_complete", total <= recent.len);
+    try r.writeFields(.{
+        .held_retained = held.len,
+        .held_complete = total - counts.clear <= held.len,
+        .recent_retained = recent.len,
+        .recent_complete = total <= recent.len,
+    });
     try r.end();
     for (held) |*review| {
         try r.begin("held_auto_review");
@@ -2462,33 +2753,37 @@ fn writeAutoReviewRecords(
     }
 }
 
-fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !void {
-    try r.time("at", review.at_ms);
-    try r.text("outcome", @tagName(review.outcome));
-    if (review.risk != .none) try r.text("risk", @tagName(review.risk));
-    try r.optionalText("reason", review.reason());
-    try r.text("tool", traceToolDisplayName(review.toolName()));
-    try r.text("origin", @tagName(review.origin));
-    try r.boolean("reused", review.reused);
-    if (!review.reused) try r.number("elapsed_ms", review.elapsed_ms);
+noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !void {
+    try r.writeFields(.{
+        .at = timeMs(review.at_ms),
+        .outcome = @tagName(review.outcome),
+        .risk = maybeText(if (review.risk != .none) @tagName(review.risk) else null),
+        .reason = optText(review.reason()),
+        .tool = traceToolDisplayName(review.toolName()),
+        .origin = @tagName(review.origin),
+        .reused = review.reused,
+        .elapsed_ms = optU64(if (!review.reused) @as(u64, review.elapsed_ms) else null),
+    });
     // Each send to the reviewer, so a held review shows each try, how long
     // it took, and what failed it.
     const attempts = review.attempts();
     if (attempts.len > 0) {
         try r.beginArray("attempts");
         for (attempts) |*attempt| {
-            try r.beginItem();
-            try r.text("result", @tagName(attempt.result));
-            try r.number("elapsed_ms", attempt.elapsed_ms);
-            try r.optionalText("error", attempt.errorName());
-            if (attempt.http_status != 0) try r.number("http_status", attempt.http_status);
-            try r.endItem();
+            try r.writeItem(.{
+                .result = @tagName(attempt.result),
+                .elapsed_ms = attempt.elapsed_ms,
+                .@"error" = optText(attempt.errorName()),
+                .http_status = nzU64(attempt.http_status),
+            });
         }
         try r.endArray();
     }
-    if (review.attempts_omitted > 0) try r.number("attempts_omitted", review.attempts_omitted);
-    try r.text("call_id", review.callId());
-    try r.optionalText("action_kind", review.actionKind());
+    try r.writeFields(.{
+        .attempts_omitted = nzU64(review.attempts_omitted),
+        .call_id = review.callId(),
+        .action_kind = optText(review.actionKind()),
+    });
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
     try writeToolPayload(r, "rationale", review.rationale(), review.rationale_len, review.rationale_total_bytes);
 }
@@ -2517,16 +2812,14 @@ fn writeGit(r: *Records, workspace_root: []const u8, crash_report: bool) !void {
     // A crash report runs no git: git may use its whole budget while the terminal
     // is still raw, and the report is written before the terminal is released.
     if (crash_report) {
-        try r.begin("git");
-        try r.text("status", "skipped");
-        try r.text("reason", "crash_report");
-        return r.end();
+        return r.writeRecord("git", .{
+            .status = textVal("skipped"),
+            .reason = textVal("crash_report"),
+        });
     }
     // The arena owns the parts.
     const parts = git_context.queryParts(r.arena, workspace_root, git_budget_ms) catch |err| {
-        try r.begin("git");
-        try r.text("error", @errorName(err));
-        return r.end();
+        return r.writeRecord("git", .{ .@"error" = @errorName(err) });
     };
     try writeGitParts(r, parts);
 }
@@ -2577,7 +2870,7 @@ fn gitPartField(part: git_context.Part) []const u8 {
 
 /// Writes `<name>`, the first `max_lines` lines git printed, and
 /// `<name>_lines_omitted`; nothing when git printed nothing.
-fn writeGitLines(r: *Records, comptime name: []const u8, text: ?[]const u8, max_lines: usize) !void {
+noinline fn writeGitLines(r: *Records, name: []const u8, text: ?[]const u8, max_lines: usize) !void {
     const body = text orelse return;
     try r.beginArray(name);
     var lines = std.mem.splitScalar(u8, body, '\n');
@@ -2592,14 +2885,15 @@ fn writeGitLines(r: *Records, comptime name: []const u8, text: ?[]const u8, max_
         shown += 1;
     }
     try r.endArray();
-    if (omitted > 0) try r.number(name ++ "_lines_omitted", omitted);
+    if (omitted > 0) {
+        var key_buf: [64]u8 = undefined;
+        try r.uint(joinKey(&key_buf, name, "_lines_omitted"), omitted);
+    }
 }
 
 fn writeSettings(r: *Records, workspace_root: []const u8) !void {
     var paths = config_runtime.discoverPaths(r.arena, workspace_root) catch |err| {
-        try r.begin("settings");
-        try r.text("error", @errorName(err));
-        return r.end();
+        return r.writeRecord("settings", .{ .@"error" = @errorName(err) });
     };
     defer paths.deinit(r.arena);
     try writeSettingsFrom(r, paths, workspace_root);
@@ -2608,10 +2902,10 @@ fn writeSettings(r: *Records, workspace_root: []const u8) !void {
 fn writeSettingsFrom(r: *Records, paths: config_runtime.Paths, workspace_root: []const u8) !void {
     var failed_file: ?[]const u8 = null;
     var loaded = cli_config.load(r.arena, paths, workspace_root, .all, &failed_file) catch |err| {
-        try r.begin("settings");
-        try r.text("unreadable", failed_file orelse "settings");
-        try r.text("reason", cli_config.loadFailureReason(err));
-        return r.end();
+        return r.writeRecord("settings", .{
+            .unreadable = failed_file orelse "settings",
+            .reason = cli_config.loadFailureReason(err),
+        });
     };
     defer loaded.deinit(r.arena);
     try writeSettingRecords(r, loaded.entries.items, loaded.unknown, workspace_root);
@@ -2626,36 +2920,36 @@ fn writeSettingRecords(
     workspace_root: []const u8,
 ) !void {
     const shown = entries[0..@min(entries.len, settings_shown_max)];
-    try r.begin("settings");
-    try r.number("set", entries.len);
-    if (entries.len > shown.len) try r.number("omitted", entries.len - shown.len);
-    try r.number("unknown_keys", unknown.len);
-    try r.end();
+    try r.writeRecord("settings", .{
+        .set = entries.len,
+        .omitted = nzU64(entries.len - shown.len),
+        .unknown_keys = unknown.len,
+    });
     for (shown) |*entry| {
         const value: output_contracts.ConfigSnapshot = .{
             .entries = entry[0..1],
             .workspace_root = workspace_root,
             .value_only = true,
         };
-        try r.begin("setting");
-        try r.text("key", try setupLine(r.arena, entry.key));
-        try r.text("value", try setupLine(r.arena, std.mem.trimEnd(u8, try value.render(r.arena, .text), "\n")));
-        try r.text("origin", @tagName(entry.origin));
-        switch (entry.origin) {
-            .env => try r.text("variable", entry.variable.?),
-            .project => try r.text("file", ".fx.json"),
-            .global, .workspace => try r.text("file", profile_paths.displayText("~/.fx/settings.json")),
-            .default => {},
-        }
-        if (entry.origin == .workspace) try r.text("workspace", workspace_root);
-        try r.end();
+        try r.writeRecord("setting", .{
+            .key = try setupLine(r.arena, entry.key),
+            .value = try setupLine(r.arena, std.mem.trimEnd(u8, try value.render(r.arena, .text), "\n")),
+            .origin = @tagName(entry.origin),
+            .variable = maybeText(if (entry.origin == .env) entry.variable.? else null),
+            .file = maybeText(switch (entry.origin) {
+                .project => ".fx.json",
+                .global, .workspace => profile_paths.displayText("~/.fx/settings.json"),
+                .env, .default => null,
+            }),
+            .workspace = maybeText(if (entry.origin == .workspace) workspace_root else null),
+        });
     }
     for (unknown) |entry| {
-        try r.begin("unknown_setting");
         const key = if (entry.key.parent) |parent| try r.arena.print("{s}.{s}", .{ parent, entry.key.name }) else entry.key.name;
-        try r.text("key", try setupLine(r.arena, key));
-        try r.text("file", entry.file);
-        try r.end();
+        try r.writeRecord("unknown_setting", .{
+            .key = try setupLine(r.arena, key),
+            .file = entry.file,
+        });
     }
 }
 
@@ -2670,55 +2964,55 @@ fn writeSkillRecords(
     problems: []const skill_runtime.SkillDiagnostic,
 ) !void {
     const shown = skills[0..@min(skills.len, skills_shown_max)];
-    try r.begin("skills");
-    try r.number("found", skills.len);
-    if (skills.len > shown.len) try r.number("omitted", skills.len - shown.len);
-    try r.number("load_problems", problems.len);
-    try r.end();
+    try r.writeRecord("skills", .{
+        .found = skills.len,
+        .omitted = nzU64(skills.len - shown.len),
+        .load_problems = problems.len,
+    });
     for (shown) |skill| {
-        try r.begin("skill");
-        try r.text("name", try setupLine(r.arena, skill.name));
-        try r.text("source", skill_runtime.skillSourceLabel(skill.source));
-        try r.end();
+        try r.writeRecord("skill", .{
+            .name = try setupLine(r.arena, skill.name),
+            .source = skill_runtime.skillSourceLabel(skill.source),
+        });
     }
     for (problems) |problem| {
-        try r.begin("skill_problem");
-        try r.text("scope", @tagName(problem.scope));
-        try r.text("path", try setupLine(r.arena, problem.path));
-        try r.text("source", skill_runtime.skillSourceLabel(problem.source));
-        try r.text("cause", @tagName(std.meta.activeTag(problem.cause)));
-        switch (problem.cause) {
-            .invalid_metadata => |cause| try r.text("metadata", @tagName(cause)),
-            else => {},
-        }
-        try r.end();
+        try r.writeRecord("skill_problem", .{
+            .scope = @tagName(problem.scope),
+            .path = try setupLine(r.arena, problem.path),
+            .source = skill_runtime.skillSourceLabel(problem.source),
+            .cause = @tagName(std.meta.activeTag(problem.cause)),
+            .metadata = maybeText(switch (problem.cause) {
+                .invalid_metadata => |cause| @tagName(cause),
+                else => null,
+            }),
+        });
     }
 }
 
 fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
-    try r.begin("runtime_context");
-    if (io_mod.getenv("TERM")) |value| try r.text("term", value);
-    if (io_mod.getenv("TERM_PROGRAM")) |value| try r.text("term_program", value);
-    if (io_mod.getenv("LANG")) |value| try r.text("lang", value);
-    try r.boolean("tmux", io_mod.getenv("TMUX") != null);
-    try r.boolean("cmux", io_mod.getenv("CMUX_WORKSPACE_ID") != null);
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) {
-        try r.number("mcp_servers", 0);
-        return r.end();
-    }
-    const statuses = (try mcpStatusesForReport(app, r.arena, crash_report)) orelse &.{};
-    try r.number("mcp_servers", statuses.len);
-    try r.end();
+    const statuses = if (comptime @hasDecl(@TypeOf(app.*), "mcpHostStatuses"))
+        (try mcpStatusesForReport(app, r.arena, crash_report)) orelse &.{}
+    else
+        &.{};
+    try r.writeRecord("runtime_context", .{
+        .term = io_mod.getenv("TERM"),
+        .term_program = io_mod.getenv("TERM_PROGRAM"),
+        .lang = io_mod.getenv("LANG"),
+        .tmux = io_mod.getenv("TMUX") != null,
+        .cmux = io_mod.getenv("CMUX_WORKSPACE_ID") != null,
+        .mcp_servers = u64Val(statuses.len),
+    });
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) return;
     for (statuses) |s| {
-        try r.begin("mcp_server");
-        try r.text("name", s.name);
-        try r.text("state", @tagName(s.state));
-        try r.text("transport", @tagName(s.transport));
-        try r.number("tools", s.tools);
-        try r.boolean("signed_in", s.signed_in);
-        try r.boolean("needs_login", s.needs_login);
-        if (s.last_error) |err| try r.masked("error", err);
-        try r.end();
+        try r.writeRecord("mcp_server", .{
+            .name = s.name,
+            .state = @tagName(s.state),
+            .transport = @tagName(s.transport),
+            .tools = s.tools,
+            .signed_in = s.signed_in,
+            .needs_login = s.needs_login,
+            .@"error" = maybeMasked(s.last_error),
+        });
     }
 }
 
@@ -2727,19 +3021,19 @@ fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
 fn writeMcpSignIns(r: *Records, app: anytype) !void {
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) return;
     const snap = try app.mcpHostSignInEvents(r.arena);
-    try r.begin("mcp_sign_ins");
-    try r.number("retained", snap.events.len);
-    try r.number("dropped", snap.dropped);
-    try r.number("capacity", snap.capacity);
-    try r.end();
+    try r.writeRecord("mcp_sign_ins", .{
+        .retained = snap.events.len,
+        .dropped = snap.dropped,
+        .capacity = snap.capacity,
+    });
     for (snap.events) |*event| {
-        try r.begin("mcp_sign_in_event");
-        try r.time("at", event.at_ms);
-        try r.number("sequence", event.sequence);
-        try r.text("server", event.server());
-        try r.text("kind", @tagName(event.kind));
-        try r.text("reason", event.reason.name());
-        try r.end();
+        try r.writeRecord("mcp_sign_in_event", .{
+            .at = timeMs(event.at_ms),
+            .sequence = event.sequence,
+            .server = event.server(),
+            .kind = @tagName(event.kind),
+            .reason = event.reason.name(),
+        });
     }
 }
 
@@ -2772,15 +3066,18 @@ fn writeShell(r: *Records, view: *const shell_snapshot.TraceView, configured: ?[
         try r.text("start", "unavailable");
         try r.text("start_error", @errorName(err));
     }
-    try r.beginObject("snapshot");
-    try r.text("state", view.state);
     if (is_failed) {
-        if (view.failure) |reason| try r.text("failure", reason);
+        try r.writeObject("snapshot", .{
+            .state = view.state,
+            .failure = view.failure,
+        });
     } else {
-        try r.boolean("dirty", view.dirty);
-        try r.number("names", view.names_total);
+        try r.writeObject("snapshot", .{
+            .state = view.state,
+            .dirty = view.dirty,
+            .names = view.names_total,
+        });
     }
-    try r.endObject();
     // Without a snapshot, which commands the startup files redefine is unknown.
     if (is_ready) {
         try r.beginArray("redefined");
@@ -2830,53 +3127,55 @@ noinline fn writeRendererState(
     const shell = &app.shell;
     const commit = shell.transcriptCommitDiagnostic();
     try r.begin("renderer_state");
-    try r.beginObject("layout");
-    try r.number("cols", shell.layout.cols);
-    try r.number("rows", shell.layout.rows);
-    try r.number("content_bottom", shell.layout.content_bottom);
-    try r.number("divider_top", shell.layout.divider_top_row);
-    try r.number("input_row", shell.layout.input_row);
-    try r.endObject();
-    try r.beginObject("cursor");
-    try r.number("row", shell.cursor_row);
-    try r.number("col", shell.cursor_col);
-    try r.number("viewport_top", shell.viewport_top_row);
-    try r.number("owned_top", shell.owned_top_row);
-    try r.number("last_visible_top", shell.last_visible_transcript_top_row);
-    try r.number("last_start_line", shell.last_visible_transcript_start_line);
-    try r.number("partial_skip", shell.last_visible_transcript_partial_skip_rows);
-    try r.endObject();
-    try r.beginObject("transcript");
-    try r.number("bytes", shell.notebook.transcript.items.len);
-    try r.number("entries", shell.notebook.entries.items.len);
-    try r.number("last_rendered_cols", shell.notebook.last_rendered_cols);
-    try r.boolean("dirty", shell.transcript_band_dirty);
-    try r.boolean("has_painted", shell.has_painted_transcript);
-    try r.text("commit_state", @tagName(commit.state));
-    if (commit.stable_start_line) |line| try r.number("committed_start_line", line);
-    try r.boolean("pending_compact", shell.pending_scroll_compact);
-    try r.endObject();
-    try r.beginObject("projection");
-    try r.number("view", commit.visual_offset);
-    try r.number("history", commit.history_visual_offset);
-    try r.number("total_rows", commit.total_visual_rows);
-    try r.number("source_bytes", commit.source_bytes);
-    try r.boolean("recovery", shell.normalBufferRecoveryPending());
-    try r.boolean("catchup", shell.historyCatchupPending());
-    try r.endObject();
-    try r.beginObject("replaceable");
-    try r.boolean("active", shell.notebook.replaceable_last_line);
-    try r.number("row", shell.replaceable_row);
-    try r.number("start", shell.notebook.replaceable_start);
-    try r.endObject();
+    try r.writeObject("layout", .{
+        .cols = shell.layout.cols,
+        .rows = shell.layout.rows,
+        .content_bottom = shell.layout.content_bottom,
+        .divider_top = shell.layout.divider_top_row,
+        .input_row = shell.layout.input_row,
+    });
+    try r.writeObject("cursor", .{
+        .row = shell.cursor_row,
+        .col = shell.cursor_col,
+        .viewport_top = shell.viewport_top_row,
+        .owned_top = shell.owned_top_row,
+        .last_visible_top = shell.last_visible_transcript_top_row,
+        .last_start_line = shell.last_visible_transcript_start_line,
+        .partial_skip = shell.last_visible_transcript_partial_skip_rows,
+    });
+    try r.writeObject("transcript", .{
+        .bytes = shell.notebook.transcript.items.len,
+        .entries = shell.notebook.entries.items.len,
+        .last_rendered_cols = shell.notebook.last_rendered_cols,
+        .dirty = shell.transcript_band_dirty,
+        .has_painted = shell.has_painted_transcript,
+        .commit_state = @tagName(commit.state),
+        .committed_start_line = optU64(if (commit.stable_start_line) |line| @as(u64, line) else null),
+        .pending_compact = shell.pending_scroll_compact,
+    });
+    try r.writeObject("projection", .{
+        .view = commit.visual_offset,
+        .history = commit.history_visual_offset,
+        .total_rows = commit.total_visual_rows,
+        .source_bytes = commit.source_bytes,
+        .recovery = shell.normalBufferRecoveryPending(),
+        .catchup = shell.historyCatchupPending(),
+    });
+    try r.writeObject("replaceable", .{
+        .active = shell.notebook.replaceable_last_line,
+        .row = shell.replaceable_row,
+        .start = shell.notebook.replaceable_start,
+    });
     if (shell.shadow_vt) |grid| {
         try r.beginObject("shadow_grid");
-        try r.number("cols", grid.cols);
-        try r.number("rows", grid.rows);
-        try r.number("cursor_row", grid.cursor_row);
-        try r.number("cursor_col", grid.cursor_col);
-        try r.boolean("cursor_visible", grid.cursor_visible);
-        try r.boolean("sync_active", grid.sync_active);
+        try r.writeFields(.{
+            .cols = grid.cols,
+            .rows = grid.rows,
+            .cursor_row = grid.cursor_row,
+            .cursor_col = grid.cursor_col,
+            .cursor_visible = grid.cursor_visible,
+            .sync_active = grid.sync_active,
+        });
         // The secrets on screen are whole in the transcript, so their values
         // mask the pieces that a wrap leaves in a row.
         if (secrets.overflow) {
@@ -2930,19 +3229,19 @@ fn maskVisibleRow(
 noinline fn writeRendererEvents(r: *Records) !void {
     const events = try r.arena.alloc(diagnostics.RenderEvent, diagnostics.render_ring_capacity);
     const count = diagnostics.snapshotRenderEvents(events);
-    try r.begin("renderer_events");
-    try r.number("retained", count);
-    try r.number("capacity", diagnostics.render_ring_capacity);
-    try r.number("overwritten_before", if (count > 0) events[0].sequence -| 1 else 0);
-    try r.end();
+    try r.writeRecord("renderer_events", .{
+        .retained = count,
+        .capacity = u64Val(diagnostics.render_ring_capacity),
+        .overwritten_before = if (count > 0) events[0].sequence -| 1 else @as(u64, 0),
+    });
     for (events[0..count]) |*event| {
-        try r.begin("renderer_event");
-        try r.time("at", event.timestamp_ms);
-        try r.number("sequence", event.sequence);
-        try r.text("kind", @tagName(event.kind));
-        try r.masked("detail", event.detail());
-        try r.boolean("truncated", event.truncated);
-        try r.end();
+        try r.writeRecord("renderer_event", .{
+            .at = timeMs(event.timestamp_ms),
+            .sequence = event.sequence,
+            .kind = @tagName(event.kind),
+            .detail = maskedVal(event.detail()),
+            .truncated = event.truncated,
+        });
     }
 }
 
@@ -3017,10 +3316,10 @@ noinline fn prepareTranscript(
 /// Writes the `transcript` record, then the entries that `prepareTranscript`
 /// built.
 noinline fn writeTranscript(r: *Records, transcript: PreparedTranscript) !void {
-    try r.begin("transcript");
-    try r.number("entries", transcript.entries);
-    try r.number("emitted", transcript.later.records.count);
-    try r.end();
+    try r.writeRecord("transcript", .{
+        .entries = transcript.entries,
+        .emitted = transcript.later.records.count,
+    });
     try r.appendBuffer(transcript.later);
 }
 
@@ -3057,11 +3356,11 @@ fn writeTranscriptEntry(
     };
     if (body.len == 0) return;
 
-    try r.begin("transcript_entry");
-    try r.time("at", entry.createdAtMs());
-    try r.text("kind", kind);
-    try r.text("text", body);
-    try r.end();
+    try r.writeRecord("transcript_entry", .{
+        .at = timeMs(entry.createdAtMs()),
+        .kind = kind,
+        .text = body,
+    });
 }
 
 /// Each answered question and its answer as whole lines, not rows wrapped
@@ -3291,16 +3590,16 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     }
     const start = lines.items.len -| trace_max_lines;
 
-    try r.begin("trace_log");
-    try r.masked("path", path);
-    try r.number("bytes", n);
-    try r.boolean("older_lines_cut", offset > 0);
-    try r.number("lines", lines.items.len - start);
-    try r.end();
+    try r.writeRecord("trace_log", .{
+        .path = maskedVal(path),
+        .bytes = n,
+        .older_lines_cut = offset > 0,
+        .lines = lines.items.len - start,
+    });
     for (lines.items[start..]) |line| {
-        try r.begin("trace_log_line");
-        try r.text("text", try neutralized(r.arena, try text_utils.maskSecretsCutShort(r.arena, line)));
-        try r.end();
+        try r.writeRecord("trace_log_line", .{
+            .text = try neutralized(r.arena, try text_utils.maskSecretsCutShort(r.arena, line)),
+        });
     }
 }
 
@@ -8544,4 +8843,265 @@ test "trace log path for a report never falls back to a refused FX_TRACE_LOG" {
     try debug_trace.configureForTest(alloc, fifo);
     try std.testing.expectEqual(@as(?[]const u8, null), debug_trace.activeLogPath());
     try std.testing.expectEqual(@as(?[]const u8, null), traceLogPath());
+}
+
+test "golden byte-exact JSONL for trace_report record emitters" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    const r = &w.records;
+
+    // 1. writeHeader + writeEnd framing (use deterministic version + timestamp).
+    try writeHeader(r, "9.9.9", 1_700_000_000_123);
+
+    // 2. writeProcessMemory: parsed shape + fallback lines shape.
+    try r.begin("proc_probe");
+    try writeProcessMemory(r, "  PID  PPID   RSS    VSZ ELAPSED STAT\n  123     1  4096  16384   01:23 S+\n");
+    try r.end();
+    try r.begin("proc_lines");
+    try writeProcessMemory(r, "unexpected line 1  \nunexpected line 2\t\n");
+    try r.end();
+
+    // 3. writeOsErrorFields.
+    try r.begin("os_error");
+    try writeOsErrorFields(r, .{ .at_ms = 1_700_000_000_000, .call = .connect, .errno = @backingInt(std.posix.E.CONNREFUSED) });
+    try r.end();
+
+    // 4. writeCompactionEventFields.
+    var ce: diagnostics.CompactionEvent = .{
+        .timestamp_ms = 1_700_000_000_500,
+        .sequence = 7,
+        .turn_id = 3,
+        .step_id = 2,
+        .subagent_id = 5,
+        .failed = true,
+        .kind = .summary_transport_failed,
+        .truncated = false,
+    };
+    @memcpy(ce.detail_buf[0.."timeout on web".len], "timeout on web");
+    ce.detail_len = "timeout on web".len;
+    try r.begin("compaction_event");
+    try writeCompactionEventFields(r, &ce);
+    try r.end();
+
+    // 5. writeInterruptedTurn.
+    var read_name = "read_file".*;
+    var shell_name = "shell".*;
+    var completed = [_][]u8{ &read_name, &shell_name };
+    const history = [_]types.HistoryTurn{.{
+        .interrupted = .{
+            .user = .{ .text = @constCast("hi") },
+            .tool_call = .{
+                .id = "c1",
+                .name = "shell",
+                .arguments_json = "{\"cmd\":\"echo ok\"}",
+            },
+            .completed_tool_names = &completed,
+        },
+    }};
+    try writeInterruptedTurn(r, &history);
+
+    // 6. writeNetworkCallFields: populated + minimal.
+    var nc_full: diagnostics.NetworkCall = .{
+        .started_at_ms = 1_700_000_001_000,
+        .kind = .gateway,
+        .subagent_id = 9,
+        .status = 502,
+        .duration_ms = 420,
+        .response_bytes = 2048,
+        .input_tokens = 1200,
+        .output_tokens = 300,
+        .cache_read_tokens = 500,
+        .cache_write_tokens = 100,
+        .first_output_ms = 85,
+        .is_web_search = true,
+        .web_search_requests = 2,
+        .turn_id = 4,
+        .step_id = 1,
+    };
+    nc_full.setModel("openai/gpt-5");
+    nc_full.setProvider("gateway");
+    nc_full.setError("HttpError");
+    nc_full.setTerminalStopReason("error");
+    nc_full.setProviderStopReason("server_error");
+    nc_full.setGenerationId("gen_abc");
+    nc_full.setServedBy("edge-1");
+    nc_full.setEffort("high");
+    nc_full.setGatewayErrorMessage("bad gateway");
+    nc_full.setGatewaySchemaDiagnostic("missing field");
+    nc_full.setGatewayRequestShape("messages=2");
+    try r.begin("network_call");
+    try writeNetworkCallFields(r, &nc_full);
+    try r.end();
+
+    var nc_min: diagnostics.NetworkCall = .{ .started_at_ms = 0 };
+    nc_min.setModel("openai/gpt-5");
+    try r.begin("network_call");
+    try writeNetworkCallFields(r, &nc_min);
+    try r.end();
+
+    // 7. writeSignInEventFields + writeModelCatalogEventFields.
+    var se: diagnostics.SignInEvent = .{ .timestamp_ms = 1_700_000_002_000, .sequence = 11, .failed = false, .kind = .refresh, .truncated = false };
+    try r.begin("sign_in_event");
+    try writeSignInEventFields(r, &se);
+    try r.end();
+
+    var mce: diagnostics.ModelCatalogEvent = .{ .timestamp_ms = 1_700_000_002_500, .sequence = 12, .failed = true, .kind = .load, .truncated = true };
+    @memcpy(mce.detail_buf[0.."offline".len], "offline");
+    mce.detail_len = "offline".len;
+    try r.begin("model_catalog_event");
+    try writeModelCatalogEventFields(r, &mce);
+    try r.end();
+
+    // 8. writeToolCallFields + writeOutcomeCounts + writeToolPayload + writeToolResultPreview + writeKeptText + writeRedefinedCommand.
+    var tc: diagnostics.ToolCallMetric = .{
+        .started_at_ms = 1_700_000_003_000,
+        .duration_ms = 15,
+        .subagent_id = 0,
+        .outcome = .succeeded,
+    };
+    tc.setName("read_file");
+    @memcpy(tc.call_id_buf[0.."call_1".len], "call_1");
+    tc.call_id_len = "call_1".len;
+    tc.setArgs("{\"path\":\"a.txt\"}");
+    tc.setResult("hello world\nsecond line");
+    try r.begin("tool_call");
+    try writeToolCallFields(r, &tc);
+    try writeToolPayload(r, "args", tc.args(), tc.args_len, tc.args_total_bytes);
+    try writeToolResultPreview(r, tc.result(), tc.result_total_bytes);
+    var counts: [std.enums.values(diagnostics.ToolCallOutcome).len]u64 = @splat(0);
+    counts[@backingInt(diagnostics.ToolCallOutcome.succeeded)] = 4;
+    counts[@backingInt(diagnostics.ToolCallOutcome.rejected)] = 1;
+    try writeOutcomeCounts(r, &counts);
+    try r.end();
+
+    var kept: diagnostics.KeptText = .{};
+    @memcpy(kept.buf[0.."{\"command\":\"ls\"}".len], "{\"command\":\"ls\"}");
+    kept.head_len = "{\"command\":\"ls\"}".len;
+    kept.total_bytes = "{\"command\":\"ls\"}".len;
+    try r.begin("kept_probe");
+    try writeKeptText(r, "args", &kept);
+    try r.beginArray("redefined");
+    var red: shell_snapshot.RedefinedCommand = .{ .name = "ls", .kind = .alias };
+    @memcpy(red.target_buf[0.."eza".len], "eza");
+    red.target_len = "eza".len;
+    try writeRedefinedCommand(r, &red);
+    try r.endArray();
+    try r.end();
+
+    // 9. writePermissions (unavailable + available).
+    try writePermissions(r, null);
+    const grants = [_]types.PermissionGrant{.{ .tool_name = @constCast("edit_file"), .target_path = @constCast("/tmp/a.zig"), .shell_epoch = 0 }};
+    try writePermissions(r, &grants);
+
+    // 10. writeAutoReviewRecords + writeAutoReviewFields (with attempts).
+    var ar: diagnostics.AutoReview = .{
+        .at_ms = 1_700_000_004_000,
+        .outcome = .caution,
+        .risk = .high,
+        .origin = .subagent,
+        .reused = false,
+        .elapsed_ms = 91,
+        .attempts_omitted = 1,
+    };
+    @memcpy(ar.tool_name_buf[0.."shell".len], "shell");
+    ar.tool_name_len = "shell".len;
+    @memcpy(ar.reason_buf[0.."rm command".len], "rm command");
+    ar.reason_len = "rm command".len;
+    @memcpy(ar.call_id_buf[0.."call_99".len], "call_99");
+    ar.call_id_len = "call_99".len;
+    @memcpy(ar.action_kind_buf[0.."shell".len], "shell");
+    ar.action_kind_len = "shell".len;
+    @memcpy(ar.action_buf[0.."rm -rf /tmp/x".len], "rm -rf /tmp/x");
+    ar.action_len = "rm -rf /tmp/x".len;
+    ar.action_total_bytes = "rm -rf /tmp/x".len;
+    @memcpy(ar.rationale_buf[0.."cleanup".len], "cleanup");
+    ar.rationale_len = "cleanup".len;
+    ar.rationale_total_bytes = "cleanup".len;
+    ar.attempts_buf[0] = .{ .result = .transient_failure, .elapsed_ms = 45, .http_status = 503 };
+    ar.attempts_len = 1;
+    const ar_slice = [_]diagnostics.AutoReview{ar};
+    try writeAutoReviewRecords(r, .{ .reviews = 1, .reused = 0, .caution = 1 }, &ar_slice, &ar_slice);
+
+    // 11. writeGitParts (refused + normal + timeout/signal/unfinished).
+    try writeGitParts(r, .{ .refused = .git_too_old });
+    try writeGitParts(r, .{
+        .in_git_repo = true,
+        .branch = @constCast("main"),
+        .status = @constCast(" M a.zig\n?? b.zig"),
+        .log = @constCast("abc1234 init"),
+        .staged = @constCast("1\t0\ta.zig"),
+        .unstaged = @constCast("2\t1\ta.zig"),
+    });
+    var unfinished: std.enums.EnumMap(git_context.Part, git_context.Unfinished) = .{};
+    unfinished.put(.status, .timeout);
+    try writeGitParts(r, .{ .timed_out = true, .signal = 9, .unfinished = unfinished, .in_git_repo = false });
+
+    // 12. writeSkillRecords.
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "alpha",
+        .description = "desc",
+        .path = "/tmp/alpha/SKILL.md",
+        .source = .global_fx,
+    }};
+    const skill_probs = [_]skill_runtime.SkillDiagnostic{.{
+        .scope = .candidate,
+        .path = "/tmp/bad/SKILL.md",
+        .source = .workspace_agents,
+        .cause = .{ .invalid_metadata = .missing_name },
+    }};
+    try writeSkillRecords(r, &skills, &skill_probs);
+
+    // 13. writeSubagentRecords (empty + populated).
+    const rows = [_]app_agents_runtime.TraceRow{testSubagentRow("sess-1", "worker-1")};
+    const turns = [_]diagnostics.SubagentTurn{testSubagentTurn(1, "sess-1", "done", "do work")};
+    try writeSubagentRecords(r, .{
+        .rows = &rows,
+        .registry_skipped = true,
+        .turns = &turns,
+        .turns_total = 1,
+    });
+
+    // 14. writeLastShutdown + writeLastCrash.
+    try writeLastShutdown(r, "{\"total_ms\":120,\"recorded_at_ms\":1700000005000,\"stages\":[{\"name\":\"flush\",\"step_ms\":30}]}");
+    try writeLastCrash(r, null, 1_700_000_005_000);
+
+    // 15. writeEnd.
+    try writeEnd(r);
+
+    const expected = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{{\"type\":\"fx_trace\",\"format_version\":1,\"fx_version\":\"9.9.9\",\"git_commit\":\"{s}\",\"update_channel\":\"{s}\",\"written_at\":\"2023-11-14T22:13:20.123Z\",\"written_at_ms\":1700000000123,\"notice\":\"{s}\"}}\n" ++
+            "{{\"type\":\"proc_probe\",\"memory\":{{\"pid\":123,\"ppid\":1,\"rss_kib\":4096,\"vsz_kib\":16384,\"elapsed\":\"01:23\",\"stat\":\"S+\"}}}}\n" ++
+            "{{\"type\":\"proc_lines\",\"memory_lines\":[\"unexpected line 1\",\"unexpected line 2\"]}}\n" ++
+            "{{\"type\":\"os_error\",\"at\":\"2023-11-14T22:13:20.000Z\",\"at_ms\":1700000000000,\"call\":\"connect\",\"errno\":{d},\"errno_name\":\"ECONNREFUSED\"}}\n" ++
+            "{{\"type\":\"compaction_event\",\"at\":\"2023-11-14T22:13:20.500Z\",\"at_ms\":1700000000500,\"sequence\":7,\"event\":\"summary_transport_failed\",\"turn_id\":3,\"step_id\":2,\"subagent_id\":5,\"failed\":true,\"detail\":\"timeout on web\",\"truncated\":false}}\n" ++
+            "{{\"type\":\"interrupted_turn\",\"in_flight_tool\":\"shell\",\"in_flight_args\":\"{{\\\"cmd\\\":\\\"echo ok\\\"}}\",\"in_flight_args_bytes\":17,\"completed_tools\":[\"read_file\",\"shell\"]}}\n" ++
+            "{{\"type\":\"network_call\",\"at\":\"2023-11-14T22:13:21.000Z\",\"at_ms\":1700000001000,\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"provider\":\"gateway\",\"source\":\"subagent\",\"subagent_id\":9,\"error\":\"HttpError\",\"status\":502,\"duration_ms\":420,\"response_bytes\":2048,\"input_tokens\":1200,\"output_tokens\":300,\"cache_read_tokens\":500,\"cache_write_tokens\":100,\"first_output_ms\":85,\"web_search_requests\":2,\"stop_reason\":\"error\",\"provider_stop_reason\":\"server_error\",\"turn_id\":4,\"step_id\":1,\"generation_id\":\"gen_abc\",\"served_by\":\"edge-1\",\"effort\":\"high\",\"gateway_error\":\"bad gateway\",\"gateway_schema\":\"missing field\",\"request_shape\":\"messages=2\"}}\n" ++
+            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0,\"input_tokens\":0,\"output_tokens\":0}}\n" ++
+            "{{\"type\":\"sign_in_event\",\"at\":\"2023-11-14T22:13:22.000Z\",\"at_ms\":1700000002000,\"sequence\":11,\"event\":\"refresh\",\"failed\":false,\"truncated\":false}}\n" ++
+            "{{\"type\":\"model_catalog_event\",\"at\":\"2023-11-14T22:13:22.500Z\",\"at_ms\":1700000002500,\"sequence\":12,\"event\":\"load\",\"failed\":true,\"detail\":\"offline\",\"truncated\":true}}\n" ++
+            "{{\"type\":\"tool_call\",\"at\":\"2023-11-14T22:13:23.000Z\",\"at_ms\":1700000003000,\"name\":\"read_file\",\"outcome\":\"succeeded\",\"duration_ms\":15,\"source\":\"parent\",\"call_id\":\"call_1\",\"args\":\"{{\\\"path\\\":\\\"a.txt\\\"}}\",\"args_bytes\":16,\"result_preview\":\"hello world\",\"result_bytes\":23,\"outcomes\":{{\"succeeded\":4,\"rejected\":1,\"command_failed\":0,\"tool_failed\":0,\"runtime_failed\":0}}}}\n" ++
+            "{{\"type\":\"kept_probe\",\"args\":\"{{\\\"command\\\":\\\"ls\\\"}}\",\"args_bytes\":16,\"redefined\":[{{\"name\":\"ls\",\"kind\":\"alias\",\"alias_of\":\"eza\"}}]}}\n" ++
+            "{{\"type\":\"permissions\",\"status\":\"unavailable\",\"reason\":\"lock_busy\"}}\n" ++
+            "{{\"type\":\"permissions\",\"grants\":1}}\n" ++
+            "{{\"type\":\"permission_grant\",\"tool\":\"edit_file\",\"target\":\"/tmp/a.zig\"}}\n" ++
+            "{{\"type\":\"auto_reviews\",\"reviews\":1,\"reused\":0,\"outcomes\":{{\"clear\":0,\"caution\":1,\"unavailable\":0,\"held\":0,\"error\":0}},\"held_retained\":1,\"held_complete\":true,\"recent_retained\":1,\"recent_complete\":true}}\n" ++
+            "{{\"type\":\"held_auto_review\",\"at\":\"2023-11-14T22:13:24.000Z\",\"at_ms\":1700000004000,\"outcome\":\"caution\",\"risk\":\"high\",\"reason\":\"rm command\",\"tool\":\"shell\",\"origin\":\"subagent\",\"reused\":false,\"elapsed_ms\":91,\"attempts\":[{{\"result\":\"transient_failure\",\"elapsed_ms\":45,\"http_status\":503}}],\"attempts_omitted\":1,\"call_id\":\"call_99\",\"action_kind\":\"shell\",\"action\":\"rm -rf /tmp/x\",\"action_bytes\":13,\"rationale\":\"cleanup\",\"rationale_bytes\":7}}\n" ++
+            "{{\"type\":\"auto_review\",\"at\":\"2023-11-14T22:13:24.000Z\",\"at_ms\":1700000004000,\"outcome\":\"caution\",\"risk\":\"high\",\"reason\":\"rm command\",\"tool\":\"shell\",\"origin\":\"subagent\",\"reused\":false,\"elapsed_ms\":91,\"attempts\":[{{\"result\":\"transient_failure\",\"elapsed_ms\":45,\"http_status\":503}}],\"attempts_omitted\":1,\"call_id\":\"call_99\",\"action_kind\":\"shell\",\"action\":\"rm -rf /tmp/x\",\"action_bytes\":13,\"rationale\":\"cleanup\",\"rationale_bytes\":7}}\n" ++
+            "{{\"type\":\"git\",\"refused\":\"git_too_old\"}}\n" ++
+            "{{\"type\":\"git\",\"repository\":true,\"branch\":\"main\",\"status\":[\" M a.zig\",\"?? b.zig\"],\"commits\":[\"abc1234 init\"],\"staged\":[\"1\\t0\\ta.zig\"],\"unstaged\":[\"2\\t1\\ta.zig\"]}}\n" ++
+            "{{\"type\":\"git\",\"error\":\"timeout\",\"timeout_ms\":3000,\"signal\":9,\"unfinished\":{{\"status\":\"timeout\"}},\"repository\":false}}\n" ++
+            "{{\"type\":\"skills\",\"found\":1,\"load_problems\":1}}\n" ++
+            "{{\"type\":\"skill\",\"name\":\"alpha\",\"source\":\"global ~/.fx/skills\"}}\n" ++
+            "{{\"type\":\"skill_problem\",\"scope\":\"candidate\",\"path\":\"/tmp/bad/SKILL.md\",\"source\":\"workspace .agents/skills\",\"cause\":\"invalid_metadata\",\"metadata\":\"missing_name\"}}\n" ++
+            "{{\"type\":\"subagents\",\"open\":1,\"turns_retained\":1,\"turns_total\":1,\"registry\":{{\"status\":\"skipped\",\"reason\":\"crash_report\"}}}}\n" ++
+            "{{\"type\":\"subagent\",\"open\":true,\"name\":\"worker-1\",\"session_id\":\"sess-1\",\"profile\":\"agent\",\"state\":\"idle\",\"activity\":\"unknown\",\"last_outcome\":\"unknown\",\"model\":\"openai/gpt-5\",\"effort\":\"high\",\"task\":\"do work\",\"task_bytes\":7,\"turns_retained\":1,\"tool_calls\":{{\"retained\":0,\"not_succeeded\":0}}}}\n" ++
+            "{{\"type\":\"subagent_turn\",\"session_id\":\"sess-1\",\"source\":\"subagent\",\"subagent_id\":1,\"outcome\":\"done\",\"model\":\"openai/gpt-5\",\"effort\":\"high\",\"started_at\":\"1970-01-01T00:00:01.000Z\",\"started_at_ms\":1000,\"duration_ms\":25}}\n" ++
+            "{{\"type\":\"last_shutdown\",\"status\":\"recorded\",\"total_ms\":120,\"recorded_at\":\"2023-11-14T22:13:25.000Z\",\"recorded_at_ms\":1700000005000,\"stages\":[{{\"name\":\"flush\",\"step_ms\":30}}]}}\n" ++
+            "{{\"type\":\"last_crash\",\"status\":\"none\"}}\n" ++
+            "{{\"type\":\"end\",\"records\":29}}\n",
+        .{ build_options.git_commit, build_options.update_channel, notice_text, @backingInt(std.posix.E.CONNREFUSED) },
+    );
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, w.out.written());
 }
