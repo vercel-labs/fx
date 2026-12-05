@@ -125,6 +125,29 @@ class CheckLibfxFolderTests(unittest.TestCase):
         self.assertIn("src/libfx/socket.zig:1 imports src/builtins/tools.zig", err)
         self.assertIn("src/builtins/", err)
 
+    def test_a_planted_import_of_the_workspace_folder_fails_even_with_a_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/core/workspace/pathing.zig": "",
+                "src/libfx/socket.zig": 'const pathing = @import("../core/workspace/pathing.zig");\n',
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/core/workspace/pathing.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:1 imports src/core/workspace/pathing.zig", err)
+        self.assertIn("workspace socket", err)
+
+    def test_test_code_may_not_import_the_workspace_folder_either(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/core/workspace/pathing.zig": "",
+                "src/libfx/socket.zig": 'test "a path" {\n    _ = @import("../core/workspace/pathing.zig");\n}\n',
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/core/workspace/pathing.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 imports src/core/workspace/pathing.zig", err)
+
     def test_a_product_import_of_fx_s_pack_after_a_test_block_fails(self) -> None:
         code, err, _ = self.run_check(
             {
