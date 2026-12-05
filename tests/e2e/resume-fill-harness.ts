@@ -85,6 +85,13 @@ export type Scenario = {
   /// outside fx clears the screen and its scrollback on fx's tty, and the run
   /// reports the cursor checks fx made at the next key (`native_clear`).
   clearAfterRecovery?: boolean;
+  /// With `stopReader: "after_turn_starts"`: the terminal shows progress
+  /// (OSC 9;4), and the reader stays stopped until the running turn has
+  /// written `reports` progress reports the terminal could not take
+  /// (`terminal_progress.keepalive_interval_ms` apart). The run then reports
+  /// how many progress reports the terminal got when it read again
+  /// (`progress`).
+  progressWhileStopped?: { reports: number };
   /// fx must end on its own: the run returns its stderr instead of the fill's
   /// facts.
   expectExit?: boolean;
@@ -203,6 +210,21 @@ export function frameFacts(tapePath: string, framesRoot: string) {
   return { shown, hidden, first_hidden: firstHidden, largest_write: largest };
 }
 
+/// OSC 9;4 progress reports fx wrote between `from` and `to` (ms since the
+/// epoch), from its tape: the header holds the start time, and each frame the
+/// time since the one before it.
+function progressSent(tapePath: string, from: number, to: number): number {
+  const start = Number(readFileSync(tapePath).readBigInt64LE(9));
+  let at = start;
+  let reports = 0;
+  for (const frame of readTapeFrames(tapePath, { ignoreTruncatedTail: true })) {
+    at += frame.deltaMs;
+    if (frame.kind !== 1 || at < from || at > to) continue;
+    reports += frame.payload.toString("latin1").split("\x1b]9;4;").length - 1;
+  }
+  return reports;
+}
+
 export async function resumeWithLiveTurn(scenario: Scenario) {
   const root = mkdtempSync(join(tmpdir(), "fx-resume-fill-"));
   const home = join(root, "home");
@@ -268,7 +290,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     const terminalEnv = {
       ...env,
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}`,
+      FX_TRACE_SCOPES: process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped ? ",terminal" : ""}`,
+      // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
+      ...(scenario.progressWhileStopped ? { WT_SESSION: "fx-resume-fill" } : {}),
       FX_RECORD: tapePath,
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
     };
@@ -309,6 +333,10 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       },
     });
     let stop: { cpu_seconds: number; owed_at_stop: boolean; frames_while_stopped: number; frames_taking_nothing: number } | undefined;
+    let resumedAt = 0;
+    let drainedAt = 0;
+    let stoppedTraceEnd = 0;
+    let progressWhileStopped: { owed_reports: number; most_owed_progress: number; most_owed_bytes: number } | undefined;
     if (scenario.stopReader !== undefined) {
       const tmux = (args: string[]) => execFileSync("tmux", ["-L", socketName, ...args], { encoding: "utf8" }).trim();
       const serverPid = Number(tmux(["display-message", "-p", "#{pid}"]));
@@ -336,7 +364,18 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
           hold.send(scenario.textWhileStopped);
           await waitFor(() => trace().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
         }
+        if (scenario.progressWhileStopped) {
+          const owedReports = () => trace().slice(refusedAt).split("progress owed bytes=").length - 1;
+          await waitFor(() => owedReports() >= scenario.progressWhileStopped!.reports, "progress reports the stopped terminal could not take", TIMEOUT * 4);
+        }
         const whileStopped = trace().slice(refusedAt);
+        stoppedTraceEnd = trace().length;
+        const owedLines = whileStopped.split("\n").filter((row) => row.includes("progress owed bytes="));
+        progressWhileStopped = {
+          owed_reports: owedLines.length,
+          most_owed_progress: Math.max(0, ...owedLines.map((row) => Number(/owed_progress=(\d+)/.exec(row)?.[1] ?? 0))),
+          most_owed_bytes: Math.max(0, ...owedLines.map((row) => Number(/owed_total=(\d+)/.exec(row)?.[1] ?? 0))),
+        };
         stop = {
           cpu_seconds: cpuSeconds(fxPid) - before,
           owed_at_stop: owedAtStop,
@@ -346,7 +385,14 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
           frames_taking_nothing: [...whileStopped.matchAll(/wire_frame bytes=\d+ accepted_bytes=0 .*err=WouldBlock/g)].length,
         };
       } finally {
+        resumedAt = Date.now();
         process.kill(serverPid, "SIGCONT");
+      }
+      if (scenario.progressWhileStopped) {
+        const sinceResume = () => trace().slice(stoppedTraceEnd);
+        await waitFor(() => sinceResume().includes("owed bytes drained"), "the owed bytes to go out once the terminal reads", TIMEOUT);
+        const line = sinceResume().split("\n").find((row) => row.includes("owed bytes drained"))!;
+        drainedAt = Number(line.split(" ")[0]);
       }
     }
     if (scenario.expectExit) {
@@ -417,6 +463,12 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     await terminal.kill();
     terminal = undefined;
     const frames = frameFacts(tapePath, join(root, "frames"));
+    const progress = progressWhileStopped && {
+      ...progressWhileStopped,
+      // The progress reports the terminal got from the moment it read again
+      // until fx owed it nothing.
+      sent_after_resume: progressSent(tapePath, resumedAt, drainedAt),
+    };
     const stderr = readFileSync(stderrPath, "utf8");
     if (stderr !== "") throw new Error(`fx wrote to stderr: ${stderr.slice(0, 400)}`);
     passed = true;
@@ -429,6 +481,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       key_shown: keyShown,
       stop,
       native_clear: nativeClear,
+      progress,
     };
   } finally {
     if (!passed) {

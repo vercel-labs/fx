@@ -1064,13 +1064,10 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
 }
 
-/// Writes `bytes` after the bytes the terminal still owes, so they never go
-/// out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
+/// Writes `bytes` whole after the bytes the terminal still owes, so they never
+/// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
-    switch (shell.writeTerminalBytes(metrics, bytes)) {
-        .complete => {},
-        .partial => |partial| return partial.err,
-    }
+    try shell.writeTerminalBytes(metrics, bytes);
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
