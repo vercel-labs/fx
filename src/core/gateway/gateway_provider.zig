@@ -491,7 +491,9 @@ pub const CapabilityResolver = struct {
         load.waiters -= 1;
         if (cancelled) return error.Cancelled;
         if (timed_out) {
+            const waited_ms = model_catalog.clockMs() - load.started_ms;
             if (self.pending_load == load) self.abandonPendingLoad();
+            debug_trace.logf("gateway", "model catalog {s} abandoned before it connected waited_ms={d}", .{ ticket.kind, waited_ms });
             return self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, failedTransport(ticket.requested));
         }
         if (self.pending_load != load) return;
