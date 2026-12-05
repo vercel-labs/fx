@@ -172,7 +172,27 @@ class CheckLibfxFolderTests(unittest.TestCase):
     def test_the_workspace_folder_s_allow_list_only_shrinks(self) -> None:
         # L18d removed the last pair: no libfx file imports the workspace
         # folder, and adding a pair changes this test.
-        self.assertLessEqual(len(check_libfx_folder.CLOSED_STILL_ALLOWED), 0)
+        workspace = [pair for pair in check_libfx_folder.CLOSED_STILL_ALLOWED if " -> src/core/workspace/" in pair]
+        self.assertLessEqual(len(workspace), 0)
+
+    def test_no_pair_stays_on_the_profile_folders_allow_list(self) -> None:
+        # L18e: the engine reads agent profiles only through the profiles
+        # socket, so no libfx file imports a profile folder.
+        profile_folders = tuple(folder for folder in check_libfx_folder.CLOSED if "/profiles/" in folder)
+        profiles = [pair for pair in check_libfx_folder.CLOSED_STILL_ALLOWED if pair.split(" -> ")[1].startswith(profile_folders)]
+        self.assertEqual([], profiles)
+
+    def test_an_import_of_the_host_profile_loader_fails(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/host/profiles/profile_loader.zig": "",
+                "src/libfx/subagent/authority.zig": 'const loader = @import("../../host/profiles/profile_loader.zig");\n',
+                "scripts/libfx-folder-baseline.txt": "src/libfx/subagent/authority.zig -> src/host/profiles/profile_loader.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/subagent/authority.zig:1 imports src/host/profiles/profile_loader.zig", err)
+        self.assertIn("profiles socket", err)
 
     def test_a_product_import_of_fx_s_pack_after_a_test_block_fails(self) -> None:
         code, err, _ = self.run_check(

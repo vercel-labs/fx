@@ -15,11 +15,12 @@ never imports it, and no baseline line can allow it. Test code may: a file
 under a tests/ folder or named *_test.zig or *_tests.zig, a test block, and
 the branch of `if (builtin.is_test) @import(...)` that runs in test builds.
 
-src/core/workspace/ is closed: the engine reaches the workspace through its
-socket (plan row L18c), so no code under src/libfx/, product or test, imports
-it, whatever the baseline says. Only the pairs in CLOSED_STILL_ALLOWED stay,
-each until the slice it names removes the import and the entry in one commit;
-an entry whose import is gone fails, so the list only shrinks.
+The folders in CLOSED are closed: the engine reaches the workspace (plan row
+L18c) and agent profiles (plan row L18e) through their sockets, so no code
+under src/libfx/, product or test, imports them, whatever the baseline says.
+Only the pairs in CLOSED_STILL_ALLOWED stay, each until the slice it names
+removes the import and the entry in one commit; an entry whose import is gone
+fails, so the list only shrinks.
 
 Imports that are not paths, such as std or build_options, are named modules
 and do not count. The check reads imports as scripts/check_libfx_boundary.py
@@ -48,10 +49,22 @@ LIBFX = "src/libfx/"
 PACK = "src/builtins/"
 TEST_START = re.compile(r"^\s*test\b\s*(\"(?:[^\"\\\\]|\\\\.)*\"|[A-Za-z_][A-Za-z0-9_]*)?\s*\{")
 IS_TEST_BRANCH = re.compile(r"\bif\s*\(\s*(?:@import\(\s*\"builtin\"\s*\)|[A-Za-z_][A-Za-z0-9_]*)\.is_test\s*\)\s*$")
-CLOSED = "src/core/workspace/"
-# The imports of the closed folder that stay until their slice removes them
-# (plan row L18c). The slice that removes the last entry deletes this list.
-CLOSED_STILL_ALLOWED: dict[str, str] = {}
+# Each closed folder, with the socket the engine reaches it through.
+CLOSED: dict[str, str] = {
+    "src/core/workspace/": "the workspace through the workspace socket",
+    "src/core/profiles/": "agent profiles through the profiles socket",
+    "src/host/profiles/": "agent profiles through the profiles socket",
+}
+# The imports of a closed folder that stay until their slice removes them.
+CLOSED_STILL_ALLOWED: dict[str, str] = {
+    "src/libfx/subagent/authority.zig -> src/core/profiles/profiles.zig": "L18e",
+    "src/libfx/subagent/authority.zig -> src/core/profiles/started_with.zig": "L18e",
+    "src/libfx/subagent/child_state.zig -> src/core/profiles/profiles.zig": "L18e",
+    "src/libfx/subagent/child_state.zig -> src/core/profiles/started_with.zig": "L18e",
+    "src/libfx/subagent/model_contract.zig -> src/core/profiles/profiles.zig": "L18e",
+    "src/libfx/subagent/refusal.zig -> src/core/profiles/profiles.zig": "L18e",
+    "src/libfx/tools/tool_projection.zig -> src/core/profiles/profiles.zig": "L18e",
+}
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
@@ -234,8 +247,8 @@ def stale_pending(repo: pathlib.Path, pending: Pending) -> list[str]:
 
 
 def closed_imports(repo: pathlib.Path) -> list[HostImport]:
-    """Each import of the closed folder from a file under src/libfx/, test code included."""
-    return [HostImport(source, found.line, found.target) for source, found in libfx_imports(repo) if found.target.startswith(CLOSED)]
+    """Each import of a closed folder from a file under src/libfx/, test code included."""
+    return [HostImport(source, found.line, found.target) for source, found in libfx_imports(repo) if found.target.startswith(tuple(CLOSED))]
 
 
 def report(repo: pathlib.Path, still_allowed: dict[str, str]) -> Report:
@@ -275,13 +288,12 @@ def main(argv: list[str] | None = None, still_allowed: dict[str, str] = CLOSED_S
     found = report(args.repo, still_allowed)
     if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending and not found.closed and not found.stale_closed:
         return 0
-    if found.closed:
-        print(
-            f"Files under {LIBFX} reach the workspace through the workspace socket and never import {CLOSED},"
-            " even with a baseline line:",
-            file=sys.stderr,
-        )
-        for item in found.closed:
+    for folder, reached in CLOSED.items():
+        items = [item for item in found.closed if item.target.startswith(folder)]
+        if not items:
+            continue
+        print(f"Files under {LIBFX} reach {reached} and never import {folder}, even with a baseline line:", file=sys.stderr)
+        for item in items:
             print(f"  {item.source}:{item.line} imports {item.target}", file=sys.stderr)
     if found.stale_closed:
         print("CLOSED_STILL_ALLOWED names imports that no longer exist; remove them:", file=sys.stderr)
