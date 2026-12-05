@@ -1169,7 +1169,8 @@ fn parseDecimalInt(slice: []const u8, max_pos: u128, max_neg: u128) IntParseErro
 }
 
 fn floatToInt(comptime T: type, f: f64) error{ InvalidNumber, Overflow }!T {
-    if (!std.math.isFinite(f)) return error.InvalidNumber;
+    if (std.math.isNan(f)) return error.InvalidNumber;
+    if (std.math.isInf(f)) return error.Overflow;
     if (@round(f) != f) return error.InvalidNumber;
     const info = @typeInfo(T).int;
     if (info.bits == 0) {
@@ -1196,7 +1197,13 @@ fn sliceToInt(comptime T: type, slice: []const u8) IntParseError!T {
         0
     else
         @as(u128, 1) << @intCast(info.bits - 1);
-    const parsed = try parseDecimalInt(slice, max_pos, max_neg);
+    const parsed = parseDecimalInt(slice, max_pos, max_neg) catch |err| switch (err) {
+        error.InvalidCharacter => {
+            const float = std.fmt.parseFloat(f64, slice) catch return error.InvalidCharacter;
+            return floatToInt(T, float);
+        },
+        else => return err,
+    };
     if (info.bits == 0) {
         if (parsed.magnitude != 0) return error.Overflow;
         return 0;
@@ -1794,6 +1801,18 @@ test "json integer parsing handles boundary, exponent, negative zero, and huge i
         "\"1.0_\"",
         "\"1e_1\"",
         "\"1e1_\"",
+        "\"0x10\"",
+        "\"0X1p4\"",
+        "\"0x1.0p4\"",
+        "\"0x1.8p1\"",
+        "\"0x1e0\"",
+        "\"inf\"",
+        "\"-inf\"",
+        "\"nan\"",
+        "\"infinity\"",
+        "\"+5\"",
+        "\"1_000\"",
+        "\"1_000.0\"",
     };
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
         for (parity_cases) |input| {
@@ -1932,6 +1951,6 @@ test "parseFromValueLeaky matches std.json on scalars, structs, optionals, and s
     try testing.expectEqual(std.math.minInt(i64), try parseFromValueLeaky(i64, arena, .{ .float = -9223372036854775808.0 }, .{}));
     try testing.expectEqual(@as(u64, 0), try parseFromValueLeaky(u64, arena, .{ .float = -0.0 }, .{}));
     try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.nan(f64) }, .{}));
-    try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.inf(f64) }, .{}));
-    try testing.expectError(error.InvalidNumber, parseFromValueLeaky(i64, arena, .{ .float = -std.math.inf(f64) }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = std.math.inf(f64) }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = -std.math.inf(f64) }, .{}));
 }
