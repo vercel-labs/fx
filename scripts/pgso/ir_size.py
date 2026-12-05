@@ -205,7 +205,10 @@ PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
 ATOMIC_ORDERING_ACQUIRE = 4
 INT_EQ = 32
-PRESERVE_ALL_CC = 15
+# Use preserve_mostcc (GPRs only) rather than preserve_allcc: LLVM 22's
+# AArch64 `-homogeneous-prolog-epilog` miscomputes 32-byte `q`-register pair
+# offsets when outlining a `preserve_allcc` prologue.
+PRESERVE_MOST_CC = 14
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 OUTLINED_PREFIX = "outlined_ir_func"
 
@@ -1072,7 +1075,7 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             ensure_ty = llvm.FunctionType(llvm.VoidTy(ctx), (P * 0)(), 0, 0)
             ensure_fn = llvm.AddFunction(mod, OVERLAY_ENSURE_FN, ensure_ty)
             llvm.SetLinkage(ensure_fn, INTERNAL_LINKAGE)
-            llvm.SetFunctionCallConv(ensure_fn, PRESERVE_ALL_CC)
+            llvm.SetFunctionCallConv(ensure_fn, PRESERVE_MOST_CC)
             for attribute in ("noinline", "minsize", "optsize", "nounwind", "cold"):
                 llvm.AddAttr(ensure_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
             builder = llvm.CreateBuilder(ctx)
@@ -1097,7 +1100,7 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
             llvm.BuildRetVoid(builder)
 
             for caller in sorted(callers, key=llvm.name):
-                _insert_entry_call_after_allocas(llvm, builder, caller, ensure_fn, ensure_ty, PRESERVE_ALL_CC)
+                _insert_entry_call_after_allocas(llvm, builder, caller, ensure_fn, ensure_ty, PRESERVE_MOST_CC)
 
             summary["blob_bytes"] = len(uncomp_blob) + len(cold_z)
             summary["uncompressed_blob_bytes"] = len(uncomp_blob)

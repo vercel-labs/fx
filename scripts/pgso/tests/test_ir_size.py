@@ -2563,17 +2563,17 @@ class CompressPgsoBlobsTests(LlvmCase):
         self.assertIn("@pgso.overlaid_constants.z = internal unnamed_addr constant", cleaned)
         self.assertIn("@pgso.overlaid_constants.cold = internal unnamed_addr global", cleaned)
         self.assertIn("@pgso.overlaid_constants.state = internal global i8 0", cleaned)
-        self.assertIn("define internal preserve_allcc void @pgso.ensure_overlaid()", cleaned)
+        self.assertIn("define internal preserve_mostcc void @pgso.ensure_overlaid()", cleaned)
         self.assertIn("load atomic i8, ptr @pgso.overlaid_constants.state acquire, align 1", cleaned)
         # Hot function must NEVER call ensure_overlaid.
         hot_body = cleaned.split("define i8 @hot_reader()")[1].split("}")[0]
         self.assertNotIn("pgso.ensure_overlaid", hot_body)
         # Cold function calls ensure_overlaid AFTER its entry-block alloca.
         cold_body = cleaned.split("define i8 @cold_reader()")[1].split("}")[0]
-        self.assertIn("call preserve_allcc void @pgso.ensure_overlaid()", cold_body)
+        self.assertIn("call preserve_mostcc void @pgso.ensure_overlaid()", cold_body)
         self.assertLess(
             cold_body.index("alloca i8"),
-            cold_body.index("call preserve_allcc void @pgso.ensure_overlaid()"),
+            cold_body.index("call preserve_mostcc void @pgso.ensure_overlaid()"),
         )
         # Table reader uses @global_big through uncompressed @pgso.overlaid_constants, no ensure call.
         table_body = cleaned.split("define ptr @table_reader()")[1].split("}")[0]
@@ -2664,7 +2664,7 @@ class CompressPgsoBlobsTests(LlvmCase):
             + "  %s = add i32 %a, %b\n"
             + "  ret i32 %s\n"
             + "}\n"
-            + "define internal i32 @cold_check(i64 %idx) noinline minsize {\n"
+            + "define internal i32 @cold_check(i64 %idx, <2 x i64> %v0, <2 x i64> %v1) noinline minsize {\n"
             + "entry:\n"
             + "  %slot = alloca i32, align 4\n"
             + "  %c0 = load i8, ptr @cold_const, align 1\n"
@@ -2677,6 +2677,14 @@ class CompressPgsoBlobsTests(LlvmCase):
             + "  %first = load i8, ptr %name_ptr, align 1\n"
             + "  %nul_at = getelementptr inbounds i8, ptr %name_ptr, i64 %len\n"
             + "  %nul = load i8, ptr %nul_at, align 1\n"
+            + "  %e0 = extractelement <2 x i64> %v0, i32 0\n"
+            + "  %e1 = extractelement <2 x i64> %v0, i32 1\n"
+            + "  %e2 = extractelement <2 x i64> %v1, i32 0\n"
+            + "  %e3 = extractelement <2 x i64> %v1, i32 1\n"
+            + "  %vsum1 = add i64 %e0, %e1\n"
+            + "  %vsum2 = add i64 %e2, %e3\n"
+            + "  %vsum = add i64 %vsum1, %vsum2\n"
+            + "  %vs = trunc i64 %vsum to i32\n"
             + "  %s0 = zext i8 %c0 to i32\n"
             + "  %s1 = zext i8 %c1 to i32\n"
             + "  %s2 = zext i8 %first to i32\n"
@@ -2686,19 +2694,20 @@ class CompressPgsoBlobsTests(LlvmCase):
             + "  %t2 = add i32 %t1, %s2\n"
             + "  %t3 = add i32 %t2, %s3\n"
             + "  %t4 = add i32 %t3, %s4\n"
-            + "  store i32 %t4, ptr %slot, align 4\n"
+            + "  %t5 = add i32 %t4, %vs\n"
+            + "  store i32 %t5, ptr %slot, align 4\n"
             + "  %out = load i32, ptr %slot, align 4\n"
             + "  ret i32 %out\n"
             + "}\n"
             + "define i32 @main() {\n"
             + "entry:\n"
             + "  %h = call i32 @hot_check()\n"
-            + "  %c1 = call i32 @cold_check(i64 1)\n"
-            + "  %c2 = call i32 @cold_check(i64 24)\n"
-            + "  ; hot = 11+22 = 33; cold = 42+77+'S'(83)+31+0 = 233 (same for 1 and 24)\n"
+            + "  %c1 = call i32 @cold_check(i64 1, <2 x i64> <i64 1, i64 2>, <2 x i64> <i64 3, i64 4>)\n"
+            + "  %c2 = call i32 @cold_check(i64 24, <2 x i64> <i64 1, i64 2>, <2 x i64> <i64 3, i64 4>)\n"
+            + "  ; hot = 11+22 = 33; cold = 42+77+'S'(83)+31+0+(1+2+3+4) = 243 (same for 1 and 24)\n"
             + "  %ok_h = icmp eq i32 %h, 33\n"
-            + "  %ok_1 = icmp eq i32 %c1, 233\n"
-            + "  %ok_2 = icmp eq i32 %c2, 233\n"
+            + "  %ok_1 = icmp eq i32 %c1, 243\n"
+            + "  %ok_2 = icmp eq i32 %c2, 243\n"
             + "  %a = and i1 %ok_h, %ok_1\n"
             + "  %b = and i1 %a, %ok_2\n"
             + "  %rc = select i1 %b, i32 0, i32 1\n"
@@ -2741,7 +2750,11 @@ class CompressPgsoBlobsTests(LlvmCase):
         )
         obj = self.root / "e2e_final.o"
         exe = self.root / "e2e_final"
-        subprocess.run([str(llc), "-O2", "-filetype=obj", str(final_bc), "-o", str(obj)], check=True)
+        llc_argv = [str(llc), "-O2", "-filetype=obj"]
+        if "aarch64" in header or "arm64" in header:
+            llc_argv.extend(["-machine-outliner-reruns=1", "-homogeneous-prolog-epilog"])
+        llc_argv.extend([str(final_bc), "-o", str(obj)])
+        subprocess.run(llc_argv, check=True)
         subprocess.run([zig, "cc", str(obj), "-o", str(exe)], check=True)
         run = subprocess.run([str(exe)], capture_output=True, text=True)
         self.assertEqual(0, run.returncode, f"stdout={run.stdout!r} stderr={run.stderr!r}")
