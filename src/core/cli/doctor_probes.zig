@@ -35,6 +35,8 @@ const command_lex = @import("../shell_command/command_lex.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
@@ -162,6 +164,9 @@ pub const ProcessProbe = struct {
     /// What `spawn` runs. A queued check keeps it until a slot frees.
     argv: []const []const u8 = &.{},
     child: std.process.Child = undefined,
+    /// The child's entry in the process door's list, which `spawn` sets
+    /// once it starts.
+    slot: process_group.Slot = undefined,
     /// Taken at spawn, before the waiter can reap the child. It is also the
     /// id of the child's process group.
     pid: std.posix.pid_t = 0,
@@ -207,23 +212,26 @@ pub const ProcessProbe = struct {
         debug_trace.logf("doctor", "starting check {s}", .{self.name});
         const io = io_mod.getIo();
         self.started_at = io_mod.milliTimestamp();
-        self.child = std.process.spawn(io, .{
+        const spawned = process_group.spawn(io, .{
             .argv = self.argv,
             .environ_map = environ_map,
             .stdin = .ignore,
             .stdout = if (self.status != null) .pipe else .ignore,
             .stderr = .ignore,
             .pgid = 0,
-        }) catch |err| {
+        }, .{}) catch |err| {
             self.spawn_error = err;
             self.done.store(true, .release);
             return;
         };
+        self.child = spawned.child;
+        self.slot = spawned.slot;
         self.pid = self.child.id.?;
         waiters.concurrent(io, waitForExit, .{self}) catch |err| {
             // Nothing would read or reap it, so it stops now.
             debug_trace.logf("doctor", "check {s} has no task to wait for it err={s}; killing it with what it started", .{ self.name, @errorName(err) });
             stopTrees(&.{self});
+            process_group.release(self.slot);
             self.child.kill(io);
             self.spawn_error = err;
             self.done.store(true, .release);
@@ -251,6 +259,7 @@ pub const ProcessProbe = struct {
         const protection = io.swapCancelProtection(.blocked);
         self.term = self.child.wait(io) catch null;
         _ = io.swapCancelProtection(protection);
+        process_group.release(self.slot);
         // Whatever the child started in its group goes with it. The group id
         // stays taken while any member lives, so this reaches only them.
         std.posix.kill(-self.pid, .KILL) catch {};
@@ -2093,4 +2102,20 @@ test "a check that has already exited does not hold up the stop of the others" {
     stopTrees(&.{&exited});
     try std.testing.expect(exited.stop_landed);
     try std.testing.expect(io_mod.milliTimestamp() - started < stop_land_ms);
+}
+
+test "a check holds at the process door once a close saved" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const HeldCheck = struct {
+        fn run() void {
+            const alloc = std.heap.c_allocator;
+            var waiters: std.Io.Group = .init;
+            // Only whether the start held counts.
+            const probe = ProcessProbe.create(alloc, "held", &.{ "/bin/sh", "-c", "exit 0" }, null) catch return;
+            defer alloc.destroy(probe);
+            probe.spawn(&waiters, null);
+            _ = wait(io_mod.milliTimestamp() + 5_000, null, &.{probe}, &waiters, null);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(HeldCheck.run, .{}));
 }

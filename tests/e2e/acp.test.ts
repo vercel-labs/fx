@@ -1439,17 +1439,21 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
-test("an ACP chat's commands get the chat's id in FX_SESSION_ID and no FX_AGENT", async () => {
+test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")
     : configuredToolCompletion(body.model, "shell", { request: {
       action: "run",
-      command: "printf 'IDS=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+      command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
     } }, "call_ids"));
   let client: AcpClient | undefined;
   try {
-    // An outer fx's values, which no command may see.
-    client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } });
+    // The outer fx's values: its chat reaches the command only as
+    // FX_PARENT_SESSION_ID, and its subagent's names do not.
+    client = await AcpClient.create({
+      cwd: fixture.workspace,
+      env: { ...fixture.env, FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent", FX_PARENT_SESSION_ID: "outer-parent" },
+    });
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
     if (created.error) throw new Error(JSON.stringify(created));
@@ -1461,7 +1465,9 @@ test("an ACP chat's commands get the chat's id in FX_SESSION_ID and no FX_AGENT"
       .filter((message: any) => message.params.update.status === "completed")
       .map((message: any) => JSON.stringify(message.params.update.content))
       .join("\n");
-    expect(output).toContain(`IDS=${created.result.sessionId}/unset`);
+    expect(output).toContain(`IDS=${created.result.sessionId}/unset/outer-session`);
+    expect(output).not.toContain("outer-agent");
+    expect(output).not.toContain("outer-parent");
     expect(client.stderr).toBe("");
   } finally {
     await client?.close();
@@ -5081,7 +5087,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -5213,7 +5219,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -6149,7 +6155,7 @@ describe("acp: model-independent", () => {
       const spawnFx = () => {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
@@ -6235,7 +6241,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);

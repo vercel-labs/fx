@@ -12,6 +12,8 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const png_downscale = @import("png_downscale.zig");
@@ -2342,14 +2344,16 @@ const bounded_child_poll_ns: u64 = 10 * std.time.ns_per_ms;
 /// `error.TimedOut`.
 fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
     const zio = io_mod.getIo();
-    var child = try std.process.spawn(zio, .{
+    const spawned = try process_group.spawn(zio, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-    });
+    }, .{});
+    var child = spawned.child;
     // SIGKILLs and reaps the child on every exit that has not reaped it yet.
     defer child_wait.killAndReap(&child, "clipboard image read");
+    defer process_group.release(spawned.slot);
     const pid = child.id orelse return error.ProcessNotFound;
     while (true) {
         var status: c_int = 0;
@@ -5482,4 +5486,14 @@ test "openVisionRegularFile returns NotRegularFile when parent or ancestor is a 
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "img.png" });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(ancestor_blocked));
+}
+
+test "the clipboard image export holds at the process door once a close saved" {
+    const Export = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            _ = runBoundedChild(&.{ "/bin/sh", "-c", "exit 0" }, .{}) catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Export.run, .{}));
 }

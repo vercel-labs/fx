@@ -42,8 +42,11 @@ export function sessionDir(home: string, id: string): string {
 export function savedText(home: string, id: string): string {
   const dir = sessionDir(home, id);
   const blobs = join(dir, "blobs");
+  // fx writes a blob before the log line that names it, so the log is read
+  // first: every blob it names is then on disk when the blobs are listed.
+  const log = readFileSync(join(dir, "log.jsonl"), "utf8");
   const blobTexts = readdirSync(blobs).flatMap((name) => unlessGone(() => [readFileSync(join(blobs, name), "utf8")], []));
-  return [readFileSync(join(dir, "log.jsonl"), "utf8"), ...blobTexts].join("\n");
+  return [log, ...blobTexts].join("\n");
 }
 
 /// Runs `read`, or returns `gone` when the file or folder it reads is not

@@ -6,6 +6,7 @@
 //! the events (`src/core/app/app_monitor_runtime.zig`).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -549,7 +550,7 @@ pub const Registry = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         errdefer out.deinit();
         for (self.items.items) |item| {
-            out.writer.print("{s}\t{s}\t{s}\n", .{ item.id, item.label, item.command }) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "{s}\t{s}\t{s}\n", .{ item.id, item.label, item.command }) catch return error.OutOfMemory;
         }
         return out.toOwnedSlice();
     }
