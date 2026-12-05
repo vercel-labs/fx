@@ -1,6 +1,6 @@
 const std = @import("std");
-const observation = @import("../core/agent/runtime/observation.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const observation = @import("../libfx/agent/agent.zig").runtime_observation;
+const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const skill_contract = @import("../libfx/skills/skills.zig").skill_contract;
@@ -11,10 +11,10 @@ const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const host_module = @import("../core/hosts/host.zig");
-const host_target = @import("../core/hosts/target.zig");
-const session_title_generation = @import("../core/session/session_title_generation.zig");
-const token_pass = @import("../core/gateway/token_pass.zig");
+const host_module = @import("../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -32,9 +32,9 @@ const js_host_steering = if (host_target.is_wasm)
     @import("../core/hosts/js_host_steering.zig")
 else
     struct {};
-const io_mod = @import("../core/shared/io.zig");
-const select_watch = @import("../core/shared/select_watch.zig");
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const io_mod = @import("shared").io;
+const select_watch = @import("shared").select_watch;
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const image_data = @import("../core/images/image_data.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
@@ -53,11 +53,11 @@ const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
-const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const agent_runtime = @import("../libfx/agent/agent.zig").agent_runtime;
 const libfx = @import("../libfx/lib.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
-const diff_mod = @import("../core/output/diff.zig");
+const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
+const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
 const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
@@ -70,20 +70,20 @@ const auto_classifier_context = @import("../host/permissions/auto_classifier_con
 const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const permission_request = @import("../libfx/permissions/permissions.zig").permission_request;
-const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_log = @import("../libfx/session/session.zig").session_log;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../libfx/agent/agent.zig").runtime_journal;
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
-const session_runtime = @import("../core/session/session.zig");
-const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
-const subagent_domain = @import("../core/subagent/domain.zig");
-const subagent_execution = @import("../core/subagent/execution.zig");
-const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+const session_child_store = @import("../libfx/session/session.zig").session_child_store;
+const session_runtime = @import("../libfx/session/session.zig");
+const subagent_agent_adapter = @import("../host/subagent/agent_adapter.zig");
+const subagent_domain = @import("../libfx/subagent/subagent.zig").domain;
+const subagent_execution = @import("../libfx/subagent/subagent.zig").execution;
+const subagent_model_contract = @import("../libfx/subagent/subagent.zig").model_contract;
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
@@ -92,37 +92,38 @@ const context_contract = @import("../core/workspace/context_contract.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const display_width = @import("../core/shared/display_width.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
-const tool_projection_mod = @import("../core/tooling/tooling.zig").tool_projection;
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const text_utils = @import("shared").text_utils;
+const tool_projection_mod = @import("../libfx/tools/tools.zig").tool_projection;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const tool_specs = @import("../core/tooling/tooling.zig").tool_specs;
-const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
-const tool_presentation = @import("../core/tooling/tooling.zig").tool_presentation;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const tool_specs = @import("../libfx/tools/tools.zig").tool_specs;
+const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
+const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
+const tool_presentation = @import("../libfx/tools/tools.zig").tool_presentation;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const tool_result_errors = @import("../core/tooling/tooling.zig").tool_result_errors;
+const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;
 const tool_runtime = @import("../host/tools/tool_runtime.zig");
-const command_output_content = @import("../core/tooling/tooling.zig").command_output_content;
+const command_output_content = @import("../libfx/tools/tools.zig").command_output_content;
 const builtin_tools = @import("../builtins/tools.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../builtins/gateway.zig")
 else
     struct {};
-const types = @import("../core/shared/types.zig");
-const history_range = @import("../core/shared/history_range.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
+const history_range = @import("shared").history_range;
+const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
-const agent_stream_provider = @import("../core/agent/stream_provider.zig");
+const agent_stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
-const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
+const runtime_gateway_step = @import("../libfx/agent/agent.zig").runtime_gateway_step;
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -248,6 +249,24 @@ fn resumeQuestionUnanswered(need: request_recovery_rules.Status.Need) TerminalOu
         .message = switch (need) {
             .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ resume_hint,
             else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ resume_hint,
+        },
+    } };
+}
+
+/// A resumed request asked `need` of a client that could answer, and no
+/// answer came, such as for a JSON-RPC error (`src/protocol/spec/sh-fx.md`,
+/// `sh.fx/continueRecovery`). Nobody chose, so the turn and its record stay
+/// as they are, and the next continueRecovery asks again, as the runner's
+/// copy question asks again after it fails (`src/core/runner/setup.zig`
+/// `prompt_failed`). The code is the one of every other resume that cannot
+/// go on now.
+fn resumeQuestionFailed(need: request_recovery_rules.Status.Need) TerminalOutcome {
+    const failed_hint = ": the question could not be shown or answered. Resume it again to be asked again.";
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = switch (need) {
+            .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ failed_hint,
+            else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ failed_hint,
         },
     } };
 }
@@ -462,6 +481,10 @@ const AcpContext = struct {
     /// history, so a native resume's taken copy of the stopped turn is no
     /// longer the only one in memory.
     history_committed: bool = false,
+    /// A resumed request's question reached a client that could answer, and
+    /// no answer came, such as for a JSON-RPC error (`askResumeRetry`), so
+    /// the prompt's error says so (`resumeQuestionFailed`).
+    resume_question_failed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     /// The mode and permission policy the turn started with. They shape the
@@ -1181,7 +1204,7 @@ fn callHostTool(
         if (parsed.value.object.get("contentType")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
                 const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tooling.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
+                return @import("../libfx/tools/tools.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
             }
         }
     }
@@ -1798,7 +1821,7 @@ pub fn handlePromptWithInputId(
             // fx closed the request with its question, and the turn stays open
             // in the log, so it is not dropped. Closing the session ends it as
             // closed, and a later continueRecovery asks again.
-            return resumeQuestionUnanswered(.crash_loop);
+            return if (ctx.resume_question_failed) resumeQuestionFailed(.crash_loop) else resumeQuestionUnanswered(.crash_loop);
         } else if (err == error.Cancelled and session.turn.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
             // the turn as interrupted, as a cancel anywhere else does.
@@ -2019,6 +2042,40 @@ pub fn runSubagentChild(
         .hooks_trust_required = true,
         .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
+}
+
+/// `subagent_tool_host.DetachedCommandStop.stop_fn`: stops what a closed
+/// child's ended turn `turn_id` left in the background, as a parent's stop
+/// of a running turn does (`tool_runtime.stop_steering_detached_commands`).
+/// A child's turn ran with its session's tool context (`runSubagentChild`),
+/// so the stop builds the same one.
+pub fn stopClosedChildCommands(raw: ?*anyopaque, turn_id: u64) void {
+    const active: *server.ActiveSessionState = @ptrCast(@alignCast(raw.?));
+    const main_record = server.holdMain(active);
+    defer main_record.drop();
+    const alloc = main_record.alloc;
+    var turn_settings = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        break :blk TurnSettings.capture(alloc, active) catch |err| {
+            debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+            return;
+        };
+    };
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = main_record.host,
+        .session = active,
+        .turn = &turn_settings,
+        .session_id = active.session_id,
+        .updates = turnUpdates(alloc, active, active.session_id),
+    };
+    defer ctx.deinitPublishedToolCalls();
+    const tool_context = ctx.toolContextWithGrants(&.{}, active.permission_mode);
+    tool_runtime.stop_steering_detached_commands(tool_context, turn_id) catch |err| {
+        debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+    };
 }
 
 /// Gathers `session`'s project context again from its own workspace.
@@ -2731,10 +2788,10 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
 /// The session's cache warmer, when the profile keeps it on. Unit tests
 /// share the real provider bundles and never ping, and a libfx host owns
 /// its sessions' lifetimes, so its kernel sends no requests of its own.
-fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../core/agent/runtime/cache_warmer.zig").Warmer {
+fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../libfx/agent/agent.zig").runtime_cache_warmer.Warmer {
     if (comptime @import("builtin").is_test or host_target.is_wasm) return null;
     if (proc.cfg.minimalKernel() or !session.cache_warming) return null;
-    return session.session_rt.cacheWarmer();
+    return session.session_rt.cacheWarmer(.{ .read_fn = auth_runtime.readStoredReplacementToken });
 }
 
 /// Whether the session's main client takes fx's form questions, which the
@@ -2754,9 +2811,13 @@ const resume_cancel_choice = "Cancel";
 /// `AgentRuntimeDeps.ask_resume_retry`: asks the client a resumed request's
 /// question as the runner asks its copy question
 /// (`src/core/runner/setup_host.zig` prompt): one choice, Retry or Cancel,
-/// through `elicitation/create`. A `session/cancel` while it waits cancels;
-/// a client that cannot answer, or leaves (even when fx then stops the turn
-/// for the disconnect), leaves it unanswered.
+/// through `elicitation/create`. A `session/cancel` while it waits cancels,
+/// and so does any answer but Retry, one outside the form too. A client that
+/// cannot answer, or leaves (even when fx then stops the turn for the
+/// disconnect), leaves it unanswered. So does a client that is there but
+/// sends no answer, such as a JSON-RPC error: nobody chose, so the request
+/// stays for the next resume, as the copy question asks again after it
+/// fails (`src/core/runner/setup.zig` `prompt_failed`).
 fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.ResumeRetryChoice {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -2804,8 +2865,20 @@ fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.Resu
         // A stop with a client left is the person's: `session/cancel`. One after the last
         // client's input ended is fx's own stop on disconnect, and nobody answered.
         error.Cancelled => return if (server.noClientCanAnswer(ctx.session)) .unanswered else .cancel,
+        // The client answered with something the form does not offer
+        // (`mcp_elicitation.validateResponse`), which is an answer but Retry.
+        error.InvalidResponse, error.UnsupportedAction, error.LimitExceeded => {
+            debug_trace.logf("recovery", "resume question answer refused err={s} choice=cancel", .{@errorName(err)});
+            ctx.stop_reason = .cancelled;
+            return .cancel;
+        },
         else => {
-            debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            if (!server.noClientCanAnswer(ctx.session)) {
+                ctx.resume_question_failed = true;
+                debug_trace.logf("recovery", "resume question failed err={s} kept=request", .{@errorName(err)});
+            } else {
+                debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            }
             return .unanswered;
         },
     };
@@ -2994,7 +3067,10 @@ fn takeSteeringBoundary(
             ctx.closed_host_steering = true;
             js_host_steering.close();
         }
-        return if (kind == .cancelled) .interrupt else .none;
+        // A libfx steer the session's journal holds, which no host queue carries, is in the core's queue.
+        const drained = try server.takeSteering(ctx.session, arena, false);
+        return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+            if (kind == .cancelled) .interrupt else .none;
     }
     const kernel = ctx.host.cfg.minimalKernel();
     if (kind == .cancelled) {
@@ -3010,9 +3086,21 @@ fn takeSteeringBoundary(
     // a pending subagent can continue a turn past its final boundary. A steer
     // the turn never takes runs as the next turn.
     const drained = try server.takeSteering(ctx.session, arena, close_if_empty and kernel);
-    // A steer's interrupt continues the turn even when the steer was
-    // withdrawn meanwhile: the cut-off request goes out again.
-    if (drained.texts.len == 0) return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+    return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+        if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+}
+
+/// The turn's next messages from the steering the core's boundary took, or null when it took none. A
+/// steer's interrupt continues the turn even when the steer was withdrawn meanwhile: the cut-off request
+/// goes out again. Both the native and the WebAssembly boundary call it, so a libfx steer in the core's
+/// queue joins the turn on either.
+fn continueWithCoreSteering(
+    ctx: *AcpContext,
+    arena: Allocator,
+    kind: worker_runtime.SteeringBoundaryKind,
+    drained: anytype,
+) !?worker_runtime.SteeringBoundaryResult {
+    if (drained.texts.len == 0) return null;
     try noteJournalPlacement(ctx, drained.input_ids);
     // A steer's interrupt that a later boundary beat is spent with its steer.
     if (kind != .cancelled) server.releaseSteeringInterrupt(ctx.session);
@@ -3956,7 +4044,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
 /// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -4113,6 +4201,9 @@ fn flushJournal(session: *server.ActiveSessionState, alloc: Allocator) !void {
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
 fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState, journal: *libfx_journal.Journal) !void {
+    // Only a host that runs withdrawn inputs takes them out here. Otherwise they stay queued, and the
+    // turn's end holds them for its next turn, as a plain session does.
+    if (!journal.host_runs_withdrawn) return;
     const ids = try session.turn.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| alloc.free(id);
@@ -4523,7 +4614,7 @@ fn commitContextCompaction(
             next.preferences.effort = session.effort;
             next.preferences.fast_mode = session.fast_mode;
             next.preferences.ultrafast_mode = session.ultrafast_mode;
-            const revision = try @import("../core/session/js_host_session_store.zig").commit(ctx.alloc, next, session.wasm_revision);
+            const revision = try @import("../libfx/session/session.zig").js_host_session_store.commit(ctx.alloc, next, session.wasm_revision);
             if (session.wasm_revision) |old| ctx.alloc.free(old);
             base.deinit(ctx.alloc);
             session.wasm_state = next;
@@ -7025,7 +7116,7 @@ const ProviderProfileFixture = struct {
 
     /// Opens a session of `state` on its custom provider `local`.
     fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
-        const provider = try model_provider.parse("local").?.bind(state.configuredProviders());
+        const provider = try model_provider.bind(model_provider.parse("local").?, state.configuredProviders());
         const session_id = try alloc.dupe(u8, "session_local");
         errdefer alloc.free(session_id);
         const model = try alloc.dupe(u8, "test-model");
@@ -9570,7 +9661,7 @@ test "two clients of a session get the same bytes for progress, a compaction and
     compactionRunning(raw, failed, .summary);
     compactionSettle(raw, failed, .{ .outcome = .failed, .stage = .summary });
 
-    var status: types.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
     const status_text = "Retrying the request.";
     @memcpy(status.text.bytes[0..status_text.len], status_text);
     status.text.len = status_text.len;

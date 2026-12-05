@@ -4,7 +4,7 @@
 (* share and refresh the same sign-in.                                    *)
 (*                                                                         *)
 (* fx asks a small model for a title on a session's first prompt           *)
-(* (src/core/session/session_title_generation.zig) and loads the model     *)
+(* (src/libfx/session/session_title_generation.zig) and loads the model     *)
 (* list in the background (src/core/app/model_cache_runtime.zig). Both     *)
 (* used to send the token the app held in memory. When another fx refreshed *)
 (* the shared fx login, that token could be rejected while the store       *)

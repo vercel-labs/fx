@@ -2,8 +2,8 @@
 //! cuts into events at generated points, written as SSE events, and read back
 //! through a buffer of generated size.
 const std = @import("std");
-const stream_provider = @import("../core/agent/stream_provider.zig");
-const types = @import("../core/shared/types.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
+const types = @import("shared").types;
 const Allocator = std.mem.Allocator;
 
 /// Whole characters of generated text: JSON escapes and UTF-8 of every

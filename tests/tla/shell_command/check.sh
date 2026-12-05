@@ -15,7 +15,7 @@
 # design breaks, and each mutant-*.cfg plants a bug that its property must
 # catch.
 #
-# FailureStreak (src/core/agent/runtime/tool_admission.zig
+# FailureStreak (src/libfx/agent/runtime/tool_admission.zig
 # ShellExecutionFailureRetryState): when repeated shell failures end a turn.
 # failure-streak.cfg must pass. failure-streak-current.cfg is fx before the
 # streak restarted on a file change, which breaks EditedRetryContinues, and

@@ -6563,7 +6563,7 @@ describe("fx mcp call", () => {
 
   // A reply line 4 bytes under the 16 MiB stdout line limit (`src/mcp/io/limits.zig`). fx's envelope
   // around that result is about 13 bytes longer, which is over the bridge's 16 MiB result cap
-  // (`src/core/tooling/mcp_call_capability.zig`), so fx cuts the result to its text.
+  // (`src/libfx/tools/mcp_call_capability.zig`), so fx cuts the result to its text.
   const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
 
   test("a structured result over the bridge's cap saves as the text copy the server sent", async () => {

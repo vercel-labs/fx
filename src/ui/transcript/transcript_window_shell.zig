@@ -25,7 +25,7 @@
 const std = @import("std");
 const core = @import("transcript_window.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 
 const Allocator = std.mem.Allocator;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
@@ -289,7 +289,7 @@ fn describeEffect(buf: []u8, effect: core.Effect) []const u8 {
 // Tests
 
 const testing = std.testing;
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 fn rawEntry(id: u32, class: transcript_blocks.RawEntryClass, pinned: bool) TranscriptEntry {
     return .{ .raw_bytes = .{ .id = id, .bytes = "line\n", .class = class, .lifecycle_pinned = pinned } };

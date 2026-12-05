@@ -1,5 +1,5 @@
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const mcp_contract = @import("mcp_contract.zig");
 const project_config = @import("project_config.zig");
 

@@ -398,10 +398,10 @@ const app_lifecycle = @import("app_lifecycle.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
-const io_mod = @import("../shared/io.zig");
-const testing_event = @import("../shared/testing_event.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const local_time = @import("../shared/local_time.zig");
+const io_mod = @import("shared").io;
+const testing_event = @import("shared").testing_event;
+const debug_trace = @import("shared").debug_trace;
+const local_time = @import("shared").local_time;
 const diagnostics = @import("../workspace/diagnostics.zig");
 const mcp_tool_result = @import("../../libfx/lib.zig").mcp_tool_result;
 const permissions = @import("../../libfx/lib.zig").permissions;
@@ -411,14 +411,14 @@ const settings_entries = @import("../config/settings_entries.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const git_context = @import("../github/git_context.zig");
 const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
-const display_width = @import("../shared/display_width.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("shared").display_width;
+const text_utils = @import("shared").text_utils;
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
-const types = @import("../shared/types.zig");
-const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const types = @import("shared").types;
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
 const crash_panic = @import("crash_panic.zig");
 
@@ -6422,7 +6422,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
 }
 
 test "trace network names the OS error behind a call that failed as Unexpected" {
-    const os_errors = @import("../shared/os_errors.zig");
+    const os_errors = @import("shared").os_errors;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 

@@ -1,13 +1,13 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
-const testing_fifo = @import("../core/shared/testing_fifo.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const testing_fifo = @import("shared").testing_fifo;
 const skill_commands = @import("../libfx/skills/skills.zig").skill_commands;
 const skill_contract = @import("../libfx/skills/skills.zig").skill_contract;
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

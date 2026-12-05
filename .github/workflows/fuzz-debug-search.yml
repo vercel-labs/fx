@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - build.zig
+      - src/core/shared/shared.zig
       - src/fuzz_targets.zig
       - tests/fuzz/targets.json
       - scripts/fuzz_nightly.py

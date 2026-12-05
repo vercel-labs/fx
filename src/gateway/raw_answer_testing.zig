@@ -1,8 +1,8 @@
 //! Loopback fixtures for the model-list tests: a server that sends one raw
 //! HTTP answer, and environment overrides that point a provider at it.
 const std = @import("std");
-const io_mod = @import("../core/shared/io.zig");
-const testing_listener = @import("../core/shared/testing_listener.zig");
+const io_mod = @import("shared").io;
+const testing_listener = @import("shared").testing_listener;
 
 /// Sends `answer` to the first connection, then closes it.
 pub const AnswerServer = struct {

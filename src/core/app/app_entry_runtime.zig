@@ -1,5 +1,5 @@
 const std = @import("std");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -7,26 +7,26 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const acp_runner = @import("../cli/acp_runner.zig");
 const cli_surface = @import("../cli/cli_surface.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const config_runtime = @import("../config/config_runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const credentials = @import("../auth/credentials.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const io_mod = @import("shared").io;
 const crash_panic = @import("crash_panic.zig");
 const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const terminal_env = @import("../shared/terminal_env.zig");
+const terminal_env = @import("shared").terminal_env;
 const vt_emulator = @import("../terminal/engine.zig");
 const skill_contract = @import("../../libfx/lib.zig").skill_contract;
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const mode_registry = @import("../modes/mode_registry.zig");
+const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mcp_health = @import("../../libfx/lib.zig").mcp_health;
 const mcp_host = @import("../mcp_host/host.zig");
@@ -847,9 +847,9 @@ fn gatherNoopContextForTest(_: Allocator, _: context_contract.InitialContextInpu
     return .{};
 }
 
-fn appendNoopStaticContextForTest(_: context_contract.StaticContextInput, _: Allocator, _: *std.ArrayList(@import("../shared/types.zig").ChatMessage)) context_contract.ProviderError!void {}
+fn appendNoopStaticContextForTest(_: context_contract.StaticContextInput, _: Allocator, _: *std.ArrayList(@import("shared").types.ChatMessage)) context_contract.ProviderError!void {}
 
-fn appendNoopTransientContextForTest(_: context_contract.TransientContextInput, _: Allocator, _: *std.ArrayList(@import("../shared/types.zig").ChatMessage)) context_contract.ProviderError!void {}
+fn appendNoopTransientContextForTest(_: context_contract.TransientContextInput, _: Allocator, _: *std.ArrayList(@import("shared").types.ChatMessage)) context_contract.ProviderError!void {}
 
 const test_entry_context_registry = context_contract.Registry{ .default_provider = .{
     .id = "test.entry_context",

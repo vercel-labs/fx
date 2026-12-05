@@ -11,7 +11,7 @@
 //! before it is parsed. This file limits a parsed value from an MCP server to 128 levels.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 
 /// The deepest value fx accepts from a server: 128 levels of arrays and objects, where `{}` is one level.
 /// `std.json.Stringify` holds 256 levels, and a writer wraps the value it writes in at most 4 more

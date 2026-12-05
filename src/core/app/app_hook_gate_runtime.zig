@@ -7,13 +7,13 @@
 const std = @import("std");
 const runtime_lifecycle = @import("../../libfx/lib.zig").agent_lifecycle;
 const user_hooks = @import("../../libfx/lib.zig").user_hooks;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
-const io_mod = @import("../shared/io.zig");
-const testing_listener = @import("../shared/testing_listener.zig");
+const io_mod = @import("shared").io;
+const testing_listener = @import("shared").testing_listener;
 const hooks_view = @import("../../libfx/hooks/hooks.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 

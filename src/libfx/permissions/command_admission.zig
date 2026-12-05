@@ -4,7 +4,7 @@ const command_effect = @import("../../core/shell_command/command_effect.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const launch = @import("../../core/runner/runner.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 
 pub const CommandExecutionMode = enum {
     captured,
