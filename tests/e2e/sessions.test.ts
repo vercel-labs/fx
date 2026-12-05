@@ -45,7 +45,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -5991,7 +5991,8 @@ test("fx sessions and fx session show sessions by workspace and page them", asyn
 async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const files = existsSync(dir) ? (readdirSync(dir, { recursive: true }) as string[]) : [];
+    // A folder renamed in the middle of the listing lists nothing this time.
+    const files = unlessGone(() => readdirSync(dir, { recursive: true }) as string[], []);
     for (const name of files) {
       if (savedFileHas(join(dir, name), needle)) return;
     }
@@ -6000,16 +6001,10 @@ async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT
   throw new Error(`no saved file ever contained ${needle}`);
 }
 
-/// Whether the file at `path` contains `needle`. fx writes a blob under a
-/// temporary name and then renames it, so a file listed a moment ago can be
-/// gone: it has nothing to read, and the next listing has its new name.
+/// Whether the file at `path` contains `needle`. A file that is gone has
+/// nothing to read (`unlessGone`).
 function savedFileHas(path: string, needle: string): boolean {
-  try {
-    return statSync(path).isFile() && readFileSync(path, "utf8").includes(needle);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw err;
-  }
+  return unlessGone(() => statSync(path).isFile() && readFileSync(path, "utf8").includes(needle), false);
 }
 
 test("waiting for saved text skips a file that is gone by the time it is read", async () => {
@@ -6026,6 +6021,57 @@ test("waiting for saved text skips a file that is gone by the time it is read", 
     await waited;
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saved text skips a blob that is gone by the time it is read", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-blob-gone-"));
+  try {
+    // A link to nothing is listed but cannot be read, as a blob's temporary
+    // file is once fx has renamed it.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), "SAVED_LOG\n");
+    writeFileSync(join(dir, "blobs", "saved"), "SAVED_BLOB");
+    symlinkSync(join(dir, "blobs", "renamed-away"), join(dir, "blobs", ".pending.0000.tmp"));
+    const text = savedText(home, "session");
+    expect(text).toContain("SAVED_LOG");
+    expect(text).toContain("SAVED_BLOB");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the saved-text helpers still fail on an error that is not a gone file", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-loop-"));
+  try {
+    // Two links to each other cannot be read for another reason than a
+    // rename, even by root, so neither helper may skip them.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), "SAVED_LOG\n");
+    symlinkSync(join(dir, "blobs", "loop-b"), join(dir, "blobs", "loop-a"));
+    symlinkSync(join(dir, "blobs", "loop-a"), join(dir, "blobs", "loop-b"));
+    expect(() => savedText(home, "session")).toThrow(/ELOOP/);
+    await expect(waitForSavedText(dir, "never-saved", 2_000)).rejects.toThrow(/ELOOP/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("waiting for saved text goes on while its folder is gone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-saved-text-folder-gone-"));
+  try {
+    // fx renames a session's folder as it publishes or deletes it, so the
+    // folder can be gone when the wait lists it.
+    const dir = join(root, "session");
+    const waited = waitForSavedText(dir, "fx-compactor-v1", 2_000);
+    await Bun.sleep(200);
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "blobs", "saved"), "fx-compactor-v1");
+    await waited;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
