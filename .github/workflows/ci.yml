@@ -264,9 +264,13 @@ jobs:
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
 
-      # The PGSO workflows run this file too, but only nightly and in releases.
-      - name: Test the PGSO workflow and setup contracts
-        run: python3 -m unittest scripts.pgso.tests.test_distributed scripts.pgso.tests.test_addon
+      # Every PGSO driver test but test_build_step, which builds fx's IR in
+      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
+      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
+      - name: Test the PGSO driver
+        run: |
+          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test

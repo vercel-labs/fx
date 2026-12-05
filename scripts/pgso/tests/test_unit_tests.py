@@ -422,10 +422,18 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         from scripts import unit_test_shards
 
         files = unit_test_shards.test_files(repo / "src")
+        # The shards refuse a list with the answer `unit_test_shards check`
+        # gives CI, the one rule both read.
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text({"alpha/a": 1}))
-        with self.assertRaisesRegex(PgsoError, "leaves out"):
+        answer = unit_test_shards.imports_problems(repo / "src")
+        self.assertEqual(1, len(answer), answer)
+        self.assertIn("leaves out 1 file(s)", answer[0])
+        with self.assertRaises(PgsoError) as refused:
             unit_tests.shard_filters(repo, (1, 2))
+        self.assertIn(answer[0], str(refused.exception))
 
+        # Zig reads the imports in any order, so a complete list in another
+        # order shards as the one `imports` writes does.
         generated = unit_test_shards.imports_text(files)
         reordered = generated.replace(
             '    _ = @import("alpha/a.zig");\n    _ = @import("beta/b.zig");\n',
@@ -433,10 +441,11 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
         self.assertNotEqual(generated, reordered)
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(reordered)
-        with self.assertRaisesRegex(PgsoError, "is out of date"):
-            unit_tests.shard_filters(repo, (1, 2))
+        self.assertEqual([], unit_test_shards.imports_problems(repo / "src"))
+        in_other_order = unit_tests.shard_filters(repo, (1, 2))
 
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(generated)
+        self.assertEqual(in_other_order, unit_tests.shard_filters(repo, (1, 2)))
 
         first = unit_tests.shard_filters(repo, (1, 2))
         second = unit_tests.shard_filters(repo, (2, 2))
