@@ -369,12 +369,20 @@ def zig_names_in(nodes: list[ast.AST], zig_names: set[str]) -> set[str]:
         names = more
 
 
+def open_mode(call: ast.Call, at: int) -> str | None:
+    """The mode a call to an open function gives, from its argument at `at`
+    or its `mode=` keyword, when it is written as a string."""
+    written = call.args[at] if len(call.args) > at else next((keyword.value for keyword in call.keywords if keyword.arg == "mode"), None)
+    return written.value if isinstance(written, ast.Constant) and isinstance(written.value, str) else None
+
+
 def zig_text_reads(source: bytes, shown: str) -> list[str]:
     """Each place in `source` that reads a Zig file as text without
-    scripts/zig_text.py: `read_text()`, `.open()`, or `open()` not in binary
-    mode, on a path that names a Zig file, as `shown:line: call`. A name
-    bound in a function holds only there; one bound at the top of the file
-    holds in every function."""
+    scripts/zig_text.py, as `shown:line: call`: `path.read_text()`,
+    `path.open()`, or `open(path)` through any module, such as `io.open` or
+    `codecs.open`, on a path that names a Zig file, unless its mode is binary
+    or writes. A name bound in a function holds only there; one bound at the
+    top of the file holds in every function."""
     tree = ast.parse(source, filename=shown)
     top = [node for node in tree.body if not isinstance(node, SCOPES)]
     module_names = zig_names_in(scope_nodes(top), set())
@@ -386,14 +394,15 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
         for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
-            modes = [arg.value for arg in node.args + [keyword.value for keyword in node.keywords] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
-            if any("b" in mode for mode in modes):
-                continue
             call = node.func
-            if isinstance(call, ast.Attribute) and call.attr in ("read_text", "open") and names_zig(call.value, zig_names):
-                found.add(f"{shown}:{node.lineno}: {call.attr}")
-            elif isinstance(call, ast.Name) and call.id == "open" and node.args and names_zig(node.args[0], zig_names):
-                found.add(f"{shown}:{node.lineno}: open")
+            name = call.attr if isinstance(call, ast.Attribute) else call.id if isinstance(call, ast.Name) else None
+            on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
+            if name == "read_text" and on_path:
+                found.add(f"{shown}:{node.lineno}: read_text")
+            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names))):
+                mode = open_mode(node, 0 if on_path else 1)
+                if mode is None or not set(mode) & set("bwax"):
+                    found.add(f"{shown}:{node.lineno}: open")
     return sorted(found, key=lambda line: int(line.split(":")[1]))
 
 
@@ -422,12 +431,21 @@ class ZigTextTests(unittest.TestCase):
                     raw = path.read_bytes()
                     with path.open(encoding="utf-8") as file:
                         pass
+                    with path.open("w") as file:
+                        pass
+                    io.open(path, mode="r")
+                    codecs.open(path, encoding="utf-8")
                 name = src / "x.zig"
             def c(name):
+                open("src/lib.zig", "w")
+                open("src/lib.zig")
                 return name.read_text()
             """
         ).encode()
-        self.assertEqual(["x.py:4: read_text", "x.py:7: open", "x.py:10: open"], zig_text_reads(source, "x.py"))
+        self.assertEqual(
+            ["x.py:4: read_text", "x.py:7: open", "x.py:10: open", "x.py:14: open", "x.py:15: open", "x.py:19: open"],
+            zig_text_reads(source, "x.py"),
+        )
 
     def test_a_line_ends_only_at_a_line_feed(self) -> None:
         # str.splitlines() would also break at each of these.
