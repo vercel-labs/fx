@@ -17397,6 +17397,23 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
     }
 }
 
+test "an array after a here-string's - keeps its comment rule, so the step after it shows" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // bash and zsh read `<<<- a=(` as the here-string `-` and an array, whose
+    // `#` that starts a word starts a comment, so its `'` opens no quote.
+    for ([_][]const u8{
+        "echo $(( $(<<<- a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la",
+        "<<<- a=(1 # don't\n); echo hi; ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
 test "a redirection's target name=( ) is a pattern, also after a blank, so a # after its ) starts no comment" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
