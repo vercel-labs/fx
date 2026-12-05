@@ -17842,3 +17842,82 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "steering typed into a resumed turn after the catalog loads goes out at once, past a launch --effort the model does not list",
+  async () => {
+    const fixture = resumeFixture("fx-resume-steer-after-catalog-");
+    const model = "test/cap-model";
+    const steering = "STEER_AFTER_CATALOG_4448";
+    const next = "NEXT_PROMPT_4448";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let resumedRequests = 0;
+    const steeredBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(steering)) {
+        steeredBodies.push(body);
+        return fakeGatewayFinalText("STEERED_REPLY_4448");
+      }
+      if (body.includes(next)) return fakeGatewayFinalText("NEXT_REPLY_4448");
+      if (body.includes(RESUME_NOTE)) {
+        resumedRequests += 1;
+        return new Promise<Response>(() => {});
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => [{
+        id: model,
+        type: "language",
+        tags: ["tool-use", "reasoning"],
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      }],
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The resumed request is in flight, and the catalog that does not list
+      // xhigh has loaded: the turn read the model's levels from it first.
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,worker,gateway",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(
+        () => resumedRequests > 0 && trace().includes(`interactive model catalog lookup outcome=ready_hit model=${model}`),
+        "the resumed request in flight after the catalog loaded",
+      );
+
+      // Text typed into the running turn is steering: it joins the turn at
+      // once, and the launch effort check waits for a prompt that starts one.
+      await active.sendText(steering);
+      await waitForCondition(() => trace().includes("event=prompt_steering_consumed"), "the steering joining the resumed turn");
+      await active.waitForReplyAndTurnEnd("STEERED_REPLY_4448", TIMEOUT);
+      expect(steeredBodies).toHaveLength(1);
+      expect(await active.captureFullScrollback()).not.toContain("is not available for model");
+
+      // The next prompt starts a turn, so it meets the check.
+      await active.sendText(next);
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
+      expect(gateway.requests.filter((request) => request.body.includes(next))).toEqual([]);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
