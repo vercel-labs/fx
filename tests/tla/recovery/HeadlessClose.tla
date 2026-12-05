@@ -74,7 +74,9 @@ Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "no_latch", "latch_skips_record_only", "replay_skips_hold",
          "exit_checks_latch_only", "eof_skips_claim", "review_skips_hold",
          "hook_skips_hold", "tool_send_skips_hold", "late_end_skips_hold",
-         "close_skips_stop", "stopped_tool_saves", "chain_skips_hold"}
+         "close_skips_stop", "stopped_tool_saves", "chain_skips_hold",
+         "no_cancel_mark", "close_ignores_cancel", "ack_before_durable",
+         "mark_not_synced", "late_cancel_marks"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -103,7 +105,16 @@ VARIABLES
     endedIn,  \* the phase the process was in when it ended
     procs,    \* the running tools' processes, such as a shell command:
               \* "none", "running", or "stopped" by the close
-    stopRan   \* the close stopped every process fx started
+    stopRan,  \* the close stopped every process fx started
+    \* The person's cancel of the running turn:
+    \* - asked: fx has the cancel in memory (the turn's cancel flag);
+    \* - mark: the turn's cancel mark in the log: "none", "written" (in the
+    \*   kernel, which a kill keeps and a power loss can lose), or "synced";
+    \* - acked: fx told the person that the turn is cancelled;
+    \* - atSave: the cancel was asked when the close's save ran;
+    \* - slow: the close could not save the mark within its shared wait;
+    \* - badClean: a close wrote a clean record after the cancel was asked.
+    cn
 
 \* The steps beside the turn's sends and tools.
 beside == <<hooked, reviewed>>
@@ -114,11 +125,16 @@ Chain == 2
 \* The processes fx started, and the close's stop of them.
 processes == <<procs, stopRan>>
 
+OldVars == <<phase, sent, turn, rec, closed, replayed, taken, claimed, closing,
+             stepped, ended, endedIn, beside, processes>>
 vars == <<phase, sent, turn, rec, closed, replayed, taken, claimed, closing,
-          stepped, ended, endedIn, beside, processes>>
+          stepped, ended, endedIn, beside, processes, cn>>
 
 Phases == {"idle", "send", "refused", "reply", "tool", "tooldone", "done"}
-Ends == {"no", "int", "term", "hup", "eof", "kill", "exit"}
+Ends == {"no", "int", "term", "hup", "eof", "kill", "power", "exit"}
+Marks == {"none", "written", "synced"}
+NoCancel == [asked |-> FALSE, mark |-> "none", acked |-> FALSE, atSave |-> FALSE,
+             slow |-> FALSE, badClean |-> FALSE]
 
 \* The ends a host treats as a close under this change.
 CloseEnds == IF Host = "ask" THEN {"term", "hup"} ELSE {"int", "term", "hup", "eof"}
@@ -156,6 +172,8 @@ TypeOK ==
     /\ reviewed \in BOOLEAN
     /\ procs \in {"none", "running", "stopped"}
     /\ stopRan \in BOOLEAN
+    /\ cn \in [asked: BOOLEAN, mark: Marks, acked: BOOLEAN, atSave: BOOLEAN,
+              slow: BOOLEAN, badClean: BOOLEAN]
 
 Init ==
     /\ phase = "idle"
@@ -174,6 +192,7 @@ Init ==
     /\ reviewed = FALSE
     /\ procs = "none"
     /\ stopRan = FALSE
+    /\ cn = NoCancel
 
 \* What a send of `kind` needs: "next" is the turn's next request, and
 \* "replay" the same request sent again after the gateway refused its
@@ -211,6 +230,7 @@ SendModel(kind) ==
     /\ ended = "no"
     /\ ~claimed
     /\ ~SendHeld(kind)
+    /\ ~cn.asked
     /\ CanSend(kind)
     /\ hooked = Chain
     /\ phase' = "send"
@@ -222,7 +242,7 @@ SendModel(kind) ==
     /\ stepped' = (stepped \/ Closing)
     /\ hooked' = 0
     /\ reviewed' = FALSE
-    /\ UNCHANGED <<taken, claimed, closing, ended, endedIn, processes>>
+    /\ UNCHANGED <<taken, claimed, closing, ended, endedIn, processes, cn>>
 
 \* The next hook of the turn's coming step runs: PreModelRequest before a
 \* send, and PostModelRequest and PreToolUse before the reply's tools.
@@ -235,7 +255,7 @@ Hook ==
     /\ hooked' = hooked + 1
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, ended, endedIn, reviewed, processes>>
+                   closing, ended, endedIn, reviewed, processes, cn>>
 
 \* auto mode sends the reply's tools to the safety review, a model request
 \* of its own that keeps no record, after their hooks ran.
@@ -249,7 +269,7 @@ Review ==
     /\ reviewed' = TRUE
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, ended, endedIn, hooked, processes>>
+                   closing, ended, endedIn, hooked, processes, cn>>
 
 \* The gateway refuses the request's sign-in, once for each request: a
 \* refresh gets a new one, and the turn sends the same request again. The
@@ -260,7 +280,7 @@ Refuse ==
     /\ ~replayed
     /\ phase' = "refused"
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside, processes>>
+                   stepped, ended, endedIn, beside, processes, cn>>
 
 \* The reply arrives, and the write that saves it clears the record, unless
 \* the request was closed: then the clean record stays.
@@ -270,13 +290,14 @@ Respond ==
     /\ phase' = "reply"
     /\ rec' = IF closed THEN rec ELSE "none"
     /\ UNCHANGED <<sent, turn, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside, processes>>
+                   stepped, ended, endedIn, beside, processes, cn>>
 
 \* The reply's tools start. Some run a process of their own, as a shell
 \* command does; others run in fx, as web_fetch does.
 StartTools ==
     /\ ended = "no"
     /\ ~Held
+    /\ ~cn.asked
     /\ phase = "reply"
     /\ reviewed
     /\ phase' = "tool"
@@ -285,7 +306,7 @@ StartTools ==
     /\ reviewed' = FALSE
     /\ procs' \in {"none", "running"}
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   ended, endedIn, stopRan>>
+                   ended, endedIn, stopRan, cn>>
 
 \* A running tool sends a request of its own: web_fetch resolves and
 \* connects past `net_proxy.open`, and each lookup and connect holds.
@@ -296,7 +317,7 @@ ToolSend ==
     /\ ~(Held /\ Bug # "tool_send_skips_hold")
     /\ stepped' = (stepped \/ Closing)
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, ended, endedIn, beside, processes>>
+                   closing, ended, endedIn, beside, processes, cn>>
 
 \* After the close's save, a cancel can still reach the turn, a client's
 \* `session/cancel` or Esc, or the turn can fail, as an open that walked
@@ -312,7 +333,7 @@ LateEnd ==
     /\ rec' = "none"
     /\ stepped' = TRUE
     /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing,
-                   ended, endedIn, beside, processes>>
+                   ended, endedIn, beside, processes, cn>>
 
 \* The tools end, and their results are saved. A tool can end on its own
 \* after the close's save, until the close stops its process. One whose
@@ -328,23 +349,25 @@ ToolsEnd ==
     /\ phase' = "tooldone"
     /\ procs' = IF procs = "running" THEN "none" ELSE procs
     /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
-                   stepped, ended, endedIn, beside, stopRan>>
+                   stepped, ended, endedIn, beside, stopRan, cn>>
 
-\* The turn ends and is committed.
+\* The turn ends and is committed. A cancel wins over a turn that has not
+\* ended yet.
 Finish ==
     /\ ended = "no"
+    /\ ~cn.asked
     /\ phase = "tooldone"
     /\ phase' = "done"
     /\ turn' = "done"
     /\ rec' = "none"
     /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing, stepped,
-                   ended, endedIn, beside, processes>>
+                   ended, endedIn, beside, processes, cn>>
 
 End(how) ==
     /\ ended' = how
     /\ endedIn' = phase
     /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing, stepped,
-                   beside, processes>>
+                   beside, processes, cn>>
 
 \* The running turn is cancelled, as Esc does: it is committed `cancel`
 \* and its record is cleared.
@@ -381,19 +404,32 @@ Closes(how) ==
 Take(how) ==
     /\ taken' = how
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, claimed, closing,
-                   stepped, ended, endedIn, beside, processes>>
+                   stepped, ended, endedIn, beside, processes, cn>>
+
+\* Whether the close honors a cancel that came first. no_cancel_mark is fx
+\* today, which has no cancel mark; close_ignores_cancel is a design whose
+\* close saves the turn as closed anyway.
+Honors == cn.asked /\ Bug \notin {"no_cancel_mark", "close_ignores_cancel"}
 
 \* The closer thread's first step: `closeActive` saves the request in
 \* flight marked clean and closes it, and sets the latch. The turn stays
-\* open.
+\* open. For a turn the person cancelled, the close saves the cancel's mark
+\* and syncs it instead, within one wait of at most a second shared by every
+\* cancelled turn, and writes no clean record (Honors). A disk that does not
+\* take the mark within that wait leaves it unsaved (slow).
 CloseSave ==
     /\ ended = "no"
     /\ taken # "no"
     /\ closing = "no"
-    /\ rec' = IF InFlight /\ SavesRecords /\ Bug # "close_skips_save"
+    /\ rec' = IF ~Honors /\ InFlight /\ SavesRecords /\ Bug # "close_skips_save"
                  THEN "clean" ELSE rec
     /\ closed' = (closed \/ InFlight)
     /\ closing' = taken
+    /\ \E slow \in (IF Honors /\ turn = "open" /\ cn.mark # "synced" THEN BOOLEAN ELSE {FALSE}) :
+         cn' = [cn EXCEPT !.mark = IF Honors /\ turn = "open" /\ ~slow THEN "synced" ELSE @,
+                          !.slow = slow,
+                          !.atSave = cn.asked,
+                          !.badClean = @ \/ (cn.asked /\ rec' = "clean" /\ rec # "clean")]
     /\ UNCHANGED <<phase, sent, turn, replayed, taken, claimed, stepped, ended,
                    endedIn, beside, processes>>
 
@@ -409,7 +445,7 @@ CloseStop ==
     /\ stopRan' = TRUE
     /\ procs' = IF procs = "running" /\ Bug # "close_skips_stop" THEN "stopped" ELSE procs
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, stepped, ended, endedIn, beside>>
+                   closing, stepped, ended, endedIn, beside, cn>>
 
 \* The closer's last step, after the stop: fx ends by the signal.
 CloseExit ==
@@ -419,7 +455,7 @@ CloseExit ==
     /\ ended' = closing
     /\ endedIn' = phase
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
-                   closing, stepped, beside, processes>>
+                   closing, stepped, beside, processes, cn>>
 
 \* eof_skips_claim plants `fx acp` before this change: its end of input
 \* closes on the reader's own thread without the closer's claim, so after
@@ -429,14 +465,109 @@ UnclaimedEofEnd ==
     /\ UNCHANGED turn
     /\ End("eof")
 
+-----------------------------------------------------------------------------
+(* The person's cancel, from the ask to its end (design_a).               *)
+
+\* The person cancels: Esc, `session/cancel`, or `fx ask`'s Ctrl+C. fx has
+\* it in memory only. No new step starts from here.
+CancelAsk ==
+    /\ ended = "no"
+    /\ Policy = "design_a"
+    /\ Running
+    /\ ~claimed
+    /\ ~cn.asked
+    /\ cn' = [cn EXCEPT !.asked = TRUE]
+    /\ UNCHANGED OldVars
+
+\* `session/cancel` comes on the client's input, so not after its end.
+ClientCancel ==
+    /\ Host = "acp"
+    /\ taken # "eof"
+    /\ CancelAsk
+
+\* What fx counts as the mark being durable. mark_not_synced plants a mark
+\* that fx writes as a plain line and never syncs.
+Durable(m) == IF Bug = "mark_not_synced" THEN m # "none" ELSE m = "synced"
+
+\* fx writes the cancel's mark into the open turn, as one line of its log.
+\* The thread that took the cancel (the ACP reader, the TUI's input, or
+\* `fx ask`'s signal handler) only sets the flag and wakes the cancel
+\* marker, a thread of its own that does the write and the sync, so no
+\* input path waits on the disk. It is neither a send nor a tool start, so
+\* the close's latch does not stop it. A cancel that came after the close's
+\* save gets no mark: the close already left the turn open for the next
+\* launch (CloseResumes). late_cancel_marks plants a marker that marks it
+\* anyway.
+MarkWrite ==
+    /\ ended = "no"
+    /\ cn.asked
+    /\ cn.mark = "none"
+    /\ turn = "open"
+    /\ Bug # "no_cancel_mark"
+    /\ ~Closing \/ cn.atSave \/ Bug = "late_cancel_marks"
+    /\ cn' = [cn EXCEPT !.mark = "written"]
+    /\ UNCHANGED OldVars
+
+\* The same append syncs the mark before it returns.
+MarkSync ==
+    /\ ended = "no"
+    /\ cn.mark = "written"
+    /\ Bug # "mark_not_synced"
+    /\ cn' = [cn EXCEPT !.mark = "synced"]
+    /\ UNCHANGED OldVars
+
+\* fx tells the person that the turn is cancelled: only once the mark is
+\* durable. ack_before_durable plants a notice that comes before it.
+AckCancel ==
+    /\ ended = "no"
+    /\ cn.asked
+    /\ ~cn.acked
+    /\ turn = "open"
+    /\ Bug # "no_cancel_mark"
+    /\ Bug = "ack_before_durable" \/ Durable(cn.mark)
+    /\ cn' = [cn EXCEPT !.acked = TRUE]
+    /\ UNCHANGED OldVars
+
+\* The turn's thread ends the turn as cancelled (`turn_interrupted` with
+\* reason `cancel`, which the log syncs), after its mark. fx answers the
+\* prompt `cancelled` then. The latch does not stop it: it is neither a
+\* send nor a tool start.
+CancelCommit ==
+    /\ ended = "no"
+    /\ cn.asked
+    /\ Running
+    /\ Bug = "no_cancel_mark" \/ Durable(cn.mark)
+    \* Once the close saved, the turn's end holds (LateEnd).
+    /\ ~(Held /\ Bug # "late_end_skips_hold")
+    /\ phase' = "done"
+    /\ turn' = "cancelled"
+    /\ rec' = "none"
+    /\ cn' = [cn EXCEPT !.acked = TRUE]
+    \* The cancel stops the turn's running tool before its end.
+    /\ procs' = IF procs = "running" THEN "none" ELSE procs
+    /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing, stepped,
+                   ended, endedIn, beside, stopRan>>
+
+\* The power goes off: fx dies, and what the log had not synced is lost. A
+\* turn's end is synced when it is written; a mark only once it is synced.
+\* Other unsynced lines can be lost too, which only makes a close read as a
+\* death; that is outside this model's rules.
+PowerEnd ==
+    /\ cn' = [cn EXCEPT !.mark = IF @ = "synced" THEN "synced" ELSE "none"]
+    /\ ended' = "power"
+    /\ endedIn' = phase
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped, beside, processes>>
+
 \* What fx does for `how`, the signal or the end of input, while it runs.
 \* Once the closer took a close, a second close, a signal or the end of
 \* input, changes nothing: the end of input takes the same claim
 \* (`closer.claimClose`).
 Signal(how) ==
     /\ ended = "no"
-    /\ (taken # "no" => how = "kill" \/ (how = "eof" /\ Bug = "eof_skips_claim"))
+    /\ (taken # "no" => how \in {"kill", "power"} \/ (how = "eof" /\ Bug = "eof_skips_claim"))
     /\ CASE how = "kill" -> DieEnd(how)
+         [] how = "power" -> PowerEnd
          [] taken # "no" -> UnclaimedEofEnd
          \* The host's exit claimed the end: the handler ends fx by the
          \* signal at once, as the signal's own action would.
@@ -448,12 +579,14 @@ Signal(how) ==
               IF Host = "ask"
               THEN IF how \in {"int", "term"} THEN CancelEnd(how) ELSE DieEnd(how)
               ELSE IF how = "eof" THEN CancelEnd(how) ELSE DieEnd(how)
+         \* `fx ask`'s Ctrl+C is the person's cancel.
+         [] Host = "ask" /\ how = "int" /\ Policy = "design_a" -> CancelAsk
          [] Host = "ask" /\ how = "int" -> CancelEnd(how)
          [] Policy = "design_b" /\ Host = "ask" -> CancelKeepingRecordEnd(how)
          [] Host = "acp" /\ how = "eof" /\ Bug = "eof_cancels" -> CancelEnd(how)
 
-HostSignals == IF Host = "ask" THEN {"int", "term", "hup", "kill"}
-               ELSE {"int", "term", "hup", "eof", "kill"}
+HostSignals == IF Host = "ask" THEN {"int", "term", "hup", "kill", "power"}
+               ELSE {"int", "term", "hup", "eof", "kill", "power"}
 
 \* The turn ended or never started: the host claims the end of fx before
 \* it gives the signals back. Once the handler took a close signal the
@@ -467,7 +600,7 @@ ClaimExit ==
     /\ IF Bug = "exit_checks_latch_only" THEN ~Closing ELSE taken = "no"
     /\ claimed' = TRUE
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, closing,
-                   stepped, ended, endedIn, beside, processes>>
+                   stepped, ended, endedIn, beside, processes, cn>>
 
 \* The claim is the host's, and fx ends normally.
 Exit ==
@@ -491,6 +624,11 @@ Next ==
     \/ ToolsEnd
     \/ Finish
     \/ \E how \in HostSignals : Signal(how)
+    \/ ClientCancel
+    \/ MarkWrite
+    \/ MarkSync
+    \/ AckCancel
+    \/ CancelCommit
     \/ CloseSave
     \/ CloseStop
     \/ CloseExit
@@ -510,7 +648,7 @@ CloseResumes ==
 \* A close is never counted as a death, so it never brings the crash
 \* guard's question.
 NoFalseCrash ==
-    ended \in CloseEnds => rec # "send"
+    ended \in CloseEnds => (rec # "send" \/ cn.mark # "none" \/ cn.slow)
 
 \* Once the close has saved the turn, the turn takes no new step: no send,
 \* the auth replay, the safety review, and a running tool's own included,
@@ -532,7 +670,7 @@ KillCounts ==
 
 \* A turn that ended stays ended.
 DoneStays ==
-    endedIn = "done" => turn = "done"
+    endedIn = "done" => turn \in {"done", "cancelled"}
 
 \* A close leaves no process of a running tool behind: what a command
 \* would do after the save never happens.
@@ -548,5 +686,30 @@ StoppedToolUnsaved ==
 \* ends by that signal or by a kill, never by the host's own exit, even
 \* when the turn ended before the save.
 OneEnd ==
-    (taken # "no" /\ ended # "no") => ended \in {taken, "kill"}
+    (taken # "no" /\ ended # "no") => ended \in {taken, "kill", "power"}
+
+\* The next launch continues the turn: it is open in the log and carries no
+\* cancel mark. A launch ends a turn that carries the mark as cancelled.
+Continued == ended # "no" /\ turn = "open" /\ cn.mark = "none"
+
+\* Once fx told the person that the turn is cancelled, no later launch
+\* continues it, whatever ended fx: a close, the end of input, a kill, or
+\* a power loss.
+CancelKept ==
+    cn.acked => ~Continued
+
+\* A close after the cancel finishes the cancel's record, so no later launch
+\* continues the turn, even when fx never got to tell the person. The known
+\* limit: a disk that does not take the mark within the close's wait.
+CloseKeepsCancel ==
+    (cn.atSave /\ ended \in CloseEnds /\ ~cn.slow) => ~Continued
+
+\* A close never writes a clean record for a turn the person cancelled.
+NoCleanAfterCancel ==
+    ~cn.badClean
+
+\* A cancel that comes after the close's save loses to the close: the turn
+\* gets no mark, so the next launch continues it.
+LateCancelLoses ==
+    (Closing /\ ~cn.atSave) => cn.mark = "none"
 =============================================================================
