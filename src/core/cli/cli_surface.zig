@@ -1237,7 +1237,7 @@ test "the catalog hang-up watch ends as soon as its request returns, and leaves 
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // The test runner's stdout is a pipe, never a terminal that hung up.
     var watch: CatalogHangupWatch = .{};
-    var future = try io_mod.getIo().concurrent(CatalogHangupWatch.run, .{&watch});
+    var future = try io_mod.getIo().concurrent(CatalogHangupWatch.watchStdout, .{&watch});
     watch.done.set(io_mod.getIo());
     future.await(io_mod.getIo());
     try std.testing.expect(!watch.hung_up.load(.seq_cst));
@@ -1578,7 +1578,7 @@ const CatalogHangupWatch = struct {
 
     const check_interval_ms = 50;
 
-    fn run(self: *CatalogHangupWatch) void {
+    fn watchStdout(self: *CatalogHangupWatch) void {
         const io = io_mod.getIo();
         while (true) {
             login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
@@ -1754,7 +1754,7 @@ fn activateProviderSelectionFallible(
     var hangup_watch: CatalogHangupWatch = .{};
     var hangup_future: ?std.Io.Future(void) = null;
     if (comptime !builtin.single_threaded) {
-        hangup_future = io_mod.getIo().concurrent(CatalogHangupWatch.run, .{&hangup_watch}) catch null;
+        hangup_future = io_mod.getIo().concurrent(CatalogHangupWatch.watchStdout, .{&hangup_watch}) catch null;
     }
     const fetch_result = model_catalog.fetchWithPublicFallback(catalog_provider, alloc, .{
         .access = if (cfg.auth_mode == .host_managed)
