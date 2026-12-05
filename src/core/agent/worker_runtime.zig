@@ -6204,6 +6204,40 @@ test "a copied start event keeps the leader's unmasked arguments, and a failed c
     }
 }
 
+test "a copied preview row keeps what the subagent call's result says" {
+    const alloc = std.testing.allocator;
+    var roster = [_][]const u8{"reviewer"};
+    const event: types.ToolLifecycleEvent = .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "child" },
+        .text = "Busy subagent",
+        .subagent_preview = .{
+            .kind = .failed,
+            .error_code = "child_busy",
+            .subagent = .{
+                .ok = false,
+                .roster = &roster,
+                .status = .{ .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+            },
+        },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const preview = copy.progress.subagent_preview orelse return error.TestExpectedPreview;
+    try std.testing.expectEqual(types.ToolOutcomeKind.failed, preview.kind);
+    try std.testing.expectEqualStrings("child_busy", preview.error_code orelse "");
+    const subagent = preview.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqualStrings("reviewer", subagent.roster.?[0]);
+    try std.testing.expectEqualStrings("openai/gpt-5.5", subagent.status.?.model);
+    // A copy, so the push may free the event's own bytes.
+    try std.testing.expect(preview.error_code.?.ptr != event.progress.subagent_preview.?.error_code.?.ptr);
+    try std.testing.expect(subagent.roster.?[0].ptr != roster[0].ptr);
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
 test "a copied streamed row keeps the tool the model invoked and the provider's label, masked and the leader's own" {
     const alloc = std.testing.allocator;
     const event: types.ToolLifecycleEvent = .{ .provisional = .{

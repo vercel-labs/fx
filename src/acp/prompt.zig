@@ -10312,6 +10312,81 @@ test "a streamed row's provider label and invoked tool reach only the client tha
     ++ "\n", owner);
 }
 
+// Pins what a finished subagent call's result says when fx's terminal shows it
+// before fx settles the call's end: only the client that lists
+// `sh.fx/toolPresentation` gets it in `preview`, with the result's error code
+// as the result writes it; the other client keeps its bytes.
+test "a subagent call's preview reaches only the client that lists sh.fx/toolPresentation" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+    session.members.items[session.members.items.len - 1].extensions = sh_fx.Set.initMany(&.{.tool_call});
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const previews = [_]struct { id: []const u8, arguments: []const u8, preview: types.SubagentPreview }{
+        .{ .id = "call_1", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}", .preview = .{ .kind = .failed, .error_code = "child_busy", .subagent = .{ .ok = false } } },
+        .{ .id = "call_2", .arguments = "{\"action\":\"message\",\"agent\":\"builder\",\"message\":\"Build it\"}", .preview = .{ .kind = .completed, .subagent = .{
+            .ok = true,
+            .pending = true,
+            .status = .{ .model = "openai/gpt-5.5", .effort = .auto, .input_tokens = 0, .context_window = null },
+        } } },
+    };
+    for (previews) |end| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "subagent",
+            .activity_kind = .subagent,
+            .arguments_json = end.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .progress = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .text = "subagent",
+            .subagent_preview = end.preview,
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"preview":{"kind":"failed","errorCode":"child_busy","subagent":{"ok":false}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"preview":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}
+    ++ "\n", owner);
+}
+
 /// What a client that joins a card's result text in order reads in `wire` for `call_id`: the
 /// parts' frames, the text they hold (owned), and whether the last part ended the text. No
 /// frame passes the 8 MiB of fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig).

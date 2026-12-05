@@ -394,6 +394,19 @@ test "sh-fx.md and its schema name every kind, reason and cause of a tool card's
     }
 }
 
+// A client words a subagent call's failed row from the result's error code,
+// as fx's terminal does (`subagentFailureLabel`), so the spec and its schema
+// name each code that changes the row.
+test "sh-fx.md and its schema name each subagent error code that changes a row" {
+    const spec = @embedFile("../spec/sh-fx.md");
+    const schema = @embedFile("../spec/sh-fx.schema.json");
+    for ([_][]const u8{ "child_busy", "feedback_capacity", "operation_conflict", "override_after_create", "child_cancelled", "child_interrupted", "child_lost" }) |code| {
+        var quoted: [64]u8 = undefined;
+        if (std.mem.find(u8, spec, try std.mem.print(&quoted, "`{s}`", .{code})) == null) return error.TestUnexpectedResult;
+        if (std.mem.find(u8, schema, code) == null) return error.TestUnexpectedResult;
+    }
+}
+
 /// `snake_name` in camelCase, as `sh.fx` names its values: `timed_out` is `timedOut`.
 fn camelName(arena: Allocator, snake_name: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;

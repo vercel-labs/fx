@@ -4171,6 +4171,38 @@ test "subagent completion preview updates progress without publishing a terminal
     }
 }
 
+// A front end words a subagent call's preview row from what its result says,
+// as core does: the result's kind, its error code as the result writes it,
+// and what it says of the subagent, with the subagent's status.
+test "a subagent call's preview carries what its result says for front ends" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const call = ToolCall{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}" };
+    const status: types.SubagentStatus = .{ .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 };
+    const cases = [_]struct { result: ToolExecutionResult, kind: types.ToolOutcomeKind, error_code: ?[]const u8 = null, ok: ?bool, delivery: ?types.SteeringDelivery = null, status: bool = false }{
+        .{ .result = .{ .model_output = "{\"ok\":true,\"delivery\":\"queued\"}" }, .kind = .completed, .ok = true, .delivery = .queued },
+        .{ .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\"}" }, .kind = .failed, .error_code = "child_busy", .ok = false },
+        .{ .result = .{ .model_output = "{\"ok\":true,\"result\":\"done\",\"error_code\":null}", .subagent_completion = status }, .kind = .completed, .ok = true, .status = true },
+    };
+    for (cases) |case| {
+        const before = capture.events.items.len;
+        try std.testing.expectEqual(true, try publishSubagentCompletionPreview(&hooks, arena, 3, call, case.result, &.{}));
+        const preview = capture.events.items[before].progress.subagent_preview orelse return error.TestExpectedPreview;
+        try std.testing.expectEqual(case.kind, preview.kind);
+        try std.testing.expectEqualStrings(case.error_code orelse "", preview.error_code orelse "");
+        try std.testing.expectEqual(case.error_code == null, preview.error_code == null);
+        const subagent = preview.subagent orelse return error.TestExpectedSubagentFacts;
+        try std.testing.expectEqual(case.ok, subagent.ok);
+        try std.testing.expectEqual(case.delivery, subagent.delivery);
+        try std.testing.expectEqual(case.status, subagent.status != null);
+    }
+}
+
 test "a subagent row reads its result without keeping a parse of it in the turn" {
     const note = text_utils.repeat("a line\\n", 4096);
     const call = ToolCall{

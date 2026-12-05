@@ -383,6 +383,18 @@ pub const SubagentOutcomeFacts = struct {
     status: ?SubagentStatus = null,
 };
 
+/// What a finished `subagent` call's result says when core shows it before it
+/// settles the call's end (`publishSubagentCompletionPreview`), for a front end
+/// that words the row itself.
+pub const SubagentPreview = struct {
+    /// `completed` or `failed`, as the call's result says.
+    kind: ToolOutcomeKind,
+    /// The result's `error_code`, as the result writes it, when it has one.
+    error_code: ?[]const u8 = null,
+    /// What the result says, with the subagent's status when its turn ended.
+    subagent: ?SubagentOutcomeFacts = null,
+};
+
 /// The MCP server a call's tool is on, by its configured name, and the tool's
 /// own name on it, before fx gives it an alias such as `mcp_slack_read`.
 pub const McpToolName = struct {
@@ -510,6 +522,10 @@ pub const ToolLifecycleEvent = union(enum) {
     progress: struct {
         id: ToolLifecycleId,
         text: []const u8,
+        /// What a finished `subagent` call's result says, when this row
+        /// shows it before core settles the call's end. Borrowed for this
+        /// push only.
+        subagent_preview: ?SubagentPreview = null,
     },
     terminal: struct {
         id: ToolLifecycleId,
