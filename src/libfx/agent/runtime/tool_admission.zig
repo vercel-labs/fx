@@ -11,6 +11,7 @@ const workspace_path = @import("shared").workspace_path;
 const debug_trace = @import("shared").debug_trace;
 const file_mutation_contract = @import("../../tools/tools.zig").file_mutation_contract;
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
+const file_mutation_preparation = @import("../file_mutation_preparation.zig");
 const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
@@ -831,7 +832,7 @@ test "the same action is reviewed again after an unavailable review until the tu
 /// canonical external file action rather than the provider's tool-call ID.
 pub const TurnFileMutationDenials = struct {
     identities: std.ArrayList(
-        tooling_tool_admission.FileMutationActionIdentity,
+        file_mutation_preparation.FileMutationActionIdentity,
     ) = .empty,
 
     pub noinline fn deinit(self: *TurnFileMutationDenials, alloc: Allocator) void {
@@ -842,7 +843,7 @@ pub const TurnFileMutationDenials = struct {
     pub fn rememberHumanDenial(
         self: *TurnFileMutationDenials,
         alloc: Allocator,
-        identity: tooling_tool_admission.FileMutationActionIdentity,
+        identity: file_mutation_preparation.FileMutationActionIdentity,
         outcome: command_admission.PermissionOutcome,
     ) Allocator.Error!void {
         const reason = outcome.denial_reason orelse
@@ -854,7 +855,7 @@ pub const TurnFileMutationDenials = struct {
 
     pub fn preservedOutcome(
         self: TurnFileMutationDenials,
-        identity: tooling_tool_admission.FileMutationActionIdentity,
+        identity: file_mutation_preparation.FileMutationActionIdentity,
     ) ?command_admission.PermissionOutcome {
         for (self.identities.items) |denied| {
             if (denied.eql(identity)) {
@@ -974,7 +975,7 @@ pub fn requestPreparedFileMutationPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
-    prepared: *tooling_tool_admission.PreparedFileMutationCall,
+    prepared: *file_mutation_preparation.PreparedFileMutationCall,
     review_turn: review_contract.ReviewTurnContext,
     mode: PermissionMode,
     local_grants: []const PermissionGrant,
@@ -1279,7 +1280,7 @@ pub noinline fn recordFailedToolCall(
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
-    const Identity = tooling_tool_admission.FileMutationActionIdentity;
+    const Identity = file_mutation_preparation.FileMutationActionIdentity;
     const action_a: Identity = .{
         .kind = .write,
         .target_hash = @splat(1),
@@ -1310,6 +1311,10 @@ test "turn file mutation denial follows canonical action rather than call identi
 }
 
 test "preserved external file denial stops equivalent retry before effects or disclosure" {
+    // The fake host prepares the changes; the host's own preparation of the
+    // same calls is twinned in src/host/permissions/permission_targets_twins.zig.
+    const fake_disk = @import("tests/fake_disk.zig");
+    var fake_host: u8 = 0;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1334,7 +1339,8 @@ test "preserved external file denial stops equivalent retry before effects or di
         .{target},
     );
 
-    var first = switch (try tooling_tool_admission.prepareFileMutationCall(
+    var first = switch (try fake_disk.prepareFileMutationCall(
+        &fake_host,
         arena,
         .{
             .id = "first-call-id",
@@ -1346,12 +1352,13 @@ test "preserved external file denial stops equivalent retry before effects or di
             .workspace_root = workspace,
         },
     )) {
-        .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .tool_failure, .target_resolution_failure => return error.TestExpectedPreparedFileMutation,
         .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer first.deinit(arena);
-    var retry = switch (try tooling_tool_admission.prepareFileMutationCall(
+    var retry = switch (try fake_disk.prepareFileMutationCall(
+        &fake_host,
         arena,
         .{
             .id = "different-call-id",
@@ -1363,12 +1370,13 @@ test "preserved external file denial stops equivalent retry before effects or di
             .workspace_root = workspace,
         },
     )) {
-        .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .tool_failure, .target_resolution_failure => return error.TestExpectedPreparedFileMutation,
         .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer retry.deinit(arena);
-    var changed = switch (try tooling_tool_admission.prepareFileMutationCall(
+    var changed = switch (try fake_disk.prepareFileMutationCall(
+        &fake_host,
         arena,
         .{
             .id = "changed-call-id",
@@ -1380,7 +1388,7 @@ test "preserved external file denial stops equivalent retry before effects or di
             .workspace_root = workspace,
         },
     )) {
-        .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .tool_failure, .target_resolution_failure => return error.TestExpectedPreparedFileMutation,
         .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
@@ -1415,7 +1423,7 @@ test "preserved external file denial stops equivalent retry before effects or di
 }
 
 test "turn file mutation denial state is local and does not retain approvals" {
-    const Identity = tooling_tool_admission.FileMutationActionIdentity;
+    const Identity = file_mutation_preparation.FileMutationActionIdentity;
     const action_a: Identity = .{
         .kind = .write,
         .target_hash = @splat(1),

@@ -54,4 +54,5 @@ pub const runtime_vision_contracts = @import("runtime/vision_contracts.zig");
 pub const runtime_vision_executor = @import("runtime/vision_executor.zig");
 pub const stream_provider = @import("stream_provider.zig");
 pub const tool_preparation = @import("tool_preparation.zig");
+pub const file_mutation_preparation = @import("file_mutation_preparation.zig");
 pub const worker_runtime = @import("worker_runtime.zig");

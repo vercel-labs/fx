@@ -14,6 +14,7 @@ const command_effect = @import("../../core/shell_command/command_effect.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
+const file_mutation_preparation = @import("../../libfx/lib.zig").file_mutation_preparation;
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const io_mod = @import("shared").io;
 const model_context_encoding = @import("shared").model_context_encoding;
@@ -267,113 +268,13 @@ const FileMutationPreflightRequest = struct {
     hook_allows: bool = false,
 };
 
-const FileMutationPreparationRequest = struct {
-    tool_registry: tool_dispatch.Registry,
-    workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope = null,
-};
+const FileMutationPreparationRequest = file_mutation_preparation.FileMutationPreparationRequest;
 
-pub const PreparedFileMutationCall = struct {
-    call_id: []u8,
-    arguments_hash: types.ContentHash,
-    workspace_root: []u8,
-    input: file_mutation_contract.FileMutationInput,
-    targets: file_mutation_contract.ResolvedFileMutationTargets,
-    workspace_root_owned: bool = true,
-    call_id_owned: bool = true,
-    input_owned: bool = true,
+pub const PreparedFileMutationCall = file_mutation_preparation.PreparedFileMutationCall;
 
-    pub fn targetPath(self: PreparedFileMutationCall) []const u8 {
-        return self.targets.canonical_target_path;
-    }
+pub const FileMutationActionIdentity = file_mutation_preparation.FileMutationActionIdentity;
 
-    pub fn externalActionIdentity(
-        self: PreparedFileMutationCall,
-    ) ?FileMutationActionIdentity {
-        if (self.targets.anchor.scope != .external) return null;
-        return FileMutationActionIdentity.init(
-            self.targets.canonical_target_path,
-            self.input,
-        );
-    }
-
-    pub fn deinit(self: *PreparedFileMutationCall, alloc: Allocator) void {
-        if (self.input_owned) {
-            self.input.deinit(alloc);
-            self.input_owned = false;
-        }
-        self.targets.deinit(alloc);
-        if (self.call_id_owned) {
-            alloc.free(self.call_id);
-            self.call_id_owned = false;
-        }
-        if (self.workspace_root_owned) {
-            alloc.free(self.workspace_root);
-            self.workspace_root_owned = false;
-        }
-    }
-
-    fn takeInput(self: *PreparedFileMutationCall) file_mutation_contract.FileMutationInput {
-        std.debug.assert(self.input_owned);
-        self.input_owned = false;
-        return self.input;
-    }
-
-    fn takeTargets(self: *PreparedFileMutationCall) file_mutation_contract.ResolvedFileMutationTargets {
-        std.debug.assert(self.targets.owns_memory);
-        const targets = self.targets;
-        self.targets.relinquish();
-        return targets;
-    }
-};
-
-/// Canonical, provider-call-ID-independent identity for one external file
-/// mutation request. The fixed-size value is safe to retain for one agent turn
-/// without retaining decoded tool inputs or filesystem proof allocations.
-pub const FileMutationActionIdentity = struct {
-    kind: file_mutation_contract.Kind,
-    target_hash: types.ContentHash,
-    first_argument_hash: types.ContentHash,
-    second_argument_hash: types.ContentHash,
-
-    fn init(
-        canonical_target_path: []const u8,
-        input: file_mutation_contract.FileMutationInput,
-    ) FileMutationActionIdentity {
-        var identity: FileMutationActionIdentity = .{
-            .kind = std.meta.activeTag(input),
-            .target_hash = hashIdentityField(canonical_target_path),
-            .first_argument_hash = undefined,
-            .second_argument_hash = undefined,
-        };
-        switch (input) {
-            .write => |write| {
-                identity.first_argument_hash = hashIdentityField(write.content);
-                identity.second_argument_hash = hashIdentityField(
-                    "write-file-no-second-argument",
-                );
-            },
-            .edit => |edit| {
-                identity.first_argument_hash = hashIdentityField(edit.old_string);
-                identity.second_argument_hash = hashIdentityField(edit.new_string);
-            },
-        }
-        return identity;
-    }
-
-    pub fn eql(
-        a: FileMutationActionIdentity,
-        b: FileMutationActionIdentity,
-    ) bool {
-        return std.meta.eql(a, b);
-    }
-};
-
-fn hashIdentityField(value: []const u8) types.ContentHash {
-    var digest: types.ContentHash = undefined;
-    std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
-    return digest;
-}
+const hashIdentityField = file_mutation_preparation.hashIdentityField;
 
 const FileMutationPreparation = union(enum) {
     prepared: PreparedFileMutationCall,
@@ -385,12 +286,7 @@ const FileMutationPreparation = union(enum) {
     not_file_mutation,
 };
 
-pub const FileMutationExecutionPreparation = union(enum) {
-    prepared: PreparedFileMutationCall,
-    target_resolution_failure: []const u8,
-    tool_failure: []const u8,
-    not_file_mutation,
-};
+pub const FileMutationExecutionPreparation = file_mutation_preparation.FileMutationExecutionPreparation;
 
 const FileMutationDecodeResult = union(enum) {
     input: file_mutation_contract.FileMutationInput,
@@ -466,6 +362,16 @@ fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTarge
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
         else => try alloc.print("file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
+}
+
+/// Fills `Socket.prepare_file_mutation` for every fx host.
+pub fn prepareFileMutation(
+    _: *anyopaque,
+    alloc: Allocator,
+    call: ToolCall,
+    request: FileMutationPreparationRequest,
+) anyerror!FileMutationExecutionPreparation {
+    return prepareFileMutationCallForExecution(alloc, call, request);
 }
 
 pub fn prepareFileMutationCall(

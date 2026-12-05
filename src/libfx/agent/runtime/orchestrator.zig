@@ -44,6 +44,7 @@ const command_result_mapping = @import("../../tools/tools.zig").command_result_m
 const tooling_presentation = @import("../../tools/tools.zig").tool_presentation;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
+const file_mutation_preparation = @import("../file_mutation_preparation.zig");
 const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_args = @import("../../tools/tools.zig").tool_args;
 const hooks = @import("../../hooks/hooks.zig");
@@ -3388,7 +3389,7 @@ noinline fn preparedCandidateClassificationComplete(
 
 fn preparedFileMutationTargetMatches(
     maybe_preparation: ?*tool_preparation.Result,
-    prepared: tooling_tool_admission.PreparedFileMutationCall,
+    prepared: file_mutation_preparation.PreparedFileMutationCall,
 ) bool {
     const preparation = maybe_preparation orelse return false;
     return switch (preparation.*) {
@@ -3414,7 +3415,7 @@ const PreparedCallFreshness = enum {
 };
 
 fn fileMutationAdmissionFreshness(
-    admission: tooling_tool_admission.FileMutationExecutionPreparation,
+    admission: file_mutation_preparation.FileMutationExecutionPreparation,
     preparation: ?*tool_preparation.Result,
 ) PreparedCallFreshness {
     return switch (admission) {
@@ -12902,6 +12903,7 @@ fn processQueuedPromptLoop(
                     .workspace_root = config.workspace_root,
                     .access_scope = config.access_scope,
                     .target_resolver = deps.callTargetResolver(),
+                    .file_mutation_preparer = deps.fileMutationPreparer(),
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                     .cancel_flag = config.cancel_flag,
                     .classifiers = .{
@@ -14106,13 +14108,13 @@ fn processQueuedPromptLoop(
                 // missing registry entry keeps the contract's own failure path.
                 (deps.tool_registry.lookup(tool_call.name) == null or
                     deps.tool_registry.lookup(tool_call.name).?.executor_kind != .host);
-            var prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null;
+            var prepared_file_mutation: ?file_mutation_preparation.PreparedFileMutationCall = null;
             defer if (prepared_file_mutation) |*prepared| prepared.deinit(arena);
 
             const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
             fresh: {
-                const admission = tooling_tool_admission.prepareFileMutationCallForExecution(
+                const admission = deps.prepareFileMutation(
                     arena,
                     tool_call,
                     .{
@@ -16040,6 +16042,10 @@ test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_outp
 }
 
 test "file mutation execution freshness gives true reasons for host tools and decode failures" {
+    // The fake host prepares the changes; the host's own preparation of the
+    // same calls is twinned in src/host/permissions/permission_targets_twins.zig.
+    const fake_disk = @import("tests/fake_disk.zig");
+    var fake_host: u8 = 0;
     const builtin_tools = @import("../../../builtins/tools.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16084,7 +16090,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
         .irreversible_fn = HostHooks.irreversible,
     }};
 
-    const host_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+    const host_admission = try fake_disk.prepareFileMutationCall(&fake_host, arena, .{
         .id = "host_write",
         .name = "write_file",
         .arguments_json = "{\"path\":\"ignored.txt\"}",
@@ -16100,7 +16106,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
         host_reason.model_output,
     );
 
-    const parse_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+    const parse_admission = try fake_disk.prepareFileMutationCall(&fake_host, arena, .{
         .id = "bad_json",
         .name = "write_file",
         .arguments_json = "{",
@@ -16116,7 +16122,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
         parse_reason.model_output,
     );
 
-    const missing_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+    const missing_admission = try fake_disk.prepareFileMutationCall(&fake_host, arena, .{
         .id = "missing_edit",
         .name = "edit_file",
         .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",

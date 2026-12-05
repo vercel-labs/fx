@@ -14,7 +14,7 @@ const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
-const tool_admission = @import("../../../host/tools/tool_admission.zig");
+const file_mutation_preparation = @import("../file_mutation_preparation.zig");
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_preparation = @import("../tool_preparation.zig");
 const tool_contracts = @import("tool_contracts.zig");
@@ -321,7 +321,7 @@ pub const AgentRuntimeDeps = struct {
     check_tool_availability: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 = null,
     request_tool_permission: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: review_contract.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, revalidation: ?tool_contracts.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) anyerror!command_admission.PermissionOutcome,
     /// Admission consumes `prepared`; callers must not retry the same value through the raw callback.
-    request_prepared_file_mutation_permission: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: review_contract.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) anyerror!command_admission.PermissionOutcome = null,
+    request_prepared_file_mutation_permission: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *file_mutation_preparation.PreparedFileMutationCall, review_turn: review_contract.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) anyerror!command_admission.PermissionOutcome = null,
     resolve_tool_action_display_target: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 = null,
     resolve_command_placement: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?types.CommandPlacement = null,
     describe_tool_action: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
@@ -340,6 +340,11 @@ pub const AgentRuntimeDeps = struct {
     /// text the model reads and the text people see. Which paths and shells
     /// exist is host knowledge, so the engine never words these errors itself.
     /// Null, or a null answer, leaves the error as it is.
+    /// Prepares a typed file change (write_file, edit_file): decodes it and
+    /// walks its target on disk. The engine reads only the answer. Null leaves
+    /// a typed file change a legacy candidate in preparation and a tool
+    /// failure at execution.
+    prepare_file_mutation: ?file_mutation_preparation.PrepareFileMutationFn = null,
     describe_target_failure: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, err: anyerror) anyerror!?model_context_encoding.ModelAndDisplay = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
@@ -475,6 +480,24 @@ pub const AgentRuntimeDeps = struct {
     /// allocated once `emit` returns.
     pub fn emit(self: *const AgentRuntimeDeps, event: TurnEvent) !void {
         return self.emit_event(self.ctx, event);
+    }
+
+    /// The host's preparation of a typed file change, for the tool preparation.
+    pub fn fileMutationPreparer(self: *const AgentRuntimeDeps) ?tool_preparation.FileMutationPreparer {
+        const prepare = self.prepare_file_mutation orelse return null;
+        return .{ .ctx = self.ctx, .prepare = prepare };
+    }
+
+    /// The host's preparation of a typed file change before it runs.
+    pub fn prepareFileMutation(
+        self: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        call: ToolCall,
+        request: file_mutation_preparation.FileMutationPreparationRequest,
+    ) !file_mutation_preparation.FileMutationExecutionPreparation {
+        const prepare = self.prepare_file_mutation orelse
+            return .{ .tool_failure = try alloc.dupe(u8, "file changes are unavailable: this host prepares none") };
+        return prepare(self.ctx, alloc, call, request);
     }
 
     /// The host's words for an error its callback raised for a call's target.

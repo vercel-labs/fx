@@ -605,6 +605,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The host's words for an error its callback raised for a call's target.
     /// The engine tests' fake words none; a host test sets the host's own.
     target_failure_describer: @FieldType(AgentRuntimeDeps, "describe_target_failure") = null,
+    /// How the fake host prepares a typed file change.
+    file_mutation_preparer: @FieldType(AgentRuntimeDeps, "prepare_file_mutation") = fake_disk.prepareFileMutationCall,
     /// The call whose permission target fails, and with which error.
     permission_target_failure: ?struct { call_id: []const u8, err: anyerror } = null,
     tool_display_target: ?[]const u8 = null,
@@ -949,6 +951,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .permission_target_for_call = permissionTarget,
             .resolve_call_targets = self.call_target_resolver,
             .describe_target_failure = self.target_failure_describer,
+            .prepare_file_mutation = self.file_mutation_preparer,
             .execute_tool_call = execute,
             .start_workspace_capture = if (self.record_workspace_capture) startWorkspaceCapture else null,
             .publish_committed_file_handoff = publishCommittedFileHandoff,

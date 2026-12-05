@@ -14,6 +14,8 @@ const file_mutation_contract = @import("support.zig").file_mutation_contract;
 const types = @import("shared").types;
 const permissions = @import("../../../permissions/permissions.zig");
 const tool_preparation = @import("../../tool_preparation.zig");
+const file_mutation_preparation = @import("../../file_mutation_preparation.zig");
+const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
 const tool_args = @import("../../../tools/tools.zig").tool_args;
 const vision_contracts = @import("../vision_contracts.zig");
 const AccessScope = @import("../../../workspace/workspace.zig").AccessScope;
@@ -27,6 +29,12 @@ pub fn resolver() tool_preparation.TargetResolver {
 }
 
 const resolver_ctx: u8 = 0;
+
+/// A `tool_preparation.FileMutationPreparer` for tests that call the
+/// preparation functions directly.
+pub fn preparer() tool_preparation.FileMutationPreparer {
+    return .{ .ctx = @ptrCast(@constCast(&resolver_ctx)), .prepare = prepareFileMutationCall };
+}
 
 pub fn resolveCallTargets(
     _: *anyopaque,
@@ -300,4 +308,81 @@ pub fn evaluateFileMutation(
         &.{},
         local_grants,
     );
+}
+
+/// The stand-in for the host's preparation of a typed file change
+/// (`Socket.prepare_file_mutation`, `tool_admission.prepareFileMutation`):
+/// it decodes the call with its registered tool and walks the target as
+/// `prepareFileMutation` does. The result owns its memory in `alloc`.
+pub fn prepareFileMutationCall(
+    _: *anyopaque,
+    alloc: Allocator,
+    call: types.ToolCall,
+    request: file_mutation_preparation.FileMutationPreparationRequest,
+) anyerror!file_mutation_preparation.FileMutationExecutionPreparation {
+    const tool = request.tool_registry.lookup(call.name) orelse
+        return .{ .tool_failure = try alloc.dupe(u8, "file mutation tool is not registered") };
+    const kind: file_mutation_contract.Kind = switch (tool.executor_kind) {
+        .write_file => .write,
+        .edit_file => .edit,
+        .host => return .not_file_mutation,
+        else => return .{ .tool_failure = try alloc.dupe(u8, "unsupported file mutation tool") },
+    };
+    const take_input = tool.take_file_mutation_input_fn orelse
+        return .{ .tool_failure = try alloc.dupe(u8, "file mutation tool registration is missing canonical input ownership") };
+    const decode_ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
+    var input = switch (try tool.decode(decode_ctx, call.arguments_json)) {
+        .failure => |reason| return .{ .tool_failure = reason },
+        .input => |tool_input| blk: {
+            if (tool.validate) |validate| {
+                if (try validate(decode_ctx, tool_input)) |reason| {
+                    tool_input.deinit(alloc);
+                    return .{ .tool_failure = reason };
+                }
+            }
+            break :blk take_input(tool_input, alloc);
+        },
+    };
+    var input_owned = true;
+    defer if (input_owned) input.deinit(alloc);
+    if (std.meta.activeTag(input) != kind) {
+        return .{ .tool_failure = try alloc.dupe(u8, "file mutation tool registration returned mismatched input kind") };
+    }
+
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const walked = switch (try prepareFileMutation(scratch_state.allocator(), request.workspace_root, input)) {
+        .target_resolution_failure => |failure| return .{
+            .target_resolution_failure = try alloc.print("file mutation target resolution failed: {s}", .{@tagName(failure)}),
+        },
+        .prepared => |value| value,
+    };
+    const canonical = try alloc.dupe(u8, walked.canonical_target_path);
+    errdefer alloc.free(canonical);
+    const components = try alloc.dupe(file_mutation_contract.PathSpan, walked.anchor.relative_components);
+    errdefer alloc.free(components);
+    const traversal = try alloc.dupe(file_mutation_contract.TraversalDirectory, walked.traversal_directories);
+    errdefer alloc.free(traversal);
+    const items = try alloc.dupe(file_mutation_contract.ResolvedPermissionTarget, walked.items);
+    errdefer alloc.free(items);
+    const workspace_root = try alloc.dupe(u8, request.workspace_root);
+    errdefer alloc.free(workspace_root);
+    const call_id = try alloc.dupe(u8, call.id);
+    var arguments_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    arguments_hasher.update(call.arguments_json);
+    input_owned = false;
+    var anchor = walked.anchor;
+    anchor.relative_components = components;
+    return .{ .prepared = .{
+        .call_id = call_id,
+        .arguments_hash = arguments_hasher.finalResult(),
+        .workspace_root = workspace_root,
+        .input = input,
+        .targets = .{
+            .canonical_target_path = canonical,
+            .anchor = anchor,
+            .traversal_directories = traversal,
+            .items = items,
+        },
+    } };
 }

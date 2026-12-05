@@ -14,7 +14,6 @@ src/libfx/agent/runtime/deps.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/deps.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/deps.zig -> src/core/output/compaction_activity.zig
 src/libfx/agent/runtime/deps.zig -> src/host/tools/file_mutation.zig
-src/libfx/agent/runtime/deps.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/effort_anchor.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/runtime/execution_memory.zig -> src/core/config/context_limits.zig
 src/libfx/agent/runtime/execution_memory.zig -> src/core/images/image_data.zig
@@ -97,7 +96,6 @@ src/libfx/agent/stream_provider.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/stream_provider.zig -> src/core/config/model_provider.zig
 src/libfx/agent/stream_provider.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/stream_provider.zig -> src/gateway/request_deadlines.zig
-src/libfx/agent/tool_preparation.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/credentials.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/secret.zig
 src/libfx/agent/worker_runtime.zig -> src/core/config/model_provider.zig

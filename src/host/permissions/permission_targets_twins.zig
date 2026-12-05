@@ -14,7 +14,8 @@ const types = @import("shared").types;
 const io_mod = @import("shared").io;
 const builtin_context = @import("../../builtins/context.zig");
 const permission_targets = @import("permission_targets.zig");
-const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
+const file_mutation_contract = lib.file_mutation_contract;
+const tool_admission = @import("../tools/tool_admission.zig");
 
 const tool_preparation = lib.tool_preparation;
 const tool_dispatch = lib.tool_dispatch;
@@ -25,6 +26,7 @@ const context_fixtures = test_support.context_fixtures;
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
 const CandidateKind = tool_preparation.CandidateKind;
+const TerminalKind = tool_preparation.TerminalKind;
 const Config = tool_preparation.Config;
 const OrdinaryTargetFreshness = tool_preparation.OrdinaryTargetFreshness;
 const prepareReadyCall = tool_preparation.prepareReadyCall;
@@ -58,6 +60,7 @@ fn useHostDisk(deps: *FakeAgentRuntimeDeps) void {
     deps.call_target_resolver = permission_targets.resolveCallTargets;
     deps.file_mutation_evaluator = hostEvaluateFileMutation;
     deps.file_identity = hostFileIdentity;
+    deps.file_mutation_preparer = tool_admission.prepareFileMutation;
 }
 
 fn hostFileIdentity(handle: std.Io.File.Handle, stat: std.Io.File.Stat) anyerror!file_mutation_contract.FileIdentity {
@@ -75,6 +78,12 @@ fn hostEvaluateFileMutation(
 }
 
 const host_resolver_ctx: u8 = 0;
+
+/// The host's preparation of a typed file change, as every host fills
+/// `Socket.prepare_file_mutation`.
+fn hostPreparer() tool_preparation.FileMutationPreparer {
+    return .{ .ctx = @ptrCast(@constCast(&host_resolver_ctx)), .prepare = tool_admission.prepareFileMutation };
+}
 
 /// The host's real resolver, as every host fills `Socket.resolve_call_targets`.
 fn hostResolver() tool_preparation.TargetResolver {
@@ -94,6 +103,40 @@ const test_classifiers: tool_preparation.Classifiers = .{
 fn freeApplicableTargets(alloc: Allocator, targets: []context_contract.ApplicableTarget) void {
     for (targets) |target| alloc.free(@constCast(target.path));
     if (targets.len > 0) alloc.free(targets);
+}
+
+test "real resolver twin of tool_preparation.zig: a write to the hooks trust file is a terminal whose owner frees its text" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+    var result = try prepareReadyCall(alloc, .{
+        .id = "trust",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\".fx/hooks-trust.json\",\"content\":\"{}\"}",
+    }, .{ .tool_registry = registry, .workspace_root = home, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
+    defer result.deinit(alloc);
+    switch (result) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(TerminalKind.file_mutation_failure, terminal.kind);
+            try std.testing.expectEqualStrings(
+                "the hooks trust file changes only through fx hook trust",
+                terminal.model_output.?,
+            );
+        },
+        .candidate => return error.TestExpectedTerminal,
+    }
 }
 
 test "real resolver twin of tool_preparation.zig: registered candidates expose only authoritative canonical targets" {
@@ -134,7 +177,7 @@ test "real resolver twin of tool_preparation.zig: registered candidates expose o
         .id = "read",
         .name = "read_file",
         .arguments_json = "{\"path\":\"build/pkg/existing.txt\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
     defer read.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), read.candidate.applicable_targets.len);
     try std.testing.expectEqual(context_contract.TargetKind.file, read.candidate.applicable_targets[0].kind);
@@ -144,7 +187,7 @@ test "real resolver twin of tool_preparation.zig: registered candidates expose o
         .id = "missing",
         .name = "read_file",
         .arguments_json = "{\"path\":\"build/pkg/missing.txt\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
     defer missing.deinit(alloc);
     try std.testing.expectEqual(
         CandidateKind.legacy_target_resolution,
@@ -167,7 +210,7 @@ test "real resolver twin of tool_preparation.zig: registered candidates expose o
         .id = "command",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"cat unrelated/AGENTS.md\",\"cwd\":\"build\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
     defer command.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), command.candidate.applicable_targets.len);
     try std.testing.expectEqual(context_contract.TargetKind.directory, command.candidate.applicable_targets[0].kind);
@@ -177,7 +220,7 @@ test "real resolver twin of tool_preparation.zig: registered candidates expose o
         .id = "delimiter-command",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"segment::scope\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
     defer delimiter_command.deinit(alloc);
     try std.testing.expectEqual(
         @as(usize, 1),
@@ -196,7 +239,7 @@ test "real resolver twin of tool_preparation.zig: registered candidates expose o
         .id = "write",
         .name = "write_file",
         .arguments_json = "{\"path\":\"build/pkg/new.txt\",\"content\":\"new contents\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
     defer write.deinit(alloc);
     try std.testing.expectEqualStrings(new_path, write.candidate.applicable_targets[0].path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, new_path, .{}));
@@ -205,7 +248,7 @@ test "real resolver twin of tool_preparation.zig: registered candidates expose o
         .id = "edit",
         .name = "edit_file",
         .arguments_json = "{\"path\":\"build/pkg/existing.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = hostResolver(), .file_mutation_preparer = hostPreparer(), .classifiers = test_classifiers });
     defer edit.deinit(alloc);
     try std.testing.expectEqualStrings(existing_path, edit.candidate.applicable_targets[0].path);
     var unchanged_file = try std.Io.Dir.openFileAbsolute(std.testing.io, existing_path, .{});
@@ -241,6 +284,7 @@ test "real resolver twin of tool_preparation.zig: ordinary applicable target fre
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
         .target_resolver = hostResolver(),
+        .file_mutation_preparer = hostPreparer(),
         .classifiers = test_classifiers,
     };
 
@@ -359,6 +403,7 @@ test "real resolver twin of tool_preparation.zig: legacy ordinary applicable tar
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
         .target_resolver = hostResolver(),
+        .file_mutation_preparer = hostPreparer(),
         .classifiers = test_classifiers,
     };
     const call: ToolCall = .{
@@ -407,6 +452,7 @@ test "real resolver twin of tool_preparation.zig: late resolved applicable targe
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
         .target_resolver = hostResolver(),
+        .file_mutation_preparer = hostPreparer(),
         .classifiers = test_classifiers,
     };
     const call: ToolCall = .{
@@ -1648,4 +1694,116 @@ test "real resolver twin of gateway_flow.zig: processQueuedPrompt routes a user-
     try std.testing.expectEqualStrings("vision", hooks.permission_names.items[0]);
     try std.testing.expectEqual(@as(usize, 1), vision_runtime.execution_count);
     try std.testing.expectEqualStrings("Final path answer", hooks.finish_assistant_text.?);
+}
+
+test "real resolver twin of orchestrator.zig: file mutation execution freshness gives true reasons for host tools and decode failures" {
+    // The engine maps each kind of preparation to its reason; this twin checks
+    // that the host's own preparation gives those kinds for the same calls.
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const builtin_registry: tool_dispatch.Registry = .{ .tools = &.{ builtin_tools.write_file, builtin_tools.edit_file } };
+    const HostHooks = struct {
+        fn deinitInput(_: *anyopaque, _: Allocator) void {}
+        fn decode(_: tool_dispatch.DispatchContext, _: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+            return .{ .input = .{ .ptr = @ptrFromInt(1), .deinit_fn = deinitInput } };
+        }
+        fn call(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            return error.InvalidToolArguments;
+        }
+        fn readsOnly(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+        fn irreversible(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+    };
+    const host_tools = [_]tool_dispatch.Tool{.{
+        .name = "write_file",
+        .description = "",
+        .model_schema = .{ .name = "write_file", .description = "" },
+        .model_visible = false,
+        .executor_kind = .host,
+        .activity_kind = .command,
+        .action_label = "Running",
+        .completed_action_label = "Ran",
+        .decode = HostHooks.decode,
+        .call = HostHooks.call,
+        .reads_only_fn = HostHooks.readsOnly,
+        .irreversible_fn = HostHooks.irreversible,
+    }};
+    var ctx: u8 = 0;
+
+    const host_admission = try tool_admission.prepareFileMutation(&ctx, arena, .{
+        .id = "host_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"ignored.txt\"}",
+    }, .{ .tool_registry = .{ .tools = &host_tools }, .workspace_root = workspace });
+    try std.testing.expect(host_admission == .not_file_mutation);
+
+    const parse_admission = try tool_admission.prepareFileMutation(&ctx, arena, .{
+        .id = "bad_json",
+        .name = "write_file",
+        .arguments_json = "{",
+    }, .{ .tool_registry = builtin_registry, .workspace_root = workspace });
+    try std.testing.expect(parse_admission == .tool_failure);
+
+    const missing_admission = try tool_admission.prepareFileMutation(&ctx, arena, .{
+        .id = "missing_edit",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+    }, .{ .tool_registry = builtin_registry, .workspace_root = workspace });
+    try std.testing.expect(missing_admission == .target_resolution_failure);
+}
+
+test "real resolver twin of runtime/tool_admission.zig: preserved external file denial stops equivalent retry before effects or disclosure" {
+    // The engine remembers a denial by the change's identity; this twin checks
+    // that the host's preparation gives two spellings of one external change
+    // the same identity, a changed content another, and touches no folder.
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.createDirPath(std.testing.io, "external");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    const registry: tool_dispatch.Registry = .{ .tools = &tools };
+    const target = try std.Io.Dir.path.join(arena, &.{ external, "denied", "nested", "file.txt" });
+    const first_arguments = try arena.print("{{\"path\":\"{s}\",\"content\":\"private-value\\n\"}}", .{target});
+    var ctx: u8 = 0;
+    const calls = [_]ToolCall{
+        .{ .id = "first-call-id", .name = "write_file", .arguments_json = first_arguments },
+        .{ .id = "different-call-id", .name = "write_file", .arguments_json = "{\"content\":\"private-value\\n\",\"path\":\"../external/denied/nested/file.txt\"}" },
+        .{ .id = "changed-call-id", .name = "write_file", .arguments_json = "{\"path\":\"../external/denied/nested/file.txt\",\"content\":\"changed\\n\"}" },
+    };
+    var identities: [3]lib.file_mutation_preparation.FileMutationActionIdentity = undefined;
+    for (calls, &identities) |call, *identity| {
+        var prepared = switch (try tool_admission.prepareFileMutation(&ctx, arena, call, .{ .tool_registry = registry, .workspace_root = workspace })) {
+            .prepared => |value| value,
+            else => return error.TestExpectedPreparedFileMutation,
+        };
+        defer prepared.deinit(arena);
+        identity.* = prepared.externalActionIdentity() orelse return error.TestExpectedExternalAction;
+    }
+    try std.testing.expect(identities[0].eql(identities[1]));
+    try std.testing.expect(!identities[0].eql(identities[2]));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(
+        std.testing.io,
+        try std.Io.Dir.path.join(arena, &.{ external, "denied" }),
+        .{},
+    ));
 }
