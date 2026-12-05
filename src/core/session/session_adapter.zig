@@ -2592,6 +2592,12 @@ pub const Session = struct {
     /// A copy of its capability that a background reader still holds keeps
     /// reading, and stores nothing more (D44).
     pub fn close(self: *Session) void {
+        // Once the close began its marks, the handle's close would end the
+        // open turn (`turn_interrupted` closed), a write `writeHeld` never
+        // sees, so it holds here until the closer ends fx, and the turn stays
+        // as the close left it (`tests/tla/recovery/HeadlessClose.tla`
+        // NoStepAfterClose).
+        if (self.turn_open and close_latch.marksBegan() and !close_latch.runsClose()) close_latch.holdWhileClosing("session_close");
         // Before the close, which forgets whether the log is on disk.
         const was_saved = self.saved();
         // A failed turn left open is closed as superseded, so readers drop it
@@ -14944,6 +14950,8 @@ test "a completed turn whose stream is not the open turn's still commits after t
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
+    // Before the session's close, which holds after the marks with a turn open.
+    defer close_latch.resetForTest();
     try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 1) }, .{});
     // As `closer.saveAndStop` runs: the save, then the marks.
     close_latch.close();
@@ -14981,6 +14989,8 @@ test "a resumed continuation that fails after the close began its marks, before 
 
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer c.close();
+    // Before the session's close, which holds after the marks with a turn open.
+    defer close_latch.resetForTest();
     var restored = try c.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
@@ -15001,6 +15011,48 @@ test "a resumed continuation that fails after the close began its marks, before 
     try testing.expectEqual(marks_before + 1, try countItems(t.store.manager, id, closing_type));
 }
 
+test "after the close's marks, closing a session whose turn is open holds and writes nothing" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // As `closer.saveAndStop` runs: the save, then the marks.
+    close_latch.close();
+    close_latch.beginMarks();
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    const lines_before = try lineCount(t.store.manager, id);
+    // A host that goes on after a refused end closes its session. The
+    // handle's close would end the turn `closed`, so it holds.
+    const Closing = struct {
+        session: *Session,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn close(self: *@This()) void {
+            self.session.close();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var closing = Closing{ .session = s };
+    const host = try std.Thread.spawn(.{}, Closing.close, .{&closing});
+    while (close_latch.heldForTest() == 0 and !closing.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const returned_while_closing = closing.returned.load(.seq_cst);
+    const lines_while_held = try lineCount(t.store.manager, id);
+    // Ends the hold, as only a test can, so the close goes on.
+    close_latch.resetForTest();
+    host.join();
+    try testing.expect(!returned_while_closing);
+    try testing.expectEqual(lines_before, lines_while_held);
+}
+
 test "a session the close's marks skip still refuses an unfinished end: one busy past the close's wait, and one whose turn starts later" {
     close_latch.resetForTest();
     defer close_latch.resetForTest();
@@ -15015,6 +15067,8 @@ test "a session the close's marks skip still refuses an unfinished end: one busy
     try busy.appendProgress(user, .{}, .{});
     const later = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer later.close();
+    // Before the sessions' close, which holds after the marks with a turn open.
+    defer close_latch.resetForTest();
     // A writer on its own thread holds the busy session's write lock past
     // the close's wait, so the close cannot mark it.
     const Holder = struct {

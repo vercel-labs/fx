@@ -713,6 +713,12 @@ class ScanTests(unittest.TestCase):
             "    try host.lookup(io, &queue, .{ .family = null });\n"
             "    _ = .{ typed, named };\n"
             "}\n"
+            "fn rest(client: *Client, host_name: HostName, fd: i32) !void {\n"
+            "    _ = try host_name.connect(io_mod.getIo(), 443, .{ .mode = .stream });\n"
+            "    _ = try client.connectProxied(proxy, host, port, .tls);\n"
+            "    _ = std.os.linux.connect(fd, &addr, len);\n"
+            "    _ = std.c.getnameinfo(&addr, len, &host_buf, host_len, null, 0, 0);\n"
+            "}\n"
             'test "x" {\n'
             "    _ = try client.connectTcp(host, port, .plain);\n"
             "}\n"
@@ -732,12 +738,17 @@ class ScanTests(unittest.TestCase):
             b"src/gateway/send.zig:22:     var typed = try std.http.Client.request(client, .GET, uri, .{});",
             b"src/gateway/send.zig:23:     const named = try host_name.connect(io, 443, .{ .mode = .stream });",
             b"src/gateway/send.zig:24:     try host.lookup(io, &queue, .{ .family = null });",
+            # An Io from io_mod, connectProxied, Linux's connect(2), and a reverse lookup.
+            b"src/gateway/send.zig:28:     _ = try host_name.connect(io_mod.getIo(), 443, .{ .mode = .stream });",
+            b"src/gateway/send.zig:29:     _ = try client.connectProxied(proxy, host, port, .tls);",
+            b"src/gateway/send.zig:30:     _ = std.os.linux.connect(fd, &addr, len);",
+            b"src/gateway/send.zig:31:     _ = std.c.getnameinfo(&addr, len, &host_buf, host_len, null, 0, 0);",
         ):
             self.assertIn(line, result.stderr)
         # A local socket to fx's own listener, and a call in a test, open no
         # request.
         self.assertNotIn(b"send.zig:18:", result.stderr)
-        self.assertNotIn(b"send.zig:28:", result.stderr)
+        self.assertNotIn(b"send.zig:34:", result.stderr)
 
     def test_only_session_write_held_appends_to_a_session_log(self) -> None:
         text = (
