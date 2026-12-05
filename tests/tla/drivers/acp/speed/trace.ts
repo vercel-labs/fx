@@ -47,6 +47,7 @@ export class Acp {
   // when the model catalog lands after a setup reply, at no fixed place
   // among the other lines.
   private readonly configUpdates = new Map<string, any[]>();
+  private configUpdateWaiters: Array<() => void> = [];
   stderr = "";
   readonly exited: Promise<number>;
 
@@ -55,6 +56,7 @@ export class Acp {
       const code = await proc.exited;
       this.closed = true;
       for (const waiter of this.waiters.splice(0)) waiter("");
+      for (const wake of this.configUpdateWaiters.splice(0)) wake();
       return code;
     })();
     (async () => {
@@ -69,6 +71,7 @@ export class Acp {
           if (message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update") {
             this.log({ dir: "in-update", sessionId: message.params.sessionId });
             this.configUpdates.set(message.params.sessionId, message.params.update.configOptions);
+            for (const wake of this.configUpdateWaiters.splice(0)) wake();
             continue;
           }
           const waiter = this.waiters.shift();
@@ -100,8 +103,13 @@ export class Acp {
     const latest = () => this.configUpdates.get(sessionId) ?? replyOptions;
     const deadline = Date.now() + 20_000;
     while (!ready(latest() ?? [])) {
-      if (this.closed || Date.now() > deadline) return latest();
-      await Bun.sleep(10);
+      const left = deadline - Date.now();
+      if (this.closed || left <= 0) return latest();
+      // Wakes on the next update, or at the deadline.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, left);
+        this.configUpdateWaiters.push(() => { clearTimeout(timer); resolve(); });
+      });
     }
     return latest();
   }

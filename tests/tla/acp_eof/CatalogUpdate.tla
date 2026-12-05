@@ -3,8 +3,9 @@
 (* A chat opens while the model catalog's first load, started at          *)
 (* `initialize`, may still run (src/acp/catalog_update.zig). The client    *)
 (* sends a setup request (`session/new`, `session/load` or               *)
-(* `session/resume`), may send a prompt, and may close its input. The load *)
-(* may end with the catalog, fail, or never end.                          *)
+(* `session/resume`), may send a prompt, may cancel it with              *)
+(* `session/cancel`, and may close its input. The load may end with the    *)
+(* catalog, fail, or never end.                                           *)
 (*                                                                         *)
 (* Designs:                                                                *)
 (*   "current" - fx before `catalog_update`: the setup reply waits for the *)
@@ -15,7 +16,9 @@
 (*               load once it ends while no prompt runs, and sends one     *)
 (*               `config_option_update` when it changes what the client    *)
 (*               got. A prompt sent before that waits for the load first,  *)
-(*               unless EOF ends the wait.                                 *)
+(*               unless its `session/cancel` or EOF ends the wait. While a *)
+(*               turn holds the follow-up, the reader waits for the turn's *)
+(*               end too, which the turn's thread writes to the same pipe. *)
 (*                                                                         *)
 (* Mutants of "update":                                                    *)
 (*   "load-thread-sends"   - the load's thread sends the update when it    *)
@@ -25,12 +28,17 @@
 (*   "no-wake"             - the reader waits for input only.              *)
 (*   "adopt-during-prompt" - the reader takes the load while a prompt's    *)
 (*                           turn reads the catalog.                       *)
+(*   "cancel-ignored"      - a `session/cancel` does not end the prompt's  *)
+(*                           wait for the load (`input_watch` before it).  *)
+(*   "no-wake-after-turn"  - the turn's end does not wake the reader, so   *)
+(*                           the update waits for the next line.           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
 CONSTANTS Design,   \* "current" | "update"
           Mutant    \* "none" | "load-thread-sends" | "unchanged"
                     \* | "send-on-failure" | "no-wake" | "adopt-during-prompt"
+                    \* | "cancel-ignored" | "no-wake-after-turn"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
@@ -45,7 +53,7 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
 
 vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt>>
 
-Kinds == {"setup", "prompt", "eof"}
+Kinds == {"setup", "prompt", "cancel", "eof"}
 Options == {"none", "current", "full"}
 
 \* What the reply or update lists: the catalog once fx holds it, else the
@@ -90,6 +98,7 @@ Send(k) ==
     /\ ~EofSent
     /\ IF k = "setup" THEN sentKinds = <<>>
        ELSE IF k = "prompt" THEN Sent("setup") /\ ~Sent("prompt")
+       ELSE IF k = "cancel" THEN Sent("prompt") /\ ~Sent("cancel")
        ELSE Sent("setup")
     /\ pipe' = Append(pipe, k)
     /\ sentKinds' = Append(sentKinds, k)
@@ -142,12 +151,16 @@ HandleLanded ==
     /\ load /= "running"
     /\ prompt /= "running" \/ Mutant = "adopt-during-prompt"
     /\ Mutant /= "no-wake" \/ pipe /= <<>>
+    /\ Mutant /= "no-wake-after-turn" \/ prompt /= "done" \/ pipe /= <<>>
     /\ TakeLoad
     /\ followUp' = FALSE
     /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase>>
 
 \* `beforePrompt`: a prompt sent while a follow-up waits takes the load
-\* first. EOF ends that wait, and the follow-up waits on after the turn.
+\* first. Its `session/cancel` (`input_watch`) or EOF ends that wait, and
+\* the follow-up waits on after the turn.
+WaitEnds == EofSent \/ (Sent("cancel") /\ Mutant /= "cancel-ignored")
+
 HandlePrompt ==
     /\ rphase = "reading"
     /\ pipe /= <<>> /\ Head(pipe) = "prompt"
@@ -157,10 +170,18 @@ HandlePrompt ==
        THEN \/ /\ load /= "running"
                /\ TakeLoad
                /\ followUp' = FALSE
-            \/ /\ load = "running" /\ EofSent
+            \/ /\ load = "running" /\ WaitEnds
                /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
        ELSE UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
     /\ UNCHANGED <<sentKinds, load, rphase>>
+
+\* The reader reads the `session/cancel`; a running turn ends cancelled.
+ReadCancel ==
+    /\ rphase = "reading"
+    /\ pipe /= <<>> /\ Head(pipe) = "cancel"
+    /\ pipe' = Tail(pipe)
+    /\ prompt' = IF prompt = "running" THEN "done" ELSE prompt
+    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt>>
 
 \* The prompt's own thread.
 PromptEnds ==
@@ -188,6 +209,7 @@ Next ==
     \/ HandleLanded
     \/ HandlePrompt
     \/ PromptEnds
+    \/ ReadCancel
     \/ ReadEof
     \/ Done
 
@@ -198,6 +220,7 @@ FairSpec ==
     /\ WF_vars(HandleLanded)
     /\ WF_vars(HandlePrompt)
     /\ WF_vars(PromptEnds)
+    /\ WF_vars(ReadCancel)
     /\ WF_vars(ReadEof)
 
 -----------------------------------------------------------------------------
@@ -227,6 +250,10 @@ ReplyNeverWaits == Sent("setup") ~> (\E i \in 1..Len(log) : log[i].kind = "reply
 \* input, unless it closed its input first.
 CatalogReachesClient ==
     (load = "ok" /\ shown /= "none" /\ ~EofSent) ~> (shown = "full" \/ EofSent)
+
+\* A `session/cancel` of the prompt ends its turn, though the load never
+\* ends.
+CancelEndsPrompt == Sent("cancel") ~> (prompt = "done" \/ rphase = "exited")
 
 \* EOF ends fx, though the load never ends.
 EofEndsFx == EofSent ~> (rphase = "exited")

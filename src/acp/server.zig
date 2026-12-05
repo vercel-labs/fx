@@ -726,7 +726,9 @@ pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provide
         // The credential in use is read under the lock a subagent's refresh publishes under.
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        if (state.active_session) |active| {
+        // Through a pointer: a copy would read the session's cancel flags,
+        // which the reader stores without this lock on `session/cancel`.
+        if (state.active_session) |*active| {
             if (provider != .configured and credentialMatchesProvider(active.credential_source, provider) and
                 credentialReadyAt(
                     active.credential_source,
@@ -3206,6 +3208,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     active.reapable.store(true, .seq_cst);
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
+    catalog_update.wakeReader(active.state);
     prompt_test_controls.pauseAfterTerminalWrite();
 }
 
@@ -4840,8 +4843,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     };
     // A change is checked against the model's capabilities, so it takes the
     // catalog a setup reply did not wait for first. A provider switch loads
-    // the catalog it switches to.
-    if (!std.mem.eql(u8, config_id, "provider")) try refreshModelCatalogForOptions(state);
+    // the catalog it switches to. EOF or a cancel of the request during the
+    // wait answers it as cancelled, and nothing changes.
+    if (!std.mem.eql(u8, config_id, "provider")) try refreshModelCatalog(state);
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -5188,6 +5192,16 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 /// request gives up the wait the same way: the request has done its work,
 /// such as opening a chat, so its reply goes out with the catalog fx has.
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
+    refreshModelCatalog(state) catch |err| switch (err) {
+        error.Cancelled => {},
+    };
+}
+
+/// `refreshModelCatalogForOptions` for a request that has not done its work
+/// yet, such as a `session/set_config_option` that checks its change against
+/// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
+/// the request is answered as cancelled.
+fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     // Not the session's own cancel flag: restoring the same session can leave
@@ -5210,7 +5224,10 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
     if (state.capability_resolver.refreshDue(request.provider, request.input.access)) watch.start();
     defer watch.stop();
     state.capability_resolver.refreshWithin(state.alloc, request.provider, request.input, gateway_provider.catalog_connect_wait_ms) catch |err| switch (err) {
-        error.Cancelled => debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{request.session_id}),
+        error.Cancelled => {
+            debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{request.session_id});
+            return error.Cancelled;
+        },
     };
 }
 

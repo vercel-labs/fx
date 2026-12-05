@@ -74,8 +74,14 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
     const input = reader.fd orelse return;
     // macOS does not poll some devices; such an input is read as a callback's.
     var probe = [_]std.posix.pollfd{.{ .fd = input, .events = std.posix.POLL.IN, .revents = 0 }};
-    _ = std.posix.poll(&probe, 0) catch return;
-    if (probe[0].revents & std.posix.POLL.NVAL != 0) return;
+    _ = std.posix.poll(&probe, 0) catch |err| {
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
+        return;
+    };
+    if (probe[0].revents & std.posix.POLL.NVAL != 0) {
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable reason=input_not_pollable", .{});
+        return;
+    }
     const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
         debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
         return;
@@ -164,19 +170,31 @@ pub fn noteSent(state: *server.ServerState, sent: []const u8) void {
     follow_up.sent = copy;
 }
 
-/// Whether the reader waits for the load as well as for input: a follow-up
-/// waits, the load still runs, and no prompt reads the resolver.
+/// Whether the reader waits for the load, or for the turn that holds the
+/// follow-up, as well as for input. While a turn runs only its thread reads
+/// the resolver, so the reader waits for the turn's end (`wakeReader`).
 fn waitsForLoad(state: *const server.ServerState) bool {
     if (state.catalog_follow_up == null) return false;
-    if (state.active_prompt != null) return false;
     if (!state.catalog_wake.isOpen()) return false;
+    if (state.active_prompt != null) return true;
     return state.capability_resolver.loadRunning();
 }
 
-/// Waits until the client's input can be read or the load a follow-up waits
-/// for ends. Returns true when the load woke it, so the reader sends the
-/// update before it reads on. It returns false at once when nothing waits or
-/// a whole line is already buffered.
+/// From a prompt's thread once its turn is answered: wakes a reader that
+/// waits for the turn to end, so a follow-up the turn held goes out with no
+/// more input. The reader opens the pipe before any prompt and closes it
+/// after it joined the last one.
+pub fn wakeReader(state: *const server.ServerState) void {
+    if (comptime host_target.is_wasm) return;
+    if (!state.catalog_wake.isOpen()) return;
+    // A write that fails finds the pipe full, which already holds a wake.
+    _ = std.c.write(state.catalog_wake.fds[1], &[1]u8{0}, 1);
+}
+
+/// Waits until the client's input can be read, or the load a follow-up
+/// waits for or the turn that holds it ends. Returns true when the pipe woke
+/// it, so the reader sends the update before it reads on. It returns false
+/// at once when nothing waits or a whole line is already buffered.
 pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Reader) bool {
     if (comptime host_target.is_wasm or builtin.single_threaded) return false;
     if (!waitsForLoad(state)) return false;

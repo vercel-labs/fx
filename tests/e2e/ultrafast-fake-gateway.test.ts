@@ -204,6 +204,7 @@ class AcpClient {
   // fx sends a config_option_update when the model catalog lands after a
   // setup reply, at no fixed place among the other lines, so it waits here.
   private readonly configUpdates: any[] = [];
+  private configUpdateWaiters: Array<() => void> = [];
   private closed = false;
   private stderr = "";
   private readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -227,6 +228,7 @@ class AcpClient {
         const message = JSON.parse(line);
         if (message.method === "session/update" && message.params?.update?.sessionUpdate === "config_option_update") {
           this.configUpdates.push(message.params);
+          for (const wake of this.configUpdateWaiters.splice(0)) wake();
           continue;
         }
         this.queue.push(line);
@@ -243,8 +245,13 @@ class AcpClient {
     };
     const deadline = Date.now() + timeoutMs;
     while (!ready(latest())) {
-      if (Date.now() > deadline) throw new Error(`Timed out waiting for the config options to list the model catalog: ${JSON.stringify(latest())}`);
-      await Bun.sleep(10);
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`Timed out waiting for the config options to list the model catalog: ${JSON.stringify(latest())}`);
+      // Wakes on the next update, or at the deadline.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, left);
+        this.configUpdateWaiters.push(() => { clearTimeout(timer); resolve(); });
+      });
     }
     return latest();
   }

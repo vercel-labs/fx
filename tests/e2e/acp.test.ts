@@ -2653,9 +2653,16 @@ describe("acp: model-independent", () => {
 
   const LATE_CATALOG_MODEL = "provider/late-catalog-model";
   const lateCatalog = [
-    { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] },
+    { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }], fast_options: [{ type: "toggle" }] },
     { id: LATE_CATALOG_MODEL, type: "language", tags: ["tool-use"] },
   ];
+
+  // How long a cancel of a request that waits for the catalog may take to be
+  // answered. The answers take a few ms; the catalog stays held or never
+  // answers. A ThreadSanitizer build runs several times slower.
+  function cancelReplyMs(): number {
+    return readFileSync(FX_BIN).includes("__tsan_init") ? 1_000 : 200;
+  }
 
   // A gateway whose model list answers `delayMs` late, fails with `status`, or
   // waits for `release()` while `held` is set.
@@ -2751,6 +2758,111 @@ describe("acp: model-independent", () => {
       TIMEOUT,
     );
   }
+
+  for (const catalog of ["held", "hung"] as const) {
+    test(
+      `ACP ends the first session/prompt at once on a session/cancel while it waits for a ${catalog} model catalog, with no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_CATALOG_CANCEL_OK");
+        const root = createIsolatedRoot("fx-acp-prompt-catalog-cancel-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          // The first prompt waits for the catalog the reply did not wait for.
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          const sentAt = Date.now();
+          client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          const cancelled = await readResponse(client, 3, 8_000);
+          expect([catalog, Date.now() - sentAt < cancelReplyMs()]).toEqual([catalog, true]);
+          expect([catalog, cancelled.error, cancelled.result?.stopReason]).toEqual([catalog, undefined, "cancelled"]);
+          expect([catalog, trace().includes("input watch: the waiting request was cancelled")]).toEqual([catalog, true]);
+          expect([catalog, late.gateway.requests.length]).toEqual([catalog, 0]);
+          if (catalog === "held") {
+            // The load goes on; once it lands the client gets the list, and
+            // the next prompt runs.
+            late.held = false;
+            late.release();
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            sendPrompt(client, 4, "Now answer.");
+            expect((await readResponse(client, 4, 8_000)).result.stopReason).toBe("end_turn");
+            expect(late.gateway.requests.length).toBe(1);
+          }
+          // EOF still ends fx at once.
+          const closedAt = Date.now();
+          client.endStdin();
+          expect([catalog, await client.waitForExit(8_000)]).toEqual([catalog, 0]);
+          expect([catalog, Date.now() - closedAt < catalogWaitReplyMs()]).toEqual([catalog, true]);
+          expect([catalog, client.stderr]).toEqual([catalog, ""]);
+        } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "ACP answers a $/cancel_request of a session/set_config_option for effort or fast that waits for the model catalog as cancelled, and changes nothing",
+    async () => {
+      const late = startLateCatalogGateway("ACP_SET_OPTION_CANCEL_OK");
+      const root = createIsolatedRoot("fx-acp-set-option-catalog-cancel-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const waits = () => trace().split("model catalog first load wait started").length - 1;
+      try {
+        late.held = true;
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+        let id = 3;
+        for (const [configId, value] of [["effort", "high"], ["fast", "true"]] as const) {
+          const waitsBefore = waits();
+          const requestId = id++;
+          client.send({ jsonrpc: "2.0", id: requestId, method: "session/set_config_option", params: { configId, value } });
+          await waitForCondition(`${configId}: the change to wait for the catalog`, () => waits() > waitsBefore);
+          const sentAt = Date.now();
+          client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
+          const answered = await readResponse(client, requestId, 8_000);
+          expect([configId, Date.now() - sentAt < cancelReplyMs()]).toEqual([configId, true]);
+          expect([configId, answered.error]).toEqual([configId, { code: -32800, message: "Request cancelled" }]);
+        }
+        // Nothing changed, and the same changes work once the catalog lands.
+        late.held = false;
+        late.release();
+        const settled = await settledConfigOptions(client, created.result.sessionId, created.result.configOptions, (options) => optionValues(options, "fast") !== undefined);
+        expect(settled.find((option: any) => option.id === "effort").currentValue).toBe("auto");
+        expect(settled.find((option: any) => option.id === "fast").currentValue).toBe("false");
+        const effort = await client.request("session/set_config_option", { configId: "effort", value: "high" }, id++, 8_000) as any;
+        expect(effort.result.configOptions.find((option: any) => option.id === "effort").currentValue).toBe("high");
+        const fast = await client.request("session/set_config_option", { configId: "fast", value: "true" }, id++, 8_000) as any;
+        expect(fast.result.configOptions.find((option: any) => option.id === "fast").currentValue).toBe("true");
+        expect(client.stderr).toBe("");
+      } finally {
+        late.release();
+        await client?.close();
+        client = undefined;
+        late.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   for (const failure of ["HTTP 500", "a refused connection"] as const) {
     test(
@@ -3118,9 +3230,7 @@ describe("acp: model-independent", () => {
           }
           expect([way, Date.now() - sentAt < catalogWaitReplyMs()]).toEqual([way, true]);
           expect([way, answered.map((message) => message.id)]).toEqual([way, [2, 3]]);
-          // The option is set by the time the wait starts, so the reply is
-          // the usual one, with the models fx has.
-          expect([way, answered[0].error, optionValues(answered[0].result?.configOptions ?? [], "model")]).toEqual([way, undefined, [FAKE_GATEWAY_MODEL]]);
+          expect([way, answered[0].error]).toEqual([way, { code: -32800, message: "Request cancelled" }]);
           expect([way, answered[1].error, Array.isArray(answered[1].result?.sessions)]).toEqual([way, undefined, true]);
           expect([way, trace().includes("input watch: the waiting request was cancelled")]).toEqual([way, cancels]);
           expect([way, trace().includes("input watch: the input ended")]).toEqual([way, !cancels]);
