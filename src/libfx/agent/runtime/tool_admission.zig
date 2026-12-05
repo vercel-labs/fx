@@ -11,6 +11,7 @@ const workspace_path = @import("shared").workspace_path;
 const debug_trace = @import("shared").debug_trace;
 const file_mutation_contract = @import("../../tools/tools.zig").file_mutation_contract;
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
 const test_builtin_tools = if (builtin.is_test)
@@ -881,7 +882,7 @@ pub fn deferCapturedCommandLifecycleForAutoPermissionNotice(
 ) !bool {
     return interactive_presentation and
         permission_mode == .auto and
-        try tooling_tool_admission.callUsesCommandAuthority(
+        try call_permission.callUsesCommandAuthority(
             registry,
             arena,
             call,
@@ -1175,7 +1176,7 @@ pub fn appendOnceFileMutationExecutionGrants(
         file_auth.approved_once_grants
     else if (file_auth.read_disclosure_required and
         file_auth.approval_intent == .equality_disclosure)
-        try tooling_tool_admission.exactTargetReadGrants(
+        try call_permission.exactTargetReadGrants(
             arena,
             file_auth.policy_targets,
             shell_epoch,

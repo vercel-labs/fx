@@ -209,7 +209,6 @@ src/libfx/subagent/authority.zig -> src/core/mods/mods.zig
 src/libfx/subagent/authority.zig -> src/core/profiles/profiles.zig
 src/libfx/subagent/authority.zig -> src/core/profiles/started_with.zig
 src/libfx/subagent/authority.zig -> src/core/terminal/shell_snapshot.zig
-src/libfx/subagent/authority.zig -> src/host/tools/tool_admission.zig
 src/libfx/subagent/child_state.zig -> src/core/profiles/profiles.zig
 src/libfx/subagent/child_state.zig -> src/core/profiles/started_with.zig
 src/libfx/subagent/domain.zig -> src/core/config/model_provider.zig

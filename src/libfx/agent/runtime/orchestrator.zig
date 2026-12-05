@@ -44,6 +44,7 @@ const command_result_mapping = @import("../../tools/tools.zig").command_result_m
 const tooling_presentation = @import("../../tools/tools.zig").tool_presentation;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_args = @import("../../tools/tools.zig").tool_args;
 const hooks = @import("../../hooks/hooks.zig");
 const command_environment = @import("../../../core/execution/command_environment.zig");
@@ -3042,7 +3043,7 @@ fn resolveLiveToolAuthority(
         debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
         return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
     };
-    const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
+    const target_kind = try call_permission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
         call,
@@ -14721,7 +14722,7 @@ fn processQueuedPromptLoop(
                 );
                 return error.MissingToolExecutionAuthority;
             };
-            if (try tooling_tool_admission.callUsesCommandAuthority(
+            if (try call_permission.callUsesCommandAuthority(
                 deps.tool_registry,
                 call_allocator,
                 tool_call,

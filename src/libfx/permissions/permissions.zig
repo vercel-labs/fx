@@ -22,6 +22,7 @@ pub const permission_request = @import("permission_request.zig");
 pub const review_record = @import("review_record.zig");
 pub const review_retry = @import("review_retry.zig");
 pub const review_verdict = @import("review_verdict.zig");
+pub const call_permission = @import("call_permission.zig");
 pub const session_permission_state = @import("session_permission_state.zig");
 
 pub const PermissionMode = types.PermissionMode;

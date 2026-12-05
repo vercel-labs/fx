@@ -10,7 +10,7 @@ const profiles = @import("../../core/profiles/profiles.zig");
 const profile_paths = @import("shared").profile_paths;
 const started_with_mod = @import("../../core/profiles/started_with.zig");
 const tool_placement = @import("../../core/config/tool_placement.zig");
-const tool_admission = @import("../../host/tools/tool_admission.zig");
+const call_permission = @import("../permissions/permissions.zig").call_permission;
 const toolbox = @import("../tools/tools.zig").toolbox;
 const io_mod = @import("shared").io;
 const debug_trace = @import("shared").debug_trace;
@@ -653,7 +653,7 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
-    const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
+    const permission_name = call_permission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
         live.rules,
