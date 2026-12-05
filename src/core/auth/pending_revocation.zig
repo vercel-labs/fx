@@ -687,6 +687,30 @@ pub fn forgetIn(alloc: Allocator, place: Place, refresh_token: []const u8) void 
     };
 }
 
+/// Puts back `count` dropped sign-outs that a retry took from the record but
+/// nobody told the person about, such as when the TUI quit first, so the next
+/// retry tells them.
+pub fn restoreDropped(alloc: Allocator, source: Source, count: u32) void {
+    restoreDroppedIn(alloc, .of(source), count);
+}
+
+/// `restoreDropped`, at `place`.
+pub fn restoreDroppedIn(alloc: Allocator, place: Place, count: u32) void {
+    if (count == 0) return;
+    restoreDroppedAt(alloc, place, count) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not put back source={t} count={d} err={s}", .{ place.source, count, @errorName(err) });
+    };
+}
+
+fn restoreDroppedAt(alloc: Allocator, place: Place, count: u32) !void {
+    var mutation = (try Mutation.begin(place, .create)) orelse return error.KeptSignOutsUnavailable;
+    defer mutation.deinit();
+    var list = try mutation.load(alloc);
+    defer list.deinit(alloc);
+    list.dropped +|= count;
+    try mutation.save(alloc, &list);
+}
+
 fn forgetAt(alloc: Allocator, place: Place, refresh_token: []const u8) !void {
     var mutation = (try Mutation.begin(place, .existing)) orelse return;
     defer mutation.deinit();
@@ -1201,6 +1225,25 @@ test "the dropped notice says how many, and whose when it names a provider" {
         "2 earlier sign-outs were dropped before fx could revoke them; they may stay active until they expire.",
         try std.mem.print(&buffer, "{f}", .{DroppedNotice{ .count = 2 }}),
     );
+}
+
+test "dropped sign-outs put back after a retry took them are told by the next retry" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .codex);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    // With no record, the count gets one of its own.
+    restoreDroppedIn(testing.allocator, place, 2);
+    try testing.expect(try place.recordExists());
+    try testing.expectEqual(@as(u32, 2), (try retryAt(testing.allocator, place, 0, fake.revoker(), null)).dropped);
+    try testing.expectEqual(@as(u32, 0), (try retryAt(testing.allocator, place, 0, fake.revoker(), null)).dropped);
+    // Next to a kept sign-out, the count joins it and the sign-out is still sent.
+    try keepAt(testing.allocator, place, .{ .refresh_token = "kept-refresh" }, 0, null);
+    restoreDroppedIn(testing.allocator, place, 1);
+    const outcome = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 1), outcome.dropped);
+    try testing.expectEqual(@as(usize, 1), outcome.revoked);
 }
 
 test "an empty, cut off, other-version, oversized, or shared record is dropped and replaced" {

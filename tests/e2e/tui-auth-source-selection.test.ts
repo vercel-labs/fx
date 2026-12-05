@@ -1952,6 +1952,36 @@ tmuxTest("the TUI says at start that a kept sign-out record it could not read wa
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
+tmuxTest("a TUI that quits during the start retry leaves a record it did not reach for the next start to report", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-quit-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  // The Codex revocation holds the start retry, so the quit comes before it reaches Grok.
+  const options = { revokeDelayMs: 8_000 };
+  chatgptOauth = startFakeChatGptOAuth(options);
+  writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const grokPending = join(home, ".fx", "grok-revocations.json");
+  writeFileSync(grokPending, "{invalid-json", { mode: 0o600 });
+  const env = { ...chatgptOauth.env, FX_MODEL: undefined };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await waitForCodexRevocations(1);
+  await session.sendText("/quit");
+  await session.waitForSessionEnd(TIMEOUT);
+  // The retry did not reach Grok, so its record is still there to report.
+  expect(existsSync(grokPending)).toBe(true);
+
+  options.revokeDelayMs = 0;
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
+  await waitForRemoval(grokPending);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
 tmuxTest("the TUI revokes kept MCP sign-outs at their servers when it starts", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-tui-kept-mcp-sign-out-retry-"));
   stderrPath = join(home, "stderr.log");
