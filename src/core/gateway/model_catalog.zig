@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const types = @import("../shared/types.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -398,6 +399,10 @@ pub const ModelCatalogEntry = struct {
     /// The id of the model whose Fast mode runs this one; null when the
     /// catalog names none.
     fast_variant_of: ?[]u8 = null,
+    /// Whether Fast mode on a model in the same catalog runs this one, so no
+    /// list a person chooses from gives it a row. `markFastVariantFolds` sets
+    /// it; read it through `isModelChoice`.
+    folds_into_fast_mode: bool = false,
     /// Whether AI Gateway marks this model as paid by the team's Token Pass.
     /// Only an AI Gateway catalog for a team with Token Pass marks any.
     token_pass: bool = false,
@@ -475,6 +480,7 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
         .context_window = entry.context_window,
         .max_tokens = entry.max_tokens,
         .web_search_price = null,
+        .folds_into_fast_mode = entry.folds_into_fast_mode,
         .token_pass = entry.token_pass,
     };
     errdefer if (cloned.web_search_price) |price| alloc.free(price);
@@ -487,15 +493,51 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
     return cloned;
 }
 
-/// Whether the Models menu leaves `entry` out: the catalog says Fast mode on
-/// another model runs it, and that model is in `catalog` and offers Fast mode.
-/// The entry stays in the catalog, so a session that names it still runs.
-pub fn foldsIntoFastMode(entry: ModelCatalogEntry, catalog: []const ModelCatalogEntry) bool {
-    const base_id = entry.fast_variant_of orelse return false;
-    for (catalog) |candidate| {
-        if (std.mem.eql(u8, candidate.id, base_id)) return candidate.supports_fast_mode;
+/// Sets `folds_into_fast_mode` on each entry of a whole catalog: an entry
+/// folds when the catalog says Fast mode on another model runs it and that
+/// model is in `entries` and offers Fast mode, because the person chooses
+/// that model with Fast mode on. The Gateway parser calls it once per
+/// catalog, so a list reads the answer without a search. libfx's
+/// `listModels` in `sdk/engine.js` copies this rule, and both are tested on
+/// `testdata/fast-variant-catalog.json`.
+pub fn markFastVariantFolds(alloc: std.mem.Allocator, entries: []ModelCatalogEntry) !void {
+    var offers_fast_mode: std.StringHashMapUnmanaged(bool) = .empty;
+    defer offers_fast_mode.deinit(alloc);
+    for (entries) |entry| {
+        const slot = try offers_fast_mode.getOrPut(alloc, entry.id);
+        if (!slot.found_existing) slot.value_ptr.* = entry.supports_fast_mode;
     }
-    return false;
+    for (entries) |*entry| {
+        const base_id = entry.fast_variant_of orelse continue;
+        entry.folds_into_fast_mode = offers_fast_mode.get(base_id) orelse false;
+    }
+}
+
+/// Whether `entry` gets its own row where a person chooses a model. Every
+/// such list asks this: the Models menu, the `/model` picker (Tab, Ctrl+P,
+/// and a wait card), `fx models`, and ACP's model option. An entry that
+/// folds (`markFastVariantFolds`) stays in the catalog, so `/model <id>`,
+/// `--model`, a setting, or a saved session that names it still runs it.
+pub fn isModelChoice(entry: ModelCatalogEntry) bool {
+    return !entry.folds_into_fast_mode;
+}
+
+/// The `ids` that keep a row where a person chooses a model, in order: an id
+/// whose entry in `catalog` is not a model choice (`isModelChoice`) is left
+/// out, and an id with no entry stays. The list borrows the strings of `ids`;
+/// the caller frees only the list, with `deinit`.
+pub fn choiceIds(alloc: std.mem.Allocator, ids: []const []const u8, catalog: []const ModelCatalogEntry) !std.ArrayList([]const u8) {
+    var folded: std.StringHashMapUnmanaged(void) = .empty;
+    defer folded.deinit(alloc);
+    for (catalog) |entry| {
+        if (!isModelChoice(entry)) try folded.put(alloc, entry.id, {});
+    }
+    var kept: std.ArrayList([]const u8) = .empty;
+    try kept.ensureTotalCapacity(alloc, ids.len);
+    for (ids) |id| {
+        if (!folded.contains(id)) kept.appendAssumeCapacity(id);
+    }
+    return kept;
 }
 
 pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
@@ -1187,19 +1229,63 @@ test "picker curation keeps a marked fast variant selectable without a highlight
 }
 
 test "a fast variant folds into its base only when the base is listed and offers Fast mode" {
-    const catalog = [_]ModelCatalogEntry{
-        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
+    var catalog = [_]ModelCatalogEntry{
+        // The variant comes first, so the rule does not depend on the order.
         .{ .id = @constCast("anthropic/claude-opus-5-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("anthropic/claude-opus-5") },
+        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
         .{ .id = @constCast("provider/plain"), .model_type = @constCast("language") },
         .{ .id = @constCast("provider/plain-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("provider/plain") },
         .{ .id = @constCast("provider/orphan-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("provider/orphan") },
         .{ .id = @constCast("provider/unmarked-fast"), .model_type = @constCast("language") },
     };
+    try markFastVariantFolds(std.testing.allocator, &catalog);
 
-    const expected = [_]bool{ false, true, false, false, false, false };
-    for (catalog, expected) |entry, folds| {
-        try std.testing.expectEqual(folds, foldsIntoFastMode(entry, &catalog));
+    const expected = [_]bool{ false, true, true, true, true, true };
+    for (catalog, expected) |entry, is_choice| {
+        try std.testing.expectEqual(is_choice, isModelChoice(entry));
     }
+    var cloned = try cloneModelCatalog(std.testing.allocator, &catalog);
+    defer freeModelCatalog(std.testing.allocator, &cloned);
+    try std.testing.expect(!isModelChoice(cloned.items[0]));
+
+    // An id with no catalog entry, such as one a provider lists without
+    // metadata, keeps its row.
+    const ids = [_][]const u8{
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5-fast",
+        "provider/plain",
+        "provider/plain-fast",
+        "provider/orphan-fast",
+        "provider/unmarked-fast",
+        "provider/unlisted",
+    };
+    var kept = try choiceIds(std.testing.allocator, &ids, &catalog);
+    defer kept.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 6), kept.items.len);
+    for (kept.items, [_][]const u8{
+        "anthropic/claude-opus-5",
+        "provider/plain",
+        "provider/plain-fast",
+        "provider/orphan-fast",
+        "provider/unmarked-fast",
+        "provider/unlisted",
+    }) |id, want| try std.testing.expectEqualStrings(want, id);
+}
+
+test "markFastVariantFolds and choiceIds report an allocation failure" {
+    var catalog = [_]ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
+        .{ .id = @constCast("anthropic/claude-opus-5-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("anthropic/claude-opus-5") },
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator, entries: []ModelCatalogEntry) !void {
+            try markFastVariantFolds(alloc, entries);
+            const ids = [_][]const u8{ entries[0].id, entries[1].id };
+            var kept = try choiceIds(alloc, &ids, entries);
+            defer kept.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), kept.items.len);
+        }
+    }.run, .{@as([]ModelCatalogEntry, &catalog)});
 }
 
 test "projectModelIds preserves order and returns owned copies" {

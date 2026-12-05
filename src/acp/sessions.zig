@@ -2339,10 +2339,13 @@ pub fn writeModelConfigOption(
     try writeJsonStr(current, w);
     try w.writeAll(",\"options\":[");
     const entries = catalog orelse &.{};
+    var wrote_any = false;
     var wrote_current = false;
-    for (entries, 0..) |entry, i| {
+    for (entries) |entry| {
+        if (!model_catalog.isModelChoice(entry)) continue;
         const id = entry.id;
-        if (i > 0) try w.writeAll(",");
+        if (wrote_any) try w.writeAll(",");
+        wrote_any = true;
         try w.writeAll("{\"value\":");
         try writeJsonStr(id, w);
         try w.writeAll(",\"name\":");
@@ -2350,8 +2353,10 @@ pub fn writeModelConfigOption(
         try w.writeAll("}");
         if (std.mem.eql(u8, id, current)) wrote_current = true;
     }
+    // The current model always has an option, so a session that runs a model
+    // the list leaves out still shows what it runs.
     if (!wrote_current) {
-        if (entries.len > 0) try w.writeAll(",");
+        if (wrote_any) try w.writeAll(",");
         try w.writeAll("{\"value\":");
         try writeJsonStr(current, w);
         try w.writeAll(",\"name\":");
@@ -2728,6 +2733,36 @@ test "writeModelConfigOption appends current model when not in cached list" {
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"custom/my-model\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
     try std.testing.expect(std.mem.find(u8, items, "custom/my-model") != null);
+}
+
+test "writeModelConfigOption leaves out a fast variant that Fast mode on a listed model runs" {
+    const alloc = std.testing.allocator;
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
+        .{ .id = @constCast("anthropic/claude-opus-5-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("anthropic/claude-opus-5") },
+        .{ .id = @constCast("provider/plain-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("provider/plain") },
+    };
+    // The Gateway parser marks every catalog this way.
+    try model_catalog.markFastVariantFolds(alloc, &entries);
+    const options_prefix = "{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":";
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeModelConfigOption(&out.writer, "anthropic/claude-opus-5", &entries);
+    try std.testing.expectEqualStrings(options_prefix ++
+        "\"anthropic/claude-opus-5\",\"options\":[" ++
+        "{\"value\":\"anthropic/claude-opus-5\",\"name\":\"anthropic/claude-opus-5\"}," ++
+        "{\"value\":\"provider/plain-fast\",\"name\":\"provider/plain-fast\"}]}", out.writer.buffered());
+
+    // A session that already runs the variant by id keeps it as its current option.
+    var current: std.Io.Writer.Allocating = .init(alloc);
+    defer current.deinit();
+    try writeModelConfigOption(&current.writer, "anthropic/claude-opus-5-fast", &entries);
+    try std.testing.expectEqualStrings(options_prefix ++
+        "\"anthropic/claude-opus-5-fast\",\"options\":[" ++
+        "{\"value\":\"anthropic/claude-opus-5\",\"name\":\"anthropic/claude-opus-5\"}," ++
+        "{\"value\":\"provider/plain-fast\",\"name\":\"provider/plain-fast\"}," ++
+        "{\"value\":\"anthropic/claude-opus-5-fast\",\"name\":\"anthropic/claude-opus-5-fast\"}]}", current.writer.buffered());
 }
 
 test "writeModeConfigOption produces valid json with all modes" {

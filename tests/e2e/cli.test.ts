@@ -6164,6 +6164,53 @@ describe("cli: models", () => {
   );
 
   test(
+    "fx models leaves out a fast variant that Fast mode on a listed model runs",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startFakeGateway([], {
+        models: () => [
+          { id: "anthropic/claude-opus-5", type: "language", tags: ["tool-use"], fast_options: [{ type: "toggle" }] },
+          {
+            id: "anthropic/claude-opus-5-fast",
+            type: "language",
+            tags: ["tool-use"],
+            fast_variant_of: "anthropic/claude-opus-5",
+          },
+          { id: "provider/plain", type: "language", tags: ["tool-use"] },
+          // Its base has no Fast mode, so this row is the only way to run it.
+          { id: "provider/plain-fast", type: "language", tags: ["tool-use"], fast_variant_of: "provider/plain" },
+        ],
+      });
+
+      try {
+        const env = modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`);
+        const text = await runFx(["models"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stderr).toBe("");
+        expect(text.stdout).toBe(
+          "[models] 3 available\n - anthropic/claude-opus-5\n - provider/plain\n - provider/plain-fast\n",
+        );
+
+        const result = await runFx(["models", "--json"], { env });
+        expect(result.code).toBe(0);
+        expect(result.stderr).toBe("");
+        const json = JSON.parse(result.stdout.trim());
+        expect(json.count).toBe(3);
+        expect(json.ids).toEqual(["anthropic/claude-opus-5", "provider/plain", "provider/plain-fast"]);
+        expect(json.models.map((model: { id: string; fast: boolean }) => [model.id, model.fast])).toEqual([
+          ["anthropic/claude-opus-5", true],
+          ["provider/plain", false],
+          ["provider/plain-fast", false],
+        ]);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx models preserves network and 5xx failures without anonymous retry",
     async () => {
       const unavailableHome = createIsolatedTestHome();

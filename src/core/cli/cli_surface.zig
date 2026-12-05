@@ -2504,9 +2504,11 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, notice);
                 try writeStderr(deps, "\n");
             }
+            var shown_ids = try model_catalog.choiceIds(alloc, ids.items, entries.items);
+            defer shown_ids.deinit(alloc);
             const details = try modelDetails(
                 alloc,
-                ids.items,
+                shown_ids.items,
                 entries.items,
                 available_providers.select(startup.provider),
                 startup.provider,
@@ -2527,7 +2529,7 @@ fn runNonInteractiveWithDeps(
             }
 
             const text = try (output_contracts.ModelListSnapshot{
-                .ids = ids.items,
+                .ids = shown_ids.items,
                 .details = details,
                 .provider = startup.provider,
                 .private_models_hidden = loaded.provenance.access.private_models_may_be_hidden,

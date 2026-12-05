@@ -1428,7 +1428,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             for (buf[0..count]) |candidate| {
                 if (std.ascii.eqlIgnoreCase(candidate, query)) return candidate;
             }
-            return null;
+            // A model the list leaves out, such as a fast variant that Fast
+            // mode on another model runs, is still chosen by its full id.
+            return catalogModelCompletion(app, query);
         }
 
         pub fn submitModelPicker(app: *App, agent: *AppAgent) !bool {

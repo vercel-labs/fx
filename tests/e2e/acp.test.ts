@@ -21898,6 +21898,50 @@ describe("acp: model catalog authentication", () => {
     TIMEOUT,
   );
   test(
+    "model options leave out a fast variant that Fast mode on a listed model runs",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-fast-variant-");
+      const baseModel = "anthropic/claude-opus-5";
+      const foldedModel = `${baseModel}-fast`;
+      const gateway = startFakeGateway([], {
+        models: [
+          { id: baseModel, type: "language", tags: ["tool-use"], fast_options: [{ type: "toggle" }] },
+          { id: foldedModel, type: "language", tags: ["tool-use"], fast_variant_of: baseModel },
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        ],
+      });
+      const modelValues = (resp: any) =>
+        resp.result.configOptions.find((option: any) => option.id === "model").options.map((option: any) => option.value);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: baseModel },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        expect(modelValues(created)).toEqual([baseModel, FAKE_GATEWAY_MODEL]);
+        await client.close();
+
+        // A session that names the variant by id still runs it, and keeps it as its option.
+        client = await AcpClient.create({
+          args: ["acp", "--model", foldedModel],
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const named = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const option = named.result.configOptions.find((entry: any) => entry.id === "model");
+        expect(option.currentValue).toBe(foldedModel);
+        expect(modelValues(named)).toEqual([baseModel, FAKE_GATEWAY_MODEL, foldedModel]);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+  test(
     "session provider changes use Codex credentials without crossing origins",
     async () => {
       const root = createIsolatedRoot("fx-acp-chatgpt-route-");

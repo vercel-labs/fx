@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import { strict as assert } from "node:assert";
+import { readFile } from "node:fs/promises";
 import { listModels as listBrowserModels } from "../browser.js";
 import { listModels as listNodeModels } from "../node.js";
+
+// fx's Zig test "gateway catalog choices leave out the fast variants in the
+// shared fixture" (src/builtins/gateway.zig) reads the same catalog.
+const fastVariantCatalog = JSON.parse(
+  await readFile(new URL("../../src/core/gateway/testdata/fast-variant-catalog.json", import.meta.url), "utf8"),
+);
 
 for (const [surface, listModels] of [["node", listNodeModels], ["browser", listBrowserModels]]) {
   let calls = 0;
@@ -27,6 +34,13 @@ for (const [surface, listModels] of [["node", listNodeModels], ["browser", listB
   });
   assert.deepEqual(models, ["a/model", "z/model"]);
   assert.equal(calls, 1, `${surface} listModels must perform one explicit request`);
+
+  // A fast variant whose base is listed with Fast mode is chosen as the base with `fast: true`.
+  assert.deepEqual(
+    await listModels({ apiKey: "catalog-key", fetch: async () => Response.json(fastVariantCatalog) }),
+    fastVariantCatalog.fx_test_choices,
+    `${surface} listModels must leave out the fast variants fx's model lists leave out`,
+  );
 
   await assert.rejects(listModels({}), (error) => error instanceof TypeError && error.message.includes("apiKey"));
   let httpErrorCancelled = 0;
