@@ -90,6 +90,10 @@ const op_hex: u8 = 0x04;
 const op_bool: u8 = 0x05;
 const op_scope_sep: u8 = 0x06;
 const op_event_sep: u8 = 0x07;
+// `scope_inline_marker` only appears at `tmpl[0]`; `op_err` only appears in the
+// format body after the scope (and optional event) header, where `0x7f` is never
+// a literal (`0x20..0x7e`) or a phrase code (`0x08..0x1f`, `0x80..0xff`).
+const op_err: u8 = 0x7f;
 const scope_inline_marker: u8 = 0x7f;
 
 const scope_blob: []const u8 =
@@ -267,7 +271,7 @@ fn classifySpec(comptime spec: []const u8, comptime FT: type) ?PackedSpec {
         't' => switch (@typeInfo(FT)) {
             .@"enum" => .{ .op = op_str, .kind = .enum_tag, .words = 2 },
             .@"union" => |u| if (u.tag_type != null) .{ .op = op_str, .kind = .enum_tag, .words = 2 } else null,
-            .error_set => .{ .op = op_str, .kind = .error_name, .words = 2 },
+            .error_set => .{ .op = op_err, .kind = .error_name, .words = 1 },
             else => null,
         },
         'd' => classifyIntArg(FT),
@@ -496,10 +500,8 @@ inline fn packWords(comptime t: CompiledTemplate, args: anytype) [t.word_count]u
                 wi += 2;
             },
             .error_name => {
-                const s: []const u8 = @errorName(val);
-                words[wi] = @intFromPtr(s.ptr);
-                words[wi + 1] = s.len;
-                wi += 2;
+                words[wi] = @intFromError(val);
+                wi += 1;
             },
             .u64_val => {
                 words[wi] = @intCast(val);
@@ -702,6 +704,20 @@ noinline fn emitPackedEventWords(ctx: TraceContext, tmpl: [*:0]const u8, words: 
     line.end();
 }
 
+var test_deferred_error_name_calls = std.atomic.Value(usize).init(0);
+
+fn testDeferredErrorNameCount() usize {
+    return test_deferred_error_name_calls.load(.monotonic);
+}
+
+fn errorNameFromWord(word: u64) []const u8 {
+    if (comptime @import("builtin").is_test) {
+        _ = test_deferred_error_name_calls.fetchAdd(1, .monotonic);
+    }
+    const ErrorInt = @TypeOf(@intFromError(error.OutOfMemory));
+    return @errorName(@errorFromInt(@as(ErrorInt, @intCast(word))));
+}
+
 fn writeTemplateAtom(writer: *std.Io.Writer, c: u8, words: [*]const u64, wi: *usize) !void {
     switch (c) {
         op_str => {
@@ -712,6 +728,10 @@ fn writeTemplateAtom(writer: *std.Io.Writer, c: u8, words: [*]const u64, wi: *us
                 const ptr: [*]const u8 = @ptrFromInt(raw_ptr);
                 try writer.writeAll(ptr[0..len]);
             }
+        },
+        op_err => {
+            try writer.writeAll(errorNameFromWord(words[wi.*]));
+            wi.* += 1;
         },
         op_u64 => {
             try writer.print("{d}", .{words[wi.*]});
@@ -1972,4 +1992,81 @@ test "rare trace specifiers and dynamic callers fall back cleanly and match std.
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, actual);
     }
+}
+
+test "packed trace {t} defers error-name lookup past enabled and scope checks and matches {s} @errorName" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "deferred-err.log");
+    defer alloc.free(path);
+
+    const NarrowErr = error{ Boom, Denied };
+    const narrow_err: NarrowErr = error.Denied;
+    const any_err: anyerror = error.FileNotFound;
+
+    const compiled = comptime compilePackedTemplate("auth", null, "load failed err={t}", @TypeOf(.{any_err})) orelse
+        return error.TestExpectedCompiledTemplate;
+    try std.testing.expectEqual(@as(usize, 1), compiled.word_count);
+    const words = packWords(compiled, .{any_err});
+    try std.testing.expectEqual(@as(u64, @intFromError(any_err)), words[0]);
+
+    resetForTest();
+    defer resetForTest();
+
+    // Disabled tracing must never resolve the error name.
+    const before_disabled = testDeferredErrorNameCount();
+    logf("auth", "load failed err={t}", .{any_err});
+    logf("auth", "narrow err={t}", .{narrow_err});
+    eventf("auth", "load_failed", .{ .turn_id = 1 }, "err={t}", .{any_err});
+    try std.testing.expectEqual(before_disabled, testDeferredErrorNameCount());
+
+    // Scope-filtered tracing must also skip resolving the error name.
+    try configure(.{ .file_path = path, .scope_filter = "mcp" });
+    logf("auth", "filtered err={t}", .{any_err});
+    eventf("auth", "filtered_ev", .{ .step_id = 2 }, "err={t}", .{narrow_err});
+    try std.testing.expectEqual(before_disabled, testDeferredErrorNameCount());
+
+    // Enabled tracing resolves the error name and produces byte-identical output to {s} + @errorName.
+    resetForTest();
+    try configureForTest(alloc, path);
+    const before_enabled = testDeferredErrorNameCount();
+
+    logf("auth", "load failed step=open err={t}", .{any_err});
+    const trace_t1 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_t1);
+    const line_t1 = try lastTraceLineTail(trace_t1);
+
+    logf("auth", "load failed step=open err={s}", .{@errorName(any_err)});
+    const trace_s1 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_s1);
+    const line_s1 = try lastTraceLineTail(trace_s1);
+    try std.testing.expectEqualStrings(line_s1, line_t1);
+
+    logf("custom_inline_scope", "narrow={t} any={t} count={d}", .{ narrow_err, any_err, @as(u64, 3) });
+    const trace_t2 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_t2);
+    const line_t2 = try lastTraceLineTail(trace_t2);
+
+    logf("custom_inline_scope", "narrow={s} any={s} count={d}", .{ @errorName(narrow_err), @errorName(any_err), @as(u64, 3) });
+    const trace_s2 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_s2);
+    const line_s2 = try lastTraceLineTail(trace_s2);
+    try std.testing.expectEqualStrings(line_s2, line_t2);
+
+    eventf("auth", "load_failed", .{ .turn_id = 5 }, "err={t}", .{narrow_err});
+    const trace_t3 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_t3);
+    const line_t3 = try lastTraceLineTail(trace_t3);
+
+    eventf("auth", "load_failed", .{ .turn_id = 5 }, "err={s}", .{@errorName(narrow_err)});
+    const trace_s3 = try readFileForTest(alloc, path);
+    defer alloc.free(trace_s3);
+    const line_s3 = try lastTraceLineTail(trace_s3);
+    try std.testing.expectEqualStrings(line_s3, line_t3);
+
+    // 1 + 2 + 1 = 4 deferred error-name lookups across the three enabled {t} lines.
+    try std.testing.expectEqual(before_enabled + 4, testDeferredErrorNameCount());
 }

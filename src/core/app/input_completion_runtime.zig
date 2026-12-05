@@ -2218,9 +2218,7 @@ const inline_completion_test_slash_specs = [_]command_specs.SlashSpec{
         .help_entry = "/resume",
     },
 };
-const inline_completion_test_slash_registry = command_specs.SlashRegistry{
-    .commands = inline_completion_test_slash_specs[0..],
-};
+const inline_completion_test_slash_registry = command_specs.SlashRegistry.fromSpecs(inline_completion_test_slash_specs[0..]);
 
 const InlineCompletionTestApp = struct {
     alloc: std.mem.Allocator,

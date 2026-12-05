@@ -128,7 +128,7 @@ fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
         return error.StoredKeyUnreadable;
     };
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("gemini_api_key", "load failed step=open_home err={s}", .{@errorName(err)});
+        debug_trace.logf("gemini_api_key", "load failed step=open_home err={t}", .{err});
         return error.StoredKeyUnreadable;
     };
     defer home_dir.close(io_mod.getIo());
@@ -139,7 +139,7 @@ fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
     }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
-            debug_trace.logf("gemini_api_key", "load failed step=open_profile err={s}", .{@errorName(err)});
+            debug_trace.logf("gemini_api_key", "load failed step=open_profile err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
     };
@@ -150,7 +150,7 @@ fn loadFromProfile(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!?[]u8 {
     var current = (session_presence.openCurrent(fx_dir.*, profile_paths.gemini_api_key_file_name) catch |err| {
-        debug_trace.logf("gemini_api_key", "load failed step=open_file err={s}", .{@errorName(err)});
+        debug_trace.logf("gemini_api_key", "load failed step=open_file err={t}", .{err});
         return error.StoredKeyUnreadable;
     }) orelse return null;
     defer current.file.close(io_mod.getIo());
@@ -164,7 +164,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!
     const bytes = io_mod.readFileToEnd(alloc, &current.file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("gemini_api_key", "load failed step=read err={s}", .{@errorName(err)});
+            debug_trace.logf("gemini_api_key", "load failed step=read err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
     };

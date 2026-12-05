@@ -3444,8 +3444,13 @@ pub fn Runtime(comptime App: type) type {
             // so its first view comes from it. Only a subagent's is read from
             // the host that started it.
             if (child.agent.role == .instance) {
-                buildView(app, agent, child.agent.session.agent.history.items) catch |err| {
+                const instance_history = child.agent.session.agent.history.items;
+                buildView(app, agent, instance_history) catch |err| {
                     debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                };
+                // A fresh instance says after its welcome that its sessions are not saved, once: its view is built once.
+                if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
                 return;
             }

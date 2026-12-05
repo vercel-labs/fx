@@ -4,6 +4,7 @@
 //! images leave the request first, each with a note for loading it again.
 //! History is never changed.
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const image_data = @import("../../images/image_data.zig");
@@ -166,18 +167,18 @@ pub fn withhold(arena: Allocator, messages: []const ChatMessage, withheld: usize
 }
 
 fn writeAttachmentNotice(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
-    try writer.print("[Image #{d} not sent to keep the request under the provider's size limit.", .{image.id});
-    if (image_attachments.savedImagePath(image)) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
+    try fmt_rt.print(writer, "[Image #{d} not sent to keep the request under the provider's size limit.", .{image.id});
+    if (image_attachments.savedImagePath(image)) |path| try fmt_rt.print(writer, " The original is saved at {s}; read_file it to see it again.", .{path});
     try writer.writeAll("]\n");
 }
 
 fn toolImagesNotice(arena: Allocator, count: usize, handle: ?[]const u8) Allocator.Error![]u8 {
-    const subject = if (count == 1) "1 image" else try arena.print("{d} images", .{count});
+    const subject = if (count == 1) "1 image" else try fmt_rt.allocPrint(arena, "{d} images", .{count});
     if (handle) |value| {
         const object = if (count == 1) "it" else "them";
-        return arena.print("[{s} from this result not sent to keep the request under the provider's size limit. Use read_tool_result with handle {s} to load {s} again.]\n", .{ subject, value, object });
+        return fmt_rt.allocPrint(arena, "[{s} from this result not sent to keep the request under the provider's size limit. Use read_tool_result with handle {s} to load {s} again.]\n", .{ subject, value, object });
     }
-    return arena.print("[{s} from this result not sent to keep the request under the provider's size limit.]\n", .{subject});
+    return fmt_rt.allocPrint(arena, "[{s} from this result not sent to keep the request under the provider's size limit.]\n", .{subject});
 }
 
 fn prependNotice(arena: Allocator, notice: []const u8, content: []const u8, limit: usize) Allocator.Error![]u8 {
