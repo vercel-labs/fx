@@ -6121,6 +6121,8 @@ test {
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/app_bootstrap_runtime.zig");
+    _ = @import("core/app/app_session_leader_runtime.zig");
+    _ = @import("core/app/tui_served_session.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");

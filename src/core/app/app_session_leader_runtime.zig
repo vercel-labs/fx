@@ -12,6 +12,8 @@ const process_host = @import("../../acp/process_host/process_host.zig");
 const transport = @import("../../acp/transport.zig");
 const libfx = @import("../../libfx/lib.zig");
 const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const tui_served_session = @import("tui_served_session.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,17 +29,28 @@ const UnsupportedRuntime = struct {
 
 const LeaderRuntime = struct {
     leader: ?*leader_mod.Leader = null,
+    /// What the socket serves. Owned here: made at `start`, freed at `stop` after the socket.
+    served: ?*tui_served_session.ServedSession = null,
 
     /// Starts the leader for `store`. A socket that cannot start leaves the TUI
     /// without one, as fx acp runs without one, and the reason is traced.
     pub fn start(self: *LeaderRuntime, store: *libfx.Store) void {
+        const served = tui_served_session.ServedSession.create(std.heap.c_allocator) catch |err| {
+            debug_trace.logf("acp", "event=leader_not_started err={s}", .{@errorName(err)});
+            return;
+        };
         self.leader = leader_start.start(std.heap.c_allocator, io_mod.getIo(), io_mod.getenv("TMPDIR"), store, refusal);
+        if (self.leader == null) return served.destroy();
+        self.served = served;
     }
 
     pub fn stop(self: *LeaderRuntime) void {
         const leader = self.leader orelse return;
         self.leader = null;
         leader.stop(io_mod.getIo());
+        // The socket has stopped, so no connection reads it now.
+        if (self.served) |served| served.destroy();
+        self.served = null;
     }
 };
 
