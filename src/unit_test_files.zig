@@ -10,6 +10,7 @@ test {
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("acp/libfx_steering.zig");
+    _ = @import("acp/mcp_call_lease.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
@@ -90,6 +91,7 @@ test {
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
+    _ = @import("core/agents/mcp_call_agent.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");

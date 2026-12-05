@@ -281,11 +281,11 @@
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS": {
+    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
+    "FX_TEST_MCP_CALL_TURN_WAIT_MS": {
       "job": "test",
       "stability": "internal"
     },

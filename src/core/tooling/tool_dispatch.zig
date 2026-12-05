@@ -357,9 +357,17 @@ pub const DispatchContext = struct {
     mcp_input_responder: ?tool_mcp_runtime.InputResponder = null,
     mcp_call_options: tool_mcp_runtime.CallOptions = .{},
     mcp_execution_error_sink: ?*?anyerror = null,
-    /// Lent to `fx mcp call` while this tool call runs; see
-    /// `mcp_call_capability.zig`. Only the shell tool uses it.
+    /// This tool call's own permission check and MCP call, valid while it
+    /// runs; `toolbox {run}` uses it (`mcp_call_capability.zig`).
     mcp_call_capability: ?mcp_call_capability.Capability = null,
+    /// What the agent lends a command's `fx mcp call` for the command's life,
+    /// and where this tool call shows the rows of those calls while it follows
+    /// the command. Only the shell tool uses them.
+    mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
+    mcp_call_row: ?mcp_call_capability.RowTarget = null,
+    /// The user's requests as this tool call's turn saw them, which the
+    /// command's calls' automatic review trusts. Valid while this call runs.
+    mcp_call_root_user_intent_context: []const u8 = "",
     /// What `toolbox {run}` runs through: the permission check and execution
     /// a direct call of the named tool gets. Valid while this call runs.
     toolbox_run: ?ToolboxRun = null,

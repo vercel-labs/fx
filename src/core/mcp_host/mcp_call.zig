@@ -27,8 +27,10 @@ pub const protocol_version: u32 = 1;
 /// connection the bridge serves (`mcp_call_bridge.zig` `max_connections`).
 pub const max_entries = 64;
 
-/// How long a request may wait for a shell call to follow its command.
-pub const follow_wait_ms: u32 = 120_000;
+/// How long a request whose permission check needs a person may wait for a
+/// turn of its agent, when none can answer before one: an editor that shows
+/// prompts only in a prompt turn, or a subagent whose parent answers in its turn.
+pub const turn_wait_ms: u32 = 120_000;
 
 /// Calls in flight at once, unless the shell asks for fewer. Each holds its
 /// result in memory until its reply is written; an allowed request past it
@@ -42,9 +44,15 @@ pub const max_owners = 1 + 256;
 /// A bearer secret the shell makes for one owner: 32 random bytes.
 pub const Token = [32]u8;
 
-/// Who a request acts for: the session itself, or one of its subagents.
+/// Who a request acts for: the bridge's own registration, or a command.
 pub const OwnerId = enum(u32) {
     main = 0,
+    _,
+};
+
+/// The agent a command acts for, as the shell numbers its agents: its
+/// permission check and its turns are that agent's.
+pub const AgentId = enum(u32) {
     _,
 };
 
@@ -57,6 +65,9 @@ pub const RequestId = enum(u64) {
 pub const Stage = enum {
     /// The permission check is deciding.
     authorizing,
+    /// The check needs a person, and none can answer until a turn of the
+    /// request's agent starts. It holds no room.
+    awaiting_turn,
     /// Allowed, it waits for one of `capacity` calls in flight, first in
     /// first out.
     queued,
@@ -75,7 +86,9 @@ pub const Stage = enum {
     abandoned_call,
 };
 
-pub const Decision = enum { allow, deny };
+/// `needs_turn`: the check needs a person, and none can answer until a turn
+/// of the agent starts.
+pub const Decision = enum { allow, deny, needs_turn };
 pub const Delivery = enum { delivered, lost };
 
 /// How an MCP call ended. A cancelled call ends `failed`. `busy`: the call
@@ -84,12 +97,13 @@ pub const Delivery = enum { delivered, lost };
 pub const Outcome = enum { ok, tool_error, failed, busy };
 
 /// `busy`: the request waited its full time for room, in the queue or on its
-/// server. `ended`: its command, its follower's turn, or the session ended
-/// while it waited in the queue.
-pub const ReplyOutcome = enum { ok, tool_error, failed, denied, busy, ended };
+/// server. `ended`: its command or the bridge ended while it waited for room
+/// or a turn. `no_turn`: its check needed a person, and no turn of its agent
+/// came to ask one before its wait ran out.
+pub const ReplyOutcome = enum { ok, tool_error, failed, denied, busy, ended, no_turn };
 
 /// Why a request was not admitted, in the order the checks run.
-pub const Refusal = enum { closed, unauthorized, unsupported_version, not_followed, busy };
+pub const Refusal = enum { closed, unauthorized, unsupported_version, busy };
 
 /// User data, or an answer about it, that the core discards.
 pub const Drop = enum {
@@ -104,7 +118,7 @@ pub const Drop = enum {
 pub const Owner = struct {
     id: OwnerId,
     token: Token,
-    followed: bool = false,
+    agent: AgentId,
 };
 
 pub const Entry = struct {
@@ -124,6 +138,11 @@ pub const State = struct {
     /// The id the next admitted request takes.
     next: u64 = 0,
     slots: [max_entries]?Entry = @splat(null),
+    /// The agents with a turn running. An agent's turns outlive the bridge's
+    /// runs, so only a new process clears it. A turn past its room is not
+    /// recorded: its agent's requests that need a person wait for a later turn
+    /// or their deadline.
+    turning: [max_owners]?AgentId = @splat(null),
 
     /// The zero state of a process whose bridge runs `capacity` calls at once
     /// and holds `entry_limit` requests.
@@ -134,18 +153,18 @@ pub const State = struct {
 };
 
 pub const Event = union(enum) {
-    /// The shell opened the bridge for a session, with the session's token.
-    started: Token,
-    /// The session ended: quit, `/new`, or `/resume`.
+    /// The shell opened the bridge with its own token, acting for `agent`.
+    started: struct { token: Token, agent: AgentId },
+    /// The bridge stopped after its last command ended.
     stopped,
-    /// A subagent started and got its own token.
-    owner_added: struct { owner: OwnerId, token: Token },
-    /// A shell call now follows this owner and lends its permission check.
-    owner_followed: OwnerId,
-    /// A shell call stopped following this owner; with `cancel`, its work is let go.
-    owner_unfollowed: struct { owner: OwnerId, cancel: bool },
-    /// A subagent ended.
+    /// A command started and got its own token; it acts for `agent`.
+    owner_added: struct { owner: OwnerId, token: Token, agent: AgentId },
+    /// A command ended.
     owner_removed: OwnerId,
+    /// A turn of this agent started, so a person can answer its prompts.
+    turn_started: AgentId,
+    /// A turn of this agent ended.
+    turn_ended: AgentId,
     /// A client sent one complete request line.
     request: struct { token: Token, version: u32 },
     /// The permission check answered. A withdrawn prompt answers `deny`.
@@ -156,6 +175,8 @@ pub const Event = union(enum) {
     client_gone: RequestId,
     /// A request waited its full time for room (the shell's deadline).
     queue_timeout: RequestId,
+    /// A request waited its full time for a turn (the shell's deadline).
+    turn_wait_timeout: RequestId,
 };
 
 pub const Work = struct {
@@ -180,7 +201,8 @@ pub const Effect = union(enum) {
     log: struct { id: RequestId, drop: Drop },
 };
 
-/// At most one effect per request the state holds, on a stop or an owner's end.
+/// At most one effect per request the state holds, on a stop, an owner's end,
+/// or a turn's start.
 pub const max_effects = max_entries;
 
 pub const Output = struct {
@@ -199,18 +221,19 @@ pub const Output = struct {
 
 pub fn step(state: *State, event: Event) Output {
     return switch (event) {
-        .started => |token| onStarted(state, token),
+        .started => |started| onStarted(state, started.token, started.agent),
         .stopped => onStopped(state),
-        .owner_added => |added| onOwnerAdded(state, added.owner, added.token),
-        .owner_followed => |owner| onOwnerFollowed(state, owner),
-        .owner_unfollowed => |unfollowed| onOwnerUnfollowed(state, unfollowed.owner, unfollowed.cancel),
+        .owner_added => |added| onOwnerAdded(state, added.owner, added.token, added.agent),
         .owner_removed => |owner| onOwnerRemoved(state, owner),
+        .turn_started => |agent| onTurnStarted(state, agent),
+        .turn_ended => |agent| onTurnEnded(state, agent),
         .request => |request| onRequest(state, request.token, request.version),
         .authorized => |answer| onAuthorized(state, answer.id, answer.decision),
         .call_finished => |finished| onCallFinished(state, finished.id, finished.outcome),
         .reply_done => |done| onReplyDone(state, done.id, done.delivery),
         .client_gone => |id| onClientGone(state, id),
         .queue_timeout => |id| onQueueTimeout(state, id),
+        .turn_wait_timeout => |id| onTurnWaitTimeout(state, id),
     };
 }
 
@@ -220,11 +243,11 @@ fn logged(id: RequestId, drop: Drop) Output {
     return out;
 }
 
-fn onStarted(state: *State, token: Token) Output {
+fn onStarted(state: *State, token: Token, agent: AgentId) Output {
     if (state.open) return .{};
     state.open = true;
     state.owners = @splat(null);
-    state.owners[0] = .{ .id = .main, .token = token };
+    state.owners[0] = .{ .id = .main, .token = token, .agent = agent };
     return .{};
 }
 
@@ -237,11 +260,11 @@ fn onStopped(state: *State) Output {
     return out;
 }
 
-fn onOwnerAdded(state: *State, owner: OwnerId, token: Token) Output {
+fn onOwnerAdded(state: *State, owner: OwnerId, token: Token, agent: AgentId) Output {
     if (!state.open or ownerSlot(state, owner) != null or ownerOf(state, token) != null) return .{};
     for (&state.owners) |*slot| {
         if (slot.* == null) {
-            slot.* = .{ .id = owner, .token = token };
+            slot.* = .{ .id = owner, .token = token, .agent = agent };
             return .{};
         }
     }
@@ -259,29 +282,52 @@ fn onOwnerRemoved(state: *State, owner: OwnerId) Output {
     return out;
 }
 
-fn onOwnerFollowed(state: *State, owner: OwnerId) Output {
-    if (owner == .main) return .{};
-    const index = ownerSlot(state, owner) orelse return .{};
-    state.owners[index].?.followed = true;
-    return .{};
-}
-
-fn onOwnerUnfollowed(state: *State, owner: OwnerId, cancel: bool) Output {
-    if (owner == .main) return .{};
-    const index = ownerSlot(state, owner) orelse return .{};
+/// A person can now answer the agent's prompts, so each of its requests that
+/// waits for a turn is checked again, with the agent's rules as they are now.
+fn onTurnStarted(state: *State, agent: AgentId) Output {
     var out: Output = .{};
-    state.owners[index].?.followed = false;
-    if (cancel) abandonWhere(state, &out, owner);
+    if (!agentTurning(state, agent)) {
+        for (&state.turning) |*slot| {
+            if (slot.* == null) {
+                slot.* = agent;
+                break;
+            }
+        }
+    }
+    for (&state.slots) |*slot| {
+        const entry = &(slot.* orelse continue);
+        if (entry.stage != .awaiting_turn or agentOf(state, entry.owner) != agent) continue;
+        entry.stage = .authorizing;
+        out.push(.{ .authorize = .{ .id = entry.id, .owner = entry.owner } });
+    }
     return out;
 }
 
-fn isFollowed(state: *const State, owner: OwnerId) bool {
-    if (owner == .main) return true;
-    const index = ownerSlot(state, owner) orelse return false;
-    return state.owners[index].?.followed;
+fn onTurnEnded(state: *State, agent: AgentId) Output {
+    for (&state.turning) |*slot| {
+        if (slot.*) |turning| if (turning == agent) {
+            slot.* = null;
+        };
+    }
+    return .{};
 }
 
-pub fn followWaitOver(waited_ms: i64, limit_ms: u32) bool {
+fn agentTurning(state: *const State, agent: AgentId) bool {
+    for (state.turning) |slot| {
+        if (slot) |turning| if (turning == agent) return true;
+    }
+    return false;
+}
+
+/// The agent `owner` acts for, or null once it is gone.
+fn agentOf(state: *const State, owner: OwnerId) ?AgentId {
+    const index = ownerSlot(state, owner) orelse return null;
+    return state.owners[index].?.agent;
+}
+
+/// Whether a request that started waiting for a turn `waited_ms` ago has
+/// waited its full `limit_ms`.
+pub fn turnWaitOver(waited_ms: i64, limit_ms: u32) bool {
     return waited_ms >= @as(i64, limit_ms);
 }
 
@@ -290,7 +336,6 @@ fn refusal(state: *const State, owner: ?OwnerId, version: u32) ?Refusal {
     if (!state.open) return .closed;
     if (owner == null) return .unauthorized;
     if (version != protocol_version) return .unsupported_version;
-    if (!isFollowed(state, owner.?)) return .not_followed;
     if (entryCount(state) >= state.entry_limit) return .busy;
     return null;
 }
@@ -310,23 +355,34 @@ fn onRequest(state: *State, token: Token, version: u32) Output {
 }
 
 /// An allowed request joins the queue, and runs at once only when it is
-/// first and a call fits.
+/// first and a call fits. A check that needs a person waits for a turn of its
+/// agent; when one already runs, it started after this check began, so the
+/// check runs again at once (`tests/tla/mcp_call/spec/McpCall.tla` NoLostTurn).
 fn onAuthorized(state: *State, id: RequestId, decision: Decision) Output {
     const index = slotOf(state, id) orelse return logged(id, .stale);
     var out: Output = .{};
-    switch (state.slots[index].?.stage) {
+    const entry = &state.slots[index].?;
+    switch (entry.stage) {
         .authorizing => switch (decision) {
             .allow => {
-                state.slots[index].?.stage = .queued;
+                entry.stage = .queued;
                 promote(state, &out);
             },
             .deny => {
-                state.slots[index].?.stage = .answering;
+                entry.stage = .answering;
                 out.push(.{ .reply = .{ .id = id, .outcome = .denied } });
+            },
+            .needs_turn => {
+                const agent = agentOf(state, entry.owner);
+                if (agent != null and agentTurning(state, agent.?)) {
+                    out.push(.{ .authorize = .{ .id = id, .owner = entry.owner } });
+                } else {
+                    entry.stage = .awaiting_turn;
+                }
             },
         },
         .abandoned_auth => state.slots[index] = null,
-        .queued, .calling, .replying, .answering, .abandoned_call => return logged(id, .stale),
+        .awaiting_turn, .queued, .calling, .replying, .answering, .abandoned_call => return logged(id, .stale),
     }
     return out;
 }
@@ -350,7 +406,7 @@ fn onCallFinished(state: *State, id: RequestId, outcome: Outcome) Output {
             if (outcome == .ok or outcome == .tool_error) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });
             promote(state, &out);
         },
-        .authorizing, .queued, .replying, .answering, .abandoned_auth => return logged(id, .stale),
+        .authorizing, .awaiting_turn, .queued, .replying, .answering, .abandoned_auth => return logged(id, .stale),
     }
     return out;
 }
@@ -368,12 +424,12 @@ fn onReplyDone(state: *State, id: RequestId, delivery: Delivery) Output {
     return out;
 }
 
-/// A request that waits for room ran nothing, so it just leaves.
+/// A request that waits for room or for a turn ran nothing, so it just leaves.
 fn onClientGone(state: *State, id: RequestId) Output {
     const index = slotOf(state, id) orelse return .{};
     var out: Output = .{};
     switch (state.slots[index].?.stage) {
-        .queued => state.slots[index] = null,
+        .queued, .awaiting_turn => state.slots[index] = null,
         else => letGo(state, &out, index),
     }
     return out;
@@ -385,6 +441,15 @@ fn onQueueTimeout(state: *State, id: RequestId) Output {
     var out: Output = .{};
     state.slots[index].?.stage = .answering;
     out.push(.{ .reply = .{ .id = id, .outcome = .busy } });
+    return out;
+}
+
+fn onTurnWaitTimeout(state: *State, id: RequestId) Output {
+    const index = slotOf(state, id) orelse return logged(id, .stale);
+    if (state.slots[index].?.stage != .awaiting_turn) return logged(id, .stale);
+    var out: Output = .{};
+    state.slots[index].?.stage = .answering;
+    out.push(.{ .reply = .{ .id = id, .outcome = .no_turn } });
     return out;
 }
 
@@ -436,7 +501,7 @@ fn abandonWhere(state: *State, out: *Output, owner: ?OwnerId) void {
 
 /// A waiting prompt is withdrawn and a running call cancelled. The request
 /// keeps its entry until the shell reports that its work ended. A request
-/// that waits for room ran nothing, and its client hears that it ended.
+/// that waits for room or a turn ran nothing, and its client hears that it ended.
 fn letGo(state: *State, out: *Output, index: usize) void {
     const entry = &state.slots[index].?;
     switch (entry.stage) {
@@ -448,7 +513,7 @@ fn letGo(state: *State, out: *Output, index: usize) void {
             entry.stage = .abandoned_call;
             out.push(.{ .cancel = entry.id });
         },
-        .queued => {
+        .queued, .awaiting_turn => {
             entry.stage = .answering;
             out.push(.{ .reply = .{ .id = entry.id, .outcome = .ended } });
         },
@@ -504,17 +569,23 @@ fn freeSlot(state: *const State) usize {
 }
 
 /// The state as the model's variables: `open`, `next`, the registrations by
-/// owner, and the entries by id.
+/// owner, the agents with a turn running, and the entries by id.
 pub const Abstract = struct {
     open: bool,
     next: u64,
     owners_buffer: [max_owners]Owner = undefined,
     owners_len: usize = 0,
+    turning_buffer: [max_owners]AgentId = undefined,
+    turning_len: usize = 0,
     entries_buffer: [max_entries]Entry = undefined,
     entries_len: usize = 0,
 
     pub fn owners(self: *const Abstract) []const Owner {
         return self.owners_buffer[0..self.owners_len];
+    }
+
+    pub fn turning(self: *const Abstract) []const AgentId {
+        return self.turning_buffer[0..self.turning_len];
     }
 
     pub fn entries(self: *const Abstract) []const Entry {
@@ -529,18 +600,28 @@ pub fn abstract(state: *const State) Abstract {
         result.owners_buffer[result.owners_len] = owner;
         result.owners_len += 1;
     }
+    for (state.turning) |slot| {
+        const agent = slot orelse continue;
+        result.turning_buffer[result.turning_len] = agent;
+        result.turning_len += 1;
+    }
     for (state.slots) |slot| {
         const entry = slot orelse continue;
         result.entries_buffer[result.entries_len] = entry;
         result.entries_len += 1;
     }
     std.mem.sort(Owner, result.owners_buffer[0..result.owners_len], {}, ownerBefore);
+    std.mem.sort(AgentId, result.turning_buffer[0..result.turning_len], {}, agentBefore);
     std.mem.sort(Entry, result.entries_buffer[0..result.entries_len], {}, entryBefore);
     return result;
 }
 
 fn ownerBefore(_: void, a: Owner, b: Owner) bool {
     return @backingInt(a.id) < @backingInt(b.id);
+}
+
+fn agentBefore(_: void, a: AgentId, b: AgentId) bool {
+    return @backingInt(a) < @backingInt(b);
 }
 
 fn entryBefore(_: void, a: Entry, b: Entry) bool {
@@ -556,6 +637,8 @@ const main_token: Token = @splat(0x11);
 const child_token: Token = @splat(0x22);
 const forged_token: Token = @splat(0xff);
 const child: OwnerId = @fromBackingInt(1);
+const main_agent: AgentId = @fromBackingInt(1);
+const child_agent: AgentId = @fromBackingInt(2);
 
 fn rid(n: u64) RequestId {
     return @fromBackingInt(n);
@@ -587,7 +670,7 @@ test "a request is admitted only with a token in force and the supported version
     const closed = State.init(2, 2);
     try testing.expectEqual(Effect{ .refuse = .closed }, single(stepCopy(closed, .{ .request = .{ .token = main_token, .version = 1 } }).out));
 
-    const open = run(closed, &.{.{ .started = main_token }});
+    const open = run(closed, &.{.{ .started = .{ .token = main_token, .agent = main_agent } }});
     try testing.expectEqual(Effect{ .refuse = .unauthorized }, single(stepCopy(open, .{ .request = .{ .token = forged_token, .version = 1 } }).out));
     // The version is checked only once the token is: a client without one
     // learns nothing about this build.
@@ -599,28 +682,28 @@ test "a request is admitted only with a token in force and the supported version
     try testing.expectEqual(@as(u64, 1), admitted.state.next);
 
     // A new session's token replaces the old one.
-    const restarted = run(admitted.state, &.{ .stopped, .{ .started = child_token } });
+    const restarted = run(admitted.state, &.{ .stopped, .{ .started = .{ .token = child_token, .agent = main_agent } } });
     try testing.expectEqual(Effect{ .refuse = .unauthorized }, single(stepCopy(restarted, .{ .request = .{ .token = main_token, .version = 1 } }).out));
 }
 
 test "a full owner table leaves a new owner out, and its requests are refused" {
-    var state = run(State.init(2, 2), &.{.{ .started = main_token }});
+    var state = run(State.init(2, 2), &.{.{ .started = .{ .token = main_token, .agent = main_agent } }});
     var n: u32 = 1;
     while (n < max_owners) : (n += 1) {
         var token: Token = @splat(0);
         std.mem.writeInt(u32, token[0..4], n, .little);
         token[31] = 0xee;
-        _ = step(&state, .{ .owner_added = .{ .owner = @fromBackingInt(n), .token = token } });
+        _ = step(&state, .{ .owner_added = .{ .owner = @fromBackingInt(n), .token = token, .agent = child_agent } });
     }
     const late_token: Token = @splat(0xab);
-    const full = stepCopy(state, .{ .owner_added = .{ .owner = @fromBackingInt(max_owners), .token = late_token } });
+    const full = stepCopy(state, .{ .owner_added = .{ .owner = @fromBackingInt(max_owners), .token = late_token, .agent = child_agent } });
     try testing.expectEqual(@as(usize, 0), full.out.effects().len);
     try testing.expectEqualDeep(state, full.state);
     try testing.expectEqual(Effect{ .refuse = .unauthorized }, single(stepCopy(full.state, .{ .request = .{ .token = late_token, .version = 1 } }).out));
 }
 
 test "a call starts only after the permission check allows it, once per request" {
-    const waiting = run(State.init(2, 2), &.{ .{ .started = main_token }, .{ .request = .{ .token = main_token, .version = 1 } } });
+    const waiting = run(State.init(2, 2), &.{ .{ .started = .{ .token = main_token, .agent = main_agent } }, .{ .request = .{ .token = main_token, .version = 1 } } });
     const allowed = stepCopy(waiting, .{ .authorized = .{ .id = rid(0), .decision = .allow } });
     try testing.expectEqual(Effect{ .call = .{ .id = rid(0), .owner = .main } }, single(allowed.out));
     // A second answer is stale: it is logged and starts nothing.
@@ -632,11 +715,10 @@ test "a call starts only after the permission check allows it, once per request"
     try testing.expectEqual(Effect{ .reply = .{ .id = rid(0), .outcome = .denied } }, single(denied.out));
 }
 
-test "a subagent's requests act for it, and its end lets them go" {
+test "a command's requests act for it, and its end lets them go" {
     const two = run(State.init(2, 2), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
-        .{ .owner_followed = child },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .request = .{ .token = child_token, .version = 1 } },
     });
@@ -651,7 +733,7 @@ test "a subagent's requests act for it, and its end lets them go" {
 
 test "stopping lets work go, but each request keeps its slot until its work ends" {
     const busy = run(State.init(2, 2), &.{
-        .{ .started = main_token },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
@@ -660,7 +742,7 @@ test "stopping lets work go, but each request keeps its slot until its work ends
     const stopped = stepCopy(busy, .stopped);
     try testing.expectEqual(@as(usize, 2), stopped.out.len);
     // A new session starts while the old calls drain: they still hold slots.
-    const reopened = run(stopped.state, &.{.{ .started = child_token }});
+    const reopened = run(stopped.state, &.{.{ .started = .{ .token = child_token, .agent = main_agent } }});
     try testing.expectEqual(Effect{ .refuse = .busy }, single(stepCopy(reopened, .{ .request = .{ .token = child_token, .version = 1 } }).out));
     // A late allow for the withdrawn prompt frees its slot and starts nothing.
     const freed = stepCopy(reopened, .{ .authorized = .{ .id = rid(1), .decision = .allow } });
@@ -670,7 +752,7 @@ test "stopping lets work go, but each request keeps its slot until its work ends
 
 test "a result whose client is gone is dropped and logged, and so is a reply that was lost" {
     const calling = run(State.init(2, 2), &.{
-        .{ .started = main_token },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
     });
@@ -686,7 +768,7 @@ test "a result whose client is gone is dropped and logged, and so is a reply tha
 
 test "abstract lists registrations by owner and entries by id" {
     const state = run(State.init(3, 3), &.{
-        .{ .started = main_token },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .deny } },
@@ -705,25 +787,27 @@ test "abstract lists registrations by owner and entries by id" {
 /// Seeded random events over a small id range, with the answers the model's
 /// environment can give: late, duplicated, and for requests never admitted.
 fn randomEvent(random: std.Random) Event {
-    const pick = random.uintLessThan(u8, 12);
+    const pick = random.uintLessThan(u8, 13);
     const any_id = rid(random.uintLessThan(u64, 6));
     const tokens = [_]Token{ main_token, child_token, forged_token };
+    const agent = if (random.boolean()) main_agent else child_agent;
     return switch (pick) {
-        0 => .{ .started = tokens[random.uintLessThan(usize, 2)] },
+        0 => .{ .started = .{ .token = tokens[random.uintLessThan(usize, 2)], .agent = main_agent } },
         1 => if (random.boolean()) .stopped else .{ .owner_removed = child },
-        2 => .{ .owner_added = .{ .owner = child, .token = tokens[random.uintLessThan(usize, 2)] } },
+        2 => .{ .owner_added = .{ .owner = child, .token = tokens[random.uintLessThan(usize, 2)], .agent = child_agent } },
         3, 4 => .{ .request = .{ .token = tokens[random.uintLessThan(usize, 3)], .version = if (random.uintLessThan(u8, 5) == 0) 2 else 1 } },
-        5 => .{ .authorized = .{ .id = any_id, .decision = if (random.boolean()) .allow else .deny } },
+        5 => .{ .authorized = .{ .id = any_id, .decision = random.enumValue(Decision) } },
         6 => .{ .call_finished = .{ .id = any_id, .outcome = random.enumValue(Outcome) } },
         7 => .{ .reply_done = .{ .id = any_id, .delivery = if (random.boolean()) .delivered else .lost } },
-        8 => .{ .owner_followed = child },
-        9 => .{ .owner_unfollowed = .{ .owner = child, .cancel = random.boolean() } },
+        8 => .{ .turn_started = agent },
+        9 => .{ .turn_ended = agent },
         10 => .{ .queue_timeout = any_id },
+        11 => .{ .turn_wait_timeout = any_id },
         else => .{ .client_gone = any_id },
     };
 }
 
-test "seeded random event sequences keep the bounds, the queue's order, and one call per request" {
+test "seeded random event sequences keep the bounds, the queue's order, one call per request, and no lost turn" {
     var prng = std.Random.DefaultPrng.init(20261029);
     const random = prng.random();
     for (0..400) |_| {
@@ -751,7 +835,12 @@ test "seeded random event sequences keep the bounds, the queue's order, and one 
                     try testing.expect(!called[n]);
                     called[n] = true;
                 },
-                .authorize => |work| try testing.expectEqual(before.next, @backingInt(work.id)),
+                // An admission takes the next id; a check that runs again names a
+                // request the state holds, which now waits for it.
+                .authorize => |work| if (event == .request)
+                    try testing.expectEqual(before.next, @backingInt(work.id))
+                else
+                    try testing.expectEqual(Stage.authorizing, stageOf(&state, work.id).?),
                 else => {},
             };
             for (state.slots) |slot| {
@@ -759,6 +848,7 @@ test "seeded random event sequences keep the bounds, the queue's order, and one 
                 try testing.expect(@backingInt(entry.id) < state.next);
                 switch (entry.stage) {
                     .authorizing, .calling, .queued => try testing.expect(ownerSlot(&state, entry.owner) != null),
+                    .awaiting_turn => try testing.expect(!agentTurning(&state, agentOf(&state, entry.owner).?)),
                     else => {},
                 }
             }
@@ -768,7 +858,7 @@ test "seeded random event sequences keep the bounds, the queue's order, and one 
 
 test "an allowed request past the calls in flight waits its turn, first in first out, and runs when one ends" {
     const three = run(State.init(1, 4), &.{
-        .{ .started = main_token },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
@@ -790,7 +880,7 @@ test "an allowed request past the calls in flight waits its turn, first in first
 
 test "a prompt and a short answer hold no room, so requests waiting for their checks never make a call wait" {
     const prompts = run(State.init(1, 4), &.{
-        .{ .started = main_token },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
@@ -805,9 +895,8 @@ test "a prompt and a short answer hold no room, so requests waiting for their ch
 
 test "a request that waits for room runs nothing when its client leaves, its wait runs out, or its command ends" {
     const waiting = run(State.init(1, 4), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
-        .{ .owner_followed = child },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
@@ -831,7 +920,7 @@ test "a request that waits for room runs nothing when its client leaves, its wai
 
 test "a call that found no room on its server replies busy, ran nothing, and frees its room" {
     const two = run(State.init(1, 4), &.{
-        .{ .started = main_token },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
@@ -845,87 +934,82 @@ test "a call that found no room on its server replies busy, ran nothing, and fre
     try testing.expectEqual(Effect{ .call = .{ .id = rid(1), .owner = .main } }, single(stepCopy(left, .{ .call_finished = .{ .id = rid(0), .outcome = .busy } }).out));
 }
 
-test "an unfollowed owner's request is refused not_followed and is admitted after owner_followed" {
-    const added = run(State.init(2, 2), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
+test "a command's request is admitted while no shell call or turn of its agent runs" {
+    const open = run(State.init(2, 2), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
     });
-    const refused = stepCopy(added, .{ .request = .{ .token = child_token, .version = 1 } });
-    try testing.expectEqual(Effect{ .refuse = .not_followed }, single(refused.out));
-    try testing.expectEqual(@as(u64, 0), refused.state.next);
-    try testing.expectEqual(@as(usize, 0), entryCount(&refused.state));
-
-    try testing.expectEqual(@as(usize, 0), stepCopy(refused.state, .{ .owner_followed = .main }).out.len);
-    try testing.expectEqual(@as(usize, 0), stepCopy(refused.state, .{ .owner_followed = @fromBackingInt(99) }).out.len);
-    try testing.expectEqual(@as(usize, 0), stepCopy(refused.state, .{ .owner_unfollowed = .{ .owner = .main, .cancel = true } }).out.len);
-    try testing.expectEqual(@as(usize, 0), stepCopy(refused.state, .{ .owner_unfollowed = .{ .owner = @fromBackingInt(99), .cancel = true } }).out.len);
-
-    const followed = stepCopy(refused.state, .{ .owner_followed = child });
-    try testing.expectEqual(@as(usize, 0), followed.out.len);
-    const admitted = stepCopy(followed.state, .{ .request = .{ .token = child_token, .version = 1 } });
-    try testing.expectEqual(Effect{ .authorize = .{ .id = rid(0), .owner = child } }, single(admitted.out));
+    try testing.expectEqual(Effect{ .authorize = .{ .id = rid(0), .owner = child } }, single(stepCopy(open, .{ .request = .{ .token = child_token, .version = 1 } }).out));
 }
 
-test "the refusal order checks version before not_followed and not_followed before busy" {
-    const full = run(State.init(2, 2), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
-        .{ .request = .{ .token = main_token, .version = 1 } },
-        .{ .request = .{ .token = main_token, .version = 1 } },
+test "a check that needs a person waits for its agent's next turn, holding no room, and runs again when it starts" {
+    const waiting = run(State.init(1, 3), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .request = .{ .token = child_token, .version = 1 } },
+        .{ .request = .{ .token = child_token, .version = 1 } },
+        .{ .authorized = .{ .id = rid(0), .decision = .needs_turn } },
     });
-    try testing.expectEqual(Effect{ .refuse = .unsupported_version }, single(stepCopy(full, .{ .request = .{ .token = child_token, .version = 2 } }).out));
-    try testing.expectEqual(Effect{ .refuse = .not_followed }, single(stepCopy(full, .{ .request = .{ .token = child_token, .version = 1 } }).out));
-    const followed = stepCopy(full, .{ .owner_followed = child });
-    try testing.expectEqual(Effect{ .refuse = .busy }, single(stepCopy(followed.state, .{ .request = .{ .token = child_token, .version = 1 } }).out));
+    try testing.expectEqual(Stage.awaiting_turn, stageOf(&waiting, rid(0)).?);
+    // It holds no room: the other request's call starts at once.
+    try testing.expectEqual(Effect{ .call = .{ .id = rid(1), .owner = child } }, single(stepCopy(waiting, .{ .authorized = .{ .id = rid(1), .decision = .allow } }).out));
+    // Another agent's turn does not wake it.
+    const other = stepCopy(waiting, .{ .turn_started = main_agent });
+    try testing.expectEqual(@as(usize, 0), other.out.len);
+    try testing.expectEqual(Stage.awaiting_turn, stageOf(&other.state, rid(0)).?);
+    // Its own agent's turn checks it again.
+    const turn = stepCopy(other.state, .{ .turn_started = child_agent });
+    try testing.expectEqual(Effect{ .authorize = .{ .id = rid(0), .owner = child } }, single(turn.out));
+    try testing.expectEqual(Stage.authorizing, stageOf(&turn.state, rid(0)).?);
+    try testing.expectEqual(Effect{ .call = .{ .id = rid(0), .owner = child } }, single(stepCopy(turn.state, .{ .authorized = .{ .id = rid(0), .decision = .allow } }).out));
+    // A turn that already runs is not started again, and a turn's end wakes nothing.
+    try testing.expectEqual(@as(usize, 0), stepCopy(turn.state, .{ .turn_started = child_agent }).out.len);
+    try testing.expectEqual(@as(usize, 0), stepCopy(turn.state, .{ .turn_ended = child_agent }).out.len);
 }
 
-test "owner_unfollowed without cancel keeps running work and the token" {
+test "a check that needs a person while its agent's turn runs is checked again at once, so the turn is not missed" {
+    const checking = run(State.init(2, 2), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .request = .{ .token = child_token, .version = 1 } },
+        // The turn starts while the check runs, before it answers.
+        .{ .turn_started = child_agent },
+    });
+    const again = stepCopy(checking, .{ .authorized = .{ .id = rid(0), .decision = .needs_turn } });
+    try testing.expectEqual(Effect{ .authorize = .{ .id = rid(0), .owner = child } }, single(again.out));
+    try testing.expectEqual(Stage.authorizing, stageOf(&again.state, rid(0)).?);
+    // After the turn ends, the same answer waits for the next one.
+    const ended = run(again.state, &.{ .{ .turn_ended = child_agent }, .{ .authorized = .{ .id = rid(0), .decision = .needs_turn } } });
+    try testing.expectEqual(Stage.awaiting_turn, stageOf(&ended, rid(0)).?);
+}
+
+test "a request that waits for a turn hears no_turn at its deadline, ends with its command, and leaves with its client" {
+    const waiting = run(State.init(2, 2), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .request = .{ .token = child_token, .version = 1 } },
+        .{ .authorized = .{ .id = rid(0), .decision = .needs_turn } },
+    });
+    const timed_out = stepCopy(waiting, .{ .turn_wait_timeout = rid(0) });
+    try testing.expectEqual(Effect{ .reply = .{ .id = rid(0), .outcome = .no_turn } }, single(timed_out.out));
+    try testing.expectEqual(Stage.answering, stageOf(&timed_out.state, rid(0)).?);
+    // A late deadline is stale.
+    try testing.expectEqual(Effect{ .log = .{ .id = rid(0), .drop = .stale } }, single(stepCopy(timed_out.state, .{ .turn_wait_timeout = rid(0) }).out));
+
+    const ended = stepCopy(waiting, .{ .owner_removed = child });
+    try testing.expectEqual(Effect{ .reply = .{ .id = rid(0), .outcome = .ended } }, single(ended.out));
+
+    const gone = stepCopy(waiting, .{ .client_gone = rid(0) });
+    try testing.expectEqual(@as(usize, 0), gone.out.len);
+    try testing.expectEqual(@as(?Stage, null), stageOf(&gone.state, rid(0)));
+    // A check's answer for a request that waits for a turn is stale.
+    try testing.expectEqual(Effect{ .log = .{ .id = rid(0), .drop = .stale } }, single(stepCopy(waiting, .{ .authorized = .{ .id = rid(0), .decision = .allow } }).out));
+}
+
+test "owner_removed ends a command and lets its call go" {
     const calling = run(State.init(2, 2), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
-        .{ .owner_followed = child },
-        .{ .request = .{ .token = child_token, .version = 1 } },
-        .{ .request = .{ .token = child_token, .version = 1 } },
-        .{ .authorized = .{ .id = rid(0), .decision = .allow } },
-    });
-    const unfollowed = stepCopy(calling, .{ .owner_unfollowed = .{ .owner = child, .cancel = false } });
-    try testing.expectEqual(@as(usize, 0), unfollowed.out.len);
-    try testing.expectEqual(Stage.calling, unfollowed.state.slots[0].?.stage);
-    try testing.expectEqual(Stage.authorizing, unfollowed.state.slots[1].?.stage);
-    try testing.expectEqual(Effect{ .refuse = .not_followed }, single(stepCopy(unfollowed.state, .{ .request = .{ .token = child_token, .version = 1 } }).out));
-    try testing.expectEqual(Effect{ .reply = .{ .id = rid(0), .outcome = .ok } }, single(stepCopy(unfollowed.state, .{ .call_finished = .{ .id = rid(0), .outcome = .ok } }).out));
-    try testing.expectEqual(Effect{ .call = .{ .id = rid(1), .owner = child } }, single(stepCopy(unfollowed.state, .{ .authorized = .{ .id = rid(1), .decision = .allow } }).out));
-}
-
-test "owner_unfollowed with cancel lets work go and keeps the token" {
-    const active = run(State.init(2, 2), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
-        .{ .owner_followed = child },
-        .{ .request = .{ .token = child_token, .version = 1 } },
-        .{ .request = .{ .token = child_token, .version = 1 } },
-        .{ .authorized = .{ .id = rid(0), .decision = .allow } },
-    });
-    const cancelled = stepCopy(active, .{ .owner_unfollowed = .{ .owner = child, .cancel = true } });
-    try testing.expectEqual(@as(usize, 2), cancelled.out.len);
-    try testing.expectEqual(Effect{ .cancel = rid(0) }, cancelled.out.buffer[0]);
-    try testing.expectEqual(Effect{ .withdraw = rid(1) }, cancelled.out.buffer[1]);
-    try testing.expectEqual(Stage.abandoned_call, cancelled.state.slots[0].?.stage);
-    try testing.expectEqual(Stage.abandoned_auth, cancelled.state.slots[1].?.stage);
-    try testing.expectEqual(Effect{ .refuse = .not_followed }, single(stepCopy(cancelled.state, .{ .request = .{ .token = child_token, .version = 1 } }).out));
-    const drained = run(cancelled.state, &.{
-        .{ .call_finished = .{ .id = rid(0), .outcome = .failed } },
-        .{ .authorized = .{ .id = rid(1), .decision = .deny } },
-        .{ .owner_followed = child },
-    });
-    try testing.expectEqual(Effect{ .authorize = .{ .id = rid(2), .owner = child } }, single(stepCopy(drained, .{ .request = .{ .token = child_token, .version = 1 } }).out));
-}
-
-test "owner_removed still ends a followed owner" {
-    const calling = run(State.init(2, 2), &.{
-        .{ .started = main_token },
-        .{ .owner_added = .{ .owner = child, .token = child_token } },
-        .{ .owner_followed = child },
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
     });
@@ -935,11 +1019,11 @@ test "owner_removed still ends a followed owner" {
     try testing.expectEqual(Effect{ .refuse = .unauthorized }, single(stepCopy(ended.state, .{ .request = .{ .token = child_token, .version = 1 } }).out));
 }
 
-test "followWaitOver reports true at and past the limit and false below it" {
-    try testing.expect(!followWaitOver(-1, follow_wait_ms));
-    try testing.expect(!followWaitOver(0, follow_wait_ms));
-    try testing.expect(!followWaitOver(follow_wait_ms - 1, follow_wait_ms));
-    try testing.expect(followWaitOver(follow_wait_ms, follow_wait_ms));
-    try testing.expect(followWaitOver(follow_wait_ms + 1, follow_wait_ms));
-    try testing.expect(followWaitOver(0, 0));
+test "turnWaitOver reports true at and past the limit and false below it" {
+    try testing.expect(!turnWaitOver(-1, turn_wait_ms));
+    try testing.expect(!turnWaitOver(0, turn_wait_ms));
+    try testing.expect(!turnWaitOver(turn_wait_ms - 1, turn_wait_ms));
+    try testing.expect(turnWaitOver(turn_wait_ms, turn_wait_ms));
+    try testing.expect(turnWaitOver(turn_wait_ms + 1, turn_wait_ms));
+    try testing.expect(turnWaitOver(0, 0));
 }
