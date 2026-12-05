@@ -1071,6 +1071,9 @@ pub const Runtime = struct {
                         // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
                         var turned_away = false;
                         if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
+                            // Read before `steer`, so a change of the start
+                            // after it ends the wait below.
+                            var seen = self.managed.startChanges();
                             var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
@@ -1083,17 +1086,27 @@ pub const Runtime = struct {
                                 try self.start_waits.append(self.alloc, &start_wait);
                                 defer self.removeStartWaitLocked(&start_wait);
                                 debug_trace.eventf("mailbox", "message_waits_start", .{}, "child={s} work_id={s}", .{ target.child_id, target.work_id });
+                                start_test_controls.startWaitBegins(target.child_id);
                                 const limit_ms = start_test_controls.waitLimitMs();
                                 const deadline = io_mod.milliTimestamp() +| @as(i64, @intCast(@min(limit_ms, std.math.maxInt(i64))));
+                                // Main's cancel and fx's wait to restart send no
+                                // signal, so while either can come the wait looks
+                                // at them again every `start_wait_recheck_ms`.
+                                // Every other change ends it at once
+                                // (`managed_owner.Owner.start_changes`).
+                                const rechecks = options.cancel_flag != null or self.child_runner.restart_waits_fn != null;
                                 while (result == .starting) {
-                                    if (io_mod.milliTimestamp() >= deadline) {
+                                    const now = io_mod.milliTimestamp();
+                                    if (now >= deadline) {
                                         debug_trace.eventf("mailbox", "message_start_wait_expired", .{}, "child={s} work_id={s} limit_ms={d}", .{ target.child_id, target.work_id, limit_ms });
                                         result = .waiting;
                                         break;
                                     }
+                                    const wait_ms = if (rechecks) @min(deadline - now, start_wait_recheck_ms) else deadline - now;
                                     self.admission_mutex.unlock(io_mod.getIo());
-                                    io_mod.sleep(start_wait_poll_ns);
+                                    self.managed.awaitStartChange(seen, .{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } });
                                     self.admission_mutex.lockUncancelable(io_mod.getIo());
+                                    seen = self.managed.startChanges();
                                     // Main's turn was cancelled, or fx is quitting.
                                     if (options.cancel_flag) |cancel| if (cancel.load(.seq_cst)) return error.Cancelled;
                                     // The child may have been closed, or a message may
@@ -1295,6 +1308,8 @@ pub const Runtime = struct {
         const owned_agent = try self.alloc.dupe(u8, agent);
         errdefer self.alloc.free(owned_agent);
         try self.pending.append(self.alloc, .{ .child_id = owned_child, .agent = owned_agent, .work = work });
+        // A message waiting for this child's start now waits behind it.
+        self.managed.noteStartChange();
         debug_trace.eventf("mailbox", "message", .{}, "child={s} work_id={s} delivery=queued waiting={d}", .{ child_id, operation_id, waiting + 1 });
     }
 
@@ -1897,6 +1912,7 @@ pub const Runtime = struct {
         const owned_agent = try self.alloc.dupe(u8, agent);
         errdefer self.alloc.free(owned_agent);
         try self.pending.insert(self.alloc, at, .{ .child_id = owned_child, .agent = owned_agent, .work = copy });
+        self.managed.noteStartChange();
     }
 
     /// Messages the user's stop or close of `child_id` dropped, for its
@@ -2600,6 +2616,7 @@ pub const Runtime = struct {
         work.work_id = try self.alloc.dupe(u8, work_id);
         errdefer self.alloc.free(work.work_id);
         try self.turn_works.append(self.alloc, work);
+        self.managed.noteStartChange();
         errdefer _ = self.turn_works.pop();
         const was_busy = self.isBusyLocked(child_id);
         try self.markBusyLocked(child_id);
@@ -3466,6 +3483,8 @@ pub const Runtime = struct {
                 if (name) |value| self.noteUserClosedLocked(value);
             }
             self.closing.appendAssumeCapacity(.{ .id = owned });
+            // A message waiting for the closed child's start is refused now.
+            self.managed.noteStartChange();
             self.closed_unseen.appendAssumeCapacity(unseen);
             self.closed_waiting.store(true, .release);
             debug_trace.eventf("mailbox", "close", .{}, "target={s} by={s} running={} dropped={d}", .{ child_id, @tagName(by), stopped, dropped + unread });
@@ -5517,6 +5536,94 @@ test "a message that Ctrl+G overtakes on its way into a running subagent's turn 
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
+}
+
+/// A message to a child whose work is held before its worker attaches waits
+/// for that start (`message_waits_start`). Once it waits, `act` runs on its
+/// own thread, and the message must answer at once: the call passes no cancel
+/// and the host asks no restart, so the wait looks at nothing on a clock, and
+/// only the signal of what `act` changed ends it before its limit
+/// (`managed_owner.Owner.start_changes`). The answer must hold `expected`.
+fn expectStartWaitEndsAtOnce(comptime act: enum { close, stop }, expected: []const u8) !void {
+    defer HeldStart.clear();
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run });
+    runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
+    defer runtime.deinit();
+    // A wait whose signal is missed lasts this long.
+    const limit_ms = 5_000;
+    start_test_controls.test_wait_limit_ms = limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    HeldStart.arm();
+    defer HeldStart.release();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try HeldStart.waitHeld();
+
+    const Waits = struct {
+        var began: std.Io.Event = .unset;
+        fn at(_: []const u8) void {
+            began.set(io_mod.getIo());
+        }
+    };
+    Waits.began.reset();
+    start_test_controls.test_start_wait_begins = Waits.at;
+    defer start_test_controls.test_start_wait_begins = null;
+    const Call = struct {
+        answer: []const u8 = "",
+        answered_ms: i64 = 0,
+        arena: std.heap.ArenaAllocator,
+
+        fn run(self: *@This(), on: *Runtime, input: model_contract.RequestInput, id: []const u8) void {
+            self.answer = callTool(on, self.arena.allocator(), input, id, null) catch |err| @errorName(err);
+            self.answered_ms = io_mod.milliTimestamp();
+        }
+    };
+    var message: Call = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    defer message.arena.deinit();
+    var action: Call = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    defer action.arena.deinit();
+    const message_thread = try std.Thread.spawn(.{}, Call.run, .{ &message, runtime, model_contract.RequestInput{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1" });
+    try Waits.began.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    const acted_ms = io_mod.milliTimestamp();
+    const input: model_contract.RequestInput = switch (act) {
+        .close => .{ .close = .{ .agent = "reviewer" } },
+        .stop => .{ .stop = .{ .agent = "reviewer" } },
+    };
+    // A close or a stop can wait for the held start to end, so it runs on
+    // its own thread too.
+    const action_thread = try std.Thread.spawn(.{}, Call.run, .{ &action, runtime, input, "call-2" });
+    message_thread.join();
+    HeldStart.release();
+    action_thread.join();
+    const waited_ms = message.answered_ms - acted_ms;
+    if (waited_ms >= limit_ms / 2) {
+        std.debug.print("the message's start wait ended {d} ms after the {s}: nothing signalled it\n", .{ waited_ms, @tagName(act) });
+        return error.TestUnexpectedResult;
+    }
+    if (std.mem.find(u8, message.answer, expected) == null) {
+        std.debug.print("the message answered {s}\n", .{message.answer});
+        return error.TestUnexpectedResult;
+    }
+    fixture.release.set(io);
+    try waitUntilQuiet(runtime);
+}
+
+test "a close of a starting child refuses the message that waits for its start at once" {
+    try expectStartWaitEndsAtOnce(.close, "\"error_code\":\"child_closing\"");
+}
+
+test "a stop of a starting child sends the message that waits for its start to the next turn at once" {
+    try expectStartWaitEndsAtOnce(.stop, "\"ok\":true");
 }
 
 test "a message waiting for a starting child's turn is refused once Ctrl+G asks the turns to stop" {
@@ -11370,7 +11477,9 @@ fn terminalResult(
 }
 
 /// How often a message that waits for a starting work's turn asks again.
-const start_wait_poll_ns = 5 * std.time.ns_per_ms;
+/// How often a message waiting for its child's start looks again at main's
+/// cancel and at fx's wait to restart, which send no signal.
+const start_wait_recheck_ms = 50;
 
 /// A continuation work saved at the open whose slot has not started
 /// (`Runtime.held_continues`). Owns its ids.
