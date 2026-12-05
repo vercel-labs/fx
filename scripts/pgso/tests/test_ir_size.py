@@ -2516,7 +2516,7 @@ class CompressPgsoBlobsTests(LlvmCase):
         self.assertIn("@pgso.error_names.state = internal global i8 0", cleaned)
         self.assertIn("load atomic i8, ptr @pgso.error_names.state acquire, align 1", cleaned)
         self.assertIn("call void @__pgso_inflate_once(", cleaned)
-        self.assertIn("define internal void @__pgso_inflate_once(", cleaned)
+        self.assertIn("define void @__pgso_inflate_once(", cleaned)
 
     def test_overlay_constants_compresses_cold_direct_members_and_keeps_hot_and_global_uncompressed(self) -> None:
         # Three sparse 1024-byte constants:
@@ -2611,8 +2611,8 @@ class CompressPgsoBlobsTests(LlvmCase):
         self.assertTrue(summary.get("compressed"), summary)
         cleaned = self.cleaned_ir(output)
         self.assertIn("call void @core.shared.pgso_inflate.__pgso_inflate_once(", cleaned)
-        # GlobalDCE drops the internalized unused export alias cleanly.
-        self.assertNotIn("@__pgso_inflate_once =", cleaned)
+        # Keep the export alias intact so public-symbols-before == public-symbols-after.
+        self.assertIn("@__pgso_inflate_once = alias", cleaned)
 
     def test_end_to_end_native_inflate_of_error_names_and_cold_overlays(self) -> None:
         zig = shutil.which("zig")

@@ -865,20 +865,15 @@ def _find_inflate_once(llvm: Llvm, ctx, mod):
     return fn, fn_type
 
 
-def _internalize_inflate_once(llvm: Llvm, ctx, mod) -> bool:
-    """Marks `__pgso_inflate_once` (and its Zig export alias, if any) internal
-    and cold/minsize so it never exports from the candidate binary and
-    `globaldce` drops it if unused."""
-    fn, alias = _resolve_inflate_once(llvm, mod)
+def _mark_inflate_once_cold(llvm: Llvm, ctx, mod) -> None:
+    """Marks `__pgso_inflate_once`'s implementation `minsize`/`optsize`/`cold`
+    while keeping its external linkage intact so `public-symbols-before` and
+    `public-symbols-after` match across the IR pass pipeline."""
+    fn, _ = _resolve_inflate_once(llvm, mod)
     if not fn:
-        return False
-    if alias:
-        llvm.SetLinkage(alias, INTERNAL_LINKAGE)
-    else:
-        llvm.SetLinkage(fn, INTERNAL_LINKAGE)
+        return
     for attribute in ("minsize", "optsize", "cold"):
         llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
-    return True
 
 
 def _emit_compressed_blob(
@@ -1950,16 +1945,13 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
     except _Skip as reason:
-        if _internalize_inflate_once(llvm, ctx, mod):
-            llvm.save(mod, output)
-        else:
-            output.write_bytes(source.read_bytes())
+        output.write_bytes(source.read_bytes())
         summary["skipped"] = str(reason)
         return summary
 
     fn, fn_type, blob_info = _error_name_function(llvm, ctx, mod, names)
     summary.update(blob_info)
-    _internalize_inflate_once(llvm, ctx, mod)
+    _mark_inflate_once_cold(llvm, ctx, mod)
     builder = llvm.CreateBuilder(ctx)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     pair = llvm.StructType(ctx, (P * 2)(llvm.PointerType(ctx, 0), i64), 2, 0)
