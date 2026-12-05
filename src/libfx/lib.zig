@@ -97,7 +97,6 @@ pub const compaction_activity = @import("../core/output/compaction_activity.zig"
 pub const command_output_content = @import("../core/tooling/tooling.zig").command_output_content;
 pub const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
 pub const activity_status = @import("../core/output/activity_status.zig");
-pub const diff = @import("../core/output/diff.zig");
 pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 pub const agent_frame = @import("../core/shared/agent_frame.zig");
 pub const recovery_prompt = @import("../core/shared/recovery_prompt.zig");

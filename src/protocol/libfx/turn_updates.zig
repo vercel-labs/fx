@@ -25,7 +25,7 @@ const connection = @import("connection.zig");
 const fx_messages = @import("fx_messages.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const CommandOutputText = @import("command_output_text.zig").CommandOutputText;
-const diff_mod = @import("../../libfx/lib.zig").diff;
+const diff_mod = @import("../../libfx/lib.zig").agent_runtime.file_change;
 const writeJsonStr = @import("../jsonrpc.zig").writeJsonStr;
 
 const Allocator = std.mem.Allocator;

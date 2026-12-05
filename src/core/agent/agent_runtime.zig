@@ -9,6 +9,7 @@ const runtime_finalization = @import("runtime/finalization.zig");
 const runtime_lifecycle = @import("runtime/lifecycle.zig");
 const runtime_orchestrator = @import("runtime/orchestrator.zig");
 const runtime_tool_contracts = @import("runtime/tool_contracts.zig");
+const runtime_diff = @import("../output/diff.zig");
 
 pub const ToolExecutionStatus = runtime_tool_contracts.ToolExecutionStatus;
 pub const Agent = runtime_agent.Agent;
@@ -23,6 +24,15 @@ pub const LiveToolAuthority = runtime_tool_contracts.LiveToolAuthority;
 pub const LivePermissionRevalidation = runtime_tool_contracts.LivePermissionRevalidation;
 pub const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
 pub const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
+/// An edit's file change as facts: its preview and its review rows, for a front end that lists
+/// `sh.fx/toolPresentation`.
+pub const file_change = struct {
+    pub const PreviewOp = runtime_diff.PreviewOp;
+    pub const buildBoundedPreview = runtime_diff.buildBoundedPreview;
+    pub const captureReviewFacts = runtime_diff.captureReviewFacts;
+    pub const max_review_bytes = runtime_diff.max_review_bytes;
+    pub const max_review_wire_bytes = runtime_diff.max_review_wire_bytes;
+};
 pub const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
 pub const ToolCallValidationTexts = runtime_tool_contracts.ToolCallValidationTexts;
 pub const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
