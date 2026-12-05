@@ -10,7 +10,8 @@
 //!
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
-//!      "tests": [[FIRST, LAST, START], ...], each top-level test
+//!      "tests": [[FIRST, LAST], ...],      the lines of each top-level test
+//!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "code": HEX}                        only with --code
@@ -24,10 +25,8 @@
 //! a labeled block or a function call, or a chain of more than 64 names
 //! reads as ["other"].
 //!
-//! `tests` holds each top-level test, in source order, with its first and
-//! last lines and START, the byte it starts at. `globals` holds each
-//! container-level var, in source order, with its line and START, the byte
-//! its declaration starts at.
+//! `globals` holds each container-level var, in source order, with its line
+//! and START, the byte its declaration starts at.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -90,18 +89,10 @@ const max_file_bytes = 1 << 30;
 
 /// The bytes of the regular file `path` under `root`, NUL-ended. Anything
 /// else, such as a named pipe that a read would wait on forever, is refused
-/// before it is opened, and once more on the handle that is read. Caller
-/// owns the bytes.
+/// before it is opened. Caller owns the bytes.
 fn readRegular(io: std.Io, root: std.Io.Dir, path: []const u8, gpa: Allocator) ![:0]u8 {
     if ((try root.statFile(io, path, .{})).kind != .file) return error.NotRegularFile;
-    var file = try root.openFile(io, path, .{});
-    defer file.close(io);
-    if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
-    var reader = file.reader(io, &.{});
-    return reader.interface.allocRemainingAlignedSentinel(gpa, .limited(max_file_bytes), .of(u8), 0) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
-        error.OutOfMemory, error.StreamTooLong => |e| return e,
-    };
+    return root.readFileAllocOptions(io, path, gpa, .limited(max_file_bytes), .of(u8), 0);
 }
 
 /// A name in scope from token `first` to token `last`, and its value.
@@ -392,9 +383,15 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     try out.writeAll("],\"tests\":[");
     for (source.tests.items, 0..) |span, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("[{d},{d},{d}]", .{ source.line(span[0]), source.line(span[1]), tree.tokenStart(span[0]) });
+        try out.print("[{d},{d}]", .{ source.line(span[0]), source.line(span[1]) });
     }
-    try out.writeAll("],\"globals\":[");
+    try out.writeAll("],\"tests_start\":");
+    if (source.tests.items.len > 0) {
+        try out.print("{d}", .{tree.tokenStart(source.tests.items[0][0])});
+    } else {
+        try out.writeAll("null");
+    }
+    try out.writeAll(",\"globals\":[");
     for (globals.items, 0..) |global, n| {
         if (n > 0) try out.writeByte(',');
         try out.print("[{d},{d}]", .{ global[0], global[1] });

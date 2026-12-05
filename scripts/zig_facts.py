@@ -48,25 +48,6 @@ class EqlCall:
 
 
 @dataclass(frozen=True)
-class Test:
-    """One top-level test: its first and last lines, and the byte it starts
-    at."""
-
-    first: int
-    last: int
-    start: int
-
-
-@dataclass(frozen=True)
-class Global:
-    """One container-level var: its line, and the byte its declaration
-    starts at."""
-
-    line: int
-    start: int
-
-
-@dataclass(frozen=True)
 class Facts:
     """What Zig reads in one file. `error` is set when Zig cannot parse it or
     rejects an @import path in it, and the other facts are then empty."""
@@ -74,8 +55,13 @@ class Facts:
     path: str
     error: str | None
     imports: tuple[tuple[int, str], ...] = ()
-    tests: tuple[Test, ...] = ()
-    globals: tuple[Global, ...] = ()
+    # The first and last lines of each top-level test, and the byte the
+    # first one starts at.
+    tests: tuple[tuple[int, int], ...] = ()
+    tests_start: int | None = None
+    # Each container-level var: its line, and the byte its declaration
+    # starts at.
+    globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
     code: str | None = None
 
@@ -200,8 +186,9 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
             path,
             None,
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
-            tests=tuple(Test(first, last, start) for first, last, start in entry["tests"]),
-            globals=tuple(Global(line, start) for line, start in entry["globals"]),
+            tests=tuple((first, last) for first, last in entry["tests"]),
+            tests_start=entry["tests_start"],
+            globals=tuple(map(tuple, entry["globals"])),
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
                 for number, in_test, values in entry["eql"]

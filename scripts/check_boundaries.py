@@ -437,12 +437,11 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
         # Above the tests is every byte before the first top-level test, so
         # code on its line before it counts too.
-        first_test = facts.tests[0].start if facts.tests else None
-        end = first_test if rule.until_test and first_test is not None else len(searched)
+        end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
         above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
         hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
-            hits |= {variable.line for variable in facts.globals if variable.start < end}
+            hits |= {line for line, start in facts.globals if start < end}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
 
