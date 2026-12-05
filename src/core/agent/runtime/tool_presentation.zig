@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -309,7 +310,8 @@ pub const ProvisionalToolStatuses = struct {
         call: ToolCall,
     ) !void {
         const call_id = self.visibleId(call) orelse return;
-        const summary = try arena.print(
+        const summary = try fmt_rt.allocPrint(
+            arena,
             "{s} failed: {s}",
             .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
         );
@@ -573,7 +575,7 @@ pub const ProvisionalToolStatuses = struct {
                 detail,
                 diff.max_encoded_label_bytes,
             );
-            const summary = try arena.print("Cancelled {s}", .{encoded.bytes});
+            const summary = try fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },

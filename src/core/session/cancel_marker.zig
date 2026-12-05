@@ -238,6 +238,18 @@ pub fn resetForTest() void {
 /// Test-only: the marker tasks running now.
 var markers_running: std.atomic.Value(u32) = .init(0);
 
+/// Test-only: the scans the marker finished.
+pub fn scansDoneForTest() u64 {
+    if (comptime !builtin.is_test) @compileError("scansDoneForTest is test-only");
+    return scans_done.load(.seq_cst);
+}
+
+/// Test-only: the marks the newest finished scan left missing.
+pub fn missingForTest() usize {
+    if (comptime !builtin.is_test) @compileError("missingForTest is test-only");
+    return missing.load(.seq_cst);
+}
+
 // Tests.
 
 const TestScan = struct {

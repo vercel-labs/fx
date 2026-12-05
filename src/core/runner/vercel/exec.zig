@@ -4,6 +4,7 @@
 //! and it never allocates from the run's arena.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
 const api = @import("api.zig");
 const credentials = @import("credentials.zig");
@@ -328,7 +329,7 @@ fn extendOnWatch(shared: *Shared) void {
     }
     if (status < 200 or status > 299) {
         var detail: [max_extend_detail_bytes]u8 = undefined;
-        const text = std.mem.print(&detail, "HTTP {d}", .{status}) catch return noteExtendFailure(shared, "HTTP status");
+        const text = fmt_rt.bufPrint(&detail, "HTTP {d}", .{status}) catch return noteExtendFailure(shared, "HTTP status");
         noteExtendFailure(shared, text);
     }
 }
@@ -347,7 +348,7 @@ fn noteExtendFailure(shared: *Shared, detail: []const u8) void {
 /// N23: the sandbox time limit could not be extended. Written once per run, after the watch
 /// ends, and the run continues.
 pub fn writeExtendNote(stderr: *std.Io.Writer, detail: []const u8) void {
-    stderr.print("fx: could not extend the sandbox time limit: {s}; the run continued\n", .{detail}) catch return;
+    fmt_rt.print(stderr, "fx: could not extend the sandbox time limit: {s}; the run continued\n", .{detail}) catch return;
     // No reader is left to tell when stderr fails; the run's exit code still reports the result.
     stderr.flush() catch {};
 }

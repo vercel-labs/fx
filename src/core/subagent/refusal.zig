@@ -11,6 +11,7 @@
 //! of this kind and stay with the code that builds them.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -229,7 +230,7 @@ const parent_queue_full = std.fmt.comptimePrint(
 /// "No open subagent is named X.", then the open ones up to `max_named_open`
 /// and a count of the rest. `agent` passed the name rule, so it is quotable.
 fn writeNotOpen(writer: *std.Io.Writer, agent: []const u8, open: []const []const u8) std.Io.Writer.Error!void {
-    try writer.print("No open subagent is named \"{s}\". ", .{agent});
+    try fmt_rt.print(writer, "No open subagent is named \"{s}\". ", .{agent});
     try writeOpenRoster(writer, open);
 }
 
@@ -243,7 +244,7 @@ pub fn writeOpenRoster(writer: *std.Io.Writer, open: []const []const u8) std.Io.
         if (index > 0) try writer.writeAll(", ");
         try writer.writeAll(name);
     }
-    if (open.len > named) try writer.print(", and {d} more; status lists every one", .{open.len - named});
+    if (open.len > named) try fmt_rt.print(writer, ", and {d} more; status lists every one", .{open.len - named});
     try writer.writeByte('.');
 }
 

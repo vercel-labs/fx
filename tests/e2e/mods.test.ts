@@ -950,6 +950,21 @@ describe("fx mod off, on and update", () => {
 });
 
 describe("mod providers", () => {
+  test("a mod connection whose header variable is unset names the header and its mod before any request", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const manifest = glmManifest(f.settings.providers.local.base_url, null);
+      (manifest.providers as Record<string, Record<string, unknown>>).glm.headers = { "X-Team": { env: "GLM_TEAM" } };
+      const folder = makeModFolder(f, "glm", manifest);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      const result = await runFx(["ask", "--no-save", "--provider", "glm", "--model", MODEL, "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toBe("fx: the header X-Team of connection glm reads GLM_TEAM, which is not set; set it, or remove the header from mod glm\n");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+
   test("a mod's provider runs its sign-in program inside the mod and sends the token", async () => {
     const f = fixture(body => completion(body.model, "mod reply"));
     try {

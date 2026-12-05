@@ -382,6 +382,25 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertIn("tools/two/run.zig", found[0])
         self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
 
+    def test_a_complete_imports_file_in_another_order_is_accepted(self) -> None:
+        # Zig reads the imports in any order, so a complete list is right in
+        # any order; an order rule would only let two green pull requests
+        # that each add a line break main.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 5, "tools/two/run": 3})
+            written = shards.imports_text(shards.test_files(src))
+            first, second = '    _ = @import("core/one/file.zig");\n', '    _ = @import("tools/two/run.zig");\n'
+            (src / shards.IMPORTS_FILE).write_text(written.replace(first + second, second + first), encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+
+    def test_a_list_that_leaves_out_several_files_counts_them_and_names_the_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 1, "zeta/last": 1, "beta/middle": 1})
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"core/one/file": 1}), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("leaves out 2 file(s) with named tests, such as src/beta/middle.zig", found[0])
+
     def test_the_imports_file_may_only_import_test_files(self) -> None:
         # The module boundary checks skip this file, so it must not import a
         # module's inner file unless that file has tests of its own.
