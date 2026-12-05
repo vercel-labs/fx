@@ -260,6 +260,7 @@ pub fn suggestedSessionGrantsForCall(
         target_path,
         target_kind,
         shell_epoch,
+        permission_targets.namesExistingFolder(target_path),
     );
 }
 
@@ -4227,6 +4228,7 @@ test "terminal exec timeout and profile omission share user grants while clean s
         clean,
         .command_cwd,
         shell_snapshot.processOwner().approvalEpoch(),
+        false,
     );
     try std.testing.expect(permissions.sessionGrantAllowed(grants, "run_command", clean));
     try std.testing.expect(!permissions.sessionGrantAllowed(grants, "run_command", user));
@@ -5634,7 +5636,7 @@ test "an always shell answer given after a refresh while the question was open i
 
     const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.always, outcome.decision);
-    const stored = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "run_command", target, .command_cwd, outcome.human_approval.shell_epoch);
+    const stored = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "run_command", target, .command_cwd, outcome.human_approval.shell_epoch, false);
     try std.testing.expectEqual(false, permissions.sessionGrantAllowed(stored, "run_command", target));
 }
 
@@ -7653,6 +7655,7 @@ test "TTY admission fingerprints route and explicit shell startup" {
         captured_target,
         .command_cwd,
         shell_snapshot.processOwner().approvalEpoch(),
+        false,
     );
     try std.testing.expect(permissions.sessionGrantAllowed(
         captured_grants,
@@ -8245,7 +8248,7 @@ test "a session approval merged into a turn's list lets its command run with no 
     const target = try permissionTargetForCall(input, arena, call);
     // What a subagent's answer adds to the instance's list, as it reaches the
     // list a turn of main checks against.
-    const grants = try permissions.suggestedSessionGrants(arena, input.workspace_root, "run_command", target, .command_cwd, shell_snapshot.processOwner().approvalEpoch());
+    const grants = try permissions.suggestedSessionGrants(arena, input.workspace_root, "run_command", target, .command_cwd, shell_snapshot.processOwner().approvalEpoch(), false);
 
     // Without it the command asks.
     _ = try requestPermissionOutcome(input, arena, call, .ask, &.{});
@@ -8270,7 +8273,7 @@ test "a session approval merged into a turn's list lets its command run with no 
 
     // The approval of a file change covers the tree it was given in, and no
     // other root.
-    const tree = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
+    const tree = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch(), false);
     try std.testing.expect(permissions.sessionGrantAllowed(tree, "write_file", "/tmp/workspace/other/file.txt"));
     try std.testing.expect(!permissions.sessionGrantAllowed(tree, "write_file", "/tmp/elsewhere/file.txt"));
 

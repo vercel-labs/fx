@@ -57,6 +57,14 @@ pub fn fileIdentityOf(handle: std.Io.File.Handle, stat: std.Io.File.Stat) !file_
     return pathing.fileIdentity(try pathing.descriptorDevice(handle), stat);
 }
 
+/// Whether `path` names an existing folder, following symlinks, as an
+/// external always grant's root needs it (`permissions.suggestedSessionGrants`).
+pub fn namesExistingFolder(path: []const u8) bool {
+    if (!std.Io.Dir.path.isAbsolute(path)) return false;
+    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
 fn commandCwdTargets(
     alloc: Allocator,
     scope: AccessScope,
@@ -1578,4 +1586,27 @@ test "file target evaluator propagates only operational failures" {
         ),
     );
     try std.testing.expect(failing.has_induced_failure);
+}
+
+test "the host tells an external grant whether its target is a folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "external/dir");
+    var file = try tmp.dir.createFile(std.testing.io, "external/dir/notes.txt", .{});
+    file.close(std.testing.io);
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/dir");
+    defer alloc.free(dir);
+    const notes = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/dir/notes.txt");
+    defer alloc.free(notes);
+
+    try std.testing.expect(namesExistingFolder(dir));
+    try std.testing.expect(!namesExistingFolder(notes));
+    try std.testing.expect(!namesExistingFolder("relative/dir"));
+
+    const grants = try permissions.suggestedSessionGrants(alloc, "/no/such/workspace", "read_file", dir, .path_existing, 0, namesExistingFolder(dir));
+    defer types.freePermissionGrantSlice(alloc, grants);
+    const pattern = try alloc.print("{s}/**", .{dir});
+    defer alloc.free(pattern);
+    try std.testing.expectEqualStrings(pattern, grants[0].target_path);
 }

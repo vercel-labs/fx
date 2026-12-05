@@ -3,7 +3,6 @@ const testing_allocator = @import("shared").testing_allocator;
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 
-const io_mod = @import("shared").io;
 const workspace_path = @import("shared").workspace_path;
 const workspace_access = @import("../workspace/workspace.zig");
 const text_utils = @import("shared").text_utils;
@@ -621,7 +620,12 @@ const path_always_permissions = [_][]const u8{
     "grep",
 };
 
-pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const u8, tool_name: []const u8, target_path: []const u8, target_kind: PermissionTargetKind, shell_epoch: u64) ![]types.PermissionGrant {
+/// The always grants to offer for one call's target. `target_is_folder` says
+/// whether `target_path` names an existing folder; the host knows it from the
+/// target it resolved, and this code reads no disk. For a path outside the
+/// workspace it picks the grant's root: the folder itself, or the target's
+/// parent.
+pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const u8, tool_name: []const u8, target_path: []const u8, target_kind: PermissionTargetKind, shell_epoch: u64, target_is_folder: bool) ![]types.PermissionGrant {
     const permission = permissionNameForTool(tool_name);
     var grants: std.ArrayList(types.PermissionGrant) = .empty;
     errdefer {
@@ -647,7 +651,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
     }
 
     if (isPathBasedTool(target_kind)) {
-        if (externalPathGrantRoot(alloc, workspace_root, target_path)) |external_root| {
+        if (externalPathGrantRoot(alloc, workspace_root, target_path, target_is_folder)) |external_root| {
             defer alloc.free(external_root);
             const external_pattern = try directoryTreePattern(alloc, external_root);
             defer alloc.free(external_pattern);
@@ -659,6 +663,17 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
 
     try appendOwnedGrant(alloc, &grants, permission, patternForSessionGrantMatch(tool_name, target_path), shell_epoch);
     return grants.toOwnedSlice(alloc);
+}
+
+/// Whether a file change's target names an existing folder, as the host's
+/// walk found it: an existing parent is one, a parent still to make is not,
+/// and the target entry is one only if its identity says so.
+fn fileTargetIsFolder(target: file_mutation_contract.EvaluatedPermissionTarget) bool {
+    return switch (target.disposition) {
+        .existing_parent => true,
+        .create_parent => false,
+        .target_entry => if (target.expected_identity) |identity| identity.kind == .directory else false,
+    };
 }
 
 pub const FileGrantOfferError = error{
@@ -690,6 +705,7 @@ pub fn structuredFileGrantOffer(
             targets.permissionPath(target),
             .path_existing,
             shell_snapshot.processOwner().approvalEpoch(),
+            fileTargetIsFolder(target),
         ) catch return error.OutOfMemory;
         defer types.freePermissionGrantSlice(alloc, suggestions);
         for (suggestions) |grant| {
@@ -957,14 +973,10 @@ fn isPathBasedTool(target_kind: PermissionTargetKind) bool {
     };
 }
 
-fn externalPathGrantRoot(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ?[]u8 {
+fn externalPathGrantRoot(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8, target_is_folder: bool) ?[]u8 {
     if (!std.Io.Dir.path.isAbsolute(target_path)) return null;
     if (workspace_root.len > 0 and workspace_path.pathInside(workspace_root, target_path)) return null;
-
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), target_path, .{}) catch null;
-    if (stat) |s| {
-        if (s.kind == .directory) return alloc.dupe(u8, target_path) catch null;
-    }
+    if (target_is_folder) return alloc.dupe(u8, target_path) catch null;
 
     const parent = std.Io.Dir.path.dirname(target_path) orelse return null;
     return alloc.dupe(u8, parent) catch null;
@@ -1393,10 +1405,10 @@ fn checkAllowToolForSessionAllocFailures(alloc: std.mem.Allocator) !void {
 }
 
 fn checkSuggestedSessionGrantsAllocFailures(alloc: std.mem.Allocator) !void {
-    const command_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch());
+    const command_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch(), false);
     defer freeGrants(alloc, command_grants);
 
-    const path_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
+    const path_grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch(), false);
     defer freeGrants(alloc, path_grants);
 }
 
@@ -1935,7 +1947,7 @@ test "directory tree permission patterns match directory and descendants only" {
 test "suggestedSessionGrants returns exact command suggestions with stripped cwd" {
     const alloc = std.testing.allocator;
 
-    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch());
+    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "run_command", "/tmp/workspace::git status --short", .command_cwd, shell_snapshot.processOwner().approvalEpoch(), false);
     defer freeGrants(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, 1), grants.len);
@@ -1945,7 +1957,7 @@ test "suggestedSessionGrants returns exact command suggestions with stripped cwd
 test "suggestedSessionGrants returns exact broad workspace path suggestions" {
     const alloc = std.testing.allocator;
 
-    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
+    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "write_file", "/tmp/workspace/src/main.zig", .path_create_parent, shell_snapshot.processOwner().approvalEpoch(), false);
     defer freeGrants(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, path_always_permissions.len), grants.len);
@@ -1963,6 +1975,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
         "/tmp/workspace/src",
         .path_optional_existing,
         shell_snapshot.processOwner().approvalEpoch(),
+        false,
     );
     defer freeGrants(alloc, grants);
 
@@ -1978,6 +1991,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
         "/tmp/workspace/src",
         .none,
         shell_snapshot.processOwner().approvalEpoch(),
+        false,
     );
     defer freeGrants(alloc, unknown);
     try std.testing.expectEqual(@as(usize, 1), unknown.len);
@@ -1987,7 +2001,7 @@ test "suggestedSessionGrants uses registered path metadata for provider tools" {
 test "suggestedSessionGrants returns external directory tree read grant" {
     const alloc = std.testing.allocator;
 
-    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", "/tmp/external/hosts", .path_existing, shell_snapshot.processOwner().approvalEpoch());
+    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", "/tmp/external/hosts", .path_existing, shell_snapshot.processOwner().approvalEpoch(), false);
     defer freeGrants(alloc, grants);
 
     try std.testing.expectEqual(@as(usize, 1), grants.len);
@@ -2111,6 +2125,20 @@ test "an external file change's grant root comes from its targets, with no read 
     for (offer.grants) |grant| {
         try std.testing.expectEqualStrings("/host/only/ext/notes/**", grant.target_path);
     }
+}
+
+test "an external grant's root comes from the host's answer, with no read of the disk" {
+    const alloc = std.testing.allocator;
+    // Neither path is on this disk; only the host knows the first is a folder.
+    const folder = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", "/host/only/external/dir", .path_existing, 0, true);
+    defer freeGrants(alloc, folder);
+    try std.testing.expectEqual(@as(usize, 1), folder.len);
+    try expectGrant(folder[0], "read", "/host/only/external/dir/**");
+
+    const file = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", "/host/only/external/dir/notes.txt", .path_existing, 0, false);
+    defer freeGrants(alloc, file);
+    try std.testing.expectEqual(@as(usize, 1), file.len);
+    try expectGrant(file[0], "read", "/host/only/external/dir/**");
 }
 
 test "structured file grant offer cleans partial allocations" {
