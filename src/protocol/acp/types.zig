@@ -423,6 +423,10 @@ pub const ToolOutcome = struct {
     command_ended: bool = false,
     fetch: ?ToolFetch = null,
     search: ?ToolSearch = null,
+    /// The name under which fx saved a `shell` call's whole output in the session's store, as
+    /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
+    output_file: ?[]const u8 = null,
+    output_framed_bytes: ?usize = null,
 };
 
 /// What a web fetch got.
@@ -473,6 +477,11 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
         try w.writeByte('}');
     }
     if (outcome.search) |search| try w.print(",\"search\":{{\"searches\":{d},\"durationMs\":{d}}}", .{ search.searches, search.duration_ms });
+    if (outcome.output_file) |name| {
+        try w.writeAll(",\"outputFile\":");
+        try writeJsonStr(name, w);
+    }
+    if (outcome.output_framed_bytes) |bytes| try w.print(",\"outputFramedBytes\":{d}", .{bytes});
     try w.writeByte('}');
     if (path) |value| {
         try w.writeAll(",\"path\":");

@@ -750,6 +750,7 @@ When the call ends, a `tool_call_update` of its own carries `outcome`, how the c
 | `commandEnded` | A shell check found its command ended |
 | `fetch` | What a web fetch got: `url`, `bytes`, `httpStatus`, `durationMs`, `cacheHit`, and `artifact` (`stored` or `unavailable`) |
 | `search` | How many searches a web search ran (`searches`) and for how long (`durationMs`) |
+| `outputFile`, `outputFramedBytes` | For a `shell` call, the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as `sh.fx/commandResult`'s `outputFile`, and the saved file's size in bytes. It is a name, not a path: a client opens the output through that host, for example with `read_tool_result`, and a reader checks that the file has that size |
 
 fx sends no presentation when it replays a saved session with `session/load`.
 

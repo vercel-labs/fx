@@ -245,7 +245,14 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
             try updates.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result, host.minimal_kernel);
             var arena_state = std.heap.ArenaAllocator.init(updates.alloc);
             defer arena_state.deinit();
-            const outcome = try toolOutcome(arena_state.allocator(), terminal.outcome.kind, terminal.facts, terminal.check_found_command_ended);
+            var outcome = try toolOutcome(arena_state.allocator(), terminal.outcome.kind, terminal.facts, terminal.check_found_command_ended);
+            if (terminal.result_memory) |memory| if (memory.command_output_replay) |replay| switch (replay) {
+                .available => |saved| {
+                    outcome.output_file = saved.handle;
+                    outcome.output_framed_bytes = saved.framed_bytes;
+                },
+                .unavailable => {},
+            };
             updates.sendToolOutcome(terminal.id.call_id, outcome, terminal.resolved_path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => debug_trace.logf("acp", "dropped tool call outcome for ACP: call_id={s}: {s}", .{ terminal.id.call_id, @errorName(err) }),

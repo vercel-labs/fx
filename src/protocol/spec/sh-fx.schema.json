@@ -484,7 +484,9 @@
                 "durationMs": { "description": "How long they took.", "type": "integer", "minimum": 0 }
               },
               "required": ["searches", "durationMs"]
-            }
+            },
+            "outputFile": { "description": "For a shell call: the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as sh.fx/commandResult's outputFile. A name, not a path.", "type": "string", "minLength": 1 },
+            "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 }
           },
           "required": ["kind"]
         }
