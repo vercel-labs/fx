@@ -621,7 +621,12 @@ pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[
 /// `jsonParse`, at any depth, reads its text its own way, which
 /// `textFromStrings` can't follow, so it does not compile here.
 fn holdsText(comptime T: type) bool {
-    const walk = comptime walkText(T, &.{});
+    const walk = comptime walk: {
+        // The walk visits every field at every depth, which a deep type takes
+        // past the default quota.
+        @setEvalBranchQuota(100_000);
+        break :walk walkText(T, &.{});
+    };
     if (walk.self_parser) |parser| @compileError(@typeName(parser) ++ " parses itself, so Fields.opt can't check that its text came from JSON strings");
     return walk.text;
 }
@@ -1512,6 +1517,41 @@ test "a text in a tuple or a vector reads only from a JSON string" {
     const swatch = (try f.opt(Swatch, "swatch")).?;
     try std.testing.expectEqualStrings("x", swatch.name);
     try std.testing.expectEqual(@as(u8, 3), swatch.rgb[2]);
+}
+
+/// A struct nested `depth` levels deep with a text at every level, first or
+/// after the nested one, or only at the deepest level.
+fn DeepText(comptime depth: usize, comptime shape: enum { text_first, text_last, text_at_leaf }) type {
+    if (depth == 0) return struct { name: []const u8 };
+    const Child = DeepText(depth - 1, shape);
+    return switch (shape) {
+        .text_first => struct { name: []const u8, child: Child },
+        .text_last => struct { child: Child, name: []const u8 },
+        .text_at_leaf => struct { child: Child },
+    };
+}
+
+test "a text 64 levels deep reads only from a JSON string, whatever the field order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const depth = 64;
+    inline for (.{ .text_first, .text_last, .text_at_leaf }) |shape| {
+        const T = DeepText(depth, shape);
+        var json: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ "{\"ok\":", ",\"bytes\":" }, [_][]const u8{ "\"leaf\"", "[108]" }) |key, leaf| {
+            try json.appendSlice(arena, key);
+            for (0..depth) |_| try json.appendSlice(arena, if (shape == .text_first) "{\"name\":\"a\",\"child\":" else "{\"child\":");
+            try json.appendSlice(arena, "{\"name\":");
+            try json.appendSlice(arena, leaf);
+            try json.append(arena, '}');
+            for (0..depth) |_| try json.appendSlice(arena, if (shape == .text_last) ",\"name\":\"a\"}" else "}");
+        }
+        try json.append(arena, '}');
+        const f = try Fields.parseObject(arena, json.items);
+        try std.testing.expect(try f.opt(T, "ok") != null);
+        try std.testing.expectError(error.BadBody, f.opt(T, "bytes"));
+    }
 }
 
 const MutualText = struct {
