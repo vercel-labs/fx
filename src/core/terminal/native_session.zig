@@ -1802,6 +1802,7 @@ const Session = struct {
             control_path,
             &nonce,
             command_path,
+            request.identity,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(

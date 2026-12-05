@@ -1827,6 +1827,39 @@ test "a \\ before a ksh pattern's operator makes its ( a function's (), so the #
             "echo f\\\\@()#'q\nr'\n" ++
             "echo next\n",
     );
+    // The same holds for `?`, `+`, and `!`.
+    try expectPromptedCommands(
+        "$ f\\?()# don't\nout\n" ++
+            "$ f\\+( )# don't\nout\n" ++
+            "$ f\\!()# don't\nout\n" ++
+            "$ echo f\\\\+()#'q\nr'\nf\\+()#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "f\\?()# don't\n" ++
+            "f\\+( )# don't\n" ++
+            "f\\!()# don't\n" ++
+            "echo f\\\\+()#'q\nr'\n" ++
+            "echo next\n",
+    );
+}
+
+test "a blank or an operator that a \\ quotes is part of the word before a # or a (" {
+    // bash and zsh read `x\ #'q` and `x\;#'q` as one word each, whose `'`
+    // opens a quote that the next line closes, and zsh with extendedglob
+    // reads `(#qN)` right after `x\ ` as the word's glob qualifier. After
+    // `\\` the blank ends the word, so `# don't` is a comment. The other
+    // lines are output.
+    try expectPromptedCommands(
+        "$ echo x\\ #'q\nr'\nx #q\nr\n" ++
+            "$ echo x\\;#'q\nr'\nx;#q\nr\n" ++
+            "$ echo x\\ (#qN)#'q\nr'\nout\n" ++
+            "$ echo x\\\\ # don't\nx\\\n" ++
+            "$ echo next\nnext\n",
+        "echo x\\ #'q\nr'\n" ++
+            "echo x\\;#'q\nr'\n" ++
+            "echo x\\ (#qN)#'q\nr'\n" ++
+            "echo x\\\\ # don't\n" ++
+            "echo next\n",
+    );
 }
 
 test "a line continuation in a pattern's, an array's, or a function's ( changes nothing" {

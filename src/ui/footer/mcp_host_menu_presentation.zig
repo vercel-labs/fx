@@ -1335,16 +1335,13 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     }
 }
 
-/// A saved input as `fuzzWaitingAddress` reads it: the address as a slice
-/// (`fuzz_seed.slices`), then the width as 8 little-endian bytes.
+/// A saved input as `fuzzWaitingAddress` reads it: the address as a `bytes`
+/// read, then the width as an `int` read (`fuzz_seed.encode`).
 fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
     return comptime encoded: {
         if (url.len > waiting_address_buffer_bytes) @compileError("a seed address is longer than waiting_address_buffer_bytes");
         if (width < waiting_address_min_width or width > waiting_address_max_width) @compileError("a seed width is outside the widths fuzzWaitingAddress draws");
-        var width_bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &width_bytes, width, .little);
-        const input = @import("fuzz_seed").slices(.{url})[0][0 .. 4 + url.len].* ++ width_bytes;
-        break :encoded &input;
+        break :encoded @import("fuzz_seed").encode(&.{ .{ .bytes = url }, .{ .int = width } });
     };
 }
 

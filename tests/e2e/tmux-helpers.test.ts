@@ -558,7 +558,8 @@ test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, 
   }
   expect(settings).toContain("FX_PROVIDER_ORDER");
   expect(settings).toContain("FX_SOUND");
-  // Every launcher sets FX_SOUND=0 itself, so a test never plays sound.
+  // `fxChildEnv` and `TmuxSession` set FX_SOUND=0 themselves, so a test
+  // never plays sound unless it sets FX_SOUND.
   settings.delete("FX_SOUND");
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
@@ -931,15 +932,18 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   const inherited: Record<string, string> = { PATH: "/usr/bin" };
   for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
 
-  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin" });
+  // Every child is muted, unless the test sets FX_SOUND itself.
+  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
   expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
     PATH: "/usr/bin",
+    FX_SOUND: "0",
     HOME: "/Users/example",
     FX_HOME: "/Users/example/profile",
     NO_COLOR: undefined,
   });
   expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
     PATH: "/usr/bin",
+    FX_SOUND: "0",
     AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
     VERCEL_OIDC_TOKEN: "stale-vercel_oidc_token",
     VERCEL_TOKEN: "stale-vercel_token",
@@ -1103,7 +1107,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Gateway error · retrying (try 2) · 3s\n\n┃",
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
-    "⚠ Connection lost · next try in 4s · attempt 1 · 3s\n\n┃",
+    "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
   ];
   for (const pane of unsettledPanes) {
     expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
@@ -1198,11 +1202,11 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   const clocks = ["1s", "1m 12s", "1h 02m"];
 
   const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "waiting Offline (no attempt)", label: "⚠ Offline · next try in 12s" },
+    { name: "waiting Offline", label: "⚠ Offline · retrying in 12s (try 2)" },
     ...reasons.flatMap((reason) =>
       clocks.map((clock) => ({
         name: `waiting ${reason} (${clock})`,
-        label: `⚠ ${reason} · next try in ${clock} · attempt 2`,
+        label: `⚠ ${reason} · retrying in ${clock} (try 3)`,
       }))
     ),
     {
@@ -1219,7 +1223,7 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
 
   const retryingRows: Array<{ name: string; label: string }> = [
     { name: "retrying compacting", label: "• Conversation too long · compacting, then retrying" },
-    { name: "retrying resuming", label: "• Resuming the interrupted request · attempt 2" },
+    { name: "retrying resuming", label: "• Resuming the interrupted request (try 2)" },
     { name: "retrying after_sign_in", label: "• Signed in · retrying (try 2)" },
     { name: "retrying after_user", label: "• Retrying (try 2)" },
     { name: "retrying after_content_filter", label: "• Blocked by the content filter · retrying (1/3)" },
@@ -1465,7 +1469,7 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
     }
 
     for (const clock of clocks) {
-      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · next try in ${clock} · attempt 1`, cols, {
+      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · retrying in ${clock} (try 2)`, cols, {
         preserveTrailingContext: true,
       });
       if (turnSettled(`${causeWait}\n\n┃`)) {
@@ -1511,14 +1515,14 @@ test.skipIf(!tmuxAvailable())(
       await tui.sendKeys("Enter");
 
       const widePane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(widePane)).toBe(false);
 
       await tui.resizeWindow(60, 30);
       const narrowPane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/.test(pane),
+        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(narrowPane)).toBe(false);
@@ -1547,7 +1551,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     "  • ollama did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1",
+    "  local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying in 1s (try 2)",
     "",
     "  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
     "",
@@ -1576,8 +1580,8 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
     "  ──────────────────────────────",
     "  local did not send a first res",
     "  ponse within 500 ms; raise tim",
-    "  eouts.first_response_ms · next",
-    "   try in 1s · attempt 1",
+    "  eouts.first_response_ms · retr",
+    "  ying in 1s (try 2)",
     "",
     "  ──────────────────────────────",
     "",
@@ -1628,7 +1632,7 @@ test("FXC-2321: turnSettled stays false on live cause_text rows for every connec
       for (const cols of CAUSE_ROW_WIDTHS) {
         const rows = [
           ...["1s", "1m 12s", "1h 02m"].map((clock) =>
-            wrapStaticActivityRow(`⚠ ${cause} · next try in ${clock} · attempt 1`, cols, { preserveTrailingContext: true })
+            wrapStaticActivityRow(`⚠ ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
           ),
           ...[false, true].map((blinkOff) =>
             wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
@@ -1682,7 +1686,7 @@ test.skipIf(!tmuxAvailable())(
     const cases = [
       // Each width breaks the cause row inside its words. A word that ends
       // right at the width stays on its row.
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s ·\s+attempt \d+/ },
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
       { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
       { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];
@@ -1910,7 +1914,7 @@ tmuxTest("TmuxSession.create without stderrPath runs trailing statements in comp
   }
 });
 
-// A reply the test controls: `settle` resolves or rejects it.
+// A reply the test controls with its `resolve` and `reject`.
 function controlledReply() {
   let resolve!: (response: Response) => void;
   let reject!: (error: Error) => void;

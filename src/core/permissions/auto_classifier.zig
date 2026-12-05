@@ -4777,12 +4777,13 @@ test "each reason stored answers do not count is named" {
 }
 
 test "stored answer reads stay inside their limits and their text on fuzzed reviewer calls" {
+    const fuzz_seed = @import("fuzz_seed");
     try std.testing.fuzz({}, fuzzStoredAnswerReads, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 1, 2 } ++ fuzz_range_read ++ fuzz_range_read_rest),
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_query_read),
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_foreign_read),
-            encodedPicks(.{ fuzz_answers_json, 1, 1, 6 } ++ fuzz_six_rounds),
+        .corpus = &(fuzz_seed.slices(.{
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 2 } ++ fuzz_range_read ++ fuzz_range_read_rest),
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_query_read),
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 1, 1 } ++ fuzz_foreign_read),
+            fuzz_seed.sequence(.{ fuzz_answers_json, 1, 1, 6 } ++ fuzz_six_rounds),
         }) ++ @import("fuzz_corpus").stored_answer_reads.*),
     });
 }
@@ -4816,27 +4817,6 @@ const fuzz_query_read = .{ 0, 0, 1, 1, 0 };
 const fuzz_foreign_read = .{ 0, 0, 0, 0, 3, 1, 3, 40 };
 const fuzz_round_of_reads = .{3} ++ fuzz_range_read ++ fuzz_range_read ++ fuzz_range_read;
 const fuzz_six_rounds = fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads ++ fuzz_round_of_reads;
-
-/// Encodes each part as the bytes `std.testing.Smith` reads for it: an
-/// integer as 8 little-endian bytes, a string as a u32 length and its bytes.
-fn encodedPicks(comptime parts: anytype) []const u8 {
-    return comptime encoded: {
-        var out: []const u8 = &.{};
-        for (parts) |part| {
-            if (@typeInfo(@TypeOf(part)) == .pointer) {
-                const bytes: []const u8 = part;
-                var len: [4]u8 = undefined;
-                std.mem.writeInt(u32, &len, bytes.len, .little);
-                out = out ++ len ++ bytes[0..bytes.len].*;
-            } else {
-                var word: [8]u8 = undefined;
-                std.mem.writeInt(u64, &word, part, .little);
-                out = out ++ word;
-            }
-        }
-        break :encoded out;
-    };
-}
 
 /// The fuzzer's bytes are one script. An inner `Smith` picks the stored
 /// answers, the reviewer's rounds, and each read call from it.

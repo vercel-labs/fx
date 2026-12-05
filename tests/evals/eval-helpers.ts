@@ -618,8 +618,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_PROVIDER_STRICT",
   "FX_REVIEW_MODEL",
   // The same holds for every other setting fx reads from the environment
-  // (`src/core/config/env_settings.zig`), except FX_SOUND, which every
-  // launcher sets to 0 itself.
+  // (`src/core/config/env_settings.zig`), except FX_SOUND, which
+  // `fxChildEnv` sets to 0 itself.
   "FX_MODEL",
   "FX_MAX_AGENT_STEPS",
   "FX_ULTRAFAST",
@@ -638,6 +638,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
+  // The fx session that started a developer's tmux server, or the subagent in
+  // it, would reach every test's fx.
+  "FX_SESSION_ID",
+  "FX_AGENT",
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
@@ -714,10 +718,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
 ] as const;
 
 /// The environment a test starts fx with: `inherited` without
-/// `DEFAULT_UNSET_ENV_KEYS`, then `own` on top, so each key the caller sets,
-/// even one on that list, reaches fx as given. With `keepCredentials` the
-/// inherited credentials stay, for runs on the developer's own key, such as
-/// evals and live tests.
+/// `DEFAULT_UNSET_ENV_KEYS`, with `FX_SOUND=0`, then `own` on top, so each key
+/// the caller sets, even one on that list, reaches fx as given. A test never
+/// plays sound unless it sets `FX_SOUND` itself: fx plays host audio through
+/// afplay on macOS even when its output goes to pipes. With `keepCredentials`
+/// the inherited credentials stay, for runs on the developer's own key, such
+/// as evals and live tests.
 export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
@@ -727,7 +733,7 @@ export function fxChildEnv(
   for (const key of DEFAULT_UNSET_ENV_KEYS) {
     if (!kept.has(key)) delete env[key];
   }
-  return { ...env, ...own };
+  return { ...env, FX_SOUND: "0", ...own };
 }
 
 export async function runFx(
@@ -754,10 +760,6 @@ export async function runFx(
       NO_COLOR: "1",
       HOME: process.env.HOME ?? "",
       PATH: process.env.PATH ?? "",
-      // Spawned runs must stay silent: fx plays host audio through afplay on
-      // macOS even when stdout and stderr are pipes. A test that exercises
-      // sound passes its own FX_SOUND value.
-      FX_SOUND: "0",
     }, { keepCredentials: true, inherited: { ...dotEnvVars, ...process.env } });
     for (const [key, value] of Object.entries(opts.env ?? {})) {
       if (value === undefined) {

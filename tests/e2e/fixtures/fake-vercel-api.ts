@@ -21,6 +21,8 @@
 //
 // Fault knobs (`api.faults`, each used once unless noted):
 //   createStatus        POST /v3/sandboxes answers this status
+//   setupStatus         the next request of each named setup route answers
+//                       its status, before the route runs
 //   takenNameAs400      every create of a taken name answers 400 with the real
 //                       API's body, not 409 (not once)
 //   dropAfterExecBody   the next exec: the body is read, then the connection
@@ -148,6 +150,8 @@ function endTracked(answer: Response, onEnd: () => void): Response {
 
 export type FakeVercelFaults = {
   createStatus?: number;
+  // The next request of each named setup route answers this status with an error body, once per route.
+  setupStatus?: Partial<Record<"user" | "teams" | "teamBySlug" | "projects" | "project" | "createProject", number>>;
   // Every create of a taken name answers 400 `bad_request` with the real API's body, not 409.
   takenNameAs400?: boolean;
   // The next create answers 200 with this raw body, once: a body fx cannot read.
@@ -1062,6 +1066,12 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         if (!SESSION_ROUTES.has(route) && !TEAM_ROUTES.has(route) && route !== "user" && route !== "teams" && route !== "teamBySlug") {
           return errorAnswer(404, "not_found", "no such route");
         }
+        const setupStatus = faults.setupStatus?.[route as keyof NonNullable<FakeVercelFaults["setupStatus"]>];
+        if (setupStatus !== undefined) {
+          delete faults.setupStatus![route as keyof NonNullable<FakeVercelFaults["setupStatus"]>];
+          entry.notes.push(`fault: ${route} ${setupStatus}`);
+          return errorAnswer(setupStatus, "internal_error", "setup request failed");
+        }
         return handle(route, params, url, request, srv, entry, user, body);
       })();
       entry.status = answer.status;
@@ -1169,6 +1179,8 @@ async function selfTest(): Promise<number> {
     const meA = await (await call("/v2/user")).json() as any;
     const meB = await (await call("/v2/user", { token: tokB })).json() as any;
     check("each token signs in its own user", meA.user.id === "user_a" && meB.user.id === "user_b", [meA, meB]);
+    api.faults.setupStatus = { user: 503 };
+    check("a setup fault answers its status once", (await call("/v2/user")).status === 503 && (await call("/v2/user")).status === 200);
     const page1 = await (await call("/v2/teams?limit=1")).json() as any;
     const page2 = await (await call(`/v2/teams?limit=1&until=${page1.pagination.next}`)).json() as any;
     check("teams page with pagination.next", page1.teams[0].id === "team_1" && page2.teams[0].id === "team_2" && page2.pagination.next === null, [page1, page2]);

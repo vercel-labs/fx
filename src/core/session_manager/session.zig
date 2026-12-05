@@ -747,6 +747,15 @@ pub const Session = struct {
         const dir = blk: {
             session.mutex.lockUncancelable(io);
             defer session.mutex.unlock(io);
+            // A sync that failed outside the mutex fails the session for
+            // every later call, as `appendLocked` does (D40).
+            switch (session.phase) {
+                .held, .live => if (faultFromCode(session.sync_fault.load(.acquire))) |cause| {
+                    session.markFailed(cause);
+                    return cause;
+                },
+                .failed, .closed => {},
+            }
             switch (session.phase) {
                 .live => |live| break :blk s.openDir(live.dir, "blobs") catch |io_err| return storage.ioFault(io_err),
                 // An import stages its blobs before its one publish (D59).
@@ -932,6 +941,10 @@ pub const Session = struct {
         session.sync_mutex.lockUncancelable(io);
         defer session.sync_mutex.unlock(io);
         if (session.synced_seq >= seq) return;
+        // A sync that failed while this call waited for the mutex leaves
+        // its bytes unknown, so this call reports that cause and does not
+        // sync again (D40).
+        if (faultFromCode(session.sync_fault.load(.acquire))) |cause| return cause;
         const file = session.sync_file orelse return error.SessionClosed;
         const target = session.written_seq.load(io);
         std.debug.assert(target >= seq);
@@ -960,7 +973,10 @@ pub const Session = struct {
         defer session.mutex.unlock(io);
         return switch (session.phase) {
             .failed => session.fault orelse error.Io,
-            else => faultFromCode(session.sync_fault.load(.acquire)),
+            // A closed session reports `SessionClosed`, even when its close's
+            // own sync failed, so no fault is left to name.
+            .closed => null,
+            .held, .live => faultFromCode(session.sync_fault.load(.acquire)),
         };
     }
 
@@ -1001,6 +1017,12 @@ pub const Session = struct {
         const io = session.env.s.io;
         session.mutex.lockUncancelable(io);
         defer session.mutex.unlock(io);
+        // A sync that failed outside the mutex fails the session first, so
+        // the close neither writes after the unknown bytes nor syncs them
+        // again (D40).
+        if (session.phase == .live) {
+            if (faultFromCode(session.sync_fault.load(.acquire))) |cause| session.markFailed(cause);
+        }
         const was_live = session.phase == .live;
         try session.closeLocked();
         return was_live;
@@ -3417,6 +3439,113 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
+    }
+
+    test "a close after a failed sync writes nothing and does not sync again (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        // The failed sync's bytes stay unknown, so the close neither adds a
+        // line after them nor syncs them again.
+        const closed = s.close();
+        s.destroy();
+        const unsynced = t.fault.closed_unsynced;
+        t.fault.closed_unsynced = 0;
+        try closed;
+        try testing.expectEqual(@as(usize, 1), unsynced);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed });
+    }
+
+    test "a sync after another call's failed sync reports that sync's cause (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        defer {
+            // Safe: the close of a failed session writes nothing and returns
+            // no error; the catch only keeps this cleanup going when an
+            // earlier check fails.
+            closeAndDestroy(s) catch {};
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        // An append that waited for the sync mutex syncs next. The fault has
+        // cleared, but the bytes the failed sync left stay unknown, so it
+        // reports that sync's cause and does not sync them again.
+        try testing.expectError(error.ReadOnlyFileSystem, s.syncThrough(s.state.last_seq));
+    }
+
+    test "a blob stored after a failed sync reports the sync's cause and writes nothing (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        defer {
+            // Safe: the close of a failed session writes nothing and returns
+            // no error; the catch only keeps this cleanup going when an
+            // earlier check fails.
+            closeAndDestroy(s) catch {};
+            // The failed sync's bytes stay unknown, so the close does not
+            // sync them again.
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try s.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        // The sync that ends the turn fails after the line is written, so
+        // the session is still live with the sync's cause kept.
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_committed}));
+        const hash = schema.blobHash("after the failed sync");
+        try testing.expectError(error.ReadOnlyFileSystem, s.putBlob("after the failed sync"));
+        try testing.expectError(error.NotFound, session_mod.readBlob(&t.env, gpa, s.id(), &hash));
+        try testing.expectError(error.ReadOnlyFileSystem, s.append(&.{.turn_started}));
+    }
+
+    test "failedCause names the fault of a failed session, and nothing once the session is closed (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        try testing.expectEqual(@as(?storage.IoFault, null), s.failedCause());
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        try testing.expectError(error.NoSpaceLeft, s.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, error.NoSpaceLeft), s.failedCause());
+        try closeAndDestroy(s);
+
+        // A live session whose close fails its sync is closed, not failed:
+        // later calls report `SessionClosed`, so no fault is left to name.
+        const c = try newRoot(&t);
+        defer {
+            c.destroy();
+            // The close's own sync failed, so its file closed unsynced.
+            t.fault.closed_unsynced = 0;
+        }
+        _ = try c.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_error = error.ReadOnly;
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, c.close());
+        try testing.expectError(error.SessionClosed, c.append(&.{.turn_started}));
+        try testing.expectEqual(@as(?storage.IoFault, null), c.failedCause());
     }
 
     // ---------------------------------------------------------------------------

@@ -137,6 +137,12 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        // Every child of this engine is in the one host of the chat's agent
+        // (`subagent_host` above), so its own name is its whole path.
+        result.program_identity = .{
+            .session_id = self.config.tool_context.programIdentity().session_id,
+            .agent = self.turn.child_name,
+        };
         result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
         return result;
     }

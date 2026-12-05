@@ -385,7 +385,7 @@ test "/trust lists the folder's hooks and saves nothing, and /trust yes trusts t
     try testing.expectEqual(@as(usize, 4), app.notices.items.len);
     try testing.expectEqualStrings(heading, app.notices.items[0]);
     try testing.expectEqualStrings("  .fx/hooks.json", app.notices.items[1]);
-    try testing.expectEqualStrings("    PreToolUse shell: ./guard.sh", app.notices.items[2]);
+    try testing.expectEqualStrings("    guard  PreToolUse shell: ./guard.sh", app.notices.items[2]);
     try testing.expectEqualStrings(listed_last_line, app.last());
     try testing.expect(!folder.trustFileExists());
 

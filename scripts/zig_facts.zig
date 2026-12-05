@@ -10,8 +10,11 @@
 //!
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
-//!      "tests": [[FIRST, LAST], ...],      the lines of each top-level test
-//!      "globals": [LINE, ...],             each container-level var
+//!      "tests": [[FIRST, LAST, NAME], ...], each top-level test: its lines,
+//!                                          and its name as Zig names it,
+//!                                          HEX, or null for an unnamed test
+//!      "tests_start": START or null,     the byte the first one starts at
+//!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "code": HEX}                        only with --code
 //!
@@ -24,11 +27,15 @@
 //! a labeled block or a function call, or a chain of more than 64 names
 //! reads as ["other"].
 //!
+//! `globals` holds each container-level var, in source order, with its line
+//! and START, the byte its declaration starts at.
+//!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
 //!
 //! A file that Zig cannot parse, or whose @import path Zig rejects, has an
-//! error and no other facts.
+//! error and no other facts, as does a path that is not a regular file,
+//! such as a named pipe, which a read would wait on forever.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -66,14 +73,28 @@ pub fn main(init: std.process.Init) !void {
         if (path.len == 0) continue;
         _ = scratch.reset(.retain_capacity);
         const gpa = scratch.allocator();
-        const source = root.readFileAllocOptions(io, path, gpa, .limited(1 << 30), .of(u8), 0) catch |err| {
-            const message = try gpa.print("cannot be read: {s}", .{@errorName(err)});
+        const source = readRegular(io, root, path, gpa) catch |err| {
+            const message = switch (err) {
+                error.NotRegularFile => "is not a regular file",
+                else => try gpa.print("cannot be read: {s}", .{@errorName(err)}),
+            };
             try writeError(out, path, message);
             continue;
         };
         try writeFacts(gpa, out, path, source, code_wanted);
     }
     try out.flush();
+}
+
+/// The largest file the tool reads.
+const max_file_bytes = 1 << 30;
+
+/// The bytes of the regular file `path` under `root`, NUL-ended. Anything
+/// else, such as a named pipe that a read would wait on forever, is refused
+/// before it is opened. Caller owns the bytes.
+fn readRegular(io: std.Io, root: std.Io.Dir, path: []const u8, gpa: Allocator) ![:0]u8 {
+    if ((try root.statFile(io, path, .{})).kind != .file) return error.NotRegularFile;
+    return root.readFileAllocOptions(io, path, gpa, .limited(max_file_bytes), .of(u8), 0);
 }
 
 /// A name in scope from token `first` to token `last`, and its value.
@@ -91,6 +112,10 @@ const Value = union(enum) {
     other,
 };
 
+/// One top-level test: its first and last tokens, and its name token, a
+/// string literal or an identifier, or null for an unnamed test.
+const Test = struct { first: Ast.TokenIndex, last: Ast.TokenIndex, name: ?Ast.TokenIndex };
+
 /// One parsed file. Every allocation is the caller's arena's.
 const Source = struct {
     gpa: Allocator,
@@ -98,8 +123,8 @@ const Source = struct {
     line_starts: []const u32,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
-    /// The token spans of the top-level test blocks.
-    tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
+    /// The top-level test blocks.
+    tests: std.ArrayList(Test) = .empty,
 
     fn line(source: *const Source, token: Ast.TokenIndex) u32 {
         const offset = source.tree.tokenStart(token);
@@ -124,6 +149,19 @@ const Source = struct {
         };
     }
 
+    /// The name a test's name token gives it, as Zig names the test: a
+    /// string's text with its escapes decoded, or an identifier's name. A
+    /// string Zig rejects, which fails the build, reads as written between
+    /// its quotes.
+    fn testName(source: *const Source, token: Ast.TokenIndex) Allocator.Error![]const u8 {
+        if (source.tree.tokenTag(token) != .string_literal) return source.name(token);
+        const slice = source.tree.tokenSlice(token);
+        return std.zig.string_literal.parseAlloc(source.gpa, slice) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => slice[1 .. slice.len - 1],
+        };
+    }
+
     fn declare(source: *Source, name_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
         const entry = try source.decls.getOrPut(source.gpa, try source.name(name_token));
         if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -142,8 +180,8 @@ const Source = struct {
     }
 
     fn inTest(source: *const Source, token: Ast.TokenIndex) bool {
-        for (source.tests.items) |span| {
-            if (span[0] <= token and token <= span[1]) return true;
+        for (source.tests.items) |found| {
+            if (found.first <= token and token <= found.last) return true;
         }
         return false;
     }
@@ -227,6 +265,23 @@ fn multilineText(source: *const Source, node: Ast.Node.Index) Allocator.Error![]
     return text.items;
 }
 
+/// Declares each `const` or `var` that the destructuring statement `node`
+/// names, in scope up to token `last`, with the element of the value it
+/// takes: the one at its place in a list `.{ a, b }` that has one element
+/// for each, and none otherwise, which reads as other.
+fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenIndex) Allocator.Error!void {
+    const tree = &source.tree;
+    const destructure = tree.assignDestructure(node);
+    const variables = destructure.ast.variables;
+    var buffer: [2]Ast.Node.Index = undefined;
+    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, destructure.ast.value_expr)) |list| list.ast.elements else &.{};
+    for (variables, 0..) |variable, index| {
+        const decl = tree.fullVarDecl(variable) orelse continue;
+        const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
+        try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, value);
+    }
+}
+
 fn isBuiltinCall(tag: Ast.Node.Tag) bool {
     return switch (tag) {
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => true,
@@ -287,7 +342,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
 
     // Every declaration with the tokens it is in scope for: a container's
     // in all of its container, a block's from itself to the block's end.
-    var globals: std.ArrayList(u32) = .empty;
+    var globals: std.ArrayList(struct { u32, u32 }) = .empty;
     for (0..node_count) |i| {
         const node = nodeAt(i);
         var buffer: [2]Ast.Node.Index = undefined;
@@ -297,20 +352,33 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             for (container.ast.members) |member| {
                 const decl = tree.fullVarDecl(member) orelse continue;
                 try source.declare(decl.ast.mut_token + 1, first, last, decl.ast.init_node);
-                if (std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token), "var")) try globals.append(gpa, source.line(decl.firstToken()));
+                if (std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token), "var")) {
+                    try globals.append(gpa, .{ source.line(decl.firstToken()), tree.tokenStart(decl.firstToken()) });
+                }
             }
         } else if (tree.blockStatements(&buffer, node)) |statements| {
             const last = tree.lastToken(node);
             for (statements) |statement| {
-                const decl = tree.fullVarDecl(statement) orelse continue;
-                try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, decl.ast.init_node);
+                if (tree.fullVarDecl(statement)) |decl| {
+                    try source.declare(decl.ast.mut_token + 1, decl.ast.mut_token, last, decl.ast.init_node);
+                } else if (tree.nodeTag(statement) == .assign_destructure) {
+                    try declareDestructure(&source, statement, last);
+                }
             }
         }
     }
-    std.mem.sort(u32, globals.items, {}, std.sort.asc(u32));
+    std.mem.sort(struct { u32, u32 }, globals.items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, u32 }, b: struct { u32, u32 }) bool {
+            return a[1] < b[1];
+        }
+    }.lessThan);
 
     for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{
+            .first = tree.firstToken(decl),
+            .last = tree.lastToken(decl),
+            .name = tree.nodeData(decl).opt_token_and_node[0].unwrap(),
+        });
     }
 
     // The nodes that can name a value, by their main token, so the ones in
@@ -336,14 +404,22 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeByte(']');
     }
     try out.writeAll("],\"tests\":[");
-    for (source.tests.items, 0..) |span, n| {
+    for (source.tests.items, 0..) |found, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("[{d},{d}]", .{ source.line(span[0]), source.line(span[1]) });
+        try out.print("[{d},{d},", .{ source.line(found.first), source.line(found.last) });
+        if (found.name) |name| try writeHex(out, try source.testName(name)) else try out.writeAll("null");
+        try out.writeByte(']');
     }
-    try out.writeAll("],\"globals\":[");
-    for (globals.items, 0..) |line_number, n| {
+    try out.writeAll("],\"tests_start\":");
+    if (source.tests.items.len > 0) {
+        try out.print("{d}", .{tree.tokenStart(source.tests.items[0].first)});
+    } else {
+        try out.writeAll("null");
+    }
+    try out.writeAll(",\"globals\":[");
+    for (globals.items, 0..) |global, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("{d}", .{line_number});
+        try out.print("[{d},{d}]", .{ global[0], global[1] });
     }
     try out.writeAll("],\"eql\":[");
     var calls: std.ArrayList(struct { u32, Ast.Node.Index }) = .empty;

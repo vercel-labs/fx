@@ -41,6 +41,15 @@ pub const ActivityProjection = union(enum) {
         warning,
         success,
         danger,
+
+        /// Whether a row in this tone blinks its bullet, so fx keeps drawing
+        /// frames for as long as it shows, even when its label never changes.
+        pub fn blinks(tone: Tone) bool {
+            return switch (tone) {
+                .thinking, .live => true,
+                .neutral, .warning, .success, .danger => false,
+            };
+        }
     };
 
     pub const TurnThinking = struct {

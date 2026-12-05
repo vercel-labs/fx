@@ -34,7 +34,7 @@ pub const Context = struct {
     workspace_root: []const u8,
     /// Whether `experimental.hooks` is on. `fx hook list` says so; `test` runs hooks either way.
     hooks_enabled: bool,
-    /// Whether this process is fx's own agent (`AI_AGENT=fx`), which may not trust, untrust, or disable hooks.
+    /// Whether this process is fx's own agent (`AI_AGENT=fx`), which may not trust, untrust, enable, or disable hooks.
     /// The CLI reads it from the environment when it starts; the TUI's `/hook` job reads it on the UI thread
     /// when the job is created.
     agent_is_fx: bool,
@@ -661,11 +661,13 @@ fn writesTrustFile(command: anytype) bool {
 }
 
 /// The subcommand word fx's own agent may not run, or null when the agent may run it. Trust comes only from the
-/// person, and taking it back or disabling a hook could switch off a guard the person relies on.
+/// person, and taking it back or disabling a hook could switch off a guard the person relies on. Enabling is refused
+/// too: a disabled hook is the person's choice, and enabling it makes more code run.
 fn agentRefusedWord(command: anytype) ?[]const u8 {
     return switch (command) {
         .trust => "trust",
         .untrust => "untrust",
+        .enable => "enable",
         .disable => "disable",
         else => null,
     };
@@ -1031,7 +1033,7 @@ fn runChecked(ctx: Context, args: []const [:0]const u8) !u8 {
         try writeHookUsageError(ctx, alloc, args, err);
         return exit_usage;
     };
-    // fx's own agent may not trust, untrust, or disable. This runs before the home, the settings,
+    // fx's own agent may not trust, untrust, enable, or disable. This runs before the home, the settings,
     // or any file is read, so the answer does not depend on them.
     if (ctx.agent_is_fx) {
         if (agentRefusedWord(opts.command)) |word| {
@@ -1152,7 +1154,7 @@ test "a /hook test run the way the TUI job runs it leaves the SIGTERM handler al
     try std.testing.expect(after.handler.handler == before.handler.handler);
 }
 
-test "fx's own agent is refused trust, untrust, and disable before the home or any file is read" {
+test "fx's own agent is refused trust, untrust, enable, and disable before the home or any file is read" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1170,14 +1172,17 @@ test "fx's own agent is refused trust, untrust, and disable before the home or a
     try std.testing.expectEqual(exit_failure, run(ctx, &.{ "disable", "lint", "--json" }));
     try std.testing.expectEqual(exit_failure, run(ctx, &.{ "trust", "--json" }));
     try std.testing.expectEqual(exit_failure, run(ctx, &.{ "untrust", "--json" }));
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "\"code\":\"TrustNeedsPerson\""));
+    try std.testing.expectEqual(exit_failure, run(ctx, &.{ "enable", "lint", "--json" }));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, out.written(), "\"code\":\"TrustNeedsPerson\""));
+    try std.testing.expect(std.mem.find(u8, out.written(), "fx hook enable needs a person, so it does not run inside fx's own agent.") != null);
     try std.testing.expectEqual(@as(usize, 0), err.written().len);
     try std.testing.expect(!needsSettings(&.{ "disable", "lint" }, true));
     try std.testing.expect(!needsSettings(&.{"trust"}, true));
     try std.testing.expect(!needsSettings(&.{"untrust"}, true));
-    // A person's trust reads the home and the workspace, so it needs the settings.
+    try std.testing.expect(!needsSettings(&.{ "enable", "lint" }, true));
+    // A person's trust and enable read the home and the workspace, so they need the settings.
     try std.testing.expect(needsSettings(&.{"trust"}, false));
-    try std.testing.expect(needsSettings(&.{ "enable", "lint" }, true));
+    try std.testing.expect(needsSettings(&.{ "enable", "lint" }, false));
 }
 
 test "the trust step refuses a trust file it cannot read before it trusts any .mcp.json server" {

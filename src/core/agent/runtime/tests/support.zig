@@ -866,6 +866,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// comes while fx inspects the workspace does.
     cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
+    /// The steering that a second cancel brings, as a person who steers
+    /// again does; none by default, so a second cancel interrupts.
+    second_immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
     /// A real worker wired as the app wires it: the turn takes its steering
@@ -1210,9 +1213,14 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .cancelled => blk: {
                 self.immediate_steering_take_count += 1;
-                if (self.immediate_steering_take_count != 1) return .interrupt;
+                const messages = switch (self.immediate_steering_take_count) {
+                    1 => self.immediate_steering_messages,
+                    2 => self.second_immediate_steering_messages,
+                    else => return .interrupt,
+                };
+                if (messages.len == 0) return .interrupt;
                 if (self.immediate_steering_cancel_flag) |flag| flag.store(false, .seq_cst);
-                break :blk self.immediate_steering_messages;
+                break :blk messages;
             },
         };
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
