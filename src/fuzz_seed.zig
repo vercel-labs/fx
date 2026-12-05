@@ -90,6 +90,20 @@ pub fn encode(comptime reads: []const Read) []const u8 {
     };
 }
 
+/// Encodes `parts`, a tuple or slice of unsigned integers and byte strings, in the order a fuzz test reads
+/// them: each integer as an `int` read and each string as a `bytes` read, as `encode` writes them.
+pub fn sequence(comptime parts: anytype) []const u8 {
+    return comptime encoded: {
+        @setEvalBranchQuota(100_000);
+        var reads: []const Read = &.{};
+        for (parts) |part| reads = reads ++ [_]Read{switch (@typeInfo(@TypeOf(part))) {
+            .pointer => .{ .bytes = part },
+            else => .{ .int = part },
+        }};
+        break :encoded encode(reads);
+    };
+}
+
 /// Runs `fuzz_fn` on each of `seeds` and fails when a seed has bytes left after
 /// the run. A seed written read by read (`encode`) then has more reads than
 /// the test makes, such as after a read was dropped or a seed got one too
@@ -261,6 +275,19 @@ test "a body followed by each tail reads back as the body, then the tail's reads
         try std.testing.expectEqual(number != 0, smith.value(bool));
         try std.testing.expectEqual(0, smith.in.?.len);
     }
+}
+
+test "a sequence of numbers and strings is the seed of an int read for each number and a bytes read for each string" {
+    try std.testing.expectEqualSlices(u8, encode(&.{ .{ .int = 3 }, .{ .bytes = "two\xff" }, .{ .int = 0 }, .{ .bytes = "" } }), sequence(.{ 3, "two\xff", 0, "" }));
+    const draws: []const u64 = &.{ 1, std.math.maxInt(u64), 7 };
+    try std.testing.expectEqualSlices(u8, encode(&.{ .{ .int = 1 }, .{ .int = std.math.maxInt(u64) }, .{ .int = 7 } }), sequence(draws));
+    try std.testing.expectEqualSlices(u8, "", sequence(.{}));
+    var smith: std.testing.Smith = .{ .in = sequence(.{ 2, "ab", 40 }) };
+    try std.testing.expectEqual(2, smith.index(3));
+    var buffer: [8]u8 = undefined;
+    try expectEqualEscaped("ab", buffer[0..smith.slice(&buffer)]);
+    try std.testing.expectEqual(40, smith.valueRangeAtMost(u16, 1, 1000));
+    try std.testing.expectEqual(0, smith.in.?.len);
 }
 
 test "a value read out of its range replays as the range's least value" {
