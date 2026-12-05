@@ -154,11 +154,11 @@ pub const ReviewWaitLine = struct {
     /// Shows the module's status as a model request's is shown: a wait as a
     /// warning with its countdown, and the resend as a live line whose
     /// bullet blinks (`types.RouteRecoveryStatus.fromRecovery`).
-    fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, try_number: usize) void {
+    fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, attempt: usize) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
-        const line = types.RouteRecoveryStatus.fromRecovery(planned, try_number) orelse return clear(raw);
+        const line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_dropped try={d} err={s}", .{ try_number, @errorName(err) });
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
     }
 
     fn clear(raw: *anyopaque) void {
@@ -1619,7 +1619,7 @@ test "a safety review's wait shows as a warning and its resend as a live line th
     wait_status.show_fn(wait_status.context, .{
         .kind = .waiting,
         .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)"),
-    }, 2);
+    }, 1);
     wait_status.show_fn(wait_status.context, .{
         .kind = .retrying,
         .text = types.testRecoveryText("Waiting for safety review · retrying (try 2)"),
@@ -1629,6 +1629,7 @@ test "a safety review's wait shows as a warning and its resend as a live line th
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, shown[0].kind);
     try std.testing.expectEqual(types.RouteRecoveryStatusTone.warning, shown[0].tone());
     try std.testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", shown[0].text.slice());
+    try std.testing.expectEqual(@as(usize, 1), shown[0].attempt);
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, shown[1].kind);
     try std.testing.expectEqual(types.RouteRecoveryStatusTone.live, shown[1].tone());
     try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", shown[1].text.slice());

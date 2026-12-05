@@ -385,10 +385,12 @@ pub const ReviewRequest = struct {
 /// status line. fx calls it on the thread that runs the review.
 pub const WaitStatus = struct {
     context: *anyopaque,
-    /// Shows the recovery module's `status` for try `try_number`: the wait
-    /// with its countdown, refreshed each second, then the resend's live
-    /// line while it is on the wire (`review_retry.Retry.takeStatus`).
-    show_fn: *const fn (context: *anyopaque, status: ReviewStatus, try_number: usize) void,
+    /// Shows the recovery module's `status` with its `attempt`, the
+    /// review's sends so far as the module counts the tries its text names
+    /// (`review_retry.Retry.Planned`): the wait with its countdown,
+    /// refreshed each second, then the resend's live line while it is on
+    /// the wire (`review_retry.Retry.takeStatus`).
+    show_fn: *const fn (context: *anyopaque, status: ReviewStatus, attempt: usize) void,
     /// Removes the text when the review ends.
     clear_fn: *const fn (context: *anyopaque) void,
 };
@@ -588,12 +590,12 @@ const Retries = struct {
         };
     }
 
-    /// Waits until the plan sends try `try_number`, and shows that it waits
+    /// Waits until the plan sends its next try, and shows that it waits
     /// with its countdown, then that it sends again. Esc, through
     /// `cancel_flag`, ends the wait and the review
     /// (`tests/tla/auto_classifier/ReviewWait.tla` EscEnds).
-    fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool), try_number: usize) error{Cancelled}!void {
-        self.showPlanned(try_number);
+    fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool)) error{Cancelled}!void {
+        self.showPlanned();
         var next_tick_ms = retryNowMs() +| retry_tick_ms;
         while (true) {
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -604,16 +606,18 @@ const Retries = struct {
             }
             next_tick_ms = now_ms +| retry_tick_ms;
             const sends = self.plan.due(now_ms);
-            self.showPlanned(try_number);
+            self.showPlanned();
             if (sends) return;
         }
     }
 
-    /// Shows the status line the plan asked for since the last one, if any.
-    fn showPlanned(self: *Retries, try_number: usize) void {
+    /// Shows the status line the plan asked for since the last one, if any,
+    /// with the module's own try count, so the number a host reports always
+    /// agrees with the text's `(try N)`.
+    fn showPlanned(self: *Retries) void {
         const planned = self.plan.takeStatus() orelse return;
         const status = self.status orelse return;
-        status.show_fn(status.context, planned, try_number);
+        status.show_fn(status.context, planned.status, planned.attempt);
         self.shown = true;
     }
 
@@ -964,6 +968,9 @@ pub const Reviewer = struct {
         const review_turn = prompt.request.review_turn;
         const cancel_flag = prompt.cancel_flag;
         var recovery_available = true;
+        // This decision's sends, its read rounds and its malformed resend
+        // included, as `/trace` lists them. The status line's try is the
+        // recovery module's (`retries`), which counts across both reviews.
         var attempt: usize = 1;
         // Each read round rebuilds the payload, so `report.payload` follows it.
         var report: SendReport = .{
@@ -1047,10 +1054,10 @@ pub const Reviewer = struct {
                     attempt += 1;
                     debug_trace.logf(
                         "permission",
-                        "event=auto_review_transport_retry kind={s} error={s} http_status={d} next_try={d} target_call_id={s}",
-                        .{ @tagName(failure.kind), failure.error_name, failure.http_status, attempt, review_turn.target_call_id },
+                        "event=auto_review_transport_retry kind={s} error={s} http_status={d} next_try={?d} target_call_id={s}",
+                        .{ @tagName(failure.kind), failure.error_name, failure.http_status, retries.plan.nextTry(), review_turn.target_call_id },
                     );
-                    try retries.wait(cancel_flag, attempt);
+                    try retries.wait(cancel_flag);
                     send_deadline = reviewAttemptDeadline(self.timeout_ms);
                 },
                 .completion => |*owned| {
@@ -4964,12 +4971,14 @@ test "a review logs each send so /trace can show a retried timeout" {
     try std.testing.expectEqual(AttemptLog.Result.answered, log.slice()[1].result);
 }
 
-/// A transport that fails each send with the next of `failures`, then
-/// clears, and a wait line that records what the review showed.
+/// A transport that fails each send with the next of `failures`, or that
+/// follows `script` when it is set, then clears, and a wait line that
+/// records what the review showed.
 const RetryFixture = struct {
-    failures: []const TransportFailure,
+    failures: []const TransportFailure = &.{},
+    script: ?[]const Step = null,
     sends: usize = 0,
-    /// Set while the review waits before this send, to stand for Esc.
+    /// Set while the review waits before this try, to stand for Esc.
     cancel_before_send: ?usize = null,
     cancel: std.atomic.Value(bool) = .init(false),
     calls: [1]types.ToolCall = undefined,
@@ -4977,30 +4986,64 @@ const RetryFixture = struct {
     shown_len: usize = 0,
     cleared: usize = 0,
 
-    const Shown = struct { try_number: usize, status: review_retry.Status };
+    const Shown = struct { attempt: usize, status: review_retry.Status };
 
+    /// What one send answers.
+    const Step = union(enum) {
+        fail: TransportFailure,
+        /// A `permission_decision` call with these arguments.
+        decide: []const u8,
+        /// Text and no tool call, which the review asks again once.
+        malformed,
+    };
+
+    /// `expected` lists each shown line's attempt, kind and text. Every line
+    /// also reports the attempt its text names: a wait for try N comes after
+    /// N - 1 sends, and try N on the wire is send N.
     fn expectShown(self: *const RetryFixture, expected: []const struct { usize, review_retry.Status.Kind, []const u8 }) !void {
         try std.testing.expectEqual(expected.len, self.shown_len);
         for (expected, self.shown[0..expected.len]) |want, got| {
-            try std.testing.expectEqual(want[0], got.try_number);
+            try std.testing.expectEqual(want[0], got.attempt);
             try std.testing.expectEqual(want[1], got.status.kind);
             try std.testing.expectEqualStrings(want[2], got.status.text.slice());
+            const named = namedTry(got.status.text.slice()) orelse return error.TestExpectedTry;
+            const sent_before: usize = if (got.status.kind == .waiting) 1 else 0;
+            try std.testing.expectEqual(named, got.attempt + sent_before);
         }
+    }
+
+    /// The N of a line's `(try N)`.
+    fn namedTry(text: []const u8) ?usize {
+        const start = std.mem.find(u8, text, "(try ") orelse return null;
+        const rest = text[start + "(try ".len ..];
+        const close = std.mem.findScalar(u8, rest, ')') orelse return null;
+        return std.fmt.parseInt(usize, rest[0..close], 10) catch null;
     }
 
     fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
         const self: *RetryFixture = @ptrCast(@alignCast(raw));
         self.sends += 1;
-        if (self.sends <= self.failures.len) return .{ .failed = self.failures[self.sends - 1] };
-        self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
-        return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+        const step: Step = if (self.script) |script|
+            (if (self.sends <= script.len) script[self.sends - 1] else .{ .decide = "{\"decision\":\"clear\"}" })
+        else if (self.sends <= self.failures.len)
+            .{ .fail = self.failures[self.sends - 1] }
+        else
+            .{ .decide = "{\"decision\":\"clear\"}" };
+        switch (step) {
+            .fail => |failure| return .{ .failed = failure },
+            .malformed => return .{ .completion = .{ .completion = .{ .content = "Looks safe." } } },
+            .decide => |arguments_json| {
+                self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = arguments_json }};
+                return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+            },
+        }
     }
 
-    fn show(raw: *anyopaque, status: review_retry.Status, try_number: usize) void {
+    fn show(raw: *anyopaque, status: review_retry.Status, attempt: usize) void {
         const self: *RetryFixture = @ptrCast(@alignCast(raw));
-        if (self.shown_len < self.shown.len) self.shown[self.shown_len] = .{ .try_number = try_number, .status = status };
+        if (self.shown_len < self.shown.len) self.shown[self.shown_len] = .{ .attempt = attempt, .status = status };
         self.shown_len += 1;
-        if (self.cancel_before_send) |number| if (number == try_number) self.cancel.store(true, .seq_cst);
+        if (self.cancel_before_send) |number| if (status.kind == .waiting and attempt + 1 == number) self.cancel.store(true, .seq_cst);
     }
 
     fn clear(raw: *anyopaque) void {
@@ -5035,9 +5078,9 @@ test "a review that cannot reach its reviewer waits, shows the try it waits for,
     try std.testing.expectEqual(@as(usize, 3), fixture.sends);
     // Each wait counts down to its try, and each resend is a live line.
     try fixture.expectShown(&.{
-        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
-        .{ 3, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
         .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
     });
     try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
@@ -5058,10 +5101,49 @@ test "a review's wait refreshes its countdown each second until it sends again" 
     defer outcome.deinit(std.testing.allocator);
     try std.testing.expect(outcome == .valid);
     try fixture.expectShown(&.{
-        .{ 2, .waiting, "Waiting for safety review · retrying in 3s (try 2)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 2s (try 2)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · retrying in 3s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · retrying in 2s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
+    });
+}
+
+test "a review's shown attempt agrees with its try after a malformed answer or a confirming review" {
+    // A malformed answer is asked again outside the recovery module, so the
+    // 503 after it waits for the module's try 2, not the decision's third send.
+    var malformed = RetryFixture{ .script = &.{ .malformed, .{ .fail = TransportFailure.ofHttpStatus(503, null) } } };
+    var malformed_log: AttemptLog = .{};
+    var malformed_outcome = try malformed.review(&malformed_log);
+    defer malformed_outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Decision.clear, malformed_outcome.valid.decision);
+    try std.testing.expectEqual(@as(usize, 3), malformed.sends);
+    try malformed.expectShown(&.{
+        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
+    });
+    // /trace still lists every send of the decision.
+    try std.testing.expectEqual(@as(usize, 3), malformed_log.slice().len);
+
+    // The first review fails once and cautions; its confirming review starts
+    // its own count of sends, but the module's tries go on across both.
+    const proven = "{\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"rm -rf fixtures/old\"}";
+    var confirmed = RetryFixture{ .script = &.{
+        .{ .fail = TransportFailure.ofHttpStatus(503, null) },
+        .{ .decide = proven },
+        .{ .fail = TransportFailure.ofHttpStatus(503, null) },
+        .{ .decide = proven },
+    } };
+    var confirmed_log: AttemptLog = .{};
+    var confirmed_outcome = try confirmed.review(&confirmed_log);
+    defer confirmed_outcome.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Decision.caution, confirmed_outcome.valid.decision);
+    try std.testing.expectEqual(@as(usize, 4), confirmed.sends);
+    try confirmed.expectShown(&.{
+        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
+        .{ 2, .waiting, "Waiting for safety review · retrying in 2s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
     });
 }
 
