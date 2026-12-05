@@ -203,12 +203,13 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
         // Old names, maps, a key fx refuses, and `$schema`, which is for
         // editors, are not settings to offer.
         if (key.deprecated() or key.map or key.kind == .refused or key.where == .editor) continue;
-        if (key.children().len == 0) {
-            try model.addSettingKey(arena, key.name);
+        if (key.childrenBytes().len == 0) {
+            try model.addSettingKey(arena, key.name());
             continue;
         }
-        for (key.children()) |child| {
-            try model.addSettingKey(arena, try arena.print("{s}.{s}", .{ key.name, child }));
+        var children = key.children();
+        while (children.next()) |child| {
+            try model.addSettingKey(arena, try arena.print("{s}.{s}", .{ key.name(), child }));
         }
     }
     return model;

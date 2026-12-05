@@ -276,7 +276,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
-const theme_values = settings_keys.find("theme").?.description;
+const theme_values = settings_keys.find("theme").?.description();
 const resource_name_values = "1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed";
 
 const secret_prefix = "experimental.";
@@ -938,7 +938,7 @@ fn savedProvider(entries: []const settings_entries.Entry) model_provider.Provide
 }
 
 fn unknownSetting(key: settings_keys.UnknownKey, file: []const u8) output_contracts.ConfigUnknownSetting {
-    return .{ .key = key, .file = file, .suggestion = settings_messages.closest(key.name, key.known) };
+    return .{ .key = key, .file = file, .suggestion = settings_messages.closestPacked(key.name, key.known) };
 }
 
 /// Why a settings file couldn't be loaded, in words, as in
@@ -1313,7 +1313,7 @@ test "fx config set writes each key with the type the settings list gives it" {
         const sample: []const u8 = switch (kind) {
             .boolean => "true",
             .integer => try std.mem.print(&buffer, "{d}", .{key.minimum() orelse 0}),
-            .string => if (key.values().len > 0) key.values()[0] else "dark",
+            .string => key.values().first() orelse "dark",
             .string_or_null => "auto",
             else => return error.TestUnexpectedResult,
         };
@@ -1451,15 +1451,16 @@ test "every plain setting is resolved or deliberately shown from the files" {
         }
         if (key.kind == .refused) continue;
         if (key.kind == .switches) {
-            for (key.children()) |child| {
+            var children = key.children();
+            while (children.next()) |child| {
                 var buf: [96]u8 = undefined;
-                const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
-                try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name));
+                const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name(), child });
+                try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name()));
             }
             continue;
         }
-        if (!inList(&resolved_keys, key.name) and !inList(&files_only_keys, key.name)) {
-            std.debug.print("unclassified setting {s}\n", .{key.name});
+        if (!inList(&resolved_keys, key.name()) and !inList(&files_only_keys, key.name())) {
+            std.debug.print("unclassified setting {s}\n", .{key.name()});
             return error.TestUnexpectedResult;
         }
     }

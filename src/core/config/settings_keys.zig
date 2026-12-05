@@ -78,32 +78,139 @@ pub const Kind = enum {
     refused,
 };
 
-/// Sparse metadata present on a minority of keys, kept out-of-line so the
-/// main table avoids ~100 bytes of zero padding per key in `__DATA_CONST,__const`.
-const Extra = struct {
-    /// Fixed child keys of an object setting, such as `status_line.context`.
+const Span = struct {
+    off: u16 = null_offset,
+    len: u16 = 0,
+
+    const null_offset: u16 = std.math.maxInt(u16);
+
+    fn slice(self: Span) []const u8 {
+        if (self.len == 0) return "";
+        return packed_data.blob[self.off..][0..self.len];
+    }
+
+    fn optional(self: Span) ?[]const u8 {
+        if (self.off == null_offset) return null;
+        return self.slice();
+    }
+};
+
+pub const WordIter = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *WordIter) ?[]const u8 {
+        if (self.offset >= self.bytes.len) return null;
+        const len = self.bytes[self.offset];
+        self.offset += 1;
+        const word = self.bytes[self.offset..][0..len];
+        self.offset += len;
+        return word;
+    }
+
+    pub fn count(self: WordIter) usize {
+        var iter = self;
+        var n: usize = 0;
+        while (iter.next() != null) n += 1;
+        return n;
+    }
+
+    pub fn first(self: WordIter) ?[]const u8 {
+        var iter = self;
+        return iter.next();
+    }
+};
+
+pub const LineIter = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *LineIter) ?[]const u8 {
+        if (self.offset >= self.bytes.len) return null;
+        const len: usize = @as(usize, self.bytes[self.offset]) | (@as(usize, self.bytes[self.offset + 1]) << 8);
+        self.offset += 2;
+        const line = self.bytes[self.offset..][0..len];
+        self.offset += len;
+        return line;
+    }
+
+    pub fn count(self: LineIter) usize {
+        var iter = self;
+        var n: usize = 0;
+        while (iter.next() != null) n += 1;
+        return n;
+    }
+};
+
+pub fn packWords(comptime words: []const []const u8) []const u8 {
+    if (words.len == 0) return "";
+    const Storage = comptime blk: {
+        var total: usize = 0;
+        for (words) |w| {
+            if (w.len > std.math.maxInt(u8)) @compileError("packed setting word exceeds u8");
+            total += 1 + w.len;
+        }
+        var buf: [total]u8 = undefined;
+        var pos: usize = 0;
+        for (words) |w| {
+            buf[pos] = @intCast(w.len);
+            pos += 1;
+            @memcpy(buf[pos..][0..w.len], w);
+            pos += w.len;
+        }
+        const final = buf;
+        break :blk struct {
+            const bytes = final;
+        };
+    };
+    return &Storage.bytes;
+}
+
+/// Comptime-only declarative metadata for a setting key, packed into
+/// `packed_data` with zero pointers in `__DATA_CONST,__const`.
+const ExtraSpec = struct {
     children: []const []const u8 = &.{},
-    /// What each of `children` does, in the same order.
     child_descriptions: []const []const u8 = &.{},
-    /// Child keys fx reads but no list, schema, or completion shows: the
-    /// features that ship dark in `experiments.zig`.
     secret_children: []const []const u8 = &.{},
-    /// The strings fx accepts for a string key, or for each value of a string
-    /// map, with a fixed set.
     values: []const []const u8 = &.{},
-    /// Inclusive bounds of an integer key.
     minimum: ?i64 = null,
     maximum: ?i64 = null,
-    /// The most items a `strings` key may hold.
     max_items: ?usize = null,
-    /// The key that replaced an older form fx still reads but no longer writes.
     superseded_by: ?[]const u8 = null,
 };
 
-pub const Key = struct {
+const KeySpec = struct {
     name: []const u8,
     description: []const u8,
-    extra: ?*const Extra = null,
+    extra: ?*const ExtraSpec = null,
+    where: Where,
+    kind: Kind,
+    text: Text = .any,
+    map: bool = false,
+    workspace_only: bool = false,
+    top_level_only: bool = false,
+};
+
+const PackedExtra = struct {
+    children: Span = .{ .off = 0, .len = 0 },
+    child_descriptions: Span = .{ .off = 0, .len = 0 },
+    secret_children: Span = .{ .off = 0, .len = 0 },
+    values: Span = .{ .off = 0, .len = 0 },
+    superseded_by: Span = .{},
+    minimum: i64 = 0,
+    maximum: i64 = 0,
+    max_items: u32 = 0,
+    has_minimum: bool = false,
+    has_maximum: bool = false,
+    has_max_items: bool = false,
+};
+
+const no_extra: u8 = std.math.maxInt(u8);
+
+pub const Key = struct {
+    name_span: Span,
+    description_span: Span,
+    extra_index: u8 = no_extra,
     where: Where,
     kind: Kind,
     /// The rule a string key's text must follow, beyond being a string.
@@ -115,47 +222,75 @@ pub const Key = struct {
     /// Read only at the top of the profile, never inside a `workspaces` entry.
     top_level_only: bool = false,
 
-    pub fn children(self: Key) []const []const u8 {
-        return if (self.extra) |e| e.children else &.{};
+    pub fn name(self: Key) []const u8 {
+        return self.name_span.slice();
     }
 
-    pub fn childDescriptions(self: Key) []const []const u8 {
-        return if (self.extra) |e| e.child_descriptions else &.{};
+    pub fn description(self: Key) []const u8 {
+        return self.description_span.slice();
     }
 
-    pub fn values(self: Key) []const []const u8 {
-        return if (self.extra) |e| e.values else &.{};
+    fn extra(self: Key) ?PackedExtra {
+        if (self.extra_index == no_extra) return null;
+        return packed_data.extras[self.extra_index];
+    }
+
+    pub fn childrenBytes(self: Key) []const u8 {
+        return if (self.extra()) |e| e.children.slice() else "";
+    }
+
+    pub fn children(self: Key) WordIter {
+        return .{ .bytes = self.childrenBytes() };
+    }
+
+    pub fn childDescriptions(self: Key) LineIter {
+        return .{ .bytes = if (self.extra()) |e| e.child_descriptions.slice() else "" };
+    }
+
+    pub fn values(self: Key) WordIter {
+        return .{ .bytes = if (self.extra()) |e| e.values.slice() else "" };
     }
 
     pub fn minimum(self: Key) ?i64 {
-        return if (self.extra) |e| e.minimum else null;
+        const e = self.extra() orelse return null;
+        return if (e.has_minimum) e.minimum else null;
     }
 
     pub fn maximum(self: Key) ?i64 {
-        return if (self.extra) |e| e.maximum else null;
+        const e = self.extra() orelse return null;
+        return if (e.has_maximum) e.maximum else null;
     }
 
     pub fn maxItems(self: Key) ?usize {
-        return if (self.extra) |e| e.max_items else null;
+        const e = self.extra() orelse return null;
+        return if (e.has_max_items) e.max_items else null;
     }
 
     fn supersededBy(self: Key) ?[]const u8 {
-        return if (self.extra) |e| e.superseded_by else null;
+        const e = self.extra() orelse return null;
+        return e.superseded_by.optional();
     }
 
-    pub fn hasChild(self: Key, name: []const u8) bool {
-        for (self.children()) |child| {
-            if (std.mem.eql(u8, child, name)) return true;
+    pub fn hasChild(self: Key, target: []const u8) bool {
+        var iter = self.children();
+        while (iter.next()) |child| {
+            if (std.mem.eql(u8, child, target)) return true;
         }
-        return self.hasSecretChild(name);
+        return self.hasSecretChild(target);
     }
 
-    pub fn hasSecretChild(self: Key, name: []const u8) bool {
-        const extra = self.extra orelse return false;
-        for (extra.secret_children) |child| {
-            if (std.mem.eql(u8, child, name)) return true;
+    pub fn hasSecretChild(self: Key, target: []const u8) bool {
+        const e = self.extra() orelse return false;
+        var iter: WordIter = .{ .bytes = e.secret_children.slice() };
+        while (iter.next()) |child| {
+            if (std.mem.eql(u8, child, target)) return true;
         }
         return false;
+    }
+
+    pub fn secretChildCount(self: Key) usize {
+        const e = self.extra() orelse return 0;
+        return (WordIter{ .bytes = e.secret_children.slice() }).count();
     }
 
     /// Whether editors should mark the key as old: retired or superseded.
@@ -185,7 +320,7 @@ const experimental_child_descriptions = [_][]const u8{
 };
 const retired_description = "No longer used; fx ignores it";
 
-pub const keys = [_]Key{
+const key_specs = [_]KeySpec{
     .{ .name = "$schema", .where = .editor, .kind = .string, .top_level_only = true, .description = "The JSON Schema editors use to check this file" },
     .{ .name = "additional_directories", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Directories added to this workspace; manage them with fx workspace" },
     .{ .name = "auto_compact_percent", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 10, .maximum = 80 }, .description = "Start automatic compaction at this percentage of usable input capacity" },
@@ -244,23 +379,141 @@ pub const keys = [_]Key{
     .{ .name = "yolo_acknowledged", .where = .profile, .kind = .boolean, .description = "Managed by fx after you first confirm full-access mode" },
 };
 
-const names = blk: {
-    var list: [keys.len][]const u8 = undefined;
-    for (keys, 0..) |key, index| list[index] = key.name;
-    break :blk list;
+const packed_data = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var raw_bytes: usize = 0;
+    var extra_count: usize = 0;
+    for (key_specs) |spec| {
+        raw_bytes += spec.name.len + spec.description.len;
+        if (spec.extra) |e| {
+            extra_count += 1;
+            for (e.children) |w| raw_bytes += 1 + w.len;
+            for (e.child_descriptions) |l| raw_bytes += 2 + l.len;
+            for (e.secret_children) |w| raw_bytes += 1 + w.len;
+            for (e.values) |w| raw_bytes += 1 + w.len;
+            if (e.superseded_by) |s| raw_bytes += s.len;
+        }
+    }
+    var names_bytes: usize = 0;
+    for (key_specs) |spec| names_bytes += 1 + spec.name.len;
+
+    const helper = struct {
+        fn intern(buf: []u8, len: *usize, bytes: []const u8) Span {
+            if (bytes.len == 0) return .{ .off = 0, .len = 0 };
+            if (std.mem.find(u8, buf[0..len.*], bytes)) |existing| {
+                return .{ .off = @intCast(existing), .len = @intCast(bytes.len) };
+            }
+            const off = len.*;
+            if (off + bytes.len >= Span.null_offset) @compileError("settings_keys pool exceeds u16");
+            @memcpy(buf[off..][0..bytes.len], bytes);
+            len.* = off + bytes.len;
+            return .{ .off = @intCast(off), .len = @intCast(bytes.len) };
+        }
+
+        fn internWords(buf: []u8, len: *usize, words: []const []const u8) Span {
+            if (words.len == 0) return .{ .off = 0, .len = 0 };
+            var tmp: [2048]u8 = undefined;
+            var pos: usize = 0;
+            for (words) |w| {
+                if (w.len > std.math.maxInt(u8)) @compileError("setting word exceeds u8");
+                tmp[pos] = @intCast(w.len);
+                pos += 1;
+                @memcpy(tmp[pos..][0..w.len], w);
+                pos += w.len;
+            }
+            return intern(buf, len, tmp[0..pos]);
+        }
+
+        fn internLines(buf: []u8, len: *usize, lines: []const []const u8) Span {
+            if (lines.len == 0) return .{ .off = 0, .len = 0 };
+            var tmp: [4096]u8 = undefined;
+            var pos: usize = 0;
+            for (lines) |l| {
+                if (l.len > std.math.maxInt(u16)) @compileError("setting line exceeds u16");
+                tmp[pos] = @intCast(l.len & 0xff);
+                tmp[pos + 1] = @intCast((l.len >> 8) & 0xff);
+                pos += 2;
+                @memcpy(tmp[pos..][0..l.len], l);
+                pos += l.len;
+            }
+            return intern(buf, len, tmp[0..pos]);
+        }
+    };
+
+    var blob_buf: [raw_bytes]u8 = undefined;
+    var blob_len: usize = 0;
+    var key_arr: [key_specs.len]Key = undefined;
+    var extra_arr: [extra_count]PackedExtra = undefined;
+    var extra_idx: usize = 0;
+
+    for (key_specs, 0..) |spec, i| {
+        const idx: u8 = if (spec.extra) |e| eblk: {
+            const cur = extra_idx;
+            extra_idx += 1;
+            extra_arr[cur] = .{
+                .children = helper.internWords(&blob_buf, &blob_len, e.children),
+                .child_descriptions = helper.internLines(&blob_buf, &blob_len, e.child_descriptions),
+                .secret_children = helper.internWords(&blob_buf, &blob_len, e.secret_children),
+                .values = helper.internWords(&blob_buf, &blob_len, e.values),
+                .superseded_by = if (e.superseded_by) |s| helper.intern(&blob_buf, &blob_len, s) else .{},
+                .minimum = e.minimum orelse 0,
+                .maximum = e.maximum orelse 0,
+                .max_items = if (e.max_items) |m| @intCast(m) else 0,
+                .has_minimum = e.minimum != null,
+                .has_maximum = e.maximum != null,
+                .has_max_items = e.max_items != null,
+            };
+            break :eblk @intCast(cur);
+        } else no_extra;
+
+        key_arr[i] = .{
+            .name_span = helper.intern(&blob_buf, &blob_len, spec.name),
+            .description_span = helper.intern(&blob_buf, &blob_len, spec.description),
+            .extra_index = idx,
+            .where = spec.where,
+            .kind = spec.kind,
+            .text = spec.text,
+            .map = spec.map,
+            .workspace_only = spec.workspace_only,
+            .top_level_only = spec.top_level_only,
+        };
+    }
+
+    var names_buf: [names_bytes]u8 = undefined;
+    var names_pos: usize = 0;
+    for (key_specs) |spec| {
+        names_buf[names_pos] = @intCast(spec.name.len);
+        names_pos += 1;
+        @memcpy(names_buf[names_pos..][0..spec.name.len], spec.name);
+        names_pos += spec.name.len;
+    }
+
+    const final_blob = blob_buf[0..blob_len].*;
+    const final_keys = key_arr;
+    const final_extras = extra_arr;
+    const final_names = names_buf;
+    break :blk struct {
+        const blob = final_blob;
+        const keys = final_keys;
+        const extras = final_extras;
+        const names = final_names;
+    };
 };
 
-pub fn find(name: []const u8) ?Key {
+pub const keys = packed_data.keys;
+const packed_names: []const u8 = &packed_data.names;
+
+pub fn find(target: []const u8) ?Key {
     for (keys) |key| {
-        if (std.mem.eql(u8, key.name, name)) return key;
+        if (std.mem.eql(u8, key.name(), target)) return key;
     }
     return null;
 }
 
-/// True when a project `.fx.json` that sets `name` is ignored and the user
+/// True when a project `.fx.json` that sets `target` is ignored and the user
 /// should be told: a known setting that only the profile may set.
-pub fn ignoredInProject(name: []const u8) bool {
-    const key = find(name) orelse return false;
+pub fn ignoredInProject(target: []const u8) bool {
+    const key = find(target) orelse return false;
     return key.where == .profile;
 }
 
@@ -275,8 +528,8 @@ pub const UnknownKey = struct {
     /// The workspace override holding the key, borrowed from the parsed
     /// settings, or null outside `workspaces`.
     workspace: ?[]const u8 = null,
-    /// The known keys at the same level, for a "did you mean" suggestion.
-    known: []const []const u8,
+    /// Length-prefixed packed known keys at the same level, for a "did you mean" suggestion.
+    known: []const u8,
 };
 
 /// Lists the keys in `root` that fx doesn't know. A profile `settings.json`
@@ -311,20 +564,21 @@ fn appendUnknown(
 ) !void {
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
-        const name = entry.key_ptr.*;
-        const key = find(name) orelse {
-            try found.append(alloc, .{ .name = name, .workspace = workspace, .known = &names });
+        const entry_name = entry.key_ptr.*;
+        const key = find(entry_name) orelse {
+            try found.append(alloc, .{ .name = entry_name, .workspace = workspace, .known = packed_names });
             continue;
         };
-        if (key.children().len == 0 or entry.value_ptr.* != .object) continue;
-        var children = entry.value_ptr.object.iterator();
-        while (children.next()) |child| {
+        const children_bytes = key.childrenBytes();
+        if (children_bytes.len == 0 or entry.value_ptr.* != .object) continue;
+        var children_iter = entry.value_ptr.object.iterator();
+        while (children_iter.next()) |child| {
             if (key.hasChild(child.key_ptr.*)) continue;
             try found.append(alloc, .{
                 .name = child.key_ptr.*,
-                .parent = key.name,
+                .parent = key.name(),
                 .workspace = workspace,
-                .known = key.children(),
+                .known = children_bytes,
             });
         }
     }
@@ -335,8 +589,8 @@ pub const UnknownPart = struct {
     name: []const u8,
     /// The setting holding it, such as `status_line`, or null at the top level.
     parent: ?[]const u8 = null,
-    /// The known keys at the same level, for a "did you mean" suggestion.
-    known: []const []const u8,
+    /// Length-prefixed packed known keys at the same level, for a "did you mean" suggestion.
+    known: []const u8,
 };
 
 /// Null when a dotted `path` names a setting: a listed key, a fixed child
@@ -346,26 +600,110 @@ pub const UnknownPart = struct {
 pub fn unknownPart(path: []const u8) ?UnknownPart {
     const dot = std.mem.findScalar(u8, path, '.');
     const head = path[0 .. dot orelse path.len];
-    const key = find(head) orelse return .{ .name = head, .known = &names };
-    if (key.where == .retired) return .{ .name = head, .known = &names };
+    const key = find(head) orelse return .{ .name = head, .known = packed_names };
+    if (key.where == .retired) return .{ .name = head, .known = packed_names };
     const at = dot orelse return null;
     if (key.map) return null;
     const rest = path[at + 1 ..];
-    const parent = key.name;
-    if (key.children().len == 0) return .{ .name = rest, .parent = parent, .known = &.{} };
+    const parent = key.name();
+    const children_bytes = key.childrenBytes();
+    if (children_bytes.len == 0) return .{ .name = rest, .parent = parent, .known = "" };
     if (std.mem.findScalar(u8, rest, '.') == null and key.hasChild(rest)) return null;
-    return .{ .name = rest, .parent = parent, .known = key.children() };
+    return .{ .name = rest, .parent = parent, .known = children_bytes };
+}
+
+fn typeContainsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |opt| typeContainsPointer(opt.child),
+        .array => |arr| typeContainsPointer(arr.child),
+        .@"struct" => |s| {
+            inline for (s.field_types) |ft| {
+                if (typeContainsPointer(ft)) return true;
+            }
+            return false;
+        },
+        .@"union" => |u| {
+            inline for (u.field_types) |ft| {
+                if (typeContainsPointer(ft)) return true;
+            }
+            return false;
+        },
+        else => false,
+    };
+}
+
+test "settings_keys.keys stores pointer-free packed entries" {
+    try std.testing.expect(!typeContainsPointer(Key));
+    try std.testing.expect(!typeContainsPointer(PackedExtra));
+}
+
+test "packed settings keys match source specs entry by entry" {
+    try std.testing.expectEqual(key_specs.len, keys.len);
+    for (key_specs, keys) |spec, key| {
+        try std.testing.expectEqualStrings(spec.name, key.name());
+        try std.testing.expectEqualStrings(spec.description, key.description());
+        try std.testing.expectEqual(spec.where, key.where);
+        try std.testing.expectEqual(spec.kind, key.kind);
+        try std.testing.expectEqual(spec.text, key.text);
+        try std.testing.expectEqual(spec.map, key.map);
+        try std.testing.expectEqual(spec.workspace_only, key.workspace_only);
+        try std.testing.expectEqual(spec.top_level_only, key.top_level_only);
+        const found = find(spec.name) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(spec.name, found.name());
+
+        const expected_children = if (spec.extra) |e| e.children else &[_][]const u8{};
+        var child_iter = key.children();
+        for (expected_children) |expected| {
+            try std.testing.expectEqualStrings(expected, child_iter.next() orelse return error.TestExpectedEqual);
+            try std.testing.expect(key.hasChild(expected));
+        }
+        try std.testing.expect(child_iter.next() == null);
+
+        const expected_descs = if (spec.extra) |e| e.child_descriptions else &[_][]const u8{};
+        var desc_iter = key.childDescriptions();
+        for (expected_descs) |expected| {
+            try std.testing.expectEqualStrings(expected, desc_iter.next() orelse return error.TestExpectedEqual);
+        }
+        try std.testing.expect(desc_iter.next() == null);
+
+        const expected_secret = if (spec.extra) |e| e.secret_children else &[_][]const u8{};
+        for (expected_secret) |expected| {
+            try std.testing.expect(key.hasSecretChild(expected));
+            try std.testing.expect(key.hasChild(expected));
+        }
+
+        const expected_values = if (spec.extra) |e| e.values else &[_][]const u8{};
+        var val_iter = key.values();
+        for (expected_values) |expected| {
+            try std.testing.expectEqualStrings(expected, val_iter.next() orelse return error.TestExpectedEqual);
+        }
+        try std.testing.expect(val_iter.next() == null);
+
+        try std.testing.expectEqual(if (spec.extra) |e| e.minimum else null, key.minimum());
+        try std.testing.expectEqual(if (spec.extra) |e| e.maximum else null, key.maximum());
+        try std.testing.expectEqual(if (spec.extra) |e| e.max_items else null, key.maxItems());
+        if (spec.extra) |e| {
+            if (e.superseded_by) |expected| {
+                try std.testing.expectEqualStrings(expected, key.supersededBy() orelse return error.TestExpectedEqual);
+            } else {
+                try std.testing.expect(key.supersededBy() == null);
+            }
+        } else {
+            try std.testing.expect(key.supersededBy() == null);
+        }
+    }
 }
 
 test "every key says what it holds and what it does" {
     for (keys) |key| {
-        errdefer std.debug.print("key {s}\n", .{key.name});
-        try std.testing.expect(key.description.len > 0);
-        try std.testing.expectEqual(key.children().len, key.childDescriptions().len);
-        try std.testing.expectEqual(key.children().len > 0, key.kind == .switches);
+        errdefer std.debug.print("key {s}\n", .{key.name()});
+        try std.testing.expect(key.description().len > 0);
+        try std.testing.expectEqual(key.children().count(), key.childDescriptions().count());
+        try std.testing.expectEqual(key.children().count() > 0, key.kind == .switches);
         try std.testing.expectEqual(key.where == .retired, key.kind == .any);
         try std.testing.expect(!(key.workspace_only and key.top_level_only));
-        if (key.values().len > 0) try std.testing.expect(key.kind == .string or key.kind == .string_map);
+        if (key.values().count() > 0) try std.testing.expect(key.kind == .string or key.kind == .string_map);
         if (key.minimum() != null or key.maximum() != null) try std.testing.expectEqual(Kind.integer, key.kind);
         if (key.maxItems() != null) try std.testing.expectEqual(Kind.strings, key.kind);
         if (key.supersededBy()) |path| {
@@ -377,7 +715,7 @@ test "every key says what it holds and what it does" {
 
 test "keys are unique and sorted so the list stays easy to scan" {
     for (keys[1..], 1..) |key, index| {
-        try std.testing.expect(std.mem.order(u8, keys[index - 1].name, key.name) == .lt);
+        try std.testing.expect(std.mem.order(u8, keys[index - 1].name(), key.name()) == .lt);
     }
 }
 
@@ -411,7 +749,7 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     try std.testing.expectEqualStrings("fast_mdoe", unknown[0].name);
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
-    try std.testing.expectEqual(@as(usize, keys.len), unknown[0].known.len);
+    try std.testing.expectEqual(@as(usize, keys.len), (WordIter{ .bytes = unknown[0].known }).count());
 
     // The old group names are unknown keys now, like any other.
     try std.testing.expectEqualStrings("statusLine", unknown[1].name);
@@ -474,16 +812,16 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 
     const top = unknownPart("fast_mdoe").?;
     try std.testing.expectEqualStrings("fast_mdoe", top.name);
-    try std.testing.expect(top.parent == null and top.known.len == keys.len);
+    try std.testing.expect(top.parent == null and (WordIter{ .bytes = top.known }).count() == keys.len);
 
     const child = unknownPart("status_line.contxt").?;
     try std.testing.expectEqualStrings("contxt", child.name);
     try std.testing.expectEqualStrings("status_line", child.parent.?);
-    try std.testing.expectEqual(@as(usize, 3), child.known.len);
+    try std.testing.expectEqual(@as(usize, 3), (WordIter{ .bytes = child.known }).count());
 
     const under_value = unknownPart("fast_mode.on").?;
     try std.testing.expectEqualStrings("on", under_value.name);
-    try std.testing.expectEqual(@as(usize, 0), under_value.known.len);
+    try std.testing.expectEqual(@as(usize, 0), (WordIter{ .bytes = under_value.known }).count());
 
     try std.testing.expect(unknownPart("statusLine.context.x") != null);
     try std.testing.expect(unknownPart("maxxing_mode") != null);
@@ -495,7 +833,8 @@ test "secret experiments are known settings that no list of children names" {
     }
     const experimental = find("experimental").?;
     try std.testing.expect(experimental.hasChild("mods") and experimental.hasChild("google"));
-    for (experimental.children()) |child| {
+    var child_iter = experimental.children();
+    while (child_iter.next()) |child| {
         try std.testing.expect(!experimental.hasSecretChild(child));
     }
 
@@ -508,7 +847,8 @@ test "secret experiments are known settings that no list of children names" {
     defer alloc.free(unknown);
     try std.testing.expectEqual(@as(usize, 1), unknown.len);
     try std.testing.expectEqualStrings("mdos", unknown[0].name);
-    for (unknown[0].known) |name| {
+    var known_iter: WordIter = .{ .bytes = unknown[0].known };
+    while (known_iter.next()) |name| {
         try std.testing.expect(!std.mem.eql(u8, name, "mods") and !std.mem.eql(u8, name, "google"));
     }
 }
@@ -554,8 +894,8 @@ test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, an
 test "the provider description names the providers in catalog order" {
     const provider_catalog = @import("../auth/provider_catalog.zig");
     for (keys) |key| {
-        if (!std.mem.eql(u8, key.name, "provider")) continue;
-        try std.testing.expect(std.mem.find(u8, key.description, provider_catalog.provider_name_list) != null);
+        if (!std.mem.eql(u8, key.name(), "provider")) continue;
+        try std.testing.expect(std.mem.find(u8, key.description(), provider_catalog.provider_name_list) != null);
         return;
     }
     return error.TestUnexpectedResult;
