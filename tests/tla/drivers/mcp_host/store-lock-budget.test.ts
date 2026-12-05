@@ -319,6 +319,29 @@ function seen(s: Scene, p: Proc): Seen {
   return out;
 }
 
+function sortLockTrace(records: TraceRecord[]) {
+  const thawTimes = new Set(records.filter((record) => record.event === "thaw").map((record) => record.at));
+  const order: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, scribble: 1, freeze: 2, giveup: 3, take: 4, foreign: 4, stamp: 5 };
+  const rank = (record: TraceRecord) => {
+    // The harness waits for the waiters to exit before it thaws the holder.
+    if (record.event === "giveup" && thawTimes.has(record.at)) return -2;
+    if (record.event === "thaw") return -1;
+    return order[record.event] ?? 5;
+  };
+  records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || rank(a) - rank(b));
+}
+
+test("waiters that exited before the holder thawed sort before its same-ms thaw and release", () => {
+  const records = [
+    { event: "freeze", at: 1 },
+    { event: "thaw", at: 12_002 },
+    { event: "release", at: 12_002 },
+    { event: "giveup", at: 12_002 },
+  ];
+  sortLockTrace(records);
+  expect(records.map((record) => record.event)).toEqual(["freeze", "giveup", "thaw", "release"]);
+});
+
 /** Waits for every process, folds their lines into the trace, and has TLC check it. */
 async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; results: Awaited<Proc["done"]>[] }> {
   const results = await Promise.all(s.procs.map((p) => p.done));
@@ -335,9 +358,7 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
     for (const at of v.releases) s.records.push({ event: "release", data: { p: p.label, at }, at });
     for (const g of v.giveups) s.records.push({ event: "giveup", data: { p: p.label, at: g.at, started: g.started }, at: g.at });
   }
-  // Time order; at the same millisecond a release comes before a take.
-  const rank: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, thaw: 1, scribble: 1, freeze: 2, giveup: 3, take: 4, foreign: 4, stamp: 5 };
-  s.records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || (rank[a.event] ?? 5) - (rank[b.event] ?? 5));
+  sortLockTrace(s.records);
   const verdict = await checkTrace({
     module: "StoreLockBudget", records: s.records, dir: join(s.f.base, "trace"),
     constants: { ObsBudget: BUDGET, ObsSlack: SLACK, ObsTolerance: TOLERANCE },
@@ -473,8 +494,8 @@ test.skipIf(!darwin)("a frozen holder: waiters give up 12 s after they start wai
     for (const k of [1, 2]) start(s, `waiter${k}`);
     const waiters = s.procs.slice(1);
     await Promise.all(waiters.map((w) => w.done));
-    process.kill(holder.child.pid, "SIGCONT");
     note(s, "thaw", { p: "holder" });
+    process.kill(holder.child.pid, "SIGCONT");
     const { verdict, seen: all } = await finish(s);
     expect(totals(all).giveups).toBe(2);
     expect(verdict.verdict).toBe("ACCEPTED");
