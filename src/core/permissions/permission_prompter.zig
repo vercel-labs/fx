@@ -13,12 +13,17 @@ pub const Prompter = struct {
     observer: ?*observation.Observer = null,
     cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// A person answers this prompter, as in the terminal or an ACP client.
-    /// False when a model answers, as a parent agent answers the subagent
-    /// it started, or when no one may be watching, as in `fx ask`. Only a
-    /// person may approve an action whose safety review gave no decision,
-    /// so the review's hold stands otherwise
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked).
+    /// False when no one may be watching, as in `fx ask`.
     person_answers: bool = false,
+    /// The subagent's parent answers this prompter, and only through its own
+    /// permission check: its approval runs the exact call through that check,
+    /// which a fresh review or a person must pass, and a refusal is always
+    /// final (`tests/tla/subagent/ParentApproval.tla`). Only a person or a
+    /// fresh check may let an action whose safety review gave no decision
+    /// run, so `person_answers` or this lets fx ask about it, and otherwise
+    /// the review's hold stands
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonOrParentAsked).
+    parent_checks: bool = false,
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,
