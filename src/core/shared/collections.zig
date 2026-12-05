@@ -222,7 +222,11 @@ pub fn List(comptime T: type) type {
         const elem_align: Alignment = if (is_zero_sized) .@"1" else .fromByteUnits(@alignOf(T));
         const elem_meta: usize = packMeta(@sizeOf(T), elem_align);
 
-        items: []T = &.{},
+        fn emptySlice() []T {
+            return @as([*]T, @ptrFromInt(@alignOf(T)))[0..0];
+        }
+
+        items: []T = emptySlice(),
         capacity: usize = 0,
 
         pub const empty: Self = .{};
@@ -254,7 +258,7 @@ pub fn List(comptime T: type) type {
                 var raw = self.toRaw();
                 freeListRaw(&raw, elem_meta, gpa);
             }
-            self.items = &.{};
+            self.items = emptySlice();
             self.capacity = 0;
         }
 
@@ -263,8 +267,9 @@ pub fn List(comptime T: type) type {
         }
 
         pub fn ensureTotalCapacity(self: *Self, gpa: Allocator, new_capacity: usize) Allocator.Error!void {
+            if (new_capacity <= self.capacity) return;
             if (comptime is_zero_sized) {
-                if (new_capacity > self.capacity) self.capacity = new_capacity;
+                self.capacity = new_capacity;
                 return;
             }
             var raw = self.toRaw();
@@ -307,13 +312,13 @@ pub fn List(comptime T: type) type {
         pub fn toOwnedSlice(self: *Self, gpa: Allocator) Allocator.Error![]T {
             const old_len = self.items.len;
             if (comptime is_zero_sized) {
-                self.items = &.{};
+                self.items = emptySlice();
                 self.capacity = 0;
                 return @as([*]T, @ptrFromInt(@alignOf(T)))[0..old_len];
             }
             var raw = self.toRaw();
             const owned = try toOwnedSliceListRaw(&raw, elem_meta, gpa);
-            self.items = &.{};
+            self.items = emptySlice();
             self.capacity = 0;
             const typed: [*]T = if (owned) |p| @ptrCast(@alignCast(p)) else @ptrFromInt(@alignOf(T));
             return typed[0..old_len];
@@ -1191,4 +1196,41 @@ test "List rejects overflowing capacity requests without allocating or corruptin
     const owned = try nums.toOwnedSlice(alloc);
     defer alloc.free(owned);
     try std.testing.expectEqualSlices(u64, &.{ 10, 20, 30 }, owned);
+}
+
+test "List zero-capacity ensure calls on empty, post-toOwnedSlice, and post-deinit lists are safe no-ops" {
+    const alloc = std.testing.allocator;
+    const Align64 = struct { v: u64 align(64) };
+
+    const check = struct {
+        fn run(comptime T: type, a: Allocator, sample: T) !void {
+            var counting = std.testing.FailingAllocator.init(a, .{});
+            var list: List(T) = .empty;
+            defer list.deinit(a);
+
+            try list.ensureTotalCapacity(counting.allocator(), 0);
+            try list.ensureUnusedCapacity(counting.allocator(), 0);
+            try list.appendSlice(counting.allocator(), &.{});
+            try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+
+            try list.append(a, sample);
+            const owned = try list.toOwnedSlice(a);
+            defer a.free(owned);
+
+            try list.ensureTotalCapacity(counting.allocator(), 0);
+            try list.ensureUnusedCapacity(counting.allocator(), 0);
+            try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+
+            try list.append(a, sample);
+            list.deinit(a);
+
+            try list.ensureTotalCapacity(counting.allocator(), 0);
+            try list.ensureUnusedCapacity(counting.allocator(), 0);
+            try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+        }
+    }.run;
+
+    try check(u32, alloc, 7);
+    try check(u64, alloc, 11);
+    try check(Align64, alloc, .{ .v = 13 });
 }
