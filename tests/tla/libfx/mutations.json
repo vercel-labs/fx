@@ -118,6 +118,14 @@
       "breaks": "The engine stamps a delivered instruction file by its own stat of the local file instead of asking the host through the context registry.",
       "change": "StampSource records the read as \"engine\" instead of \"host\" (only when Bug is engine_stats)",
       "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_resolves",
+      "config": "sockets-mutation-engine-resolves.cfg",
+      "others": "sockets-mutation-engine-resolves-others.cfg",
+      "breaks": "The engine resolves the paths a ready call acts on, on disk, itself instead of asking the host through the socket.",
+      "change": "ResolveTargets records the read as \"engine\" instead of \"host\" (only when Bug is engine_resolves)",
+      "expect": "WorkspaceThroughSocket"
     }
   ]
 }

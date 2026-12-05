@@ -141,8 +141,16 @@
 \* sockets-workspace-today.cfg keeps as history (EngineStatsToday). The
 \* workspace capture (Socket.start_workspace_capture and reach_workspace) and
 \* the /trace records are writes the host makes for the engine, which
-\* NoOwnEffects already states. The workspace part runs only when
-\* WorkspaceOn is TRUE (MCSocketsWorkspace.tla).
+\* NoOwnEffects already states. The workspace part also follows the paths a
+\* ready call acts on, as the code runs them:
+\*   src/libfx/agent/tool_preparation.zig, prepareRegisteredApplicableTargets
+\*     a captured command's working folder and a builtin file tool's paths,
+\*     resolved on disk, choose the folder rules the call brings (D93); they
+\*     come from the host's Socket.resolve_call_targets
+\* Before L18c-2 the engine resolved them on disk itself, through
+\* src/libfx/permissions/permissions.zig, the direct read that
+\* sockets-targets-today.cfg keeps as history (EngineResolvesToday). The
+\* workspace part runs only when WorkspaceOn is TRUE (MCSocketsWorkspace.tla).
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
@@ -157,7 +165,7 @@ Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
          "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
          "drop_on_failure", "own_credential", "authority_kept", "engine_hooks",
-         "engine_stats"}
+         "engine_stats", "engine_resolves"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -225,6 +233,9 @@ AuthorityOn == FALSE
 \* (sockets-workspace-today.cfg).
 WorkspaceOn == FALSE
 EngineStatsToday == FALSE
+\* EngineResolvesToday is the engine's own resolution of a call's paths on
+\* disk, as the code did it before L18c-2 (sockets-targets-today.cfg).
+EngineResolvesToday == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -684,6 +695,18 @@ StampSource ==
     /\ wsReads' = wsReads \cup {IF Bug = "engine_stats" \/ EngineStatsToday THEN "engine" ELSE "host"}
     /\ UNCHANGED NotWorkspace
 
+\* Before a ready call runs, the engine needs the paths it acts on, resolved
+\* on disk, and asks the host for them through the socket. The planted defect
+\* engine_resolves makes the engine resolve them itself, as
+\* permissions.zig did before L18c-2 (EngineResolvesToday).
+ResolveTargets(c) ==
+    /\ WorkspaceOn
+    /\ power = "on"
+    /\ c \in pending
+    /\ Ready(c)
+    /\ wsReads' = wsReads \cup {IF Bug = "engine_resolves" \/ EngineResolvesToday THEN "engine" ELSE "host"}
+    /\ UNCHANGED NotWorkspace
+
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
@@ -721,6 +744,7 @@ Next ==
     \/ \E who \in {"turn", "ping"} : ProviderRefuses(who)
     \/ Renew
     \/ StampSource
+    \/ \E c \in Ids : ResolveTargets(c)
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -836,8 +860,9 @@ LiveAuthorityPerCall ==
 HooksThroughSocket == ownHooks = {}
 
 \* 14. The engine reads the workspace only through the socket: the stamp of
-\* each instruction file it delivered comes from the host. The planted defect
-\* engine_stats breaks it and no other rule.
+\* each instruction file it delivered and the paths each call acts on come
+\* from the host. The planted defects engine_stats and engine_resolves each
+\* break it and no other rule.
 WorkspaceThroughSocket == wsReads \subseteq {"host"}
 
 ====
