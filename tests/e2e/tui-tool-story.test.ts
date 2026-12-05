@@ -3306,3 +3306,76 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "FXC-3024: a fetch's row and Ctrl+O lines show its URL as the one URL reader shows it, live and after a resume",
+  async () => {
+    const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
+    roots.push(root);
+    const deniedUrl = "https://example.com/p?a&token=tok_test_D1&b=1#x&y";
+    const fragmentUrl = "https://example.com/cb#access_token=tok_test_D2&state=x";
+    // A last path part of a known token shape, such as a webhook's key.
+    const pathTokenUrl = `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}`;
+    // web_fetch refuses a URL with a password before it sends anything.
+    const failedUrl = "https://user:tok_test_F1@docs.example.org/p";
+    // The #4187 review's form: no reader reads one host from it, so none of it shows.
+    const unreadableUrl = "https://user:pw@host:tok_test_T3/x";
+    const finalText = "FXC3024_DONE";
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "fetch_denied", toolName: "web_fetch", input: { url: deniedUrl } },
+        { type: "tool-call", toolCallId: "fetch_fragment", toolName: "web_fetch", input: { url: fragmentUrl } },
+        { type: "tool-call", toolCallId: "fetch_path_token", toolName: "web_fetch", input: { url: pathTokenUrl } },
+        { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
+        { type: "tool-call", toolCallId: "fetch_unreadable", toolName: "web_fetch", input: { url: unreadableUrl } },
+        TOOL_CALLS_FINISH,
+      ]),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "auto" },
+      width: 120,
+      height: 60,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Fetch the pages.");
+    await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    const rows = [
+      "Denied p · example.com",
+      "Denied cb · example.com",
+      "Denied [redacted] · example.com",
+      "Couldn't fetch p · docs.example.org",
+      "Couldn't fetch [redacted URL]",
+    ];
+    // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
+    const fullLines = [
+      "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
+      "Denied https://example.com/cb#access_token=[redacted]&state=x",
+      "Denied https://example.com/v1/[redacted]",
+      "Failed https://[redacted]@docs.example.org/p",
+      "Failed [redacted URL]",
+    ];
+    const expectNoToken = (screen: string, lines: string[]) => {
+      if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
+      for (const line of lines) expect(screen).toContain(line);
+    };
+    expectNoToken(await session.captureFullScrollback(), rows);
+    await session.sendKeys("C-o");
+    expectNoToken(await session.waitForText("esc close", TIMEOUT), fullLines);
+    // The model gets its own calls back as it sent them.
+    expect(gateway.requests[1]!.body).toContain(deniedUrl);
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
+    expectNoToken(lines.join("\n"), rows);
+    await resumed.sendKeys("C-o");
+    expectNoToken(await resumed.waitForText("esc close", TIMEOUT), fullLines);
+  },
+  TIMEOUT * 2,
+);

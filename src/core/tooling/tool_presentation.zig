@@ -9,6 +9,7 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const shared_theme = @import("../shared/theme.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -1953,6 +1954,22 @@ pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.B
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
+/// A call's label value as its rows and status lines show it: a URL as
+/// `url_reader.writeDisplay` shows it, since saved sessions, Ctrl+O, ACP and
+/// `fx ask` show these lines (RULES.md R4.8), and any other value as the call
+/// names it. A URL lives in `alloc`; any other value is `value` itself.
+pub fn shownLabelValue(alloc: Allocator, kind: tool_dispatch.LabelArgKind, value: []const u8) Allocator.Error![]const u8 {
+    if (kind != .url) return value;
+    return url_reader.displayAlloc(alloc, value);
+}
+
+/// `shownLabelValue` of the value a call's arguments name. Null when they
+/// name none.
+pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    return try shownLabelValue(alloc, presentation.label_arg_kind, value);
+}
+
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
@@ -2007,7 +2024,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
@@ -2058,7 +2075,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         "";
     const abbreviated = if (presentation.label_arg_kind == .path)
         abbreviateWorkspacePath(input.workspace_root, value)
@@ -2117,7 +2134,7 @@ pub fn savedOutputSourceLabel(
         .path, .url => {},
         else => return null,
     }
-    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    const value = try statusLabelValue(scratch_state.allocator(), presentation, args) orelse return null;
     return try encodeSourceLabel(alloc, value);
 }
 
@@ -3148,6 +3165,9 @@ test "saved output sources name commands, paths, URLs, and MCP tools" {
         .{ .call = .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" }, .expected = "zig build test" },
         .{ .call = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"src/\\u001b[2Jmain.zig\"}" }, .expected = "src/\\x1b[2Jmain.zig" },
         .{ .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://fx.sh/docs\"}" }, .expected = "https://fx.sh/docs" },
+        // A saved fetch names its URL as url_reader.writeDisplay shows it.
+        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]&q=zig" },
+        .{ .call = .{ .id = "fetch_port", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_3/x\"}" }, .expected = "[redacted URL]" },
         .{ .call = .{ .id = "mcp", .name = "mcp_linear_list_issues", .arguments_json = "{}" }, .expected = "mcp_linear_list_issues" },
         .{ .call = .{ .id = "grep", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" }, .expected = null },
         .{ .call = .{ .id = "bad", .name = "read_file", .arguments_json = "not json" }, .expected = null },
@@ -3282,4 +3302,52 @@ test "formatShortSafeTarget keeps non-path labels unchanged when equal to worksp
     });
     defer alloc.free(grep_pattern_root);
     try std.testing.expectEqualStrings("/tmp/ws", grep_pattern_root);
+}
+
+test "a fetch's plain action names its URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, label: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
+        // The '/' ends the authority before the '@', so "tok" reads as a
+        // port that is not a number, and none of the URL shows.
+        .{ .url = "https://user:tok/test_123@example.com/p", .label = "Fetching [redacted URL]" },
+        // An '@' after the host is the path's, and the host still shows.
+        .{ .url = "https://medium.com/@writer/post", .label = "Fetching https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        const run = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{s}}}", .{arguments});
+        defer alloc.free(run);
+        const calls = [_]ToolCall{
+            .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+            .{ .id = "run", .name = "toolbox", .arguments_json = run },
+        };
+        for (calls) |call| {
+            const label = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call });
+            defer alloc.free(label);
+            try std.testing.expectEqualStrings(case.label, label);
+        }
+    }
+}
+
+test "formatShortSafeTarget names a fetch's URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        // `fx ask --stream-events` names a call's target in its tool start event with this.
+        const target = try formatShortSafeTarget(alloc, .{
+            .tool_registry = test_builtin_tools.registry,
+            .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+        });
+        defer alloc.free(target);
+        try std.testing.expectEqualStrings(case.shown, target);
+    }
 }
