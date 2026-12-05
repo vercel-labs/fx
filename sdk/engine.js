@@ -2104,8 +2104,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const started = new Set();
     const eventFor = (update) => {
       if (update.sessionUpdate === "agent_message_chunk") {
+        // The core sends libfx no context notice, so every chunk is text to
+        // show (src/acp/prompt.zig pushContextNotice).
         const delta = update.content?.text;
-        if (!delta || delta.startsWith("[context]")) return null;
+        if (!delta) return null;
         return { type: "text_delta", delta };
       }
       if (update.sessionUpdate === "agent_thought_chunk") {
