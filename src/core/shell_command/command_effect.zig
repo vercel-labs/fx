@@ -131,18 +131,16 @@ fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
     {
         return false;
     }
-    // `fx session --tail` takes at most 1000 turns.
-    const max_tail = 1000;
     var index: usize = 2;
     while (index < words.len) : (index += 1) {
         const word = words[index].value;
         if (std.mem.eql(u8, word, "--json")) continue;
         if (std.mem.startsWith(u8, word, "--tail=")) {
-            if (!boundedDecimal(word["--tail=".len..], max_tail)) return false;
+            if (!isTailCount(word["--tail=".len..])) return false;
             continue;
         }
         if (std.mem.eql(u8, word, "--tail") and index + 1 < words.len and
-            boundedDecimal(words[index + 1].value, max_tail))
+            isTailCount(words[index + 1].value))
         {
             index += 1;
             continue;
@@ -150,6 +148,13 @@ fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
         return false;
     }
     return true;
+}
+
+/// A turn count that `fx session --tail` takes: a whole number from 1 to 1000.
+fn isTailCount(value: []const u8) bool {
+    if (!boundedDecimal(value, 1000)) return false;
+    // Only digits are left, so a count of 0 is all zeros.
+    return std.mem.trimStart(u8, value, "0").len > 0;
 }
 
 // `^` and `#` are globs in zsh with `extendedglob`, which fx replays from the
@@ -416,6 +421,7 @@ test "fx session current runs in auto mode without review, and no other fx comma
     for ([_][]const u8{
         "fx session current",
         "fx session current --json",
+        "fx session current --tail 1",
         "fx session current --tail 3",
         "fx session current --tail=3 --json",
         "fx session current --json --tail 1000",
@@ -435,6 +441,10 @@ test "fx session current runs in auto mode without review, and no other fx comma
         "fx session current --tail x",
         "fx session current --tail=",
         "fx session current --tail 1001",
+        // fx refuses a tail of 0, so the form it would run is not this one.
+        "fx session current --tail 0",
+        "fx session current --tail=0",
+        "fx session current --tail 000 --json",
         "fx session current --id x",
         "fx ask hi",
         "\"$FX_BIN\" session current",
