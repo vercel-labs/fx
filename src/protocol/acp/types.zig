@@ -279,7 +279,7 @@ pub fn writeToolCall(
             raw_input_left_out = true;
         } else {
             try w.writeAll(",\"rawInput\":");
-            try std.json.Stringify.value(value, .{}, w);
+            try jsonrpc.writeJsonValue(value, w);
         }
     }
     if (meta) |value| try writeToolCallMeta(w, value);
