@@ -239,7 +239,10 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
-        const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes else null;
+        // A target is a fact for every client, so its secrets are masked, as the card's arguments are.
+        const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), try text_utils.maskSecrets(scratch.allocator(), value), 240)).bytes else null;
+        // The leader TUI's own row keeps the label as the call has it; no message writes it.
+        const local_target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -248,6 +251,7 @@ pub const ProvisionalToolStatuses = struct {
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
                 .target = target,
+                .local_target = local_target,
             },
         } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -1289,7 +1293,19 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
+    // A target is a fact for every client, so it is named from the masked arguments, as the
+    // card's `rawInput` is, and a display target has its secrets masked too.
+    var masked_call = call;
+    masked_call.arguments_json = redacted_arguments;
+    if (call.resolved_display_target) |value| masked_call.resolved_display_target = try text_utils.maskSecrets(arena, value);
     const target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
+        .tool_registry = hooks.tool_registry,
+        .call = masked_call,
+        .display_target = if (display_target) |value| try text_utils.maskSecrets(arena, value) else null,
+        .command_placement = call.command_placement,
+    }) else null;
+    // The leader TUI's own row keeps the target as the call has it; no message writes it.
+    const local_target = if (call.argument_integrity == .valid) try tooling_presentation.plainActionTarget(arena, .{
         .tool_registry = hooks.tool_registry,
         .call = call,
         .display_target = display_target,
@@ -1306,6 +1322,7 @@ pub noinline fn startToolVisibleLifecycle(
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
         .target = target,
+        .local_target = local_target,
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
@@ -1837,6 +1854,31 @@ test "shell lifecycle start and end carry command placement" {
         &.{},
     );
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
+}
+
+// The wire carries a masked target; the leader TUI's own row and Ctrl+O
+// keep the full command, so core hands them the unmasked target in a field
+// that no message writes.
+test "a call's start and a streamed row keep their unmasked target for the leader's own screen only" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const shell = ToolCall{ .id = "shell", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo " ++ secret ++ "\"}" };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, shell, null, &.{}));
+    const started = capture.events.items[0].authoritative_started;
+    try std.testing.expectEqualStrings("echo [redacted]", started.target orelse "");
+    try std.testing.expectEqualStrings("echo " ++ secret, started.local_target orelse "");
+
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", null);
+    const provisional = capture.events.items[2].provisional;
+    try std.testing.expectEqualStrings("keys/[redacted]", provisional.target orelse "");
+    try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
 }
 
 // A front end words a card's row itself, from facts: what the call works on

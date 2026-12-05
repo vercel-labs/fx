@@ -78,6 +78,10 @@ pub const CommittedFileHandoff = struct {
     preview: diff_mod.FileChangePreview,
     tracker: ChangeTrackerHandoff,
     full_view: ?FullViewSnapshot = null,
+    /// The path the preview shows, before it was made terminal-safe
+    /// (`PreparedFileMutation.display_source_path`), for a front end that
+    /// draws the change itself. Owned.
+    display_source_path: ?[]const u8 = null,
 
     pub fn init(
         preview: diff_mod.FileChangePreview,
@@ -101,6 +105,7 @@ pub const CommittedFileHandoff = struct {
             alloc.free(@constCast(full_view.after_content));
             alloc.free(@constCast(full_view.lifecycle_id.call_id));
         }
+        if (self.display_source_path) |path| alloc.free(@constCast(path));
     }
 
     pub fn attachFullView(
@@ -310,6 +315,7 @@ fn prepareInternal(
         .arguments_hash = arguments_hasher.finalResult(),
         .target_path = policy_targets.canonical_target_path,
         .display_path = encoded_path.bytes,
+        .display_source_path = try call_alloc.dupe(u8, approval_path),
         .policy_targets = policy_targets,
         .kind = std.meta.activeTag(input),
         .preimage = preimage,
@@ -508,6 +514,7 @@ fn applyWithTestControls(
         prepared.preview,
         prepared.kind,
         prepared.target_path,
+        prepared.display_source_path,
         previous_content,
     );
     var handoff_owned = true;
@@ -701,6 +708,7 @@ fn dupeCommittedFileHandoff(
     preview: diff_mod.FileChangePreview,
     kind: file_mutation_contract.Kind,
     raw_path: []const u8,
+    display_source_path: []const u8,
     previous_content: ?[]const u8,
 ) Allocator.Error!CommittedFileHandoff {
     const owned_path = try alloc.dupe(u8, preview.path);
@@ -728,8 +736,10 @@ fn dupeCommittedFileHandoff(
     else
         null;
     errdefer if (owned_previous_content) |content| alloc.free(content);
+    const owned_display_source_path = try alloc.dupe(u8, display_source_path);
+    errdefer alloc.free(owned_display_source_path);
 
-    return CommittedFileHandoff.init(
+    var handoff = CommittedFileHandoff.init(
         .{
             .path = owned_path,
             .lines = owned_lines,
@@ -744,6 +754,8 @@ fn dupeCommittedFileHandoff(
             .committed_at_ms = 0,
         },
     );
+    handoff.display_source_path = owned_display_source_path;
+    return handoff;
 }
 
 fn writeStagedContent(
@@ -3233,6 +3245,8 @@ test "apply atomically installs reviewed bytes and returns typed commit metadata
         prepared.prepared.preview.additions,
         committed_handoff.preview.additions,
     );
+    // A front end that draws the change gets the path as the call named it.
+    try std.testing.expectEqualStrings("nested/new.txt", committed_handoff.display_source_path orelse "");
 
     const installed = try readTestFile(call_alloc, &tmp, "nested/new.txt");
     try std.testing.expectEqualStrings("reviewed\n", installed);
@@ -3287,7 +3301,12 @@ test "apply installs reviewed bytes beneath an authorized external anchor" {
         &cancel_flag,
     );
 
-    try std.testing.expect(result == .committed);
+    const committed_handoff = switch (result) {
+        .committed => |handoff| handoff,
+        .rejected => return error.UnexpectedRejectedMutation,
+    };
+    // A file outside the workspace shows by its resolved path, so a symlink cannot make it look local.
+    try std.testing.expectEqualStrings(prepared.prepared.target_path, committed_handoff.display_source_path orelse "");
     const installed = try readTestFile(
         call_alloc,
         &tmp,

@@ -245,7 +245,14 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
             try updates.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result, host.minimal_kernel);
             var arena_state = std.heap.ArenaAllocator.init(updates.alloc);
             defer arena_state.deinit();
-            const outcome = try toolOutcome(arena_state.allocator(), terminal.outcome.kind, terminal.facts, terminal.check_found_command_ended);
+            var outcome = try toolOutcome(arena_state.allocator(), terminal.outcome.kind, terminal.facts, terminal.check_found_command_ended);
+            if (terminal.result_memory) |memory| if (memory.command_output_replay) |replay| switch (replay) {
+                .available => |saved| {
+                    outcome.output_file = saved.handle;
+                    outcome.output_framed_bytes = saved.framed_bytes;
+                },
+                .unavailable => {},
+            };
             updates.sendToolOutcome(terminal.id.call_id, outcome, terminal.resolved_path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => debug_trace.logf("acp", "dropped tool call outcome for ACP: call_id={s}: {s}", .{ terminal.id.call_id, @errorName(err) }),
@@ -260,9 +267,16 @@ fn pushContextNotice(updates: *TurnUpdates, host: Host, text: []const u8, meta: 
     turn_updates.deliverContextNotice(updates, text, meta);
 }
 
+/// A call's command output ended: what it held back goes out, and then the mark that it ended,
+/// for a member that lists `sh.fx/toolPresentation`. The mark is display only, so a failed send
+/// is traced and the turn goes on.
 fn pushCommandOutputComplete(updates: *TurnUpdates, lifecycle_id: ?types.ToolLifecycleId) !void {
     const id = lifecycle_id orelse return;
     try updates.finishCommandOutput(id.call_id);
+    updates.sendCommandOutputComplete(id.call_id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => debug_trace.logf("acp", "dropped a command output's end for ACP: call_id={s}: {s}", .{ id.call_id, @errorName(err) }),
+    };
 }
 
 /// The subagent whose call `call_id` is, for a check the parent answers
@@ -567,18 +581,23 @@ pub fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.Too
     return null;
 }
 
-/// Keeps a committed file's diff for its call's completed update, which the
-/// turn sends right after (`publishDeferredCompletion`). Whether it kept one.
-pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) bool {
-    const fits = fittingDiff(call_id, diff) != null;
-    // A member that lists `sh.fx/toolPresentation` gets the file change even when ACP's own
-    // `diff` content cannot carry its texts.
-    if (!fits and !updates.anyTakesPresentation()) return false;
-    updates.keepCommittedDiff(call_id, diff, fits) catch |err| {
+/// A committed file's change, where fx's terminal draws it: a member that lists
+/// `sh.fx/toolPresentation` gets the file change now, as facts, with
+/// `display_path`, the path fx's terminal shows for the file, and the diff is
+/// kept for the call's completed update, which the turn sends right after
+/// (`publishDeferredCompletion`). Whether it kept a diff, which it does only
+/// when ACP's own `diff` content can carry its texts. The file change is
+/// display only, so a failed send is traced and the turn goes on.
+pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff, display_path: ?[]const u8) bool {
+    updates.sendFileChange(call_id, diff.path, display_path, diff.old_text, diff.new_text) catch |err| {
+        debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ call_id, @errorName(err) });
+    };
+    const fitting = fittingDiff(call_id, diff) orelse return false;
+    updates.keepCommittedDiff(call_id, fitting) catch |err| {
         debug_trace.logf("acp", "tool call diff left out call_id={s} err={s}", .{ call_id, @errorName(err) });
         return false;
     };
-    return fits;
+    return true;
 }
 
 /// A file edit's completed update, with the diff `keepCommittedDiff` kept.
@@ -587,7 +606,7 @@ pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtim
     defer if (diff) |value| value.deinit(updates.alloc);
     updates.sendToolCallCompletedWithDiff(
         completion.transport_id,
-        if (diff) |value| if (value.content_fits) value.view() else null else null,
+        if (diff) |value| value.view() else null,
         completion.content_text,
         completion.command_result_json,
     ) catch |err| {
@@ -597,9 +616,6 @@ pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtim
             .{ completion.transport_id, @errorName(err) },
         );
         return .failed;
-    };
-    if (diff) |value| updates.sendFileChange(completion.transport_id, value.path, value.old_text, value.new_text) catch |err| {
-        debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ completion.transport_id, @errorName(err) });
     };
     return .published;
 }

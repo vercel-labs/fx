@@ -378,6 +378,12 @@ pub const ToolLifecycleEvent = union(enum) {
         /// file a read opens, with control bytes written as visible text;
         /// null until its arguments name it. Borrowed for this push only.
         target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: `target` with
+        /// its secrets as the call has them, which the TUI's own row and
+        /// Ctrl+O show, as they did before `target` was masked. No message
+        /// writes it, as no message writes the reply's staged source.
+        /// Borrowed for this push only.
+        local_target: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,
@@ -400,6 +406,12 @@ pub const ToolLifecycleEvent = union(enum) {
         /// (`tool_presentation.plainActionTarget`), with control bytes
         /// written as visible text. Borrowed for this push only.
         target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: `target` with
+        /// its secrets as the call has them, which the TUI's own row and
+        /// Ctrl+O show, as they did before `target` was masked. No message
+        /// writes it, as no message writes the reply's staged source.
+        /// Borrowed for this push only.
+        local_target: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,

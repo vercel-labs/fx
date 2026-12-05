@@ -259,10 +259,11 @@
         "truncated": { "description": "fx cut the preview to its limits.", "type": "boolean" },
         "preview": { "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
         "review": {
-          "description": "With `full` in the request, and on a tool card's diff: the changed lines with 5 lines of context, as fx's full transcript shows. Up to 4 MiB of rows per file, each row counted as its text and one byte more, and no more than a 6 MiB message holds.",
+          "description": "With `full` in the request, and on a tool card's diff: the changed lines with 5 lines of context, as fx's full transcript shows. Up to 4 MiB of rows per file, each row counted as its text and one byte more. A turn diff's answer holds no more than a 6 MiB message holds; a tool card's diff sends the rest in reviewRows.",
           "type": "array",
           "items": { "$ref": "#/$defs/DiffLine" }
         },
+        "displayPath": { "description": "On a tool card's diff: the path fx's terminal shows for the file, as the call named it, or as fx resolved it for a file outside the project. It can hold control bytes, so a client makes it safe before it shows it.", "type": "string", "minLength": 1 },
         "reviewTruncated": { "description": "fx left out review rows at its limits. Always true when present.", "const": true },
         "reviewOmittedRows": { "description": "How many review rows fx left out.", "type": "integer", "minimum": 1 }
       },
@@ -424,15 +425,17 @@
         },
         "provisional": { "description": "A card for a call whose arguments still stream, before the call starts. Always true when present.", "const": true },
         "output": {
-          "description": "On each tool_call_update with a command's output: the stream the chunk came on, and the command's exact bytes for the chunk in base64 when its content.text differs from them. A client joins a stream's bytes in order before it decodes them, and escapes or strips control bytes before it shows them.",
+          "description": "On each tool_call_update with a command's output: the stream the chunk came on, and the command's exact bytes for the chunk in base64 when its content.text differs from them. A client joins a stream's bytes in order before it decodes them, and escapes or strips control bytes before it shows them. On a tool_call_update of its own with no content, complete says the call's output ended.",
           "type": "object",
           "properties": {
-            "stream": { "description": "stdout or stderr. Later streams may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
-            "rawBase64": { "description": "The command's exact bytes for this chunk, in base64.", "type": "string", "contentEncoding": "base64" }
-          },
-          "required": ["stream"]
+            "stream": { "description": "stdout or stderr, on an update with a chunk of output. Later streams may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "rawBase64": { "description": "The command's exact bytes for this chunk, in base64.", "type": "string", "contentEncoding": "base64" },
+            "complete": { "description": "The call returned, and its output ended where fx's terminal ends the call's output block. A command that still runs can send more output after it. Always true when present.", "const": true }
+          }
         },
-        "diff": { "description": "An edit's file change, on a tool_call_update of its own after the completed update.", "$ref": "#/$defs/FileChange" },
+        "diff": { "description": "An edit's file change, on a tool_call_update of its own when the edit commits its file, before the completed update. Its review rows that one 6 MiB message cannot hold follow in reviewRows.", "$ref": "#/$defs/FileChange" },
+        "reviewRows": { "description": "The next review rows of the file change in diff, on a tool_call_update of its own. A client appends them, in order, to the rows it has.", "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
+        "reviewContinues": { "description": "Beside diff or reviewRows: more review rows follow in a later tool_call_update with reviewRows. Always true when present.", "const": true },
         "progress": {
           "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",
           "type": "object",
@@ -482,7 +485,9 @@
                 "durationMs": { "description": "How long they took.", "type": "integer", "minimum": 0 }
               },
               "required": ["searches", "durationMs"]
-            }
+            },
+            "outputFile": { "description": "For a shell call: the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as sh.fx/commandResult's outputFile. A name, not a path.", "type": "string", "minLength": 1 },
+            "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 }
           },
           "required": ["kind"]
         }

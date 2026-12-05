@@ -86,9 +86,6 @@ pub const CommittedDiff = struct {
     path: []u8,
     old_text: ?[]u8,
     new_text: []u8,
-    /// Whether ACP's own `diff` content can carry the texts (`acp_types.toolDiffFits`). Texts that
-    /// cannot are kept only for the file change a member that lists `sh.fx/toolPresentation` gets.
-    content_fits: bool = true,
 
     pub fn view(self: CommittedDiff) acp_types.ToolDiff {
         return .{ .path = self.path, .old_text = self.old_text, .new_text = self.new_text };
@@ -279,12 +276,16 @@ pub const TurnUpdates = struct {
     }
 
     /// Sends an edit's file change, as facts, to each member that lists `sh.fx/toolPresentation`:
-    /// its counts, its preview as fx's terminal shows it, and its review rows as Ctrl+O shows
-    /// them, within `diff.max_review_bytes` of rows. Rows that would make the update pass
-    /// `diff.max_review_wire_bytes` are left out at a row boundary, so no frame passes the limit;
-    /// `reviewTruncated` and `reviewOmittedRows` say when rows were left out. A call without a card
-    /// sends nothing. Display only: a change fx cannot read is traced and dropped.
-    pub fn sendFileChange(self: *TurnUpdates, tool_call_id: []const u8, path: []const u8, old_text: ?[]const u8, new_text: []const u8) !void {
+    /// its path, the path fx's terminal shows for it when the host names one, its counts, its
+    /// preview as fx's terminal shows it, and its review rows as Ctrl+O shows them, within `diff.max_review_bytes` of rows. Rows that would make one update pass
+    /// `diff.max_review_wire_bytes` go on in later updates of their own, in `reviewRows`, and each
+    /// part but the last says `reviewContinues`, so no frame passes the reader's limit. Only a row
+    /// whose own update would pass that budget is left out, with every row after it; the first
+    /// part's `reviewTruncated` and `reviewOmittedRows` count what the row limit and that row left
+    /// out. Each part is a message of its own, so a member that joins between two parts gets the
+    /// earlier ones from the turn's copy and the later ones live. A call without a card sends
+    /// nothing. Display only: a change fx cannot read is traced and dropped.
+    pub fn sendFileChange(self: *TurnUpdates, tool_call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) !void {
         if (!self.hasPresentedCard(tool_call_id)) return;
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_state.deinit();
@@ -297,13 +298,21 @@ pub const TurnUpdates = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return debug_trace.logf("acp", "dropped a file change for ACP: call_id={s}: {s}", .{ tool_call_id, @errorName(err) }),
         };
+        // Room for a part's end, its session envelope and the JSON-RPC frame around it.
+        const room = diff_mod.max_review_wire_bytes -| (4096 + tool_call_id.len + self.session_id.len);
+        const sent_rows = try sentReviewRows(review.rows, try laterReviewPartStartBytes(tool_call_id), room);
+        const omitted = review.omitted_rows + (review.rows.len - sent_rows);
+
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         const w = &out.writer;
-        try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
-        try writeJsonStr(tool_call_id, w);
-        try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"diff\":{\"path\":");
+        try writeToolCallMetaStart(w, tool_call_id);
+        try w.writeAll("\"diff\":{\"path\":");
         try writeJsonStr(path, w);
+        if (display_path) |shown| {
+            try w.writeAll(",\"displayPath\":");
+            try writeJsonStr(shown, w);
+        }
         try w.print(",\"additions\":{d},\"deletions\":{d},\"truncated\":{s},\"preview\":[", .{ preview.additions, preview.deletions, if (preview.truncated) "true" else "false" });
         var wrote = false;
         for (preview.lines) |line| {
@@ -313,29 +322,29 @@ pub const TurnUpdates = struct {
             try acp_types.writeDiffRow(w, op, line.old_line, line.new_line, line.text, null);
         }
         try w.writeAll("],\"review\":[");
-        // Room for the update's end, its session envelope and the JSON-RPC frame around it.
-        const reserve: usize = 4096 + tool_call_id.len + self.session_id.len;
         var row: std.Io.Writer.Allocating = .init(arena);
-        var kept: usize = 0;
-        wrote = false;
-        for (review.rows) |fact| {
-            const op = diffRowOp(fact.op) orelse {
-                kept += 1;
-                continue;
-            };
+        var first_part = true;
+        var part_rows: usize = 0;
+        for (review.rows[0..sent_rows]) |fact| {
+            const op = diffRowOp(fact.op) orelse continue;
             row.clearRetainingCapacity();
-            try acp_types.writeDiffRow(&row.writer, op, fact.old_line, fact.new_line, fact.text, if (fact.op == .elision) fact.elision_count else null);
-            const separator: usize = @intFromBool(wrote);
-            if (out.written().len + separator + row.written().len + reserve > diff_mod.max_review_wire_bytes) break;
-            if (wrote) try w.writeByte(',');
-            wrote = true;
+            try writeReviewRow(&row.writer, op, fact);
+            const separator: usize = @intFromBool(part_rows > 0);
+            // A later part that holds no row yet takes this one: `sentReviewRows` kept only rows it can hold.
+            if (out.written().len + separator + row.written().len > room and (first_part or part_rows > 0)) {
+                try endReviewPart(w, first_part, omitted, true);
+                try self.deliverPresented(out.written());
+                out.clearRetainingCapacity();
+                try writeToolCallMetaStart(w, tool_call_id);
+                try w.writeAll("\"reviewRows\":[");
+                first_part = false;
+                part_rows = 0;
+            }
+            if (part_rows > 0) try w.writeByte(',');
             try w.writeAll(row.written());
-            kept += 1;
+            part_rows += 1;
         }
-        try w.writeByte(']');
-        const omitted = review.omitted_rows + (review.rows.len - kept);
-        if (omitted > 0) try w.print(",\"reviewTruncated\":true,\"reviewOmittedRows\":{d}", .{omitted});
-        try w.writeAll("}}}}");
+        try endReviewPart(w, first_part, omitted, false);
         try self.deliverPresented(out.written());
     }
 
@@ -371,13 +380,12 @@ pub const TurnUpdates = struct {
         return null;
     }
     /// Keeps a committed edit's diff until the call's completed update.
-    pub fn keepCommittedDiff(self: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff, content_fits: bool) !void {
+    pub fn keepCommittedDiff(self: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) !void {
         const owned: CommittedDiff = .{
             .call_id = try self.alloc.dupe(u8, call_id),
             .path = try self.alloc.dupe(u8, diff.path),
             .old_text = if (diff.old_text) |text| try self.alloc.dupe(u8, text) else null,
             .new_text = try self.alloc.dupe(u8, diff.new_text),
-            .content_fits = content_fits,
         };
         errdefer owned.deinit(self.alloc);
         try self.committed_diffs.append(self.alloc, owned);
@@ -928,6 +936,17 @@ pub const TurnUpdates = struct {
         defer audience.release();
         try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, with, without);
     }
+    /// Tells each member that lists `sh.fx/toolPresentation` that a call's command output
+    /// ended, where fx's terminal ends the call's output block: the call returned. A command that
+    /// still runs then, as one its call left running past its wait, can send more output after
+    /// it. A call without a card sends nothing.
+    pub fn sendCommandOutputComplete(self: *TurnUpdates, tool_call_id: []const u8) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolOutputCompleteUpdate(&update.writer, tool_call_id);
+        try self.deliverPresented(update.writer.buffered());
+    }
     /// Sends what a call's command output held back, escaped, once its
     /// output ends or its card gets its final update. A yielded command that
     /// still runs keeps its held character: its next bytes complete it, and
@@ -1093,6 +1112,49 @@ pub const TurnUpdates = struct {
         return result;
     }
 };
+
+/// Writes the start of a `tool_call_update` for `tool_call_id` up to its `sh.fx/toolCall` fields.
+fn writeToolCallMetaStart(w: *std.Io.Writer, tool_call_id: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{");
+}
+
+/// The bytes a later part of `tool_call_id`'s file change holds before its first row.
+fn laterReviewPartStartBytes(tool_call_id: []const u8) !usize {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    try writeToolCallMetaStart(&counter.writer, tool_call_id);
+    try counter.writer.writeAll("\"reviewRows\":[");
+    return @intCast(counter.fullCount());
+}
+
+fn writeReviewRow(w: *std.Io.Writer, op: []const u8, fact: diff_mod.ReviewFact) !void {
+    try acp_types.writeDiffRow(w, op, fact.old_line, fact.new_line, fact.text, if (fact.op == .elision) fact.elision_count else null);
+}
+
+/// How many of `rows` a file change sends: all of them, or the rows before the first one that no
+/// part can hold, whose JSON after a later part's `start_bytes` passes `room`.
+fn sentReviewRows(rows: []const diff_mod.ReviewFact, start_bytes: usize, room: usize) !usize {
+    for (rows, 0..) |fact, index| {
+        const op = diffRowOp(fact.op) orelse continue;
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        try writeReviewRow(&counter.writer, op, fact);
+        if (start_bytes + counter.fullCount() > room) return index;
+    }
+    return rows.len;
+}
+
+/// Ends one part of a file change's update: its rows, on the first part the end of the file
+/// change with what its review left out, and `reviewContinues` when a later part follows.
+fn endReviewPart(w: *std.Io.Writer, first_part: bool, omitted: usize, continues: bool) !void {
+    try w.writeByte(']');
+    if (first_part) {
+        if (omitted > 0) try w.print(",\"reviewTruncated\":true,\"reviewOmittedRows\":{d}", .{omitted});
+        try w.writeByte('}');
+    }
+    if (continues) try w.writeAll(",\"reviewContinues\":true");
+    try w.writeAll("}}}");
+}
 
 /// A diff row's `op` in `sh.fx/toolCall`'s `diff`, or null for a notice row, which no file change
 /// sends: `additions` and `deletions` of 0 say what it says.

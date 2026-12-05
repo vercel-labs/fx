@@ -28,6 +28,7 @@ pub const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 /// `sh.fx/toolPresentation`.
 pub const file_change = struct {
     pub const PreviewOp = runtime_diff.PreviewOp;
+    pub const ReviewFact = runtime_diff.ReviewFact;
     pub const buildBoundedPreview = runtime_diff.buildBoundedPreview;
     pub const captureReviewFacts = runtime_diff.captureReviewFacts;
     pub const max_review_bytes = runtime_diff.max_review_bytes;
