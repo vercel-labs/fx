@@ -292,7 +292,7 @@ fn appendReasoningEfforts(
     for (value.array.items) |entry| {
         if (entry != .object) return error.InvalidCodexModelCatalog;
         const effort = try requiredString(entry.object, "effort");
-        // Codex lists its multi-agent mode alongside the efforts the API accepts.
+        // The Responses API rejects the literal Codex preset "ultra".
         if (std.mem.eql(u8, effort, "ultra")) continue;
         const parsed = types.ReasoningEffort.parse(effort) orelse
             return error.InvalidCodexModelCatalog;
