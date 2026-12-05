@@ -14,7 +14,7 @@ const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const session_commands = @import("../session/session_commands.zig");
+const session_commands = @import("session_commands.zig");
 
 const Allocator = std.mem.Allocator;
 const State = token_pass_check.State;

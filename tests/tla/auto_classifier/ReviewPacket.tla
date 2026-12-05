@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* What one automatic permission review sends to its provider, and what    *)
 (* the reviewer's model context holds once the provider has read it        *)
-(* (src/core/permissions/auto_classifier.zig Reviewer.review and its       *)
+(* (src/host/permissions/auto_classifier.zig Reviewer.review and its       *)
 (* reviewer edges: src/gateway/chat_completions.zig build_review,          *)
 (* src/gateway/responses_permission_reviewer.zig for Codex and Grok, and   *)
 (* src/builtins/gateway/permission_reviewer.zig for the Gateway).          *)

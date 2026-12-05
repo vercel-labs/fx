@@ -21,6 +21,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # reports, so a change to the reader's list must change this one too.
 FRONT_DOORS = {
     "src/core/agents": "agents.zig",
+    "src/libfx/hooks": "hooks.zig",
+    "src/libfx/permissions": "permissions.zig",
     "src/libfx/compactor": "compactor.zig",
     "src/libfx/continuation": "continuation.zig",
     "src/core/indexer": "indexer.zig",

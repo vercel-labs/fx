@@ -66,7 +66,7 @@ test {
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
-    _ = @import("core/permissions/auto_classifier.zig");
+    _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("core/session/session_adapter.zig");
     _ = @import("core/profiles/profiles.zig");
     _ = @import("core/profiles/started_with.zig");
@@ -94,7 +94,7 @@ test {
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
-    _ = @import("core/tooling/file_mutation.zig");
+    _ = @import("host/tools/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");

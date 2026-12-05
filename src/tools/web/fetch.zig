@@ -3,13 +3,13 @@ const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const fetch_args = @import("fetch_args.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
 const session_json = @import("../../core/session/session_json.zig");
 const session_runtime = @import("../../core/session/session.zig");
 const types = @import("../../core/shared/types.zig");
-const web_fetch_runtime = @import("../../core/tooling/web_fetch_runtime.zig");
-const web_search_contract = @import("../../core/tooling/web_search_contract.zig");
+const web_fetch_runtime = @import("../../host/tools/web_fetch_runtime.zig");
+const web_search_contract = @import("../../host/tools/web_search_contract.zig");
 const web_fetch_artifacts = @import("../../core/session/web_fetch_artifacts.zig");
 const content = @import("content.zig");
 const html_to_markdown = @import("html_to_markdown.zig");
@@ -614,7 +614,7 @@ fn callUrlWithRuntimeArtifacts(
     }, stackInput(&input), runtime, transport.transport());
 }
 
-fn denyWebFetchPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../core/permissions/permission_gate.zig").Decision {
+fn denyWebFetchPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../libfx/permissions/permissions.zig").permission_gate.Decision {
     return .{ .action = .deny, .reason = "test deny" };
 }
 
