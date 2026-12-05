@@ -388,7 +388,7 @@ class ToolTests(unittest.TestCase):
             build_log = top / "build.log"
             (tools / "zig").write_text(
                 "#!/bin/sh\n"
-                'if [ "$1" = env ]; then exec "$REAL_ZIG" env; fi\n'
+                'if [ "$1" = env ]; then PATH="$REAL_PATH" exec "$REAL_ZIG" env; fi\n'
                 'printf \'%s\\n\' "$PWD" "$@" > "$BUILD_LOG"\n'
                 'for argument in "$@"; do case "$argument" in -femit-bin=*) out="${argument#-femit-bin=}";; esac; done\n'
                 "printf '#!/bin/sh\\n' > \"$out\" && chmod +x \"$out\"\n"
@@ -398,6 +398,9 @@ class ToolTests(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
                 "REAL_ZIG": str(shutil.which("zig")),
+                # The real zig runs with the PATH it came from: a zig that is a
+                # wrapper finds the real one on PATH, and would find this one.
+                "REAL_PATH": os.environ["PATH"],
                 "BUILD_LOG": str(build_log),
                 "ZIG_GLOBAL_CACHE_DIR": "rel-cache",
                 "PYTHONPATH": str(repository),
