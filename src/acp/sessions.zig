@@ -1932,7 +1932,8 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
 /// `session/status`, in ACP's unstable schema: `open` when this process holds the session in memory,
 /// for any connection, and `saved` when only the store holds it, with the state for a client that
 /// lists `sh.fx/sessionState`. It changes nothing and doesn't attach this connection to the session.
-/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful), and a
+/// missing or empty id gets `-32602`.
 pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw orelse "null", .{}) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
@@ -1940,7 +1941,9 @@ pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *j
     const session_id = sessionId: {
         if (parsed.value != .object) break :sessionId null;
         const value = parsed.value.object.get("sessionId") orelse break :sessionId null;
-        break :sessionId if (value == .string) value.string else null;
+        // An empty id names no session, so it is missing, as `decideSessionTarget` rules
+        // (`tests/tla/acp/AcpSessionTarget.tla`).
+        break :sessionId if (value == .string and value.string.len > 0) value.string else null;
     } orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     if (server.openSessionState(state, session_id)) |session_state| {
         if (!state.extensions.contains(.session_state)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"open\"}");
