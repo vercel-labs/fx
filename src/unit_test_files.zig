@@ -32,6 +32,7 @@ test {
     _ = @import("builtins/tools.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
+    _ = @import("core/app/agent_prompts.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
@@ -425,9 +426,6 @@ test {
     _ = @import("hooks/protocol.zig");
     _ = @import("host/agent/assistant_presentation.zig");
     _ = @import("host/agent/presentation/inline_render.zig");
-    _ = @import("host/agent/question_prompt.zig");
-    _ = @import("host/agent/wait_card.zig");
-    _ = @import("host/permissions/approval_prompt.zig");
     _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("host/permissions/permission_targets.zig");
     _ = @import("host/permissions/permission_targets_twins.zig");
@@ -554,8 +552,6 @@ test {
     _ = @import("libfx/mcp/tool_result.zig");
     _ = @import("libfx/mcp/tool_search.zig");
     _ = @import("libfx/modes/mode_registry.zig");
-    _ = @import("libfx/permissions/approval_amendment.zig");
-    _ = @import("libfx/permissions/approval_decision.zig");
     _ = @import("libfx/permissions/command_admission.zig");
     _ = @import("libfx/permissions/direct_command.zig");
     _ = @import("libfx/permissions/permission_gate.zig");
@@ -698,6 +694,8 @@ test {
     _ = @import("tools/web/url_policy.zig");
     _ = @import("ui/agent/code_highlight.zig");
     _ = @import("ui/agent/code_highlight_languages.zig");
+    _ = @import("ui/agent/question_prompt.zig");
+    _ = @import("ui/agent/wait_card.zig");
     _ = @import("ui/approval_screen.zig");
     _ = @import("ui/ask_presentation.zig");
     _ = @import("ui/assistant/pacer.zig");
@@ -733,6 +731,9 @@ test {
     _ = @import("ui/input/terminal_action_decoder.zig");
     _ = @import("ui/input/visual_layout.zig");
     _ = @import("ui/loop_timeout.zig");
+    _ = @import("ui/permissions/approval_amendment.zig");
+    _ = @import("ui/permissions/approval_decision.zig");
+    _ = @import("ui/permissions/approval_prompt.zig");
     _ = @import("ui/render.zig");
     _ = @import("ui/render_engine/activity_overlay.zig");
     _ = @import("ui/render_engine/activity_placement.zig");

@@ -1416,7 +1416,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             app: *App,
             images: []types.ImageAttachment,
         ) !image_attachments.CaptureAdmissionResult {
-            return image_attachments.captureImageAttachmentsForAdmission(App, app, images);
+            return image_attachments.captureImageAttachmentsForAdmission(App, app, agents.screenAgentOf(app), images);
         }
 
         fn stagePendingImages(

@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const session_codec = @import("../../libfx/lib.zig").session_codec;
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
@@ -291,6 +292,7 @@ test "provider runtime adopts an owned selection without a fallible publication"
 const ModelForTestApp = struct {
     alloc: std.mem.Allocator,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     screen_owner: ?*agents.Agent = null,
     selected_model: std.ArrayList(u8) = .empty,
     selected_provider: model_provider.ProviderId = .gateway,

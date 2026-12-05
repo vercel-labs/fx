@@ -41,6 +41,8 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/output/compaction_activity.zig
 src/libfx/agent/runtime/parallel_execution.zig -> src/host/tools/host_tool_runtime.zig
+# split from assistant_stream.zig's line in 56fed52a42; L18g's presentation cut removes both
+src/libfx/agent/runtime/reply_renderer.zig -> src/host/agent/assistant_presentation.zig
 src/libfx/agent/runtime/request_image_budget.zig -> src/core/config/context_limits.zig
 src/libfx/agent/runtime/request_image_budget.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/request_image_budget.zig -> src/core/images/image_data.zig
@@ -148,9 +150,6 @@ src/libfx/mcp/features/tools.zig -> src/core/images/image_data.zig
 src/libfx/mcp/selected_schema.zig -> src/core/config/context_limits.zig
 src/libfx/mcp/tool_result.zig -> src/core/images/image_data.zig
 src/libfx/mcp/tool_search.zig -> src/core/config/context_limits.zig
-src/libfx/permissions/approval_amendment.zig -> src/core/input/editor_state.zig
-src/libfx/permissions/approval_amendment.zig -> src/core/input/text_boundaries.zig
-src/libfx/permissions/approval_decision.zig -> src/core/input/editor_state.zig
 src/libfx/permissions/command_admission.zig -> src/core/execution/command_environment.zig
 src/libfx/permissions/command_admission.zig -> src/core/runner/runner.zig
 src/libfx/permissions/command_admission.zig -> src/core/shell_command/command_effect.zig

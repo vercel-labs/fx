@@ -129,7 +129,7 @@ BENCHMARK_PLANS = (
             # The shared module's functions are named from its root folder,
             # src/core/shared/, without the module's name.
             "diff.",
-            "core.permissions.approval_prompt.",
+            "ui.permissions.approval_prompt.",
             # The review rows spend most of their time measuring and encoding
             # text, so the shared text helpers carry this workload's counts.
             "display_width.",
@@ -138,7 +138,7 @@ BENCHMARK_PLANS = (
             "ui.footer.approval_ui.",
             "ui.render_engine.transcript_blocks.",
             "ui.render_engine.transcript_measure.",
-            "core.terminal.vt_emulator.",
+            "core.terminal.engine.",
         ),
         training_argvs=(
             ("transcript", "3", "1"),

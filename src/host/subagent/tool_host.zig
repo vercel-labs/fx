@@ -4,7 +4,6 @@ const runtime_execution_memory = @import("../../libfx/agent/agent.zig").runtime_
 const testing_allocator = @import("shared").testing_allocator;
 const approval_registry = @import("../../libfx/subagent/subagent.zig").approval_registry;
 const reports = @import("../../libfx/subagent/subagent.zig").reports;
-const agents = @import("../../core/agents/agents.zig");
 const authority = @import("../../libfx/subagent/subagent.zig").authority;
 const child_state = @import("../../libfx/subagent/subagent.zig").child_state;
 const domain = @import("../../libfx/subagent/subagent.zig").domain;
@@ -511,6 +510,36 @@ pub const ManagedExecutionResult = struct {
     started: bool = false,
 };
 
+/// A host's stop of the commands that steering moved to the background in
+/// one ended turn of a child that its parent closed, as a parent's stop of a
+/// running turn stops them (`tool_runtime.stop_steering_detached_commands`).
+/// fx acp and fx ask fill it: their children's commands run in the host's
+/// one registry, so a close ends none of them by itself. The terminal app
+/// leaves it null, since its close shuts down the closed child agent's own
+/// registry (`app_agents_runtime.zig` `stopSet`).
+pub const DetachedCommandStop = struct {
+    context: ?*anyopaque,
+    stop_fn: *const fn (context: ?*anyopaque, turn_id: u64) void,
+};
+
+/// Whether a turn's steering still has a command running in the
+/// background (`managed_execution.Runtime.hasSteeringDetached`).
+pub const SteeringMarks = struct {
+    context: *anyopaque,
+    marked_fn: *const fn (context: *anyopaque, turn_id: u64) bool,
+
+    fn marked(self: SteeringMarks, turn_id: u64) bool {
+        return self.marked_fn(self.context, turn_id);
+    }
+};
+
+/// An ended turn of a child whose steering left a command running in the
+/// background, until the child's close stops it (`keepSteeredTurn`).
+const SteeredTurn = struct {
+    child_id: []u8,
+    turn_id: u64,
+};
+
 pub const Runtime = struct {
     alloc: Allocator,
     /// The parent's children, borrowed until deinit (D22).
@@ -520,6 +549,13 @@ pub const Runtime = struct {
     child_runner: ChildRunner,
     /// Where this host's children report, set by its runtime.
     report_sink: ?ReportSink = null,
+    /// How a close stops what its child's ended turns left in the
+    /// background, set by its runtime.
+    detached_command_stop: ?DetachedCommandStop = null,
+    /// The ended turns `keepSteeredTurn` kept, at most one entry for each
+    /// turn whose command still runs, until their child's close. Guarded by
+    /// `admission_mutex`.
+    steered_turns: std.ArrayList(SteeredTurn) = .empty,
     approvals: approval_registry.Registry,
     authority_resolver: authority.Resolver,
     /// The profile each child started in, for its authority and prompt.
@@ -658,6 +694,9 @@ pub const Runtime = struct {
         self.closing.deinit(self.alloc);
         for (self.closed_unseen.items) |id| self.alloc.free(id);
         self.closed_unseen.deinit(self.alloc);
+        // Their commands then run until fx exits, which ends every command.
+        for (self.steered_turns.items) |entry| self.alloc.free(entry.child_id);
+        self.steered_turns.deinit(self.alloc);
         // Its work stays open in the log: the next open ends it interrupted
         // (D1) and continues the yielded turn again.
         for (self.held_continues.items) |*held| {
@@ -731,6 +770,7 @@ pub const Runtime = struct {
         self.host_authority = host_authority;
         self.child_runner.context = host_context;
         if (self.report_sink) |*sink| sink.context = host_context;
+        if (self.detached_command_stop) |*stop| stop.context = host_context;
         self.authority_resolver.children = self.children;
         self.authority_resolver.root_id = self.root_id;
         self.authority_resolver.host = host_authority;
@@ -3583,6 +3623,52 @@ pub const Runtime = struct {
         });
     }
 
+    /// Keeps child `child_id`'s ended turn `turn_id` when its steering left
+    /// a command running in the background, so the child's close stops it
+    /// (`stopSteeredTurns`). The child's kept turns whose commands all ended
+    /// go, so each entry names a running command. A host with no
+    /// `detached_command_stop` keeps none. Called from the thread that ran
+    /// the turn, before its work's end reaches this host.
+    pub fn keepSteeredTurn(self: *Runtime, child_id: []const u8, turn_id: u64, marks: SteeringMarks) Allocator.Error!void {
+        if (self.detached_command_stop == null) return;
+        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer self.admission_mutex.unlock(io_mod.getIo());
+        var index = self.steered_turns.items.len;
+        while (index > 0) {
+            index -= 1;
+            const entry = self.steered_turns.items[index];
+            if (!std.mem.eql(u8, entry.child_id, child_id) or marks.marked(entry.turn_id)) continue;
+            self.alloc.free(entry.child_id);
+            _ = self.steered_turns.swapRemove(index);
+        }
+        if (!marks.marked(turn_id)) return;
+        try self.steered_turns.ensureUnusedCapacity(self.alloc, 1);
+        self.steered_turns.appendAssumeCapacity(.{ .child_id = try self.alloc.dupe(u8, child_id), .turn_id = turn_id });
+        debug_trace.eventf("mailbox", "steered_turn_kept", .{}, "child={s} turn_id={d}", .{ child_id, turn_id });
+    }
+
+    /// Stops what the kept turns of child `child_id`, whose close was just
+    /// written, left in the background, and forgets those turns. Each stop
+    /// runs outside `admission_mutex`, and returns once it has started.
+    fn stopSteeredTurns(self: *Runtime, child_id: []const u8) void {
+        const stop = self.detached_command_stop orelse return;
+        while (true) {
+            const turn_id = blk: {
+                self.admission_mutex.lockUncancelable(io_mod.getIo());
+                defer self.admission_mutex.unlock(io_mod.getIo());
+                for (self.steered_turns.items, 0..) |entry, index| {
+                    if (!std.mem.eql(u8, entry.child_id, child_id)) continue;
+                    self.alloc.free(entry.child_id);
+                    _ = self.steered_turns.swapRemove(index);
+                    break :blk entry.turn_id;
+                }
+                return;
+            };
+            debug_trace.eventf("mailbox", "closed_child_commands_stop", .{}, "child={s} turn_id={d}", .{ child_id, turn_id });
+            stop.stop_fn(stop.context, turn_id);
+        }
+    }
+
     /// Whether a child was closed since the last `takeClosed`.
     pub fn hasClosed(self: *const Runtime) bool {
         return self.closed_waiting.load(.acquire);
@@ -3701,6 +3787,9 @@ pub const Runtime = struct {
         if (failure != null) return .failed;
         debug_trace.eventf("mailbox", "closed", .{}, "child={s}", .{owned});
         self.managed.forgetFeedback(owned);
+        // Nothing of the child runs now but what its ended turns left in the
+        // background, which the terminal app's close stops too.
+        self.stopSteeredTurns(owned);
         return .settled;
     }
 
@@ -6293,6 +6382,75 @@ test "trace children show each subagent's work phase, last outcome, and closing"
         defer Runtime.freeTraceChildren(alloc, traced);
         try std.testing.expectEqual(@as(usize, 0), traced.len);
     }
+}
+
+test "a child's close stops what its ended turns left in the background, and a host keeps only turns with a command still running" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const Marks = struct {
+        running: [10]bool = @splat(false),
+        fn marked(raw: *anyopaque, turn_id: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.running[turn_id];
+        }
+    };
+    const Stops = struct {
+        turns: std.ArrayList(u64) = .empty,
+        fn stop(raw: ?*anyopaque, turn_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.turns.append(std.testing.allocator, turn_id) catch @panic("out of memory");
+        }
+    };
+    var marks: Marks = .{};
+    const steering: SteeringMarks = .{ .context = &marks, .marked_fn = Marks.marked };
+    var stops: Stops = .{};
+    defer stops.turns.deinit(alloc);
+
+    // A host whose close ends its children's commands itself, as the
+    // terminal app's does, keeps no turn.
+    marks.running[7] = true;
+    try runtime.keepSteeredTurn("child-a", 7, steering);
+    try std.testing.expectEqual(@as(usize, 0), runtime.steered_turns.items.len);
+
+    runtime.detached_command_stop = .{ .context = &stops, .stop_fn = Stops.stop };
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    try runtime.keepSteeredTurn(child_id, 7, steering);
+    // A turn whose steering left nothing running is not kept.
+    try runtime.keepSteeredTurn(child_id, 8, steering);
+    try std.testing.expectEqual(@as(usize, 1), runtime.steered_turns.items.len);
+    // Once turn 7's command ends, the child's next kept turn drops it.
+    marks.running[7] = false;
+    marks.running[9] = true;
+    try runtime.keepSteeredTurn(child_id, 9, steering);
+    try std.testing.expectEqual(@as(usize, 1), runtime.steered_turns.items.len);
+    try std.testing.expectEqual(@as(u64, 9), runtime.steered_turns.items[0].turn_id);
+    // Another child's turn is its own.
+    marks.running[5] = true;
+    try runtime.keepSteeredTurn("child-b", 5, steering);
+
+    _ = try callTool(runtime, arena, .{ .close = .{ .agent = "reviewer" } }, "call-2", null);
+    try waitUntilQuiet(runtime);
+    try waitUntilClosed(runtime, child_id);
+    try std.testing.expectEqualSlices(u64, &.{9}, stops.turns.items);
+    try std.testing.expectEqual(@as(usize, 1), runtime.steered_turns.items.len);
+    try std.testing.expectEqualStrings("child-b", runtime.steered_turns.items[0].child_id);
+    const taken = try runtime.takeClosed(alloc);
+    for (taken) |id| alloc.free(id);
+    alloc.free(taken);
 }
 
 /// Holds the thread that settles a close just before it writes the close,
