@@ -38,7 +38,7 @@
 // says), a read of a file that a shell call in the same step makes in a folder whose
 // instructions fx has not read yet, which fx does not run (its outcome says why), and a
 // file edit with its committed diff and deferred
-// completion), command
+// completion, and a new empty file, whose change says it is new), command
 // output, MCP progress, web fetch progress, a compaction and the turn's end.
 // The story runs in ask mode, with rules that allow each call but the
 // refused one, so no call asks a person. Not covered: web search progress,
@@ -79,6 +79,8 @@ const CAPABILITIES = { session: { compaction: {}, notices: {} }, _meta: Object.f
 
 const SHELL_ID = "tui_client_shell_1";
 const EDIT_ID = "tui_client_edit_1";
+const NEW_FILE_ID = "tui_client_new_file_1";
+const NEW_FILE = "empty.txt";
 const MCP_OPEN_ID = "tui_client_mcp_open_1";
 const MCP_RUN_ID = "tui_client_mcp_run_1";
 const FETCH_ID = "tui_client_fetch_1";
@@ -167,6 +169,8 @@ async function replies(landerWorking: Promise<void>) {
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]),
     helpers.fakeGatewayToolCall(EDIT_ID, "edit_file", { path: "main.ts", old_string: "41", new_string: "42" }),
+    // A new empty file: its change says the file is new, which fx's terminal words as "empty file".
+    helpers.fakeGatewayToolCall(NEW_FILE_ID, "write_file", { path: NEW_FILE, content: "" }),
     text(`Fixed the answer. ${FINAL}`, true),
   ];
 }
@@ -490,6 +494,13 @@ try {
       failed = true;
       console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}, not one malformedJson`);
     } else console.log(`${side}: the cards say their arguments' integrity is ${JSON.stringify(integrity)}`);
+    // The file changes: only the new empty file's says it was created, on both sides.
+    const changes = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.diff).filter((value) => value !== undefined);
+    const created = changes.filter((change) => change.created === true).map((change) => change.displayPath);
+    if (changes.length !== 2 || JSON.stringify(created) !== JSON.stringify([NEW_FILE])) {
+      failed = true;
+      console.log(`${side}: of ${changes.length} file changes, ${JSON.stringify(created)} say they made a new file, not only ${NEW_FILE}`);
+    } else console.log(`${side}: of ${changes.length} file changes, ${JSON.stringify(created)} says it made a new file`);
     // The streamed read's row names the label the provider gave it when its arguments ended.
     const labels = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.providerLabel).filter((value) => value !== undefined);
     if (!labels.includes("note.txt")) {
