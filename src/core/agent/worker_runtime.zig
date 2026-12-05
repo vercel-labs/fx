@@ -5856,6 +5856,12 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (local_target) |value| alloc.free(value);
             const local_arguments_json = if (started.local_arguments_json) |value| try alloc.dupe(u8, value) else null;
             errdefer if (local_arguments_json) |value| alloc.free(value);
+            const invoked_tool = if (started.invoked_tool) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (invoked_tool) |value| alloc.free(value);
+            const label_value = if (started.label_value) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (label_value) |value| alloc.free(value);
+            const local_label_value = if (started.local_label_value) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (local_label_value) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5866,6 +5872,9 @@ pub fn dupeToolLifecycleEvent(
                 .target = target,
                 .local_target = local_target,
                 .local_arguments_json = local_arguments_json,
+                .invoked_tool = invoked_tool,
+                .label_value = label_value,
+                .local_label_value = local_label_value,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -5974,6 +5983,9 @@ pub fn freeToolLifecycleEvent(
             if (started.target) |target| alloc.free(@constCast(target));
             if (started.local_target) |target| alloc.free(@constCast(target));
             if (started.local_arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
+            if (started.invoked_tool) |name| alloc.free(@constCast(name));
+            if (started.label_value) |label| alloc.free(@constCast(label));
+            if (started.local_label_value) |label| alloc.free(@constCast(label));
         },
         .authoritative_started => |started| {
             alloc.free(@constCast(started.id.call_id));

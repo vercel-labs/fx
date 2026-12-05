@@ -162,7 +162,7 @@ pub const TurnUpdates = struct {
             var provisional = self.provisional_cards.iterator();
             while (provisional.next()) |entry| {
                 self.alloc.free(entry.key_ptr.*);
-                if (entry.value_ptr.target) |target| self.alloc.free(target);
+                entry.value_ptr.free(self.alloc);
             }
             self.provisional_cards.deinit(self.alloc);
         }
@@ -224,10 +224,30 @@ pub const TurnUpdates = struct {
     }
 
     /// What a provisional card last told its members: its activity, a static name, and its
-    /// target, owned.
+    /// target, the provider's label and the tool the model invoked, owned.
     const ProvisionalCard = struct {
         activity: ?[]const u8,
         target: ?[]u8,
+        provider_label: ?[]u8 = null,
+        invoked_tool: ?[]u8 = null,
+
+        fn free(self: ProvisionalCard, alloc: Allocator) void {
+            if (self.target) |value| alloc.free(value);
+            if (self.provider_label) |value| alloc.free(value);
+            if (self.invoked_tool) |value| alloc.free(value);
+        }
+
+        /// Whether `presentation` tells its members what this card last told them.
+        fn says(self: ProvisionalCard, presentation: acp_types.ToolPresentation) bool {
+            return sameText(self.activity, presentation.activity) and sameText(self.target, presentation.target) and
+                sameText(self.provider_label, presentation.provider_label) and sameText(self.invoked_tool, presentation.invoked_tool);
+        }
+
+        fn sameText(a: anytype, b: ?[]const u8) bool {
+            const left: ?[]const u8 = a;
+            if (left == null or b == null) return left == null and b == null;
+            return std.mem.eql(u8, left.?, b.?);
+        }
     };
 
     /// Whether `call_id` has a provisional card, which the call's own card replaces.
@@ -246,22 +266,22 @@ pub const TurnUpdates = struct {
         const first = blk: {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
             defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
-            const target = if (presentation.target) |value| try self.alloc.dupe(u8, value) else null;
-            errdefer if (target) |value| self.alloc.free(value);
             if (self.provisional_cards.getPtr(card.call_id)) |known| {
-                const same_activity = std.mem.eql(u8, known.activity orelse "", presentation.activity orelse "");
-                const same_target = std.mem.eql(u8, known.target orelse "", presentation.target orelse "") and (known.target == null) == (presentation.target == null);
-                if (same_activity and same_target) {
-                    if (target) |value| self.alloc.free(value);
-                    return;
-                }
-                if (known.target) |old| self.alloc.free(old);
-                known.* = .{ .activity = presentation.activity, .target = target };
+                if (known.says(presentation)) return;
+            }
+            var told: ProvisionalCard = .{ .activity = presentation.activity, .target = null };
+            errdefer told.free(self.alloc);
+            if (presentation.target) |value| told.target = try self.alloc.dupe(u8, value);
+            if (presentation.provider_label) |value| told.provider_label = try self.alloc.dupe(u8, value);
+            if (presentation.invoked_tool) |value| told.invoked_tool = try self.alloc.dupe(u8, value);
+            if (self.provisional_cards.getPtr(card.call_id)) |known| {
+                known.free(self.alloc);
+                known.* = told;
                 break :blk false;
             }
             try self.provisional_cards.ensureUnusedCapacity(self.alloc, 1);
             const id = try self.alloc.dupe(u8, card.call_id);
-            self.provisional_cards.putAssumeCapacity(id, .{ .activity = presentation.activity, .target = target });
+            self.provisional_cards.putAssumeCapacity(id, told);
             break :blk true;
         };
         var update: std.Io.Writer.Allocating = .init(arena);
@@ -271,7 +291,12 @@ pub const TurnUpdates = struct {
             meta.presentation = presentation;
             fx_messages.writeToolCall(&update.writer, card.call_id, card.name, card.title, card.kind, .pending, card.raw_input, meta) catch return error.OutOfMemory;
         } else {
-            try acp_types.writeToolPresentationUpdate(&update.writer, card.call_id, .{ .activity = presentation.activity, .target = presentation.target });
+            try acp_types.writeToolPresentationUpdate(&update.writer, card.call_id, .{
+                .activity = presentation.activity,
+                .target = presentation.target,
+                .provider_label = presentation.provider_label,
+                .invoked_tool = presentation.invoked_tool,
+            });
         }
         try self.deliverPresented(update.writer.buffered());
     }

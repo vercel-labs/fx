@@ -11554,7 +11554,7 @@ test "three clients of a session get a card's target with its secrets masked, as
         \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
     ++ "\n", only_tool_call);
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"keys/[redacted]"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"keys/[redacted]","providerLabel":"keys/[redacted]"}}}}}
     ++ "\n" ++ card ++
         \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"curl -H 'key: [redacted]' https://example.com"}}}}}
     ++ "\n", owner);

@@ -244,6 +244,8 @@ pub const ProvisionalToolStatuses = struct {
         // The leader TUI's own row keeps the label as the call has it, and
         // encodes it at each use; no message writes it.
         const local_target = if (observed_label) |value| text_utils.terminalSafeSourcePrefix(value, diff.max_encoded_label_bytes) else null;
+        // The provider's label is argument text, so every client gets it masked.
+        const masked_label = if (label_value) |value| try text_utils.maskSecrets(scratch.allocator(), value) else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -254,6 +256,9 @@ pub const ProvisionalToolStatuses = struct {
                 .target = target,
                 .local_target = local_target,
                 .local_arguments_json = arguments_json,
+                .invoked_tool = if (std.mem.eql(u8, shown_tool_name, tool_name)) null else tool_name,
+                .label_value = masked_label,
+                .local_label_value = label_value,
             },
         } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);

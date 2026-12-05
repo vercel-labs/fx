@@ -722,7 +722,7 @@ Seven keys add fx's details to standard ACP messages. Each has a capability of t
 
 | Field | What it means |
 | --- | --- |
-| `provisional` | `true` on a card for a call whose arguments still stream, before the call starts. A `tool_call_update` with new `activity` and `target` follows when its arguments name them, and the card ends with an `outcome` when the call never runs. The call's own card names it in `replaces` |
+| `provisional` | `true` on a card for a call whose arguments still stream, before the call starts. A `tool_call_update` with new `activity`, `target`, `providerLabel` or `invokedTool` follows when its arguments name them, and the card ends with an `outcome` when the call never runs. The call's own card names it in `replaces` |
 | `activity` | What the call does, as fx's terminal names it: `read`, `list`, `write`, `edit`, `open`, `command`, `subagent`, `ask`, or `mcp`. Later activities may follow |
 | `group` | The cards that one step started after its text share a group, which fx's terminal shows under one header |
 | `replaces` | The `toolCallId` of the provisional card that this card takes the place of |
@@ -731,6 +731,8 @@ Seven keys add fx's details to standard ACP messages. Each has a capability of t
 | `placement` | Where an admitted shell command runs: `local`, `remote`, or `isolated` |
 | `displayTarget` | The display target fx resolved for the call, which fx's terminal words the row with: a prepared file change's path, a terminal session's command, or the subagents that a call concerning all of them names. fx masks its secrets, as in `target`, and sends it whenever it has one, even when it equals `target`. Left out when the call has none, as for a file change denied before it was prepared, whose row names the path from its arguments. It can hold control bytes, so a client makes it safe before it shows it |
 | `mcpToolAvailable` | `true` when the call's tool is a dynamic tool that fx offered in the step and that its MCP host had when fx started the call, so fx's terminal words the row as an MCP call. Left out when it is not such a tool, or the tool was gone |
+| `invokedTool` | On a provisional card, the tool the model invoked when the card shows the call as another one: `toolbox` for a toolbox run that the card shows as the tool it runs. fx's terminal words the streaming row from it |
+| `providerLabel` | On a provisional card, the label the model's provider gave the call when its arguments ended (for fx's Gateway, the first string in them), which fx's terminal shows in the streaming row. fx masks its secrets, as in `target`. It can hold control bytes, so a client makes it safe before it shows it |
 
 When an edit commits its file, which is where fx's terminal shows the change and before the call's completed `tool_call_update`, a `tool_call_update` of its own carries `diff`, the file change as a `FileChange`: its `path`, `additions`, `deletions`, `preview` and `review` rows, as the turn diff section describes them, and `displayPath`, the path fx's terminal shows for the file: the path as the call named it, or the resolved path for a file outside the project. `displayPath` can hold control bytes, so a client makes it safe before it shows it.
 
