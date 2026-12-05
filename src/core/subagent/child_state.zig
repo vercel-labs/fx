@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
 const domain = @import("domain.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -1104,14 +1105,63 @@ test "every saved input of the subagent_purpose fuzz target starts with the leng
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_purpose);
 }
 
+/// The most memory that one parse of a child line's data takes, for data the
+/// session keeps (`max_child_data_bytes`, N here). A parse holds the
+/// scanner's nesting stack, under 500 bytes for N/2 levels; each string it
+/// keeps, at its length; and the string it reads, up to N + N/2 + 128 bytes
+/// while its list grows. A number array, which `failure` may be, takes the
+/// most: its list moves each time it grows by half, and the copies it leaves
+/// add up to about 4.5 bytes for each of up to N/2 items, under 9.2 KB in
+/// all. Three times N holds each of these, so no decoder's answer depends on
+/// how much memory its line takes.
+const child_data_parse_bytes = 3 * session_adapter.max_child_data_bytes;
+
+/// The memory that `parseChildData` parses into.
+const ChildDataBuffer = [child_data_parse_bytes]u8;
+
+/// How `parseChildData` reads a text field: only from a JSON string
+/// (`json_decode.text_only`), or from an array of byte values too.
+const TextFrom = enum { string, string_or_bytes };
+
+/// Pure: `bytes`, one saved child line's data, parsed as `Wire` in `buf`,
+/// skipping the fields `Wire` does not name. Null for data fx would not
+/// write: longer than the session keeps, or not JSON of `Wire`'s shape. Each
+/// decoder of a child line's data reads through here, so each refuses the
+/// same lines, and data that fits never runs out of `buf`.
+fn parseChildData(comptime Wire: type, comptime text: TextFrom, buf: *ChildDataBuffer, bytes: []const u8) ?Wire {
+    if (!childDataFits(bytes)) return null;
+    var fba = std.heap.FixedBufferAllocator.init(buf);
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const parsed = switch (text) {
+        .string => json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, options),
+        .string_or_bytes => json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, options),
+    };
+    return parsed catch |err| switch (err) {
+        error.OutOfMemory => {
+            // Data that fits takes less than `child_data_parse_bytes`, so
+            // this is a bug in that bound. A test fails at once on it.
+            if (builtin.is_test) std.debug.panic("child data of {d} bytes needs more than {d} bytes of parse memory", .{ bytes.len, child_data_parse_bytes });
+            debug_trace.logf("subagent", "child data refused bytes={d}: its parse needs more than {d} bytes", .{ bytes.len, child_data_parse_bytes });
+            return null;
+        },
+        else => null,
+    };
+}
+
+/// Pure: whether `bytes` fit what the session keeps of a child line's data.
+/// fx never saves longer data (`max_child_data_bytes`), so longer data in a
+/// log is not fx's.
+fn childDataFits(bytes: []const u8) bool {
+    return bytes.len <= session_adapter.max_child_data_bytes;
+}
+
 /// Pure: who started the work a `child_spawned` line's `data` opens. A
 /// line without `by`, or one this fx can't read, is the parent's.
 pub fn spawnStartedBy(data: ?[]const u8) reports.StartedBy {
     const bytes = data orelse return .parent;
-    var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { by: ?[]const u8 = null };
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .parent;
+    const wire = parseChildData(Wire, .string, &buf, bytes) orelse return .parent;
     return endFactsOf(wire.by, null).started_by;
 }
 
@@ -1119,38 +1169,20 @@ pub fn spawnStartedBy(data: ?[]const u8) reports.StartedBy {
 /// started by fx that owes reports. Unreadable data names none.
 pub fn spawnNamesRule(data: ?[]const u8) bool {
     const bytes = data orelse return false;
-    var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { report: ?[]const u8 = null };
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = parseChildData(Wire, .string, &buf, bytes) orelse return false;
     return wire.report != null;
 }
 
 /// Whether a `child_spawned` line's data says the work it opens replaces
-/// `work_id`. Unreadable data replaces nothing. It compares inside the parse,
-/// since a parsed escaped string would not outlive its buffer.
+/// `work_id`. Unreadable data replaces nothing. It compares while `buf`
+/// holds the parse, since a parsed escaped string lives there.
 pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     const bytes = data orelse return false;
-    var buf: [256]u8 = undefined;
-    return replacesIn(&buf, bytes, work_id) catch escapedReplaces(bytes, work_id);
-}
-
-/// `spawnReplaces` for a line whose work id JSON escapes, which the parse
-/// copies out of its escapes: at most the line, which the session keeps to
-/// `max_child_data_bytes`, in a list that grows by half again, beside the
-/// parser's own stack. A line without escapes never needs this buffer.
-fn escapedReplaces(bytes: []const u8, work_id: []const u8) bool {
-    var buf: [2 * session_adapter.max_child_data_bytes]u8 = undefined;
-    return replacesIn(&buf, bytes, work_id) catch false;
-}
-
-fn replacesIn(buf: []u8, bytes: []const u8, work_id: []const u8) error{OutOfMemory}!bool {
-    var fba = std.heap.FixedBufferAllocator.init(buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { replaces: ?[]const u8 = null };
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
+    const wire = parseChildData(Wire, .string, &buf, bytes) orelse return false;
     const replaces = wire.replaces orelse return false;
     return std.mem.eql(u8, replaces, work_id);
 }
@@ -1160,10 +1192,9 @@ fn replacesIn(buf: []u8, bytes: []const u8, work_id: []const u8) error{OutOfMemo
 /// carries no fx data, as a finish the manager's crash repair writes.
 pub fn finishOwesFlag(data: ?[]const u8) ?bool {
     const bytes = data orelse return null;
-    var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { report: ?bool = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = parseChildData(Wire, .string_or_bytes, &buf, bytes) orelse return false;
     return wire.report orelse false;
 }
 
@@ -1190,10 +1221,9 @@ const FinishData = struct {
 pub fn foldedClosed(entry: session_adapter.Child) bool {
     if (entry.open) return false;
     const bytes = entry.finish_data orelse return false;
-    var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { closed: ?bool = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = parseChildData(Wire, .string_or_bytes, &buf, bytes) orelse return false;
     return wire.closed orelse false;
 }
 
@@ -1202,13 +1232,11 @@ pub fn foldedClosed(entry: session_adapter.Child) bool {
 /// this fx can't read. The name is copied into `arena`.
 pub fn foldedName(arena: Allocator, entry: session_adapter.Child) Allocator.Error!?[]const u8 {
     const bytes = entry.spawn_data orelse return null;
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { agent: ?[]const u8 = null };
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    const wire = parseChildData(Wire, .string, &buf, bytes) orelse return null;
     const name = wire.agent orelse return null;
-    return if (domain.validAgentName(name)) name else null;
+    return if (domain.validAgentName(name)) try arena.dupe(u8, name) else null;
 }
 
 /// Pure: the name folded child `entry` had when its newest line closed it
@@ -1238,7 +1266,7 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     }
 }
 
-test "FXC-2206: foldedName returns OutOfMemory on parse OOM and null on malformed JSON" {
+test "FXC-2206: foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
@@ -1311,10 +1339,9 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 /// why it was cancelled, or that the user closed a completed work.
 pub fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
-    var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .{};
+    const wire = parseChildData(Wire, .string, &buf, bytes) orelse return .{};
     var end = endFactsOf(wire.by, wire.cause);
     end.unrun_messages = wire.unrun;
     return end;
@@ -1326,12 +1353,9 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
 /// The failure is any text. A fork's copy keeps the failure it reads.
 pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
     const bytes = data orelse return null;
-    // A saved failure is at most `max_bytes`, and each of its bytes takes at
-    // most six in JSON.
-    var buf: [types.ModelFailureDiagnostic.max_bytes * 8]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var buf: ChildDataBuffer = undefined;
     const Wire = struct { failure: ?[]const u8 = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    const wire = parseChildData(Wire, .string_or_bytes, &buf, bytes) orelse return null;
     return types.ModelFailureDiagnostic.init(wire.failure orelse return null);
 }
 
@@ -1487,7 +1511,8 @@ fn fuzzChildBytes(arena: Allocator, smith: *std.testing.Smith) !void {
     // The folded child: one closed for good keeps the name it goes by, and a
     // fork never copies it. A fork's copy owes no report, is never closed for
     // good, and keeps the failure that the source's reports read; and the
-    // child it loads as owes the report its finish line says it owes.
+    // child it loads as reads each fact of its finish line as that fact's
+    // decoder reads it.
     const closed = foldedClosed(entry);
     const closed_name = try foldedClosedName(std.testing.allocator, entry);
     defer if (closed_name) |text| std.testing.allocator.free(text);
@@ -1515,6 +1540,8 @@ fn fuzzChildBytes(arena: Allocator, smith: *std.testing.Smith) !void {
         var child = loaded;
         defer child.deinit(std.testing.allocator);
         try std.testing.expectEqual(finishOwesFlag(entry.finish_data) orelse false, child.last_report_owed);
+        try std.testing.expectEqual(if (child.last_report_owed) end else EndFacts{}, child.last_end);
+        try expectSameFailure(failure_text, child.last_failure);
     } else |err| switch (err) {
         error.OutOfMemory => return err,
         else => {},
@@ -1681,6 +1708,118 @@ test "every saved input of the subagent_child_data fuzz target starts with the l
 
 test "every fact seed of the subagent_child_data fuzz target is read to its last byte" {
     try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzChildData, &fuzz_child_fact_seeds);
+}
+
+/// What `padChildData` puts first in a child line's data.
+const Pad = enum {
+    /// An unknown key that starts with an escaped line feed, so the parse
+    /// copies all of it.
+    escaped_key,
+    /// An unknown field of nested arrays.
+    nesting,
+};
+
+/// `data`, a JSON object, with an unknown field put first that makes it
+/// exactly `len` bytes long.
+fn padChildData(arena: Allocator, data: []const u8, pad: Pad, len: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '{');
+    switch (pad) {
+        .escaped_key => {
+            const key_bytes = len - data.len - "\"\\n\":0,".len;
+            try out.appendSlice(arena, "\"\\n");
+            try out.appendNTimes(arena, 'a', key_bytes);
+            try out.appendSlice(arena, "\":0,");
+        },
+        .nesting => {
+            const room = len - data.len - "\"x\":,".len;
+            try out.appendSlice(arena, "\"x\":");
+            try out.appendNTimes(arena, '[', room / 2);
+            try out.appendNTimes(arena, ']', room / 2);
+            try out.append(arena, ',');
+            if (room % 2 == 1) try out.append(arena, ' ');
+        },
+    }
+    try out.appendSlice(arena, data[1..]);
+    std.debug.assert(out.items.len == len);
+    return out.items;
+}
+
+test "each decoder of a child line reads its fact beside the longest unknown key or the deepest nesting that fits" {
+    // A decoder parsed in 256 bytes and read data it ran out of as its
+    // default, so a report that a finish owed read as not owed beside a long
+    // key, while the child loaded from the same line owed it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const max = session_adapter.max_child_data_bytes;
+    const finish = "{\"failure\":\"boom\",\"report\":true,\"by\":\"user\",\"cause\":\"user_stop\",\"unrun\":2}";
+    const end: EndFacts = .{ .started_by = .user, .cause = .user_stop, .unrun_messages = 2 };
+    for ([_]Pad{ .escaped_key, .nesting }) |pad| {
+        const padded_finish = try padChildData(arena, finish, pad, max);
+        const padded_spawn = try padChildData(arena, fuzz_spawn_line, pad, max);
+        try std.testing.expectEqual(@as(?bool, true), finishOwesFlag(padded_finish));
+        try std.testing.expectEqual(end, finishEndFacts(padded_finish));
+        try expectSameFailure("boom", finishFailure(padded_finish));
+        try std.testing.expectEqual(reports.StartedBy.user, spawnStartedBy(padded_spawn));
+        try std.testing.expect(spawnNamesRule(padded_spawn));
+        try std.testing.expect(spawnReplaces(padded_spawn, "w1"));
+        const entry: session_adapter.Child = .{ .id = @constCast("c"), .work_id = @constCast("w2"), .open = false, .outcome = .failed, .spawn_data = padded_spawn, .finish_data = padded_finish, .seq = 1 };
+        try expectSameName("reviewer", try foldedName(arena, entry));
+        var child = try childFromFolded(std.testing.allocator, entry);
+        defer child.deinit(std.testing.allocator);
+        try std.testing.expect(child.last_report_owed);
+        try std.testing.expectEqual(end, child.last_end);
+        try expectSameFailure("boom", child.last_failure);
+        var closed = entry;
+        closed.outcome = .ok;
+        closed.finish_data = try padChildData(arena, "{\"closed\":true}", pad, max);
+        try std.testing.expect(foldedClosed(closed));
+    }
+}
+
+test "a failure saved as the most byte values that fit reads whole for the child and its reports" {
+    // A number array takes the most parse memory (`child_data_parse_bytes`):
+    // 2041 values is the most a line holds, and its list grows past 3000.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(arena, "{\"failure\":[1");
+    for (1..2041) |_| try data.appendSlice(arena, ",1");
+    try data.appendSlice(arena, "]}");
+    try std.testing.expect(data.items.len <= session_adapter.max_child_data_bytes);
+    const expected = types.ModelFailureDiagnostic.init(&(@as([2041]u8, @splat(1))));
+    try expectSameFailure(expected.view(), finishFailure(data.items));
+    const entry: session_adapter.Child = .{ .id = @constCast("c"), .work_id = @constCast("w2"), .open = false, .outcome = .failed, .spawn_data = @constCast(fuzz_spawn_line), .finish_data = data.items, .seq = 1 };
+    var child = try childFromFolded(std.testing.allocator, entry);
+    defer child.deinit(std.testing.allocator);
+    try expectSameFailure(expected.view(), child.last_failure);
+}
+
+test "every reader of a child line refuses data longer than the session keeps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const too_long = session_adapter.max_child_data_bytes + 1;
+    const finish = try padChildData(arena, "{\"failure\":\"boom\",\"report\":true,\"by\":\"user\",\"unrun\":2}", .escaped_key, too_long);
+    const spawn = try padChildData(arena, fuzz_spawn_line, .escaped_key, too_long);
+    try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(finish));
+    try std.testing.expectEqual(EndFacts{}, finishEndFacts(finish));
+    try std.testing.expect(finishFailure(finish) == null);
+    try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy(spawn));
+    try std.testing.expect(!spawnNamesRule(spawn));
+    try std.testing.expect(!spawnReplaces(spawn, "w1"));
+    const closed = try padChildData(arena, "{\"closed\":true}", .escaped_key, too_long);
+    try std.testing.expect(!foldedClosed(.{ .id = @constCast("c"), .work_id = @constCast("w2"), .open = false, .outcome = .ok, .spawn_data = null, .finish_data = closed, .seq = 1 }));
+    // The child loads from neither line, as from any other fx did not write.
+    const fits = "{\"failure\":\"boom\",\"report\":true}";
+    var entry: session_adapter.Child = .{ .id = @constCast("c"), .work_id = @constCast("w2"), .open = false, .outcome = .failed, .spawn_data = spawn, .finish_data = @constCast(fits), .seq = 1 };
+    try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
+    try std.testing.expectError(error.InvalidState, childFromFolded(std.testing.allocator, entry));
+    entry.spawn_data = @constCast(fuzz_spawn_line);
+    entry.finish_data = finish;
+    try std.testing.expectError(error.InvalidState, childFromFolded(std.testing.allocator, entry));
 }
 
 test "a finish that owes a report saves who started its work and why it was cancelled" {
@@ -2216,19 +2355,23 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
     defer scratch.deinit();
     const sa = scratch.allocator();
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const spawn = json_decode.parseFromSliceLeaky(SpawnData, sa, entry.spawn_data orelse return error.InvalidState, options) catch |err| switch (err) {
+    const spawn_bytes = entry.spawn_data orelse return error.InvalidState;
+    if (!childDataFits(spawn_bytes)) return error.InvalidState;
+    const spawn = json_decode.parseFromSliceLeaky(SpawnData, sa, spawn_bytes, options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidState,
     };
+    // This parse only refuses a finish that is not fx's. Its facts read
+    // through their own decoders below, as the parent's reports read them
+    // (`reports.PendingFold`), so the child and its reports agree.
+    var finish_buf: ChildDataBuffer = undefined;
     const finish = if (entry.finish_data) |raw|
-        json_decode.parseFromSliceLeaky(FinishData, sa, raw, options) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidState,
-        }
+        parseChildData(FinishData, .string_or_bytes, &finish_buf, raw) orelse return error.InvalidState
     else
         FinishData{};
     const last_outcome = fxOutcome(outcome);
     if (finish.failure != null and last_outcome != .failed) return error.InvalidState;
+    const report_owed = finishOwesFlag(entry.finish_data) orelse false;
     const fingerprint = try parseFingerprint(spawn.fingerprint.text);
 
     const id = try alloc.dupe(u8, entry.id);
@@ -2274,9 +2417,9 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .last_work_id = work_id,
         .last_request_fingerprint = fingerprint,
         .last_outcome = last_outcome,
-        .last_failure = if (finish.failure) |text| types.ModelFailureDiagnostic.init(text) else null,
-        .last_report_owed = finish.report orelse false,
-        .last_end = if (finish.report orelse false) finishEndFacts(entry.finish_data) else .{},
+        .last_failure = finishFailure(entry.finish_data),
+        .last_report_owed = report_owed,
+        .last_end = if (report_owed) finishEndFacts(entry.finish_data) else .{},
         .report_rule = if (textOf(spawn.report)) |name| std.meta.stringToEnum(reports.Rule, name) orelse .final else .final,
     };
 }
