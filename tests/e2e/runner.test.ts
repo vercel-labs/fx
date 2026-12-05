@@ -3504,9 +3504,11 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const hour = 60 * 60 * 1000;
     const prefix = hostPrefix();
     const here = { teamId: fakeTeam.id, projectId: fakeTeam.projects[0]!.id };
-    // The fake's page holds 20, so these live sandboxes fill page 1 and the leftover sorts onto page 2.
+    // The fake's page holds 20, so these sandboxes fill page 1 and the last leftover sorts onto page 2.
+    // The leftover on page 1 is deleted before page 2 is read, which must not move page 2's entries.
     for (let index = 0; index < 20; index++) {
-      runner.api.seedSandbox({ name: `${prefix}page1-${String(index).padStart(2, "0")}`, createdAt: Date.now() - 2 * hour, status: "running", ...here });
+      const status = index === 3 ? "stopped" : "running";
+      runner.api.seedSandbox({ name: `${prefix}page1-${String(index).padStart(2, "0")}`, createdAt: Date.now() - 2 * hour, status, ...here });
     }
     runner.api.seedSandbox({ name: `${prefix}page2-old`, createdAt: Date.now() - 2 * hour, status: "stopped", ...here });
     const before = runner.api.log.length;
@@ -3514,9 +3516,13 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.code).toBe(0);
     const later = runner.api.log.slice(before);
     const cursors = later.filter((entry) => entry.route === "listSandboxes").map((entry) => entry.query.cursor);
-    expect(cursors.slice(0, 2)).toEqual([undefined, "20"]);
+    expect(cursors.length).toBeGreaterThanOrEqual(2);
+    expect(cursors[0]).toBeUndefined();
+    expect(cursors.slice(1).every((cursor) => typeof cursor === "string" && cursor.length > 0)).toBe(true);
     expect(new Set(cursors).size).toBe(cursors.length);
-    expect(later.filter((entry) => entry.route === "deleteSandbox").map((entry) => entry.path)).toContain(`/v2/sandboxes/${prefix}page2-old`);
+    const deleted = later.filter((entry) => entry.route === "deleteSandbox").map((entry) => entry.path);
+    expect(deleted).toContain(`/v2/sandboxes/${prefix}page1-03`);
+    expect(deleted).toContain(`/v2/sandboxes/${prefix}page2-old`);
   }, TIMEOUT * 2);
 
   test("a stop during an isolated run still deletes its sandbox (I4)", async () => {

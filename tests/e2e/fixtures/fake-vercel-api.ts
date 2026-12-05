@@ -357,6 +357,19 @@ function pageOf<T>(items: T[], url: URL, cursorField: "until" | "cursor" = "unti
   return { page, next: from + limit < items.length ? from + limit : null };
 }
 
+/// A page of a list in name order. As the real sandbox list does, the cursor is an opaque key that
+/// holds the last name of the page before, read only from `cursor`, so a delete between two pages
+/// moves no entry onto a page that was already read.
+function namePageOf<T extends { name: string }>(items: T[], url: URL): { page: T[]; next: string | null } {
+  const limit = Math.min(MAX_PAGE, Math.max(1, Number(url.searchParams.get("limit") ?? DEFAULT_PAGE) || DEFAULT_PAGE));
+  const cursor = url.searchParams.get("cursor");
+  const after = cursor === null ? null : Buffer.from(cursor, "base64url").toString("utf8");
+  const rest = after === null ? items : items.filter((item) => item.name > after);
+  const page = rest.slice(0, limit);
+  const last = page[page.length - 1];
+  return { page, next: rest.length > limit && last ? Buffer.from(last.name, "utf8").toString("base64url") : null };
+}
+
 function signalNumber(name: string | null | undefined): number {
   if (!name) return 0;
   return (osConstants.signals as Record<string, number>)[name] ?? 0;
@@ -842,7 +855,7 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         const list = [...byName.values()].filter((sandbox) =>
           sandbox.teamId === teamId && (!project || sandbox.projectId === project) && sandbox.name.startsWith(prefix ?? ""));
         if (byNameOrder) list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-        const { page, next } = pageOf(list, url, "cursor");
+        const { page, next } = byNameOrder ? namePageOf(list, url) : pageOf(list, url, "cursor");
         return Response.json({
           // The real cursor is an opaque string.
           pagination: { count: page.length, next: next === null ? null : String(next) },
@@ -1445,6 +1458,10 @@ async function selfTest(): Promise<number> {
     check("the sandbox list pages on cursor=, with a string cursor, and answers page 1 for until=",
       typeof firstPage.pagination.next === "string" && cursorPage.sandboxes[0]?.name === "fx-iso-seed-page2" &&
       untilPage.sandboxes[0]?.name === firstPage.sandboxes[0]?.name, { firstPage, cursorPage, untilPage });
+    await call("/v2/sandboxes/fx-iso-seed-old?teamId=team_1", { method: "DELETE" });
+    const afterDelete = await (await call(`${seededList}&limit=1&cursor=${firstPage.pagination.next}`)).json() as any;
+    check("a delete on page 1 moves no entry past the cursor", afterDelete.sandboxes[0]?.name === "fx-iso-seed-page2", afterDelete);
+    api.seedSandbox({ name: "fx-iso-seed-old", createdAt: Date.now() - 7_200_000 });
     await call("/v2/sandboxes/fx-iso-seed-page2?teamId=team_1", { method: "DELETE" });
     api.faults.listFails = true;
     const failedList = await call(seededList);
