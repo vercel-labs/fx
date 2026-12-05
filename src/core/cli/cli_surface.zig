@@ -1553,8 +1553,8 @@ fn configureCommandTrace(alloc: Allocator) void {
     debug_trace.configureFromEnv(alloc, workspace_root);
 }
 
+/// Its callers, `fx login` and `fx provider`, start the command trace first.
 fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    configureCommandTrace(alloc);
     switch (provider) {
         .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
@@ -1703,6 +1703,11 @@ fn activateProviderSelectionFallible(
 
     var performed_login: ?model_provider.ProviderId = null;
     if (cfg.auth_mode == .local and prepared_credential == null and provider_catalog.find(target).subscription and caller == .provider_command) {
+        // As in `fx login`: a hung-up terminal ends the sign-in before any
+        // request (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`), and
+        // the sign-outs that earlier stopped logins kept are sent first.
+        try failIfLoginTerminalHungUp();
+        retryKeptSignOuts(alloc, cfg, deps, target);
         runProviderLogin(alloc, cfg, target) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
@@ -2133,8 +2138,10 @@ fn runNonInteractiveWithDeps(
             // sign-outs that earlier stopped logins or failed logouts kept are
             // sent first, so logins stopped one after another do not fill the
             // record past `pending_revocation.max_entries`, which drops the
-            // oldest unrevoked.
+            // oldest unrevoked. The trace starts before them, so it keeps
+            // their failures.
             try failIfLoginTerminalHungUp();
+            configureCommandTrace(alloc);
             retryKeptSignOuts(alloc, cfg, deps, login_provider);
             if (login_provider == .google) {
                 return runGooglePlanLogin(alloc, cfg, deps);
@@ -3153,8 +3160,8 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     try writeStderr(deps, message);
 }
 
+/// `fx login google`, which starts the command trace first.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
-    configureCommandTrace(alloc);
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
@@ -5890,8 +5897,8 @@ const LogoutWaitLine = struct {
     }
 };
 
-/// Ends `fx login` before its first request when its terminal hung up, with
-/// the same check each sign-in starts with.
+/// Ends `fx login`, or the sign-in of `fx provider`, before its first request
+/// when its terminal hung up, with the same check each sign-in starts with.
 fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
 }

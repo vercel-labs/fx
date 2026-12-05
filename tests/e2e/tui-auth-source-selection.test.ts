@@ -1026,16 +1026,18 @@ function startFakeGrokOAuth(options: {
   };
 }
 
+/** Runs `args`, `fx login grok` by default, and approves its sign-in page as a browser would, or pastes `authorizationCode`. */
 async function runGrokLoginWithBrowser(
   env: Record<string, string | undefined>,
   authorizationCode?: string,
+  args = ["login", "grok"],
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "grok"], {
+  const proc = nodeSpawn(FX_BIN, args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [authorizationCode ? "pipe" : "ignore", "pipe", "pipe"],
@@ -1157,15 +1159,17 @@ async function completeDisplayedSubscriptionLogin(
   expect(response.status).toBe(expectedStatus);
 }
 
+/** Runs `args`, `fx login codex` by default, and approves its sign-in page as a browser would. */
 async function runCodexLoginWithBrowser(
   env: Record<string, string | undefined>,
+  args = ["login", "codex"],
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "codex"], {
+  const proc = nodeSpawn(FX_BIN, args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
@@ -7990,6 +7994,72 @@ test("fx login codex revokes the Codex sign-outs that earlier logouts kept", asy
   expect(chatgptOauth.revocations().map((revocation) => revocation.form.token)).toEqual(["earlier-codex-refresh"]);
   expect(existsSync(pending)).toBe(false);
   expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+});
+
+test("fx provider codex sends the Codex sign-outs that earlier logouts kept before it signs in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-provider-retry-"));
+  gateway = startFakeGateway([]);
+  chatgptOauth = startFakeChatGptOAuth();
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const selected = await runCodexLoginWithBrowser({
+    HOME: home,
+    AI_GATEWAY_API_KEY: ENV_TOKEN,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_NO_OPEN_BROWSER: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    ...chatgptOauth.env,
+  }, ["provider", "codex"]);
+  expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+  expect(selected.stderr).toBe("");
+  expect(chatgptOauth.revocations().map((revocation) => revocation.form.token)).toEqual(["earlier-codex-refresh"]);
+  // The revocation went before the sign-in page was opened.
+  const paths = chatgptOauth.requests.map((request) => request.path);
+  expect(paths).toContain("/oauth/authorize");
+  expect(paths.indexOf("/oauth/revoke")).toBeLessThan(paths.indexOf("/oauth/authorize"));
+  expect(existsSync(pending)).toBe(false);
+  expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+});
+
+test("fx provider grok sends the Grok sign-outs that earlier logouts kept before it signs in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-grok-provider-retry-"));
+  gateway = startFakeGateway([]);
+  const grok = startFakeGrokOAuth();
+  try {
+    const pending = writeKeptSignOuts(home, "grok-revocations.json", [
+      // The fake xAI confirms only the refresh tokens it issued; the new login gets "grok-refresh".
+      { saved_at_ms: Date.now() - 60_000, refresh_token: "grok-refresh-next" },
+    ]);
+    const selected = await runGrokLoginWithBrowser({
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      ...grok.env,
+    }, undefined, ["provider", "grok"]);
+    expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+    expect(selected.stderr).toBe("");
+    const revoked = grok.requests.filter((request) => request.path === "/oauth2/revoke");
+    expect(revoked.map((request) => new URLSearchParams(request.body ?? "").get("token"))).toEqual(["grok-refresh-next"]);
+    // The revocation went before the sign-in page was opened.
+    const paths = grok.requests.map((request) => request.path);
+    expect(paths).toContain("/oauth2/authorize");
+    expect(paths.indexOf("/oauth2/revoke")).toBeLessThan(paths.indexOf("/oauth2/authorize"));
+    expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+    expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+  } finally {
+    grok.stop();
+  }
 });
 
 test("a kept sign-out older than 30 days is dropped without a request", async () => {
