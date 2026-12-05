@@ -431,6 +431,7 @@ test {
     _ = @import("host/permissions/permission_targets_twins.zig");
     _ = @import("host/permissions/review_admission_tests.zig");
     _ = @import("host/profiles/permission_mode_pins.zig");
+    _ = @import("host/profiles/profile_cache_twins.zig");
     _ = @import("host/profiles/profile_loader.zig");
     _ = @import("host/session/prompt_history_store.zig");
     _ = @import("host/subagent/agent_adapter.zig");

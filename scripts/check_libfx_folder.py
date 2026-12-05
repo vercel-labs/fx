@@ -56,9 +56,8 @@ CLOSED: dict[str, str] = {
     "src/host/profiles/": "agent profiles through the profiles socket",
 }
 # The imports of a closed folder that stay until their slice removes them.
-CLOSED_STILL_ALLOWED: dict[str, str] = {
-    "src/libfx/subagent/authority.zig -> src/host/profiles/profile_loader.zig": "L18e",
-}
+# The slice that removes the last entry leaves this list empty.
+CLOSED_STILL_ALLOWED: dict[str, str] = {}
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
