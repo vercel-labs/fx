@@ -13,11 +13,14 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
+  shellQuote,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { onlySessionId } from "./saved-sessions";
 import { ToolRows } from "./tool-rows";
+import { FX_BIN } from "../evals/eval-helpers";
 
 const TIMEOUT = 90_000;
 const GOLDEN_DIR = join(import.meta.dir, "fixtures", "tui-turn-screen");
@@ -296,7 +299,8 @@ pinnedTest(
 // A file of 60,000 lines, about 4.8 MB, written over with one line, so its
 // review rows, every old line removed, pass the 4 MiB that a file change
 // carries, while the call's arguments stay small enough for Ctrl+O's page. The
-// pin is Ctrl+O's last page, where the full transcript opens.
+// pin is Ctrl+O's last page, where the full transcript opens: the rows the
+// file change carries, then the same cut notice as the resumed session's.
 const LARGE_DONE = "PIN_LARGE_DONE";
 const LARGE_OLD = Array.from({ length: 60_000 }, (_, index) => `old ${String(index + 1).padStart(5, "0")} ${"x".repeat(68)}`).join("\n") + "\n";
 
@@ -326,6 +330,19 @@ pinnedTest(
     await session.sendKeys("C-o");
     await session.waitForComposer(TIMEOUT);
     expectGolden("large-change-last-page", normalizeScreen(last, root.root));
+
+    // The resumed session's Ctrl+O ends with the same review rows and notice.
+    await session.kill();
+    const resumed = await TmuxSession.create({ cmd: [FX_BIN, "--resume", onlySessionId(root.home)].map(shellQuote).join(" "), cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 40 });
+    sessions.push(resumed);
+    await resumed.waitForComposer(TIMEOUT);
+    await resumed.sendKeys("C-o");
+    await resumed.waitForText("esc close", TIMEOUT);
+    await Bun.sleep(500);
+    const resumedLast = await resumed.capturePane();
+    const reviewEnd = (page: string) => page.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes("│")).slice(-12);
+    expect(reviewEnd(resumedLast)).toEqual(reviewEnd(last));
+    expect(reviewEnd(last).at(-1)).toContain("more rows not saved ⋯");
   },
   TIMEOUT * 2,
 );
