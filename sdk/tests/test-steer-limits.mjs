@@ -58,9 +58,11 @@ const finish = (response) => {
 };
 
 // The first model request waits until the test releases it, so every steer queues behind a running turn.
-// Each later request waits on `holdNext` when the test sets one.
+// The withdraw turn's first reply calls the host tool `hold`, which waits until the test releases it.
 const firstReleased = deferred();
-let holdNext = null;
+const holdStarted = deferred();
+const holdReleased = deferred();
+let holdCalled = false;
 let modelRequests = 0;
 const bodies = [];
 const server = createServer((request, response) => {
@@ -77,7 +79,16 @@ const server = createServer((request, response) => {
     bodies.push(body);
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (modelRequests === 1) await firstReleased.promise;
-    if (holdNext) await holdNext;
+    if (body.includes("withdraw turn") && !holdCalled) {
+      holdCalled = true;
+      response.end([
+        `data: ${JSON.stringify({ type: "tool-call", toolCallId: "hold-1", toolName: "hold", input: {} })}`,
+        'data: {"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}',
+        "data: [DONE]",
+        "",
+      ].join("\n\n"));
+      return;
+    }
     finish(response);
   });
 });
@@ -92,6 +103,16 @@ const agent = await createFxEngine({
   apiKey: "steer-limits-key",
   gatewayChatUrl: `http://127.0.0.1:${port}/chat`,
   model: "steer-limits/model",
+  tools: [{
+    name: "hold",
+    description: "Waits for the test",
+    inputSchema: { type: "object", properties: {} },
+    execute: async () => {
+      holdStarted.resolve();
+      await holdReleased.promise;
+      return "held";
+    },
+  }],
 });
 
 try {
@@ -111,15 +132,16 @@ try {
   assert.equal((await turn.result).stopReason, "end_turn");
   await Promise.allSettled(steers);
 
-  // A steer the host withdraws before the turn takes it is never shown to the model.
-  const gate = deferred();
-  holdNext = gate.promise;
+  // A steer the host withdraws before the turn takes it is never shown to the model. A turn takes a
+  // waiting steer into its next model request, so the steer and its withdraw go while the turn's host
+  // tool runs, when a steer waits (src/protocol/spec/sh-fx.md "Steers"). The turn goes on only after
+  // the withdraw is answered.
   const before = modelRequests;
   const withdrawn = agent.prompt("withdraw turn");
+  await holdStarted.promise;
   const pending = withdrawn.steer("WITHDRAWN_STEER", "withdrawn-1").then(() => null, (error) => error);
   assert.equal(await withdrawn.withdraw("withdrawn-1"), "withdrawn");
-  gate.resolve();
-  holdNext = null;
+  holdReleased.resolve();
   assert.equal((await withdrawn.result).stopReason, "end_turn");
   await pending;
   assert.ok(modelRequests > before, "the withdraw turn made no model request");
