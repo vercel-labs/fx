@@ -101,6 +101,8 @@ class ShellScriptTests(unittest.TestCase):
                     # A scan's allowed places, a file or a folder.
                     for place in getattr(rule, "allowed", ()):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
+                    # A call scan's files whose named functions may hold its calls.
+                    names += [path for path, _ in getattr(rule, "allowed_in", ())]
                     # The files whose functions a start-door rule names.
                     names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
                     for name in names:

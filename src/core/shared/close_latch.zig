@@ -19,6 +19,7 @@ const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
 
 var closing: std.atomic.Value(bool) = .init(false);
+var marking: std.atomic.Value(bool) = .init(false);
 /// The close began to stop every process fx started, after its save.
 var processes_stopped: std.atomic.Value(bool) = .init(false);
 
@@ -42,6 +43,27 @@ pub fn close() void {
 
 pub fn isClosing() bool {
     return closing.load(.seq_cst);
+}
+
+/// Whether the calling thread runs the close (`enterClose`). The session
+/// takes the close's own writes from it after the mark, and refuses every
+/// other thread's end of a turn that did not complete
+/// (`session_adapter.Session.writeHeld`).
+pub fn runsClose() bool {
+    return runs_close;
+}
+
+/// Says the close saved and now marks the open sessions' turns
+/// (`closer.saveAndStop`). From then on every session refuses the end of a
+/// turn that did not complete, also a session the close does not mark: one
+/// busy past the close's wait, or one whose turn starts later
+/// (`session_adapter.Session.writeHeld`).
+pub fn beginMarks() void {
+    marking.store(true, .seq_cst);
+}
+
+pub fn marksBegan() bool {
+    return marking.load(.seq_cst);
 }
 
 /// Set by the closer, after its save, as it begins to stop every process fx
@@ -78,6 +100,7 @@ pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     runs_close = false;
     closing.store(false, .seq_cst);
+    marking.store(false, .seq_cst);
     processes_stopped.store(false, .seq_cst);
     held_for_test.store(0, .seq_cst);
 }

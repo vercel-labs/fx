@@ -3326,6 +3326,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
+            // A close held the turn's end back (`Session.writeHeld`): the turn
+            // stays open for the next launch, so nothing failed to save.
+            if (failure == error.TurnEndHeld) return;
             const entry_id_before = nextTranscriptEntryId(app);
             defer rememberWrittenSaveFailure(app, entry_id_before, failure);
             if (comptime @hasDecl(App, "writeDomainNotice")) {
@@ -4484,6 +4487,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn recordShutdownFailure(agent: *AppAgent, err: anyerror) void {
+            // As in `writeSaveFailureNotice`: a held end is no failure.
+            if (err == error.TurnEndHeld) return;
             if (agent.session_persistence.shutdown_failure == null) {
                 agent.session_persistence.shutdown_failure = err;
             }

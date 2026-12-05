@@ -2212,6 +2212,18 @@ pub const Session = struct {
     turn_open: bool = false,
     /// The open turn already carries a `turn_closing` mark (`markClosing`).
     turn_closing_marked: bool = false,
+    /// The close reached this session (`markClosing`): from then on, until
+    /// fx exits, `writeHeld` refuses every end of a turn that did not
+    /// complete, but the close's own, as it does for every session once the
+    /// close began its marks (`close_latch.marksBegan`). Set and read only
+    /// with `host.write_lock` held, which every write of the session holds,
+    /// and never cleared.
+    closing: bool = false,
+    /// A completed turn's commit runs (`commitTurnLocked`): the end it
+    /// writes for the open turn it closes first, a supersede, is part of
+    /// saving the completed turn, which a close never holds back. Set and
+    /// read only with `mutex` held, which every write that ends a turn holds.
+    commit_completes: bool = false,
     /// Links this session into `open_registry` while its turn is open.
     /// Guarded by `open_registry_mutex`.
     open_node: std.DoublyLinkedList.Node = .{},
@@ -2494,14 +2506,47 @@ pub const Session = struct {
     /// `compaction_records` line get a new one first, so the line that
     /// cites them never lands without them (D50). Writes of the session run
     /// one at a time (`BlobHost.write_lock`).
-    fn write(self: *Session, events: []const sm.Event) sm.AppendError!u64 {
+    fn write(self: *Session, events: []const sm.Event) WriteError!u64 {
         self.host.write_lock.lockUncancelable(io_mod.getIo());
         defer self.host.write_lock.unlock(io_mod.getIo());
         return self.writeHeld(events);
     }
 
+    pub const WriteError = sm.AppendError || error{
+        /// The close reached the session, and the write would end a turn
+        /// that did not complete (`writeHeld`).
+        TurnEndHeld,
+    };
+
     /// `write`'s body, for a caller that already holds `host.write_lock`.
-    fn writeHeld(self: *Session, events: []const sm.Event) sm.AppendError!u64 {
+    /// The only place that appends to the session's log
+    /// (`scripts/check-session-log-writer-boundary.sh`).
+    ///
+    /// Once the close began its marks (`close_latch.marksBegan`) or reached
+    /// the session (`markClosing`), a turn that did not complete never ends
+    /// but by the close, until fx exits: a cancel, a failure, a supersede,
+    /// and a drop are refused here, so the turn stays open for the next
+    /// launch to continue (`tests/tla/recovery/HeadlessClose.tla`
+    /// CloseResumes, NoStepAfterClose). That holds for a session the marks
+    /// skip too, one busy past the close's wait or one whose turn starts
+    /// later. Both are read here, under the write lock that the close's mark
+    /// takes, so no end checks them before that lock or leaves them out: an
+    /// end that read neither came before the mark, is a real end, and
+    /// stands. A completed turn still commits, with the supersede its commit
+    /// writes first for an open turn that is not the completed one's
+    /// (`commit_completes`): it is saved as it is, and no turn of the user's
+    /// is lost (`tests/tla/recovery/HeadlessClose.tla` Finish). A refused
+    /// cancel, failure, or drop holds its writer once the session's locks
+    /// are free (`holdIfRefused`). A supersede that another write needs first
+    /// returns the error, and that writer's next steps hold at their own
+    /// doors: a request at `net_proxy.open`, a hook in the hooks host, a
+    /// tool at its start, the session's close at `close`, and its host's
+    /// exit at `closer.claimExit`.
+    fn writeHeld(self: *Session, events: []const sm.Event) WriteError!u64 {
+        if (endsTurnUnfinished(events) and !self.commit_completes and (self.closing or close_latch.marksBegan()) and !close_latch.runsClose()) {
+            debug_trace.logf("app", "event=close_hold step=turn_end session={s}", .{self.id()});
+            return error.TurnEndHeld;
+        }
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
@@ -2562,6 +2607,12 @@ pub const Session = struct {
     /// A copy of its capability that a background reader still holds keeps
     /// reading, and stores nothing more (D44).
     pub fn close(self: *Session) void {
+        // Once the close began its marks, the handle's close would end the
+        // open turn (`turn_interrupted` closed), a write `writeHeld` never
+        // sees, so it holds here until the closer ends fx, and the turn stays
+        // as the close left it (`tests/tla/recovery/HeadlessClose.tla`
+        // NoStepAfterClose).
+        if (self.turn_open and close_latch.marksBegan() and !close_latch.runsClose()) close_latch.holdWhileClosing("session_close");
         // Before the close, which forgets whether the log is on disk.
         const was_saved = self.saved();
         // A failed turn left open is closed as superseded, so readers drop it
@@ -2768,10 +2819,13 @@ pub const Session = struct {
     /// token's written starts, with nothing streamed, is superseded rather
     /// than continued (`othersOpenTurn`, D98).
     pub fn commitTurn(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
-        holdUnfinishedEnd(turn);
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        try self.commitTurnLocked(turn, language, 0);
+        if (builtin.is_test) if (test_before_turn_end_lock) |hook| hook();
+        const result = commit: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            break :commit self.commitTurnLocked(turn, language, 0);
+        };
+        return holdIfRefused(result);
     }
 
     /// Commits `turn` as `commitTurn` does, with the workspace captures of
@@ -2786,9 +2840,16 @@ pub const Session = struct {
     /// (`othersOpenTurn`). Any other token commits the turn without
     /// captures (D98).
     pub fn commitTurnWithCaptures(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
-        holdUnfinishedEnd(turn);
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
+        const result = commit: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            break :commit self.commitTurnWithCapturesLocked(turn, language, capture);
+        };
+        return holdIfRefused(result);
+    }
+
+    /// `commitTurnWithCaptures`, with `mutex` held.
+    fn commitTurnWithCapturesLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
         const token = @backingInt(capture);
         const held = token != 0 and (token == self.capture_turn or token == self.ended_turn);
         if (!held) debug_trace.logf("session", "event=sessions_v2_workspace_captures_dropped session={s} reason=turn_closed held=0", .{self.id()});
@@ -2797,18 +2858,6 @@ pub const Session = struct {
             self.clearCapturesOf(token);
             if (token == self.capture_turn) self.capture_turn = 0 else self.ended_turn = 0;
         }
-    }
-
-    /// Once a close saved the turns, a turn that did not complete never
-    /// ends: a cancel after the save, from a client's `session/cancel`, Esc,
-    /// or a stopped subagent, and a failure after it, such as an open that
-    /// walked away at its deadline, hold here until the closer ends fx. The
-    /// close left the turn open, and the next launch continues it
-    /// (`tests/tla/recovery/HeadlessClose.tla` CloseResumes,
-    /// NoStepAfterClose). A completed turn still commits. It holds before
-    /// the session's lock, which the close takes to mark the turn.
-    fn holdUnfinishedEnd(turn: types.HistoryTurn) void {
-        if (turn == .interrupted) close_latch.holdWhileClosing("turn_end");
     }
 
     /// `owner` is the capture token whose captures the turn takes, current
@@ -2825,6 +2874,8 @@ pub const Session = struct {
         const cut_pieces = if (view.cut) try self.turnPieces(a, turn) else whole_pieces;
         var all = if (view.keepsCut()) cut_pieces else whole_pieces;
         const end = all.events[all.events.len - 1];
+        self.commit_completes = end == .turn_completed;
+        defer self.commit_completes = false;
         if (self.othersOpenTurn(owner)) try self.supersedeOpenTurn("other_turn");
         var skip = try self.continuedSkip(all.events);
         const piece_count = all.events.len - 1;
@@ -3240,7 +3291,7 @@ pub const Session = struct {
         /// `turn` has ended: its `commitTurnWithCaptures` landed or a later
         /// `beginCaptureTurn` replaced it.
         WorkspaceCaptureTurnClosed,
-    } || sm.AppendError;
+    } || WriteError;
 
     /// Saves `payload`, one repository's workspace capture for `turn`, as a
     /// `workspace_capture` item outside the streamed pieces, so it never
@@ -3376,7 +3427,9 @@ pub const Session = struct {
     }
 
     /// Writes the close mark into the open turn, once, and leaves the turn
-    /// open. Called by `closeOpenTurns` under the registry lock. Returns
+    /// open; from then on the session refuses every other thread's end of a
+    /// turn that did not complete (`closing`, `writeHeld`). Called by
+    /// `closeOpenTurns` under the registry lock, and by `close`. Returns
     /// whether it wrote the mark.
     fn markClosing(self: *Session) bool {
         const io = io_mod.getIo();
@@ -3385,12 +3438,15 @@ pub const Session = struct {
             return false;
         }
         defer self.mutex.unlock(io);
-        if (!self.turn_open or self.turn_stale or self.turn_closing_marked) return false;
         if (!io_mod.lockWithin(&self.host.write_lock, io_mod.close_wait_ms)) {
             debug_trace.logf("session", "event=sessions_v2_closing_skipped session={s} reason=write_busy", .{self.id()});
             return false;
         }
         defer self.host.write_lock.unlock(io);
+        // Under the write lock, which `writeHeld` reads it under: from here
+        // on no end of a turn that did not complete lands, whatever the turn.
+        self.closing = true;
+        if (!self.turn_open or self.turn_stale or self.turn_closing_marked) return false;
         _ = self.writeHeld(&.{.{ .item = .{ .type = closing_type, .data = "{}" } }}) catch |err| {
             debug_trace.logf("session", "event=sessions_v2_closing_failed session={s} err={s}", .{ self.id(), @errorName(err) });
             return false;
@@ -3446,15 +3502,31 @@ pub const Session = struct {
     /// (`givenUpStart`). A supersede that cannot be written leaves the turn
     /// open and stale, so the next write closes it first (D98).
     pub fn endFailedContinuation(self: *Session) void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
+        if (builtin.is_test) if (test_before_turn_end_lock) |hook| hook();
+        const result = end: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            break :end self.endFailedContinuationLocked();
+        };
+        _ = holdIfRefused(result) catch |err| {
+            // The turn stays open for the close to mark (`holdIfRefused`
+            // held a refused drop), or stale for the next write to close.
+            debug_trace.logf("session", "event=sessions_v2_failed_continuation_left_open session={s} err={s}", .{ self.id(), @errorName(err) });
+        };
+    }
+
+    /// `endFailedContinuation`, with `mutex` held. Returns the drop's error.
+    fn endFailedContinuationLocked(self: *Session) !void {
+        var dropped: anyerror!void = {};
         const start = self.givenUpStart();
         if (self.turn_open and self.open_continued) {
             // Dropped as any turn fx leaves out is, with its captures and no
             // marker for the next turn.
             self.dropOpenTurnLocked("failed_continuation") catch |err| {
-                debug_trace.logf("session", "event=sessions_v2_failed_continuation_left_open session={s} err={s}", .{ self.id(), @errorName(err) });
-                self.turn_stale = true;
+                // A drop the close refused leaves a turn that is not stale:
+                // the close marks it, and the next launch continues it.
+                if (err != error.TurnEndHeld) self.turn_stale = true;
+                dropped = err;
             };
         }
         self.trim = if (start.keep_tool_steps != 0 or start.keep_steering != 0)
@@ -3463,6 +3535,7 @@ pub const Session = struct {
             .{};
         debug_trace.logf("session", "event=sessions_v2_given_up_start session={s} keep_from={?d} tool_steps={d} steering={d}", .{ self.id(), start.keep_from_turn, start.keep_tool_steps, start.keep_steering });
         self.giveUpContinuation();
+        return dropped;
     }
 
     /// Ends the continuation without its turn: the stopped turn's number goes
@@ -3917,12 +3990,17 @@ pub const Session = struct {
         var newest_end: ?sm.Body.Interrupted = null;
         var passing: ?u64 = null;
         var stopped: ?sm.Body.Interrupted = null;
+        var stale: StaleRecord = .{};
         var from: sm.From = .end;
         scan: while (true) {
             var page = try self.source().readTo(self.alloc, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
+                if (stale.ended != null) {
+                    if (try stale.read(self, page.arena.allocator(), body)) break :scan;
+                    continue;
+                }
                 if (stopped == null) {
                     if (passing) |turn| {
                         if (body == .turn_started and body.turn_started.turn == turn) passing = null;
@@ -3936,7 +4014,11 @@ pub const Session = struct {
                         }
                         switch (ended.reason) {
                             .crash, .closed => {},
-                            .cancel, .failed => return null,
+                            .cancel, .failed => {
+                                stale.ended = ended;
+                                if (try stale.read(self, page.arena.allocator(), body)) break :scan;
+                                continue;
+                            },
                         }
                         stopped = ended;
                     } else switch (body) {
@@ -3969,6 +4051,15 @@ pub const Session = struct {
             }
             from = .{ .at = page.next orelse break };
         }
+        if (stale.ended) |ended| {
+            // The turn's end wins over a record saved in it: an end that took
+            // the session's lock between a close's save and its mark is a real
+            // end, so the record that save left clean is stale. Nothing
+            // resumes the turn, and no crash is counted
+            // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+            if (stale.record) |record| debug_trace.logf("session", "event=sessions_v2_stale_record_ignored session={s} turn={d} end={t} clean={}", .{ self.id(), ended.turn, ended.reason, recovery_rules.closedCleanly(record) });
+            return null;
+        }
         if (!has_prompt) return null;
         found.yielded = yield_scan.yielded();
         // A close marks the turn, or saves its request clean; a closed
@@ -3979,6 +4070,28 @@ pub const Session = struct {
         found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
         return found;
     }
+
+    /// What `interruptedRequest` reads of a newest turn that ended `cancel`
+    /// or `failed`: the record of its newest record piece, if it holds one.
+    const StaleRecord = struct {
+        ended: ?sm.Body.Interrupted = null,
+        record: ?[32]u8 = null,
+        seen: bool = false,
+
+        /// Reads one line of the ended turn, newest first. True once it
+        /// reached the turn's start.
+        fn read(stale: *StaleRecord, session: *Session, a: Allocator, body: sm.Body) !bool {
+            switch (body) {
+                .turn_started => |started| return started.turn == stale.ended.?.turn,
+                .item => |piece| if (!stale.seen and std.mem.eql(u8, piece.type, recovery_type)) {
+                    stale.seen = true;
+                    stale.record = parseRecoveryRecord(try session.source().pieceData(a, piece));
+                },
+                else => {},
+            }
+            return false;
+        }
+    };
 
     /// See `interruptedRequest`.
     pub const InterruptedRequest = struct {
@@ -4340,12 +4453,13 @@ pub const Session = struct {
     /// held workspace captures go with it, and a continuation it was does not
     /// mark the next turn as one (D98).
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
-        // A failed turn that a host leaves out after a close's save would
-        // end the turn the close left open (`holdUnfinishedEnd`).
-        close_latch.holdWhileClosing("turn_drop");
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        try self.dropOpenTurnLocked(reason);
+        if (builtin.is_test) if (test_before_turn_end_lock) |hook| hook();
+        const result = drop: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            break :drop self.dropOpenTurnLocked(reason);
+        };
+        return holdIfRefused(result);
     }
 
     /// `dropOpenTurn`, with `mutex` held.
@@ -8099,6 +8213,29 @@ const continued_extends_data = "{\"extends\":true}";
 /// A launch reads it as a close, not a death (`interruptedRequest`).
 const closing_type = "turn_closing";
 
+/// Holds the calling thread when the close refused its end of a turn
+/// (`Session.writeHeld`), until the closer ends fx: whatever it would do
+/// next, such as close its session, answer its client, or print the error,
+/// would say the turn ended, which the close left open
+/// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). Call it once
+/// the session's locks are free, so the close can still mark the session.
+/// Outside a close, as in a test that marks a session itself, it returns at
+/// once. Returns `result`.
+fn holdIfRefused(result: anytype) @TypeOf(result) {
+    if (result) |_| {} else |err| {
+        if (err == error.TurnEndHeld) close_latch.holdWhileClosing("turn_end");
+    }
+    return result;
+}
+
+/// Whether `events` end a turn that did not complete: a cancel or a failure,
+/// and every supersede and drop, which close the turn `failed`. A completed
+/// turn ends `turn_committed`, which a close never holds back.
+fn endsTurnUnfinished(events: []const sm.Event) bool {
+    for (events) |event| if (event == .turn_interrupted) return true;
+    return false;
+}
+
 /// Whether a turn ends in the yield marker. Feed its log entries newest
 /// first: the newest item decides, except a model-recovery status or the mark
 /// a close writes into an open turn (`closing_type`), which say nothing of how
@@ -10897,15 +11034,21 @@ fn restoredOf(t: *TestHome, id: []const u8) !Restored {
     return try r.restore(testing.allocator);
 }
 
-/// A `recovery` item holding a record a request saved, clean or not, with
-/// its checksum as `recovery.zig` writes it: the first request's sending phase.
-fn recordItem(a: Allocator, clean: bool) !sm.Event {
+/// A record a request saved, clean or not, with its checksum as
+/// `recovery.zig` writes it: the first request's sending phase.
+fn recordBytes(clean: bool) [32]u8 {
     var record: [32]u8 = @splat(0);
     record[0] = 1;
     record[1] = 1;
     record[2] = @intFromBool(clean);
     record[4] = 1;
     std.mem.writeInt(u32, record[28..32], std.hash.Crc32.hash(record[0..28]), .little);
+    return record;
+}
+
+/// A `recovery` item holding the record of `recordBytes`.
+fn recordItem(a: Allocator, clean: bool) !sm.Event {
+    const record = recordBytes(clean);
     const data = try a.print("{{\"record\":\"{x}\"}}", .{&record});
     return .{ .item = .{ .type = recovery_type, .data = data } };
 }
@@ -15029,7 +15172,150 @@ fn lineCount(manager: *sm.Manager, id: []const u8) !usize {
     return page.entries.len;
 }
 
-test "once a close saved, a turn's cancelled end holds until fx ends, and a completed turn still commits" {
+test "once the close marked the session, an unfinished end is refused and the turn stays open, and a completed turn still commits" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    try s.appendProgress(user, .{}, .{});
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    // `tests/tla/recovery/HeadlessClose.tla` LateEnd: a cancel, a failure,
+    // and a drop after the mark end nothing and write nothing.
+    const before = s.last_seq;
+    try testing.expectError(error.TurnEndHeld, s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, types.ConversationLanguage.default()));
+    try testing.expectError(error.TurnEndHeld, s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .failed } }, types.ConversationLanguage.default()));
+    try testing.expectError(error.TurnEndHeld, s.dropOpenTurn("dropped_failure"));
+    try testing.expect(s.turn_open);
+    try testing.expectEqual(before, s.last_seq);
+    // Finish: a turn that completes after the mark is saved as it is.
+    try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
+    try testing.expect(!s.turn_open);
+}
+
+test "a turn end that the close overtakes before it takes the session's lock is refused" {
+    // The end begins before the close and takes the session's lock only
+    // after the close marked the session, as an end that checked first and
+    // locked second did (`tests/tla/recovery/HeadlessClose.tla`
+    // check_then_lock). The hook runs the close right there, on the writer's
+    // own thread, which does not run the close.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const Close = struct {
+        var marked: usize = 0;
+
+        fn run() void {
+            test_before_turn_end_lock = null;
+            close_latch.close();
+            marked = closeOpenTurns();
+        }
+    };
+    defer close_latch.resetForTest();
+    defer test_before_turn_end_lock = null;
+    for ([_]EndOnThread.End{ .cancel, .failure, .drop }) |end| {
+        close_latch.resetForTest();
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.appendProgress(user, .{}, .{});
+        Close.marked = 0;
+        test_before_turn_end_lock = Close.run;
+        // The refused end holds its thread until fx ends (`holdIfRefused`).
+        var ending = EndOnThread{ .session = s, .end = end };
+        const held = try ending.start();
+        defer ending.finish();
+        try testing.expect(held);
+        try testing.expectEqual(@as(usize, 1), Close.marked);
+        try testing.expect(s.turn_open);
+        try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
+        ending.finish();
+        try testing.expectError(error.TurnEndHeld, ending.result);
+    }
+}
+
+test "a completed turn whose stream is not the open turn's still commits after the close's marks" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    // Before the session's close, which holds after the marks with a turn open.
+    defer close_latch.resetForTest();
+    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 1) }, .{});
+    // As `closer.saveAndStop` runs: the save, then the marks.
+    close_latch.close();
+    close_latch.beginMarks();
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    // `tests/tla/recovery/HeadlessClose.tla` Finish: the completed turn is
+    // saved as it is, with the supersede of the open turn its commit writes
+    // first, so the turn of the user's is not lost.
+    try s.commitTurn(assistantTurn("different prompt", "done"), types.ConversationLanguage.default());
+    try testing.expect(!s.turn_open);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
+    var restored = try s.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const last = restored.history[restored.history.len - 1];
+    try testing.expect(last == .assistant);
+    try testing.expectEqualStrings("different prompt", last.assistant.user.text);
+}
+
+test "a resumed continuation that fails after the close began its marks, before its session's mark, stays open and is marked" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 0) }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer c.close();
+    // Before the session's close, which holds after the marks with a turn open.
+    defer close_latch.resetForTest();
+    var restored = try c.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
+    try c.beginTurn();
+    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    const marks_before = try countItems(t.store.manager, id, closing_type);
+    // As `closer.saveAndStop` runs, with the failure between the begin of
+    // the marks and this session's mark: the refused drop leaves a turn
+    // that is not stale, so the close marks it and the next launch does not
+    // count a death.
+    close_latch.close();
+    close_latch.beginMarks();
+    var ending = EndOnThread{ .session = c, .end = .failed_continuation };
+    try testing.expect(try ending.start());
+    defer ending.finish();
+    try testing.expect(c.turn_open);
+    try testing.expect(!c.turn_stale);
+    // The refused drop holds once the session's lock is free, so the close
+    // still marks the session.
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+    try testing.expectEqual(marks_before + 1, try countItems(t.store.manager, id, closing_type));
+    ending.finish();
+    try ending.result;
+}
+
+test "after the close's marks, closing a session whose turn is open holds and writes nothing" {
     close_latch.resetForTest();
     defer close_latch.resetForTest();
     var t: TestHome = undefined;
@@ -15037,42 +15323,227 @@ test "once a close saved, a turn's cancelled end holds until fx ends, and a comp
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    defer s.close();
-    try commitPrompt(s, "before");
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // As `closer.saveAndStop` runs: the save, then the marks.
     close_latch.close();
-    // `tests/tla/recovery/HeadlessClose.tla` Finish: a turn that completes
-    // after the save is saved as it is.
-    const before_completed = s.last_seq;
-    try commitPrompt(s, "completed after the save");
-    try testing.expect(s.last_seq > before_completed);
-
-    // LateEnd: a cancel after the save ends nothing.
-    const Cancelled = struct {
+    close_latch.beginMarks();
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    const lines_before = try lineCount(t.store.manager, id);
+    // A host that goes on after a refused end closes its session. The
+    // handle's close would end the turn `closed`, so it holds.
+    const Closing = struct {
         session: *Session,
-        failure: ?anyerror = null,
         returned: std.atomic.Value(bool) = .init(false),
-        fn run(self: *@This()) void {
-            self.session.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("cancelled after the save") }, .terminal_reason = .cancelled } }, types.ConversationLanguage.default()) catch |err| {
-                self.failure = err;
-            };
+
+        fn close(self: *@This()) void {
+            self.session.close();
             self.returned.store(true, .seq_cst);
         }
     };
-    var cancelled = Cancelled{ .session = s };
-    const before_cancelled = s.last_seq;
-    const thread = try std.Thread.spawn(.{}, Cancelled.run, .{&cancelled});
-    while (close_latch.heldForTest() == 0) {
+    var closing = Closing{ .session = s };
+    const host = try std.Thread.spawn(.{}, Closing.close, .{&closing});
+    while (close_latch.heldForTest() == 0 and !closing.returned.load(.seq_cst)) {
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
     }
-    const returned_while_closing = cancelled.returned.load(.seq_cst);
-    const seq_while_closing = s.last_seq;
-    // Ends the hold, as only a test can, so the commit goes on.
+    const returned_while_closing = closing.returned.load(.seq_cst);
+    const lines_while_held = try lineCount(t.store.manager, id);
+    // Ends the hold, as only a test can, so the close goes on.
     close_latch.resetForTest();
-    thread.join();
+    host.join();
     try testing.expect(!returned_while_closing);
-    try testing.expectEqual(before_cancelled, seq_while_closing);
-    try testing.expectEqual(@as(?anyerror, null), cancelled.failure);
+    try testing.expectEqual(lines_before, lines_while_held);
+}
+
+test "a session the close's marks skip still refuses an unfinished end: one busy past the close's wait, and one whose turn starts later" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const io = io_mod.getIo();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const busy = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer busy.close();
+    try busy.appendProgress(user, .{}, .{});
+    const later = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer later.close();
+    // Before the sessions' close, which holds after the marks with a turn open.
+    defer close_latch.resetForTest();
+    // A writer on its own thread holds the busy session's write lock past
+    // the close's wait, so the close cannot mark it.
+    const Holder = struct {
+        lock: *std.Io.Mutex,
+        locked_ready: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn hold(self: *@This()) void {
+            self.lock.lockUncancelable(io_mod.getIo());
+            self.locked_ready.set(io_mod.getIo());
+            self.release.waitUncancelable(io_mod.getIo());
+            self.lock.unlock(io_mod.getIo());
+        }
+    };
+    var holder = Holder{ .lock = &busy.host.write_lock };
+    const thread = try std.Thread.spawn(.{}, Holder.hold, .{&holder});
+    holder.locked_ready.waitUncancelable(io);
+    // As `closer.saveAndStop` runs: the save, then the marks.
+    close_latch.close();
+    close_latch.beginMarks();
+    const marked = closeOpenTurns();
+    holder.release.set(io);
+    thread.join();
+    try testing.expectEqual(@as(usize, 0), marked);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, busy.id(), closing_type));
+    var cancelling = EndOnThread{ .session = busy, .end = .cancel };
+    try testing.expect(try cancelling.start());
+    defer cancelling.finish();
+    try testing.expect(busy.turn_open);
+    // The other session had no open turn to mark. A turn it starts after the
+    // marks does not end unfinished either.
+    try later.appendProgress(user, .{}, .{});
+    var dropping = EndOnThread{ .session = later, .end = .drop };
+    try testing.expect(try dropping.start());
+    defer dropping.finish();
+    try testing.expect(later.turn_open);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, later.id(), superseded_type));
+    cancelling.finish();
+    dropping.finish();
+    try testing.expectError(error.TurnEndHeld, cancelling.result);
+    try testing.expectError(error.TurnEndHeld, dropping.result);
+}
+
+test "a turn end and the close's mark race: one comes first under the session's lock, never both" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const Race = struct {
+        session: *Session,
+        go: std.atomic.Value(bool) = .init(false),
+        ended: anyerror!void = {},
+        marked: usize = 0,
+
+        fn waitForGo(self: *@This()) void {
+            while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        }
+
+        fn end(self: *@This()) void {
+            self.waitForGo();
+            self.ended = self.session.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("work") }, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
+        }
+
+        fn close(self: *@This()) void {
+            self.waitForGo();
+            self.marked = closeOpenTurns();
+        }
+    };
+    const rounds = 40;
+    for (0..rounds) |_| {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+        var race = Race{ .session = s };
+        const ender = try std.Thread.spawn(.{}, Race.end, .{&race});
+        const closer_thread = try std.Thread.spawn(.{}, Race.close, .{&race});
+        race.go.store(true, .release);
+        ender.join();
+        closer_thread.join();
+        const marks = try countItems(t.store.manager, s.id(), closing_type);
+        if (race.marked == 1) {
+            // The close came first: the end was refused, and the turn stays open.
+            try testing.expectError(error.TurnEndHeld, race.ended);
+            try testing.expect(s.turn_open);
+            try testing.expectEqual(@as(usize, 1), marks);
+        } else {
+            // The end came first and stands; the close found no open turn.
+            try race.ended;
+            try testing.expect(!s.turn_open);
+            try testing.expectEqual(@as(usize, 0), marks);
+        }
+    }
+}
+
+test "a turn that ends between the close's save and its mark keeps its end, and the next launch ignores the stale clean record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    const trace_path = try std.Io.Dir.path.join(testing.allocator, &.{ root, "session-trace.log" });
+    defer testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(testing.allocator, trace_path, "session");
+
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    // The close's save: the request in flight, marked clean
+    // (`RequestRecovery.closeActive`).
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = recordBytes(true) } });
+    // A cancel takes the session's lock before the close's mark: it is a
+    // real end, and it stands (`tests/tla/recovery/HeadlessClose.tla`
+    // CloseResumes, its early end). The mark then finds no open turn.
+    try s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
+    try testing.expectEqual(@as(usize, 0), closeOpenTurns());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    // The next launch: the turn's end wins. Nothing continues the turn, so
+    // no crash is counted either, and the clean record is passed over.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    try testing.expect((try r.interruptedRequest()) == null);
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(testing.allocator, &trace_file, 1 << 20);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_stale_record_ignored") != null);
+    try testing.expect(std.mem.find(u8, trace, "end=cancel clean=true") != null);
+}
+
+test "a resumed continuation that fails after the close's mark is not dropped: the turn stays open" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 0) }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try c.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
+    try c.beginTurn();
+    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    // The first launch's own close marked its turn already.
+    const marks_before = try countItems(t.store.manager, id, closing_type);
+    try testing.expectEqual(@as(usize, 1), closeOpenTurns());
+    // Its commit failed after the mark, as an ACP prompt's can
+    // (`returnStoppedTurn`): the drop is refused, so the turn the close
+    // marked stays open (`tests/tla/recovery/HeadlessClose.tla`
+    // failed_end_skips_check).
+    c.endFailedContinuation();
+    try testing.expect(c.turn_open);
+    c.close();
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+    try testing.expectEqual(marks_before + 1, try countItems(t.store.manager, id, closing_type));
 }
 
 test "fork points list every turn's prompt, an interrupted one included (D58)" {
@@ -21866,6 +22337,56 @@ var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void =
 /// Tests only: runs in `Session.close` and `dropImport` as the handle is about
 /// to close, where the closer on another thread can run.
 var test_handle_closing: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+
+/// Tests only: runs on the writing thread as a turn end is about to take the
+/// session's lock, so a test can run the close right there.
+var test_before_turn_end_lock: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+
+/// Tests only: a turn's end on a thread of its own, so a test can see it hold
+/// once the close refused it (`holdIfRefused`), and then end the hold.
+const EndOnThread = struct {
+    session: *Session,
+    end: End,
+    result: anyerror!void = {},
+    returned: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    const End = enum { cancel, failure, drop, failed_continuation };
+
+    fn run(self: *EndOnThread) void {
+        const user: types.UserTurn = .{ .text = @constCast("work") };
+        const language = types.ConversationLanguage.default();
+        self.result = switch (self.end) {
+            .cancel => self.session.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, language),
+            .failure => self.session.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .failed } }, language),
+            .drop => self.session.dropOpenTurn("dropped_failure"),
+            .failed_continuation => continuation: {
+                self.session.endFailedContinuation();
+                break :continuation {};
+            },
+        };
+        self.returned.store(true, .seq_cst);
+    }
+
+    /// Starts the end and waits until it holds or returns. True when it holds.
+    fn start(self: *EndOnThread) !bool {
+        const held_before = close_latch.heldForTest();
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        while (close_latch.heldForTest() == held_before and !self.returned.load(.seq_cst)) {
+            // A failed yield only makes this wait look again sooner.
+            std.Thread.yield() catch {};
+        }
+        return !self.returned.load(.seq_cst);
+    }
+
+    /// Ends every hold, as only a test can, and waits for the end, whose
+    /// result is then in `result`. A second call does nothing more.
+    fn finish(self: *EndOnThread) void {
+        close_latch.resetForTest();
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+    }
+};
 
 test "eb03: recordInputAccepted assigns ids across reopen without reading old records and stays unique before turn 1" {
     var t: TestHome = undefined;

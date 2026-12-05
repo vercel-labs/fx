@@ -177,6 +177,9 @@ jobs:
       - name: Check request door boundary
         run: ./scripts/check-request-door-boundary.sh
 
+      - name: Check session log writer boundary
+        run: ./scripts/check-session-log-writer-boundary.sh
+
       - name: Check process door boundary
         run: ./scripts/check-process-door-boundary.sh
 
@@ -1754,6 +1757,7 @@ jobs:
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
             scripts/check-request-door-boundary.sh
+            scripts/check-session-log-writer-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh
