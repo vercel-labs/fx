@@ -45,6 +45,11 @@ pub const Draw = struct {
     lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void,
     command_output: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, stream: command_output_content.Stream, bytes: []const u8) anyerror!void,
     command_output_complete: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId) anyerror!void,
+    /// A running MCP tool's progress text, which the TUI words as its row.
+    mcp_progress: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, text: []const u8) anyerror!void,
+    /// A web fetch's or search's progress, which the TUI words as its row.
+    web_fetch_progress: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, progress: types.WebFetchProgress) anyerror!void,
+    web_search_progress: *const fn (ctx: *anyopaque, id: types.ToolLifecycleId, progress: types.WebSearchProgress) anyerror!void,
     words: agent_tool_presentation.RowWords,
     registry: tool_dispatch.Registry,
 };
@@ -149,6 +154,7 @@ pub const Reader = struct {
             .output_complete => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (boolOf(output.get("complete"))) {
                 return draw.command_output_complete(draw.ctx, note.id);
             },
+            // Pinned by tests; drawn in the next change.
             .preview, .mcp_progress, .web_progress => {},
         }
     }
@@ -558,6 +564,9 @@ const Recorder = struct {
             .lifecycle = lifecycle,
             .command_output = commandOutput,
             .command_output_complete = outputComplete,
+            .mcp_progress = mcpProgress,
+            .web_fetch_progress = webFetchProgress,
+            .web_search_progress = webSearchProgress,
             .words = .{ .ctx = self, .describe_active = describeActive, .describe_completed = describeCompleted, .describe_denied = describeDenied },
             .registry = .{ .tools = test_tools[0..] },
         };
@@ -588,6 +597,24 @@ const Recorder = struct {
 
     fn outputComplete(ctx: *anyopaque, id: types.ToolLifecycleId) anyerror!void {
         try of(ctx).add("output_complete {s}", .{id.call_id});
+    }
+
+    fn mcpProgress(ctx: *anyopaque, id: types.ToolLifecycleId, text: []const u8) anyerror!void {
+        try of(ctx).add("mcp_progress {s} {s}", .{ id.call_id, text });
+    }
+
+    fn webFetchProgress(ctx: *anyopaque, id: types.ToolLifecycleId, progress: types.WebFetchProgress) anyerror!void {
+        switch (progress) {
+            .fetching => |url| try of(ctx).add("fetch_progress {s} fetching {s}", .{ id.call_id, url }),
+            .converting => |url| try of(ctx).add("fetch_progress {s} converting {s}", .{ id.call_id, url }),
+        }
+    }
+
+    fn webSearchProgress(ctx: *anyopaque, id: types.ToolLifecycleId, progress: types.WebSearchProgress) anyerror!void {
+        switch (progress) {
+            .query_started => |query| try of(ctx).add("search_progress {s} searching {s}", .{ id.call_id, query }),
+            .results_received => |received| try of(ctx).add("search_progress {s} results {s} {d}", .{ id.call_id, received.query, received.result_count }),
+        }
     }
 
     fn describeActive(_: *anyopaque, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) anyerror![]const u8 {
@@ -724,4 +751,60 @@ test "a message the reader cannot read is counted and draws nothing" {
     reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .terminal, .id = .{ .turn_id = 7, .call_id = "c1" } }, "session/update", "{\"sessionId\":\"tui\",\"update\":{");
     try std.testing.expectEqual(@as(usize, 1), reader.dropped);
     try std.testing.expectEqual(@as(usize, 0), recorder.lines.items.len);
+}
+
+test "a subagent call's preview draws the row core words before the call's end" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "ghost" };
+    const args = "{\"request\":{\"action\":\"stop\",\"agent\":\"ghost1\"}}";
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = args }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call","toolCallId":"ghost","name":"subagent","title":"Stopping","kind":"other","status":"pending","rawInput":{"request":{"action":"stop","agent":"ghost1"}},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .preview, .id = id }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"ghost","_meta":{"sh.fx/toolCall":{"preview":{"kind":"failed","errorCode":"child_busy","subagent":{"ok":false}}}}}
+    ));
+    const expected = try agent_tool_presentation.subagentPreviewRow(recorder.draw().words, arena, .{
+        .call = .{ .id = "ghost", .name = "subagent", .arguments_json = args },
+        .activity_kind = .subagent,
+        .kind = .failed,
+        .facts = .{ .subagent = .{ .ok = false } },
+        .result_text = "{\"ok\":false,\"error_code\":\"child_busy\"}",
+    });
+    try std.testing.expectEqual(@as(usize, 3), recorder.lines.items.len);
+    try std.testing.expectEqualStrings(try arena.print("progress ghost {s}", .{expected}), recorder.lines.items[2]);
+    // The call is still open until its end.
+    try std.testing.expectEqual(@as(usize, 1), reader.openCards());
+}
+
+test "an MCP tool's and a web call's progress draw through the TUI's own rows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    const mcp: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "mcp" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .mcp_progress, .id = mcp }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"mcp","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"halfway there"}}]}
+    ));
+    const fetch: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "fetch" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .web_progress, .id = fetch }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"fetch","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .web_progress, .id = fetch }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"fetch","_meta":{"sh.fx/toolCall":{"progress":{"phase":"converting","url":"https://example.com/docs"}}}}
+    ));
+    const search: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = "search" };
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .web_progress, .id = search }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"search","_meta":{"sh.fx/toolCall":{"progress":{"phase":"resultsReceived","query":"zig 0.17","results":4}}}}
+    ));
+    try std.testing.expectEqual(@as(usize, 3), recorder.lines.items.len);
+    try std.testing.expectEqualStrings("mcp_progress mcp halfway there", recorder.lines.items[0]);
+    try std.testing.expectEqualStrings("fetch_progress fetch converting https://example.com/docs", recorder.lines.items[1]);
+    try std.testing.expectEqualStrings("search_progress search results zig 0.17 4", recorder.lines.items[2]);
 }
