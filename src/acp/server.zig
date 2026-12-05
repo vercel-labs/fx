@@ -5188,6 +5188,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 /// request gives up the wait the same way: the request has done its work,
 /// such as opening a chat, so its reply goes out with the catalog fx has.
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
+    if (comptime host_target.is_wasm) return;
+    if (state.cfg.minimalKernel()) return;
     // Not the session's own cancel flag: restoring the same session can leave
     // it set.
     var watch = inputWatch(state);
@@ -5248,6 +5250,8 @@ pub fn sessionCatalogRequest(state: *const ServerState, cancel_flag: ?*std.atomi
 /// Whether the server's catalog may change now: not while a subagent works,
 /// as `refreshModelCatalogForOptions` says.
 pub fn mayRefreshCatalog(state: *const ServerState) bool {
+    // libfx starts no subagent host, and its build leaves the check out.
+    if (!state.cfg.allowsNativeTools()) return true;
     const subagents = state.subagent_host orelse return true;
     return subagents.quiet();
 }
