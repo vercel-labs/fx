@@ -47,7 +47,9 @@ DECLARATION = re.compile(r"\bfn\s+$")
 TOP_LEVEL = re.compile(r"[A-Za-z_@]")
 TEST = re.compile(r"test\b")
 NAMED = re.compile(r"(pub\s+)?(?:(?:inline|noinline|export|extern|threadlocal)\s+)*(?:fn|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)")
-NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A name after a dot is a field or a method, such as `child.wait()`, and
+# never the top-level declaration of that name.
+NAME = re.compile(r"(?<![.\w@])[A-Za-z_][A-Za-z0-9_]*")
 
 
 @dataclass

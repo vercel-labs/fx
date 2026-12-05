@@ -88,6 +88,16 @@ class TreeTests(unittest.TestCase):
         self.write("src/a.zig", 'const std = @import("std");\n\npub fn pause(io: std.Io) void {\n    io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\n\ntest "t" {\n    pause(std.testing.io);\n}\n')
         self.assertEqual(sleeps.sleeps(self.root), {})
 
+    def test_a_field_of_the_same_name_is_not_a_use(self) -> None:
+        # Production code calls a method named `wait`; the top-level `wait`
+        # that only a test uses is still test code.
+        self.write(
+            "src/a.zig",
+            'const std = @import("std");\n\npub fn run(child: *std.process.Child, io: std.Io) void {\n    _ = child.wait(io) catch {};\n}\n\n'
+            'fn wait(io: std.Io) void {\n    io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\n\ntest "t" {\n    wait(std.testing.io);\n}\n',
+        )
+        self.assertEqual(sleeps.sleeps(self.root), {"src/a.zig": [8]})
+
     def test_counts_that_match_the_baseline_pass(self) -> None:
         self.write("src/a.zig", COUNTED)
         self.baseline({"src/a.zig": 4})

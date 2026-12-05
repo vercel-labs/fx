@@ -10366,7 +10366,7 @@ fn waitForActiveWork(runtime: *Runtime, arena: Allocator, child_id: []const u8, 
 }
 
 /// How long a test waits for a subagent host to go quiet.
-pub const quiet_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+const quiet_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
 /// Waits, in a test, until no child of `runtime` works and no message waits
 /// for one, at most `quiet_wait_limit`, and says so when it ran out. Every
