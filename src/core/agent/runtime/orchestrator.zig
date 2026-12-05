@@ -7459,8 +7459,6 @@ fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_clo
     return finalization.state == .open and finalization.turn_saved and !request_closed;
 }
 
-/// Whether a failed write, or one another fx now owns, is why the turn
-/// ended, so another write to end it cannot land either.
 /// The error a failed turn reports when the write that ends it fails too.
 /// After `SessionPersistenceUncertain` the session takes no more writes
 /// (D40), so that write can only fail with the fault the session keeps, and
@@ -7477,6 +7475,8 @@ fn errorAfterFailedFinish(deps: *const AgentRuntimeDeps, ctx: TraceContext, err:
     return finish_err;
 }
 
+/// Whether a failed write, or one another fx now owns, is why the turn
+/// ended, so another write to end it cannot land either.
 pub fn sessionWriteFailure(err: anyerror) bool {
     return switch (err) {
         error.OutOfMemory,
