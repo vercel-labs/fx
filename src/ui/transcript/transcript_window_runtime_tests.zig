@@ -99,6 +99,8 @@ fn commitStableFrame(alloc: Allocator, runtime: *TranscriptRuntime) !void {
     const owned_flow = try alloc.dupe(u8, flow.bytes);
     errdefer alloc.free(owned_flow);
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .selection = prepared.selection,
         .visual_offset = total,
         .history_visual_offset = 0,
@@ -148,6 +150,11 @@ fn transcriptFrame(
     var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &flow, .{ .top = 1, .bottom = 20 });
     defer prepared.deinit(alloc);
     var transition: runtime_mod.TranscriptTransition = .{
+        .history_settle_pending = false,
+        .recovery_tracks_semantic_progress = false,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
         .scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(24, 1),
         .document_append = .{},
         .materialized_without_append = .{},
