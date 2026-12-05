@@ -109,6 +109,18 @@ function cleanupLive(): void {
 }
 afterEach(cleanupLive);
 
+// A withWorld whose home afterEach already removed belongs to a test that
+// timed out. It ends there: it checks no trace, and it never settles, so
+// nothing reaches the test Bun already ended. A test can wait for that point.
+let onAbandoned: (name: string) => void = () => {};
+function abandon(name: string): Promise<never> {
+  onAbandoned(name);
+  return new Promise<never>(() => {});
+}
+afterEach(() => {
+  onAbandoned = () => {};
+});
+
 async function withWorld(
   name: string,
   opts: Omit<WorldOptions, "home">,
@@ -124,14 +136,21 @@ async function withWorld(
     live.set(home, world);
     let authExistsAtEnd = false;
     let diskAtEnd: ReturnType<typeof readGoogleAuthDisk> = null;
+    let bodyFailure: { error: unknown } | null = null;
     try {
       await fn(world);
       authExistsAtEnd = existsSync(googleAuthPath(home));
       diskAtEnd = readGoogleAuthDisk(home);
+    } catch (error) {
+      bodyFailure = { error };
     } finally {
       world.stop();
-      if (live.has(home)) live.set(home, null);
     }
+    // afterEach stopped the world, which let the body end, returning or
+    // throwing.
+    if (!live.has(home)) return abandon(name);
+    live.set(home, null);
+    if (bodyFailure) throw bodyFailure.error;
     const seed: SeedLoginOptions = opts.seed ?? {};
     const initAccess = seed.accessGen ?? 0;
     const initRefresh = seed.refreshGen ?? 0;
@@ -154,23 +173,51 @@ async function withWorld(
   }
 }
 
-// Bun cannot keep a test that times out on purpose, so this one does what Bun
-// does after a timeout: it calls the afterEach cleanup while withWorld's body
-// still waits.
-test("the cleanup after a timed-out withWorld stops its world and removes its home", async () => {
-  const started = Promise.withResolvers<FakeGoogleWorld>();
-  const release = Promise.withResolvers<void>();
-  const run = withWorld("held-for-timeout", {}, { procs: [] }, async (world) => {
-    started.resolve(world);
-    await release.promise;
-    throw new Error("released after the cleanup");
+// Bun cannot keep a test that times out on purpose, so these do what Bun does
+// after a timeout: they call the afterEach cleanup while withWorld's body still
+// waits. The stop lets the body end, and withWorld must then end without a
+// trace check, whether the body returns or throws.
+for (const ending of ["returns", "throws"] as const) {
+  test(`the cleanup after a timed-out withWorld stops its world, removes its home, and ends the run when its body ${ending}`, async () => {
+    const name = `abandoned-body-${ending}`;
+    const started = Promise.withResolvers<FakeGoogleWorld>();
+    const release = Promise.withResolvers<void>();
+    const abandoned = Promise.withResolvers<string>();
+    onAbandoned = abandoned.resolve;
+    let settled = "";
+    try {
+      withWorld(name, {}, { procs: [] }, async (world) => {
+        started.resolve(world);
+        await release.promise;
+        if (ending === "throws") throw new Error("released after the cleanup");
+      }).then(() => (settled = "resolved"), () => (settled = "rejected"));
+      const world = await started.promise;
+      try {
+        cleanupLive();
+        expect(await fetch(world.baseUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
+        expect(existsSync(world.home)).toBe(false);
+      } finally {
+        release.resolve();
+      }
+      expect(await abandoned.promise).toBe(name);
+      // A run that settled would have run its callbacks before this
+      // macrotask, since a promise settles in microtasks.
+      await new Promise<void>((done) => setImmediate(done));
+      expect({ settled, traced: runs.has(name) }).toEqual({ settled: "", traced: false });
+    } finally {
+      onAbandoned = () => {};
+    }
   });
-  const world = await started.promise;
-  cleanupLive();
-  expect(await fetch(world.baseUrl).then(() => "LISTENING", () => "CLOSED")).toBe("CLOSED");
-  expect(existsSync(world.home)).toBe(false);
-  release.resolve();
-  await expect(run).rejects.toThrow("released after the cleanup");
+}
+
+test("a withWorld body that throws with no timeout rejects with its own error and removes its home", async () => {
+  let home = "";
+  const run = withWorld("body-throws", {}, { procs: [] }, async (world) => {
+    home = world.home;
+    throw new Error("the body failed");
+  });
+  await expect(run).rejects.toThrow("the body failed");
+  expect({ homeExists: existsSync(home), live: live.has(home), traced: runs.has("body-throws") }).toEqual({ homeExists: false, live: false, traced: false });
 });
 
 test("the cleanup removes every home and stops every world, also when a world's stop throws", async () => {
