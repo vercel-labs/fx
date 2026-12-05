@@ -614,6 +614,12 @@ pub const Store = struct {
     pub fn closedName(self: Store, alloc: Allocator, child_id: []const u8) !?[]u8 {
         return self.children.closedName(alloc, child_id);
     }
+
+    /// The children the first load left out, once, as
+    /// `V2Children.takeUnread` gives them. Hold the lock, as for a load.
+    pub fn takeUnread(self: Store, alloc: Allocator) ![]Unread {
+        return self.children.takeUnread(alloc);
+    }
 };
 
 /// A parent's children in its v2 log (D22). The log is the record, and this
@@ -631,6 +637,9 @@ pub const V2Children = struct {
     /// Guards `registry` and `seeds`, so an unlocked load never sees a swap.
     state: std.Io.Mutex = .init,
     registry: ?Registry = null,
+    /// The children the first load left out (`Unread`), until
+    /// `takeUnread` takes them. Guarded by `state`.
+    unread: std.ArrayList(Unread) = .empty,
     /// Settings for children with no log yet, from their admission; taken
     /// when their work first opens them (D34). Keys and models owned.
     seeds: collections.StringArrayMap(ChildSeed) = .empty,
@@ -646,6 +655,8 @@ pub const V2Children = struct {
 
     pub fn deinit(self: *V2Children) void {
         if (self.registry) |*registry| registry.deinit(self.alloc);
+        for (self.unread.items) |child| child.deinit(self.alloc);
+        self.unread.deinit(self.alloc);
         for (self.seeds.keys(), self.seeds.values()) |key, seed| {
             self.alloc.free(key);
             self.alloc.free(seed.preferences.model);
@@ -765,9 +776,40 @@ pub const V2Children = struct {
         if (self.registry == null) {
             const children = try self.parent.children(self.alloc);
             defer session_adapter.freeChildren(self.alloc, children);
-            self.registry = try registryFromChildren(self.alloc, self.parent.id(), children);
+            var unread: std.ArrayList(Unread) = .empty;
+            defer {
+                for (unread.items) |child| child.deinit(self.alloc);
+                unread.deinit(self.alloc);
+            }
+            const registry = try registryFromChildren(self.alloc, self.parent.id(), children, &unread);
+            self.registry = registry;
+            std.mem.swap(std.ArrayList(Unread), &self.unread, &unread);
         }
         return &self.registry.?;
+    }
+
+    /// The children the first load left out, once: a later call gives none.
+    /// Loads the registry when nothing has yet. `alloc` owns the result;
+    /// free it with `freeUnread`.
+    fn takeUnread(self: *V2Children, alloc: Allocator) ![]Unread {
+        self.state.lockUncancelable(io_mod.getIo());
+        defer self.state.unlock(io_mod.getIo());
+        _ = try self.currentLocked();
+        const taken = try alloc.alloc(Unread, self.unread.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (taken[0..built]) |child| child.deinit(alloc);
+            alloc.free(taken);
+        }
+        for (self.unread.items) |child| {
+            const id = try alloc.dupe(u8, child.id);
+            errdefer alloc.free(id);
+            taken[built] = .{ .id = id, .agent = if (child.agent) |name| try alloc.dupe(u8, name) else null };
+            built += 1;
+        }
+        for (self.unread.items) |child| child.deinit(self.alloc);
+        self.unread.clearRetainingCapacity();
+        return taken;
     }
 };
 
@@ -830,15 +872,13 @@ pub const TestParent = struct {
 
 /// fx's data on a `child_spawned` line: who the child is and which request
 /// started the work. Every spawn repeats it, since the fold keeps the newest.
-/// `agent` and `by`, which fx writes only as JSON strings, read only from
-/// one, as `foldedName` and `spawnStartedBy` read them (`json_decode.Text`).
-/// `purpose` is the text a model or an older session gave, and `std.json`
-/// writes bytes that are not UTF-8 as an array of numbers, so it reads both
-/// and its reader checks it.
-/// Every field but `purpose` reads only from a JSON string: fx writes each as
-/// one (names, tags, ids, a hex digest, and the user's words and context,
-/// which are UTF-8). A field saved as an array of numbers makes the line one
-/// this fx can't read, as a number there would.
+/// A name, a tag, an id or the hex digest reads only from a JSON string
+/// (`json_decode.Text`), as `foldedName` and `spawnStartedBy` read them: fx
+/// checks each before it writes it, so it is always a string there, and an
+/// array of numbers makes the line one this fx can't read, as a number would.
+/// Free text (`purpose` and the user's words and context) reads from a string
+/// or from an array of numbers, since `std.json` writes text that is not
+/// UTF-8 that way, and a line fx wrote must read back.
 const SpawnData = struct {
     /// A named child's name; null for a one-off.
     agent: ?json_decode.Text = null,
@@ -867,8 +907,10 @@ const SpawnData = struct {
     /// A string, so a mode a later fx wrote still parses: `savedAdmission`
     /// converts it and gives none for a mode this fx does not know.
     permission_mode: ?json_decode.Text = null,
-    root_user_intent_context: ?json_decode.Text = null,
-    root_user_messages: ?[]const json_decode.Text = null,
+    /// The user's words and their context, as the work's admission had them.
+    /// Any text, as `purpose` is.
+    root_user_intent_context: ?[]const u8 = null,
+    root_user_messages: ?[]const []const u8 = null,
     root_user_evidence_complete: ?bool = null,
 };
 
@@ -1521,9 +1563,9 @@ test "a spawn line saves a work's admission and what it continues, and a folded 
     const spawn = try std.json.parseFromSliceLeaky(SpawnData, arena, line, .{});
     try std.testing.expectEqualStrings("work-1", spawn.replaces.?.text);
     try std.testing.expectEqualStrings("ask", spawn.permission_mode.?.text);
-    try std.testing.expectEqualStrings("ship it", spawn.root_user_intent_context.?.text);
+    try std.testing.expectEqualStrings("ship it", spawn.root_user_intent_context.?);
     try std.testing.expectEqual(@as(usize, 2), spawn.root_user_messages.?.len);
-    try std.testing.expectEqualStrings("then review", spawn.root_user_messages.?[1].text);
+    try std.testing.expectEqualStrings("then review", spawn.root_user_messages.?[1]);
     try std.testing.expect(spawn.root_user_evidence_complete.?);
 
     const folded: session_adapter.Child = .{
@@ -1543,6 +1585,47 @@ test "a spawn line saves a work's admission and what it continues, and a folded 
     try std.testing.expectEqualStrings("ship it", admission.root_user_intent_context);
     try std.testing.expectEqual(@as(usize, 2), admission.root_user_messages.len);
     try std.testing.expectEqualStrings("fix the bug", admission.root_user_messages[0]);
+    try std.testing.expect(admission.root_user_evidence_complete);
+}
+
+test "a spawn line fx writes with the user's words that are not UTF-8 folds back with the same words" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A request cut inside a character and context with a stray byte, which
+    // `std.json` writes as arrays of numbers.
+    var messages = [_][]u8{ @constCast("caf\xc3"), @constCast("then review") };
+    const work: ActiveWork = .{
+        .id = @constCast("work-2"),
+        .message = @constCast("review"),
+        .root_user_intent_context = @constCast("ship \xff it"),
+        .root_user_messages = &messages,
+        .root_user_evidence_complete = true,
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    const line = try spawnData(arena, "reviewer", text_utils.repeat("ab", 32), null, .final, .parent, null, null, work);
+    try std.testing.expect(std.mem.find(u8, line, "\"root_user_messages\":[[99,97,102,195],\"then review\"]") != null);
+    try std.testing.expect(std.mem.find(u8, line, "\"root_user_intent_context\":[115,104,105,112,32,255,32,105,116]") != null);
+    const folded: session_adapter.Child = .{
+        .id = @constCast("01J00000000000000000000001"),
+        .work_id = @constCast("work-2"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = @constCast(line),
+        .finish_data = null,
+        .seq = 2,
+    };
+    var child = try childFromFolded(alloc, folded);
+    defer child.deinit(alloc);
+    try std.testing.expectEqualStrings("reviewer", child.agentName().?);
+    const admission = child.last_admission.?;
+    try std.testing.expectEqual(types.PermissionMode.ask, admission.permission_mode);
+    try std.testing.expectEqualStrings("ship \xff it", admission.root_user_intent_context);
+    try std.testing.expectEqual(@as(usize, 2), admission.root_user_messages.len);
+    try std.testing.expectEqualStrings("caf\xc3", admission.root_user_messages[0]);
+    try std.testing.expectEqualStrings("then review", admission.root_user_messages[1]);
     try std.testing.expect(admission.root_user_evidence_complete);
 }
 
@@ -1631,7 +1714,7 @@ test "a spawn line that would not fit the session leaves out the root requests, 
     try std.testing.expect(without_requests.len <= session_adapter.max_child_data_bytes);
     const cut = try json_decode.parseFromSliceLeaky(SpawnData, arena, without_requests, .{ .ignore_unknown_fields = true });
     try std.testing.expectEqualStrings("ask", cut.permission_mode.?.text);
-    try std.testing.expectEqualStrings("ship it", cut.root_user_intent_context.?.text);
+    try std.testing.expectEqualStrings("ship it", cut.root_user_intent_context.?);
     try std.testing.expect(cut.root_user_messages == null);
     try std.testing.expect(!cut.root_user_evidence_complete.?);
 
@@ -1723,11 +1806,33 @@ fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter
     }
 }
 
+/// A child its parent's log lists whose saved lines this fx can't read: they
+/// are not what fx writes, so another program or a broken disk changed them.
+/// The registry leaves it out alone, so the parent keeps every other child,
+/// and its own log stays on disk.
+pub const Unread = struct {
+    id: []u8,
+    /// The name its spawn line gives, when that much reads (`foldedName`).
+    agent: ?[]u8,
+
+    pub fn deinit(self: Unread, alloc: Allocator) void {
+        alloc.free(self.id);
+        if (self.agent) |name| alloc.free(name);
+    }
+};
+
+pub fn freeUnread(alloc: Allocator, unread: []const Unread) void {
+    for (unread) |child| child.deinit(alloc);
+    alloc.free(unread);
+}
+
 /// Pure: the registry a v2 parent's folded children describe. The
 /// manager's reopen repair has finished every open item, so an open one
-/// here means another writer and is refused. Instructions live in each
-/// child's own `prefs` (D34), read when its work runs.
-fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const session_adapter.Child) !Registry {
+/// here means another writer and is refused. A child whose saved lines
+/// this fx can't read is left out and added to `unread`, which `alloc`
+/// owns. Instructions live in each child's own `prefs` (D34), read when
+/// its work runs.
+fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const session_adapter.Child, unread: *std.ArrayList(Unread)) !Registry {
     var registry = try Registry.init(alloc, parent_id);
     errdefer registry.deinit(alloc);
     // A closed child is gone for good: it is neither listed nor counted.
@@ -1740,19 +1845,39 @@ fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const
     if (open > max_children) return error.StateTooLarge;
     registry.generation = generation;
     if (open == 0) return registry;
-    const children = try alloc.alloc(Child, open);
-    var built: usize = 0;
+    var children: std.ArrayList(Child) = try .initCapacity(alloc, open);
     errdefer {
-        for (children[0..built]) |*child| child.deinit(alloc);
-        alloc.free(children);
+        for (children.items) |*child| child.deinit(alloc);
+        children.deinit(alloc);
     }
     for (folded) |entry| {
         if (foldedClosed(entry)) continue;
-        children[built] = try childFromFolded(alloc, entry);
-        built += 1;
+        if (entry.open) return error.InvalidState;
+        const child = childFromFolded(alloc, entry) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try leaveOut(alloc, unread, entry, err);
+                continue;
+            },
+        };
+        children.appendAssumeCapacity(child);
     }
-    registry.children = children;
+    registry.children = try children.toOwnedSlice(alloc);
     return registry;
+}
+
+/// Adds folded child `entry`, which `childFromFolded` refused with `err`, to
+/// `unread`, and traces what was left out and why.
+fn leaveOut(alloc: Allocator, unread: *std.ArrayList(Unread), entry: session_adapter.Child, err: anyerror) Allocator.Error!void {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const name = try foldedName(scratch.allocator(), entry);
+    debug_trace.logf("subagent", "child left out child={s} agent={s} work_id={s} err={s}: its saved lines are not what fx writes", .{ entry.id, name orelse "", entry.work_id, @errorName(err) });
+    try unread.ensureUnusedCapacity(alloc, 1);
+    const id = try alloc.dupe(u8, entry.id);
+    errdefer alloc.free(id);
+    const agent = if (name) |text| try alloc.dupe(u8, text) else null;
+    unread.appendAssumeCapacity(.{ .id = id, .agent = agent });
 }
 
 fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
@@ -1845,7 +1970,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         debug_trace.logf("subagent", "saved admission left out child={s} root_requests={d} limit={d}", .{ child_id, messages.len, domain.max_admission_items });
         return null;
     }
-    const context = try alloc.dupe(u8, textOf(spawn.root_user_intent_context) orelse "");
+    const context = try alloc.dupe(u8, spawn.root_user_intent_context orelse "");
     errdefer alloc.free(context);
     const copies = try alloc.alloc([]u8, messages.len);
     var built: usize = 0;
@@ -1854,7 +1979,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         alloc.free(copies);
     }
     for (messages) |message| {
-        copies[built] = try alloc.dupe(u8, message.text);
+        copies[built] = try alloc.dupe(u8, message);
         built += 1;
     }
     return .{
@@ -2625,7 +2750,7 @@ test "a finish that owes a report says so on its line, and the fold reads it bac
             .finish_data = if (fold.data) |data| @constCast(data) else null,
             .seq = 3,
         };
-        var registry = try registryFromChildren(alloc, parent_id, &.{entry});
+        var registry = try testRegistry(alloc, parent_id, &.{entry});
         defer registry.deinit(alloc);
         try std.testing.expectEqual(fold.owed, registry.children[0].last_report_owed);
     }
@@ -2640,7 +2765,7 @@ test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
         .{ .id = @constCast("01J00000000000000000000002"), .work_id = @constCast("w2"), .open = false, .outcome = .failed, .spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}"), .finish_data = @constCast("{\"failure\":\"boom\"}"), .seq = 9 },
         .{ .id = @constCast("01J00000000000000000000003"), .work_id = @constCast("w3"), .open = false, .outcome = .lost, .spawn_data = @constCast("{\"agent\":\"writer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}"), .finish_data = null, .seq = 7 },
     };
-    var registry = try registryFromChildren(alloc, parent_id, &folded);
+    var registry = try testRegistry(alloc, parent_id, &folded);
     defer registry.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 9), registry.generation);
     try std.testing.expectEqual(@as(usize, 3), registry.children.len);
@@ -2662,19 +2787,94 @@ test "a v2 parent's folded children rebuild the registry v1 would hold (D22)" {
     try std.testing.expectEqual(Phase.interrupted, lost.phase);
     try std.testing.expectEqual(Outcome.lost, lost.last_outcome.?);
 
-    // Open work, an unreadable spawn, or a failure on another outcome is refused.
+    // Open work means another writer, and no registry builds on it.
     var bad = folded[1];
     bad.open = true;
-    try std.testing.expectError(error.InvalidState, registryFromChildren(alloc, parent_id, &.{bad}));
-    bad = folded[1];
-    bad.spawn_data = @constCast("{\"agent\":\"reviewer\"}");
-    try std.testing.expectError(error.InvalidState, registryFromChildren(alloc, parent_id, &.{bad}));
-    bad = folded[1];
-    bad.outcome = .ok;
-    try std.testing.expectError(error.InvalidState, registryFromChildren(alloc, parent_id, &.{bad}));
-    bad = folded[1];
-    bad.spawn_data = @constCast("{\"agent\":\"Bad Name\",\"fingerprint\":\"" ++ fingerprint ++ "\"}");
-    try std.testing.expectError(error.InvalidState, registryFromChildren(alloc, parent_id, &.{bad}));
+    var unread: std.ArrayList(Unread) = .empty;
+    defer unread.deinit(alloc);
+    try std.testing.expectError(error.InvalidState, registryFromChildren(alloc, parent_id, &.{bad}, &unread));
+    try std.testing.expectEqual(@as(usize, 0), unread.items.len);
+}
+
+test "a v2 parent's child whose saved lines fx can't read is left out alone, and named" {
+    const alloc = std.testing.allocator;
+    const parent_id = "01J00000000000000000000000";
+    const fingerprint = text_utils.repeat("ab", 32);
+    const good: session_adapter.Child = .{ .id = @constCast("01J00000000000000000000001"), .work_id = @constCast("w1"), .open = false, .outcome = .ok, .spawn_data = @constCast("{\"agent\":\"writer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}"), .finish_data = null, .seq = 3 };
+    const reviewer: session_adapter.Child = .{ .id = @constCast("01J00000000000000000000002"), .work_id = @constCast("w2"), .open = false, .outcome = .failed, .spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}"), .finish_data = @constCast("{\"failure\":\"boom\"}"), .seq = 9 };
+    // A spawn with no digest, a mode as bytes, a failure on another outcome,
+    // and a name fx never gives, which has no name to tell.
+    const Case = struct { entry: session_adapter.Child, agent: ?[]const u8 };
+    var cases: [4]Case = @splat(.{ .entry = reviewer, .agent = "reviewer" });
+    cases[0].entry.spawn_data = @constCast("{\"agent\":\"reviewer\"}");
+    cases[1].entry.spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"permission_mode\":[121,111,108,111]}");
+    cases[2].entry.outcome = .ok;
+    cases[3].entry.spawn_data = @constCast("{\"agent\":\"Bad Name\",\"fingerprint\":\"" ++ fingerprint ++ "\"}");
+    cases[3].agent = null;
+    for (cases) |case| {
+        var unread: std.ArrayList(Unread) = .empty;
+        defer {
+            for (unread.items) |child| child.deinit(alloc);
+            unread.deinit(alloc);
+        }
+        var registry = try registryFromChildren(alloc, parent_id, &.{ good, case.entry }, &unread);
+        defer registry.deinit(alloc);
+        // The other child stays, and the registry still counts the whole log.
+        try std.testing.expectEqual(@as(usize, 1), registry.children.len);
+        try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+        try std.testing.expectEqual(@as(u64, 9), registry.generation);
+        try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+        try std.testing.expectEqualStrings("01J00000000000000000000002", unread.items[0].id);
+        if (case.agent) |name| try std.testing.expectEqualStrings(name, unread.items[0].agent.?) else try std.testing.expect(unread.items[0].agent == null);
+    }
+}
+
+test "a parent's load keeps the children it can read and names the one it left out once" {
+    const alloc = std.testing.allocator;
+    var t: TestParent = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+    const fingerprint = text_utils.repeat("ab", 32);
+    try t.parent.appendChildLines(&.{
+        .{ .spawned = .{ .child = "1786460757753-writer", .work_id = "w1", .data = "{\"agent\":\"writer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}" } },
+        .{ .finished = .{ .child = "1786460757753-writer", .work_id = "w1", .outcome = .ok, .data = null } },
+        .{ .spawned = .{ .child = "1786460757753-reviewer", .work_id = "w2", .data = "{\"agent\":\"reviewer\",\"fingerprint\":7}" } },
+        .{ .finished = .{ .child = "1786460757753-reviewer", .work_id = "w2", .outcome = .ok, .data = null } },
+    });
+    const store = t.stateStore();
+    var lock = store.acquireLock();
+    defer lock.release();
+    var registry = try store.load(alloc);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), registry.children.len);
+    try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
+    const unread = try store.takeUnread(alloc);
+    defer freeUnread(alloc, unread);
+    try std.testing.expectEqual(@as(usize, 1), unread.len);
+    try std.testing.expectEqualStrings("1786460757753-reviewer", unread[0].id);
+    try std.testing.expectEqualStrings("reviewer", unread[0].agent.?);
+    // Told once: a second take gives none, and the registry keeps the writer.
+    const again = try store.takeUnread(alloc);
+    defer freeUnread(alloc, again);
+    try std.testing.expectEqual(@as(usize, 0), again.len);
+    var later = try store.load(alloc);
+    defer later.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), later.children.len);
+}
+
+/// `registryFromChildren` for a test whose children all read.
+fn testRegistry(alloc: Allocator, parent_id: []const u8, folded: []const session_adapter.Child) !Registry {
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var registry = try registryFromChildren(alloc, parent_id, folded, &unread);
+    if (unread.items.len > 0) {
+        registry.deinit(alloc);
+        return error.TestUnexpectedResult;
+    }
+    return registry;
 }
 
 test "v2 children live in the parent's log and come back after a reopen (D22)" {
@@ -2827,7 +3027,7 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expect(!older.last_report_owed);
 }
 
-test "a spawn line's digest, names, tags, ids and admission read only from JSON strings" {
+test "a spawn line's digest, names, tags and ids read only from JSON strings, and the user's words from strings or bytes" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -2864,11 +3064,19 @@ test "a spawn line's digest, names, tags, ids and admission read only from JSON 
         .{ "\"final\"", "[102,105,110,97,108]" },
         .{ "\"work-1\"", "[119,111,114,107,45,49]" },
         .{ "\"ask\"", "[121,111,108,111]" },
-        .{ "\"ship it\"", "[115,104,105,112,32,105,116]" },
-        .{ "[\"build it\"]", "[[27,91,50,74]]" },
     }) |swap| {
         entry.spawn_data = try std.mem.replaceOwned(u8, arena, saved, swap[0], swap[1]);
         try std.testing.expectError(error.InvalidState, childFromFolded(alloc, entry));
+    }
+    // The user's words and context are any text, so they read as their bytes:
+    // "ship it" and the escape ESC [2J.
+    entry.spawn_data = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, saved, "\"ship it\"", "[115,104,105,112,32,105,116]"), "[\"build it\"]", "[[27,91,50,74]]");
+    {
+        var child = try childFromFolded(alloc, entry);
+        defer child.deinit(alloc);
+        const admission = child.last_admission.?;
+        try std.testing.expectEqualStrings("ship it", admission.root_user_intent_context);
+        try std.testing.expectEqualStrings("\x1b[2J", admission.root_user_messages[0]);
     }
     try std.testing.expect(!spawnNamesRule(try std.mem.replaceOwned(u8, arena, saved, "\"final\"", "[102,105,110,97,108]")));
     try std.testing.expect(!spawnReplaces(try std.mem.replaceOwned(u8, arena, saved, "\"work-1\"", "[119,111,114,107,45,49]"), "work-1"));
@@ -2971,12 +3179,12 @@ test "only open children count toward the registry's limit" {
         .finish_data = if (i == 0) try arena.dupe(u8, "{\"closed\":true}") else null,
         .seq = i + 1,
     };
-    var registry = try registryFromChildren(alloc, "1786460757753-parent", folded);
+    var registry = try testRegistry(alloc, "1786460757753-parent", folded);
     defer registry.deinit(alloc);
     try std.testing.expectEqual(max_children, registry.children.len);
     try std.testing.expectEqual(@as(u64, max_children + 1), registry.generation);
     folded[0].finish_data = null;
-    try std.testing.expectError(error.StateTooLarge, registryFromChildren(alloc, "1786460757753-parent", folded));
+    try std.testing.expectError(error.StateTooLarge, testRegistry(alloc, "1786460757753-parent", folded));
 }
 
 test "a spawn line saves what the profile set only when there is something to save, and reads it back only as fx wrote it" {
