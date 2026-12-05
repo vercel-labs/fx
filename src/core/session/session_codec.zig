@@ -73,10 +73,31 @@ pub const RunChoices = struct {
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
     ultrafast_mode: ?bool = null,
+    /// A flagged provider that the session does not keep (`runChoices`).
+    provider_not_kept: ?ProviderNotKept = null,
 
     pub fn any(self: RunChoices) bool {
         return self.provider != null or self.model != null or self.effort != null or
             self.fast_mode != null or self.ultrafast_mode != null;
+    }
+};
+
+/// A `--provider` the session does not keep, because the run has no model
+/// of that provider that a session keeps.
+pub const ProviderNotKept = struct {
+    provider: model_provider.ProviderId,
+    /// Where the run's model came from instead.
+    model_source: ?ValueSource,
+
+    /// The line that tells the person, safe for a terminal. Caller owns it.
+    pub fn text(self: ProviderNotKept, alloc: Allocator) ![]u8 {
+        const name = text_utils.terminalSafe(self.provider.label());
+        const where: []const u8 = if (self.model_source) |source| switch (source) {
+            .env => "outside FX_MODEL",
+            .profile => "outside the launch profile",
+            .flag, .settings, .default => "in the settings",
+        } else "in the settings";
+        return alloc.print("--provider {f} is not kept for this session: no {f} model is set {s}", .{ name, name, where });
     }
 };
 
@@ -128,6 +149,7 @@ pub fn runChoices(values: RunValues) RunChoices {
             choices.model = model;
         } else {
             debug_trace.logf("session", "run choice dropped provider={s} reason=no_model_outside_the_environment_or_a_profile", .{provider.label()});
+            choices.provider_not_kept = .{ .provider = provider, .model_source = if (values.model) |model| model.source else null };
         }
     }
     if (flagged_model) |model| choices.model = model;
@@ -171,12 +193,20 @@ test "a run keeps only its flags, and a flagged provider only with a model of it
     try std.testing.expectEqual(@as(?model_provider.ProviderId, .codex), both_flags.provider);
     try std.testing.expectEqualStrings("gpt-flagged", both_flags.model.?);
 
-    // A flagged provider with no model of its own but FX_MODEL is not kept.
+    // A flagged provider with no model of its own but FX_MODEL is not kept,
+    // and the person is told so.
     const no_model = runChoices(.{
         .provider = .{ .value = .codex, .source = .flag },
         .model = .{ .value = env_model, .source = .env },
     });
     try std.testing.expect(!no_model.any());
+    const not_kept = try no_model.provider_not_kept.?.text(std.testing.allocator);
+    defer std.testing.allocator.free(not_kept);
+    try std.testing.expectEqualStrings("--provider codex is not kept for this session: no codex model is set outside FX_MODEL", not_kept);
+    const from_profile = try (ProviderNotKept{ .provider = .grok, .model_source = .profile }).text(std.testing.allocator);
+    defer std.testing.allocator.free(from_profile);
+    try std.testing.expectEqualStrings("--provider grok is not kept for this session: no grok model is set outside the launch profile", from_profile);
+    try std.testing.expect(with_env.provider_not_kept == null);
 
     // Values from the environment, the settings, a profile or the defaults are not choices.
     const unflagged = runChoices(.{

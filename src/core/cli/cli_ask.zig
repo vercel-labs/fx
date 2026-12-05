@@ -2346,6 +2346,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         defer ctx.session_write_mutex.unlock(io_mod.getIo());
         try saveRunChoices(alloc, v2, run_choices);
     };
+    if (run_choices.provider_not_kept) |not_kept| if (ctx.v2 != null) {
+        const line = try not_kept.text(alloc);
+        defer alloc.free(line);
+        try ctx.writeStderr("fx ask: note: ");
+        try ctx.writeStderr(line);
+        try ctx.writeStderr("\n");
+    };
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     scope.restored_image_catalog = restored_image_catalog;

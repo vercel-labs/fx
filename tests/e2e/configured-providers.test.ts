@@ -3201,3 +3201,40 @@ describe.each(OTHER_PROTOCOLS)("served model on $protocol", ({ protocol, fake })
     } finally { f.close(); }
   });
 });
+
+describe("a custom connection as a run's choice", () => {
+  test("fx ask does not keep a --provider that has no model outside FX_MODEL, says so, and the session goes on with its own", async () => {
+    const f = fixture();
+    try {
+      // `remote` has no saved model, so this run's model comes from FX_MODEL alone.
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const ask = (args: string[], extraEnv: Record<string, string> = {}) =>
+        runFx(["ask", "--auto", ...args], { cwd: f.workspace, env: { ...f.env, ...extraEnv }, timeoutMs: 20000 });
+      const last = () => ({ model: f.requests.at(-1)!.body.model, authorization: f.requests.at(-1)!.authorization });
+
+      const first = await ask(["first"]);
+      expect(first.code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+
+      const flagged = await ask(["--resume", "last", "--provider", "remote", "second"], { FX_MODEL: "remote-model" });
+      expect(flagged.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(flagged.stderr).toContain("fx ask: note: --provider remote is not kept for this session: no remote model is set outside FX_MODEL\n");
+
+      // The session keeps the provider and model it had.
+      const resumed = await ask(["--resume", "last", "third"]);
+      expect(resumed.code).toBe(0);
+      expect(last()).toEqual({ model: "local-model", authorization: null });
+      expect(resumed.stderr).not.toContain("is not kept");
+
+      // With --model beside it, the flagged provider is kept with that model.
+      const both = await ask(["--resume", "last", "--provider", "remote", "--model", "remote-model", "fourth"]);
+      expect(both.code).toBe(0);
+      expect(both.stderr).not.toContain("is not kept");
+      const after = await ask(["--resume", "last", "fifth"]);
+      expect(after.code).toBe(0);
+      expect(last()).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+    } finally { f.close(); }
+  });
+});
