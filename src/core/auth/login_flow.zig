@@ -1553,10 +1553,20 @@ pub fn runLogin(
     );
     defer token.deinit(alloc);
 
-    var teams = try fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer);
+    // Until the session takes the tokens, a cancel, a hang-up, or a team list
+    // that fails leaves a granted login that nothing saves: keep it for the
+    // next fx login, fx logout, or start to revoke, as a stopped subscription
+    // sign-in does.
+    var teams = fetchTeamsForSignIn(alloc, transport, token.access_token, prepared.metadata.issuer) catch |err| {
+        keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
+        return err;
+    };
     defer freeTeams(alloc, &teams);
     const saved_team = savedLoginTeam(alloc, teams.items);
-    const selected_team_index = try selectTeam(alloc, teams.items, if (saved_team) |team| team.id else null);
+    const selected_team_index = selectTeam(alloc, teams.items, if (saved_team) |team| team.id else null) catch |err| {
+        keepUnsavedLogin(alloc, &token, prepared.metadata.issuer, prepared.client_id, err);
+        return err;
+    };
     const selected_team = if (selected_team_index) |index| &teams.items[index] else null;
 
     const now_ms = io_mod.milliTimestamp();
@@ -1574,6 +1584,20 @@ pub fn runLogin(
         debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
         return signInPersistenceError(err);
     };
+}
+
+/// Keeps a granted fx login that `runLogin` stops before it saves, unleased,
+/// so the next fx login, fx logout, or TUI start revokes it at once
+/// (`pending_revocation.keepUnleased`).
+fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []const u8, client_id: []const u8, err: anyerror) void {
+    const refresh = token.refresh_token orelse return;
+    const kept = pending_revocation.keepUnleased(alloc, .fx_login, .{
+        .refresh_token = refresh,
+        .access_token = token.access_token,
+        .issuer = issuer,
+        .client_id = client_id,
+    });
+    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
 }
 
 /// The team a new fx login starts on, so signing in again keeps the person's
