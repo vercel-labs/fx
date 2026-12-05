@@ -486,6 +486,11 @@ const max_model_call_step: usize = 1 << 20;
 
 /// A call record read from a log fx does not control: every string short,
 /// valid UTF-8 and free of control characters, and its numbers in range.
+/// One rule for writes and reads: no saved record holds text Ctrl+O may not
+/// show, so a write with such a retry cause is refused here. The read path
+/// and the turn's record keeper leave unsafe retry causes out before this
+/// check (`types.withShowableRetryCauses`), so those words never cost a
+/// record or its tries.
 fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransitionError!void {
     if (record.at_ms < 0) return rejectInvalidConversationEvent("model-call-time");
     if (record.after_tool_step_count > max_model_call_step or record.after_steering_count > max_model_call_step) {

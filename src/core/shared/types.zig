@@ -1812,6 +1812,22 @@ pub fn validModelCallText(text: []const u8) bool {
     return validCallRecordText(text, model_call_text_max_bytes);
 }
 
+/// `record` without a `retry_cause` or `resent_cause` that is not
+/// `validModelCallText`. Those words only name a failure for Ctrl+O, so
+/// unsafe ones are left out and the line names the failure instead; the
+/// record and its tries are kept. Borrows `record`'s strings and frees
+/// nothing.
+pub fn withShowableRetryCauses(record: ModelCallRecord) ModelCallRecord {
+    var kept = record;
+    if (kept.retry_cause) |text| if (!validModelCallText(text)) {
+        kept.retry_cause = null;
+    };
+    if (kept.resent_cause) |text| if (!validModelCallText(text)) {
+        kept.resent_cause = null;
+    };
+    return kept;
+}
+
 /// Whether `text` may be saved as a call record's requested model: a model ID
 /// up to `durable_model.max_bytes`, under the same rule as provider text. Edge
 /// spaces stay readable, because sessions saved before this rule hold them.

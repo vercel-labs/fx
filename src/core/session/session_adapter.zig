@@ -8962,15 +8962,19 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
 }
 
 /// A call record from the log, or null when it can't be parsed or fails its
-/// checks. A newer fx's extra fields are ignored. Strings are in `arena`.
+/// checks. A newer fx's extra fields are ignored. Retry causes Ctrl+O may
+/// not show, as a foreign or damaged file can hold, are left out first, so
+/// the record and its tries still read (`types.withShowableRetryCauses`).
+/// Strings are in `arena`.
 fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.ModelCallRecord {
-    const record = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
+    const parsed = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+    const record = types.withShowableRetryCauses(parsed);
     session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version) catch return null;
     return record;
 }
@@ -10536,8 +10540,67 @@ test "a model call record keeps its retry causes through the session log, and an
     try testing.expectEqual(@as(?[]const u8, null), older.retry_cause);
     try testing.expectEqual(@as(?[]const u8, null), older.resent_cause);
     try testing.expectEqual(@as(?u32, 2), older.resent_as_try);
-    // A cause with an escape is no text Ctrl+O may show.
-    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"resent_cause\":\"x\\u001b[2J\"}")) == null);
+    // A cause with an escape is no text Ctrl+O may show: it is left out, and
+    // the record and its tries still read.
+    const unsafe = (try decodeModelCall(a, "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"unavailable\",\"next_try\":3,\"retry_cause\":\"y\\u001b[2J\",\"resent_as_try\":2,\"resent_cause\":\"x\\u001b[2J\"}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), unsafe.retry_cause);
+    try testing.expectEqual(@as(?[]const u8, null), unsafe.resent_cause);
+    try testing.expectEqual(@as(?u32, 2), unsafe.resent_as_try);
+    try testing.expectEqual(@as(?u32, 3), unsafe.next_try);
+    try testing.expectEqualStrings("unavailable", unsafe.failure.?);
+    // Any other text Ctrl+O may not show still refuses the record.
+    try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"x\\u001b[2J\",\"resent_cause\":\"Gateway error\"}")) == null);
+    // A save never holds such words: the write check refuses them.
+    try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" }));
+    try testing.expect(session_event.modelCallRecordReadable(types.withShowableRetryCauses(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" })));
+}
+
+test "a resume keeps the tries of calls whose saved retry cause Ctrl+O may not show" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user_piece = try encodePiece(a, .{ .user = .{ .text = "go" } });
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    // A foreign or damaged writer left an escape in the answered call's
+    // cause; a host with no own_resend item, such as ACP, reads the failed
+    // call's try from that record.
+    _ = try s.handle.append(&.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = user_piece } },
+        .{ .item = .{ .type = "model_call", .data = "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"unavailable\"}" } },
+        .{ .item = .{ .type = "model_call", .data = "{\"at_ms\":2,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_2\",\"recovered_on_try\":2,\"resent_as_try\":2,\"resent_cause\":\"Gateway\\u001b[2J error\"}" } },
+    });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].interrupted.execution.model_calls;
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqual(@as(?u32, 2), saved[1].recovered_on_try);
+    try testing.expectEqual(@as(?[]const u8, null), saved[1].resent_cause);
+    // The failed call keeps its retry row, naming its failure, and the
+    // answered call keeps its row.
+    const metadata = @import("../output/full_transcript_metadata.zig");
+    var failed = saved[0];
+    failed.next_try = metadata.savedNextTry(saved, 0);
+    failed.retry_cause = metadata.savedRetryCause(saved, 0);
+    try testing.expectEqual(@as(?u32, 2), failed.next_try);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try metadata.writeModelCallText(&out.writer, failed);
+    try out.writer.writeAll("|");
+    try metadata.writeModelCallText(&out.writer, saved[1]);
+    try testing.expectEqualStrings(
+        "unavailable · retrying (try 2)\ngateway · m · no gen ID returned|m · 0.0 s · recovered on try 2 · gen_2",
+        out.written(),
+    );
 }
 
 test "an own_resend item fx has no memory to read is an error, not an item it cannot read" {
