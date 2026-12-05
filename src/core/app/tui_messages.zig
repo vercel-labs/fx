@@ -54,6 +54,8 @@ pub const Reads = struct {
     mcp_tool: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8) ?types.McpToolName,
     history: *const fn (context: *anyopaque) []const types.HistoryTurn,
     draw: tui_reply_reader.Draw,
+    /// Where the main agent's tool cards are drawn (`tui_tool_reader.zig`).
+    cards: tui_tool_reader.Draw,
 };
 
 /// How the turn ended, kept from its end until its finished prompt brings the summary.
@@ -82,9 +84,15 @@ const State = struct {
     compaction: ?compaction_activity.OperationId = null,
     /// Draws the reply from the messages. Held with `write_mutex`.
     reader: tui_reply_reader.Reader = .{},
+    /// Draws the main agent's tool cards from the messages. Held with `write_mutex`.
+    cards: tui_tool_reader.Reader = .{},
     /// The last turn's end, until its finished prompt.
     turn_end: ?TurnEnd = null,
 };
+
+/// The note of the hook this thread runs, for the card reader: each hook
+/// sends its messages on its own thread, before it returns.
+threadlocal var current_note: ?tui_tool_reader.Note = null;
 
 /// The one state, made with the process, so the TUI's reply always has its
 /// messages to come from: nothing falls back to the engine's render path.
@@ -188,7 +196,10 @@ fn takes(need: turn_sink.Need) bool {
 fn sinkDeliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
     const self = stateOf(context);
     const params = if (takes(need)) with else without orelse return;
-    if (self.reads) |reads| self.reader.message(alloc, reads.draw, method, params);
+    if (self.reads) |reads| {
+        self.reader.message(alloc, reads.draw, method, params);
+        self.cards.message(std.heap.c_allocator, reads.cards, current_note, method, params);
+    }
     const file = self.file orelse return;
     const line = try alloc.print("{{\"method\":\"{s}\",\"params\":{s}}}\n", .{ method, params });
     defer alloc.free(line);
@@ -382,7 +393,30 @@ fn traced(what: []const u8, err: anyerror) void {
 pub fn emit(reads: Reads, event: agent_runtime.TurnEvent) void {
     const self = active() orelse return;
     const updates = turnOf(self, reads) orelse return;
+    current_note = noteOf(event);
+    defer current_note = null;
     turn_messages.emit(updates, hostOf(self), event) catch |err| traced("emit", err);
+}
+
+/// The note for the messages of one of the loop's events: the drawing event
+/// they stand for, the TUI's own id for the call, and the facts only the
+/// leader's own screen shows. Null for an event whose messages draw no card.
+fn noteOf(event: agent_runtime.TurnEvent) ?tui_tool_reader.Note {
+    const worker = switch (event) {
+        .worker => |value| value,
+        else => return null,
+    };
+    return switch (worker) {
+        .tool_lifecycle => |lifecycle| switch (lifecycle) {
+            .provisional => |value| .{ .kind = .provisional, .id = value.id, .local_target = value.local_target, .local_arguments_json = value.local_arguments_json, .local_label_value = value.local_label_value },
+            .authoritative_started => |value| .{ .kind = .started, .id = value.id, .local_arguments_json = value.local_arguments_json, .local_display_target = value.local_display_target },
+            .progress => |value| if (value.subagent_preview != null) .{ .kind = .preview, .id = value.id } else null,
+            .terminal => |value| .{ .kind = .terminal, .id = value.id, .opened_target = if (value.result_memory) |memory| if (memory.opened_record) |record| record.target else null else null },
+            .turn_finished => null,
+        },
+        .command_output_complete => |id| if (id) |value| .{ .kind = .output_complete, .id = value } else null,
+        else => null,
+    };
 }
 
 /// A call that starts to run: its card and `in_progress` update. Returns the
@@ -448,6 +482,9 @@ pub fn finishUnrunCall(reads: Reads, how: turn_messages.UnrunCall, call: ToolCal
 pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    // The change's counts, which the call's end row shows.
+    current_note = .{ .kind = .terminal, .id = .{ .turn_id = 0, .call_id = call_id } };
+    defer current_note = null;
     _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text }, display_path);
 }
 
@@ -456,6 +493,8 @@ pub fn commandOutput(lifecycle_id: ?types.ToolLifecycleId, stream: command_outpu
     const self = active() orelse return;
     const updates = self.updates orelse return;
     const id = lifecycle_id orelse return;
+    current_note = .{ .kind = .output, .id = id };
+    defer current_note = null;
     updates.sendCommandOutput(id.call_id, stream, chunk) catch |err| traced("command_output", err);
 }
 
@@ -463,6 +502,8 @@ pub fn commandOutput(lifecycle_id: ?types.ToolLifecycleId, stream: command_outpu
 pub fn mcpProgress(lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    current_note = .{ .kind = .mcp_progress, .id = lifecycle_id };
+    defer current_note = null;
     updates.sendToolCallProgressText(lifecycle_id.call_id, text) catch |err| traced("mcp_progress", err);
 }
 
@@ -474,6 +515,8 @@ fn cardId(updates: *turn_updates.TurnUpdates, call_id: []const u8) []const u8 {
 pub fn webSearchProgress(call_id: []const u8, progress: types.WebSearchProgress) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    current_note = .{ .kind = .web_progress, .id = .{ .turn_id = 0, .call_id = call_id } };
+    defer current_note = null;
     updates.sendWebSearchProgress(cardId(updates, call_id), progress) catch |err| traced("web_search_progress", err);
 }
 
@@ -481,6 +524,8 @@ pub fn webSearchProgress(call_id: []const u8, progress: types.WebSearchProgress)
 pub fn webFetchProgress(call_id: []const u8, progress: types.WebFetchProgress) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    current_note = .{ .kind = .web_progress, .id = .{ .turn_id = 0, .call_id = call_id } };
+    defer current_note = null;
     updates.sendWebFetchProgress(cardId(updates, call_id), progress) catch |err| traced("web_fetch_progress", err);
 }
 
@@ -520,6 +565,10 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, disposition: ?types.Provi
     turn_messages.endTurn(updates, outcome, cancel_requested);
     updates.deinit();
     std.heap.c_allocator.destroy(updates);
+    // Every card's state goes with its turn.
+    self.write_mutex.lockUncancelable(io_mod.getIo());
+    defer self.write_mutex.unlock(io_mod.getIo());
+    self.cards.turnEnds(std.heap.c_allocator);
 }
 
 test "a unit test build makes no messages, and every hook does nothing" {

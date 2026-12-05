@@ -871,7 +871,8 @@ pub fn Bindings(comptime App: type) type {
         pub fn onCommandOutputChunk(ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, chunk: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.commandOutput(lifecycle_id, stream, chunk);
+            // The main agent's output is drawn from its turn's messages.
+            if (messageReads(agent) != null) return tui_messages.commandOutput(lifecycle_id, stream, chunk);
             if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             try app_worker_runtime.Runtime(App).pushCommandOutput(app, agent, lifecycle_id, stream, chunk);
         }
@@ -879,14 +880,14 @@ pub fn Bindings(comptime App: type) type {
         pub fn onMcpProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.mcpProgress(lifecycle_id, text);
+            // The main agent's progress is drawn from its turn's messages.
+            if (messageReads(agent) != null) return tui_messages.mcpProgress(lifecycle_id, text);
             var label_buf: [512]u8 = undefined;
             const label = std.mem.print(
                 &label_buf,
                 "{s}● {s}{s}",
                 .{ ui_render.bold_style, text, reset_style },
             ) catch ui_render.bold_style ++ "● MCP progress" ++ reset_style;
-            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = lifecycle_id, .text = label } }, "engine");
             app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, .{ .progress = .{
                 .id = lifecycle_id,
                 .text = label,
@@ -964,16 +965,14 @@ pub fn Bindings(comptime App: type) type {
         pub fn onWebSearchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebSearchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.webSearchProgress(call_id, progress);
-            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = .{ .turn_id = 0, .call_id = call_id }, .text = "" } }, "engine");
+            if (messageReads(agent) != null) return tui_messages.webSearchProgress(call_id, progress);
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
         pub fn onWebFetchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebFetchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.webFetchProgress(call_id, progress);
-            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = .{ .turn_id = 0, .call_id = call_id }, .text = "" } }, "engine");
+            if (messageReads(agent) != null) return tui_messages.webFetchProgress(call_id, progress);
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -1564,7 +1563,73 @@ pub fn Bindings(comptime App: type) type {
                 .mcp_tool = messageMcpTool,
                 .history = messageHistory,
                 .draw = .{ .ctx = agent, .text = messagePushReplyText, .semantic = semanticPresentationSink(agent) },
+                .cards = .{
+                    .ctx = agent,
+                    .lifecycle = messageCardLifecycle,
+                    .command_output = messageCardOutput,
+                    .command_output_complete = messageCardOutputComplete,
+                    .mcp_progress = messageCardMcpProgress,
+                    .web_fetch_progress = messageCardWebFetchProgress,
+                    .web_search_progress = messageCardWebSearchProgress,
+                    .words = .{
+                        .ctx = agent,
+                        .describe_active = agentDescribeToolAction,
+                        .describe_completed = agentDescribeToolActionCompleted,
+                        .describe_denied = agentDescribeToolActionDenied,
+                        .subagent_status_renderer = subagentStatusRenderer(agent),
+                        .diff_marker_styles = .{
+                            .added = ui_render.diff_added_marker_style,
+                            .removed = ui_render.diff_removed_marker_style,
+                        },
+                    },
+                    .registry = appOf(agent).toolRegistry(agent),
+                },
             };
+        }
+
+        // The main agent's tool cards, which the message reader draws in
+        // place of the engine's own pushes (`tui_tool_reader.zig`).
+        fn messageCardLifecycle(context: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            tui_messages.testSource(event, "messages");
+            try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
+        }
+
+        /// A chunk of a command's output; dropped once the worker is cancelled, as the engine's own push drops it.
+        fn messageCardOutput(context: *anyopaque, id: types.ToolLifecycleId, stream: command_output_content.Stream, bytes: []const u8) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
+            try app_worker_runtime.Runtime(App).pushCommandOutput(appOf(agent), agent, id, stream, bytes);
+        }
+
+        fn messageCardOutputComplete(context: *anyopaque, id: types.ToolLifecycleId) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            try app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .command_output_complete = id });
+        }
+
+        fn messageCardMcpProgress(context: *anyopaque, id: types.ToolLifecycleId, text: []const u8) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            var label_buf: [512]u8 = undefined;
+            const label = std.mem.print(
+                &label_buf,
+                "{s}● {s}{s}",
+                .{ ui_render.bold_style, text, reset_style },
+            ) catch ui_render.bold_style ++ "● MCP progress" ++ reset_style;
+            const event: types.ToolLifecycleEvent = .{ .progress = .{ .id = id, .text = label } };
+            tui_messages.testSource(event, "messages");
+            try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
+        }
+
+        fn messageCardWebFetchProgress(context: *anyopaque, id: types.ToolLifecycleId, progress: types.WebFetchProgress) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            tui_messages.testSource(.{ .progress = .{ .id = id, .text = "" } }, "messages");
+            try app_worker_runtime.Runtime(App).pushWebFetchProgress(appOf(agent), agent, id.call_id, progress);
+        }
+
+        fn messageCardWebSearchProgress(context: *anyopaque, id: types.ToolLifecycleId, progress: types.WebSearchProgress) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            tui_messages.testSource(.{ .progress = .{ .id = id, .text = "" } }, "messages");
+            try app_worker_runtime.Runtime(App).pushWebSearchProgress(appOf(agent), agent, id.call_id, progress);
         }
 
         /// Whether `agent`'s reply is drawn from its turn's messages, not by
@@ -1625,7 +1690,13 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushEvent(ctx: *anyopaque, event: WorkerEvent) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (event == .tool_lifecycle) if (messageReads(agent) != null) tui_messages.testSource(event.tool_lifecycle, "engine");
+            // The main agent's cards and its commands' output ends come from its turn's
+            // messages (`tui_tool_reader.zig`); a turn's end is no message, so it stays.
+            if (messageReads(agent) != null) switch (event) {
+                .tool_lifecycle => |lifecycle| if (lifecycle != .turn_finished) return,
+                .command_output_complete => return,
+                else => {},
+            };
             if (event == .finish_prompt) {
                 var finished = event.finish_prompt;
                 // The turn's end capture runs here, on the agent's worker,
