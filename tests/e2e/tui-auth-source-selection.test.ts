@@ -8958,7 +8958,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
           expect(direct!.bodies[1]).toContain("Continue exactly where it stopped, without repeating it.");
         }
         // A retry shows the recovery module's wording, never the provider's detail.
-        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
+        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
         const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;

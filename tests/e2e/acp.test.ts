@@ -1090,7 +1090,7 @@ test("configured provider ACP names a missing first response and its setting in 
     }
     expect(waiting.attempt).toBe(1);
     expect(waiting.cause).toBe("dropped");
-    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt 1$/);
+    expect(waiting.message).toMatch(/^local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try 2\)$/);
     client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
     let ended: any = null;
     while (ended === null) {
@@ -3700,7 +3700,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · next try in 1s · attempt 1"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · retrying in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',

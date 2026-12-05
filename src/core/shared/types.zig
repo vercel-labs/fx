@@ -927,8 +927,8 @@ test "recovery reports write the shape fx ask and ACP share" {
 
     const cases = [_]struct { status: RouteRecoveryStatus, json: []const u8 }{
         .{
-            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 2s · attempt 1 · 0s"), .attempt = 1 },
-            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · next try in 2s · attempt 1 · 0s\"}",
+            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 2s (try 2) · 0s"), .attempt = 1 },
+            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · retrying in 2s (try 2) · 0s\"}",
         },
         .{
             .status = .{ .kind = .need_user, .need = .content_filter, .text = testRecoveryText("Blocked by the content filter · press Esc and rephrase"), .attempt = 2 },
