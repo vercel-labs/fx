@@ -118,9 +118,9 @@ fn listFile(arena: std.mem.Allocator, snapshot: *const loader.Snapshot, hook_fil
     };
 }
 
+/// Neither step asks who runs it: each caller refuses fx's own agent (`AI_AGENT=fx`, `trust.refusedForAgent`) at its
+/// own entry, before it reads a hook file, so each path has one check.
 pub const ApplyError = std.mem.Allocator.Error || error{
-    /// fx's own agent asked (`AI_AGENT=fx`): trust comes only from the person.
-    TrustNeedsPerson,
     /// fx does not trust this folder as a whole, or the trust file was refused.
     TrustRefused,
     /// Another fx process held the trust file past `trust_lock_wait_ms`.
@@ -134,8 +134,7 @@ pub const ApplyError = std.mem.Allocator.Error || error{
 /// Records what `listed` lists: the folder, when it must be, and each listed source with the hash it was listed with.
 /// Each file is read again first, under the trust file's lock, and a file whose hooks changed since the review refuses
 /// the whole step (`tests/tla/hooks/FolderTrust.tla` NoHookFromChangedFile). Returns whether the trust file changed.
-pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review, agent_is_fx: bool) ApplyError!bool {
-    if (agent_is_fx) return error.TrustNeedsPerson;
+pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review) ApplyError!bool {
     if (listed.refusal != null or listed.trust_refused) return error.TrustRefused;
     const trust_file = try trust.path(gpa, home);
     defer gpa.free(trust_file);
@@ -160,8 +159,7 @@ pub fn apply(gpa: std.mem.Allocator, home: []const u8, listed: *const Review, ag
 
 /// Takes back the trust of `workspace_root`: forgets the folder and the approvals of its own hook files. The person's
 /// own files keep their approvals. Returns whether the trust file changed.
-pub fn untrust(gpa: std.mem.Allocator, home: []const u8, workspace_root: []const u8, agent_is_fx: bool) ApplyError!bool {
-    if (agent_is_fx) return error.TrustNeedsPerson;
+pub fn untrust(gpa: std.mem.Allocator, home: []const u8, workspace_root: []const u8) ApplyError!bool {
     const trust_file = try trust.path(gpa, home);
     defer gpa.free(trust_file);
     const lock = try lockTrustFile(gpa, trust_file);
@@ -213,17 +211,18 @@ fn traceNotSaved(step: []const u8, err: anyerror) void {
     debug_trace.logf("hooks", "the trust step could not {s} the trust file: {s}", .{ step, @errorName(err) });
 }
 
-/// Writes each listed source and its hooks, one hook to a line, as `/trust` and `fx hook trust` print them:
+/// Writes each listed source and its hooks, one hook to a line with its id first, as `/trust` and `fx hook trust`
+/// print them. The id is what `fx hook disable` names, so a renamed hook shows its new id here:
 ///
 ///     .fx/hooks.json
-///       PreToolUse shell: ./guard.sh
+///       guard  PreToolUse shell: ./guard.sh
 ///
 /// Text from the files is made terminal-safe (R4.6).
 pub fn writeListing(writer: *std.Io.Writer, files: []const ListedFile) std.Io.Writer.Error!void {
     for (files) |file| {
         try writer.print("  {f}\n", .{text_utils.terminalSafe(file.shown)});
         for (file.hooks) |hook| {
-            try writer.print("    {s}", .{hook.event});
+            try writer.print("    {f}  {s}", .{ text_utils.terminalSafe(hook.id), hook.event });
             if (hook.matcher.len > 0) try writer.print(" {f}", .{text_utils.terminalSafe(hook.matcher)});
             try writer.print(": {f}\n", .{text_utils.terminalSafe(hook.command)});
         }
@@ -284,16 +283,15 @@ test "a review lists each waiting source with its hooks, and apply records exact
     var listing: std.Io.Writer.Allocating = .init(alloc);
     defer listing.deinit();
     try writeListing(&listing.writer, first.files);
-    try std.testing.expectEqualStrings("  .fx/hooks.json\n    PreToolUse shell: ./guard.sh\n", listing.written());
+    try std.testing.expectEqualStrings("  .fx/hooks.json\n    guard  PreToolUse shell: ./guard.sh\n", listing.written());
 
-    try std.testing.expectError(error.TrustNeedsPerson, apply(alloc, home, &first, true));
-    try std.testing.expect(try apply(alloc, home, &first, false));
+    try std.testing.expect(try apply(alloc, home, &first));
 
     var after = try review(alloc, .{ .home = home, .workspace_root = workspace });
     defer after.deinit();
     try std.testing.expect(after.isEmpty());
 
-    try std.testing.expect(try untrust(alloc, home, workspace, false));
+    try std.testing.expect(try untrust(alloc, home, workspace));
     var again = try review(alloc, .{ .home = home, .workspace_root = workspace });
     defer again.deinit();
     try std.testing.expect(again.trust_folder);
@@ -318,7 +316,7 @@ test "apply refuses a listing whose file changed after the review, and records n
     var listed = try review(alloc, .{ .home = home, .workspace_root = workspace });
     defer listed.deinit();
     try io_mod.writeFileAtomic(alloc, project, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"b\"}]}]}}");
-    try std.testing.expectError(error.HooksChanged, apply(alloc, home, &listed, false));
+    try std.testing.expectError(error.HooksChanged, apply(alloc, home, &listed));
 
     const trust_file = try trust.path(alloc, home);
     defer alloc.free(trust_file);

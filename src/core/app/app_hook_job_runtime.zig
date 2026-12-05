@@ -30,7 +30,8 @@ pub const Output = struct {
 const Job = struct {
     cancelable: bool,
     hooks_enabled: bool,
-    /// Whether the job starts inside fx's own agent, which may not disable a hook. Read on the UI thread.
+    /// Whether the job starts inside fx's own agent, which may not trust, untrust, enable, or disable. Read on the UI
+    /// thread.
     agent_is_fx: bool,
     home: ?[]u8,
     workspace_root: []u8,
@@ -352,7 +353,7 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     state.finish();
 }
 
-test "a /hook job inside fx's own agent refuses trust and disable, and both run outside it" {
+test "a /hook job inside fx's own agent refuses trust, enable, and disable, and all three run outside it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -360,6 +361,7 @@ test "a /hook job inside fx's own agent refuses trust and disable, and both run 
     defer alloc.free(home);
     const trust_words = [_][:0]const u8{"trust"};
     const disable_words = [_][:0]const u8{ "disable", "guard" };
+    const enable_words = [_][:0]const u8{ "enable", "guard" };
 
     // The environment of fx's own agent: AI_AGENT=fx. The job reads it when it is created.
     var agent_env = std.process.Environ.Map.init(alloc);
@@ -375,10 +377,10 @@ test "a /hook job inside fx's own agent refuses trust and disable, and both run 
         try testing.expect(std.mem.find(u8, output.out, "needs a person") != null or std.mem.find(u8, output.err, "needs a person") != null);
         state.finish();
     }
-    {
+    for ([_][]const [:0]const u8{ &disable_words, &enable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
-        try state.start(home, home, false, &disable_words);
+        try state.start(home, home, false, words);
         const output = try waitFinished(&state);
         try testing.expect(std.mem.find(u8, output.out, "needs a person") != null or std.mem.find(u8, output.err, "needs a person") != null);
         state.finish();
@@ -388,7 +390,7 @@ test "a /hook job inside fx's own agent refuses trust and disable, and both run 
     var person_env = std.process.Environ.Map.init(alloc);
     defer person_env.deinit();
     io_mod.setEnvironMap(&person_env);
-    for ([_][]const [:0]const u8{ &trust_words, &disable_words }) |words| {
+    for ([_][]const [:0]const u8{ &trust_words, &disable_words, &enable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
         try state.start(home, home, false, words);

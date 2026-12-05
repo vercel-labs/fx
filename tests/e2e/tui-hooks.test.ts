@@ -273,7 +273,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
     const listing = await session.captureFullScrollback();
     expect(listing).toContain(".fx/hooks.json");
-    expect(listing).toContain("PreToolUse shell: touch");
+    expect(listing).toContain("guard  PreToolUse shell: touch");
     expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
 
     await session.sendText("/trust yes");
@@ -286,6 +286,63 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     expect(existsSync(join(fixture.workspace, "hook-ran"))).toBe(true);
     expect(existsSync(marker)).toBe(false);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust inside fx's own agent is refused, and trusts no .mcp.json server, with hooks off",
+  async () => {
+    const fixture = makeFixture();
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
+    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const gateway = startFakeGateway([], { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
+
+    await session.sendText("/trust");
+    await session.waitForText("/trust needs a person, so it does not run inside fx's own agent.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // No folder entry, so no server of .mcp.json is trusted.
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/mcp approve and the /mcp menu's Approve inside fx's own agent are refused, and approve no server",
+  async () => {
+    const fixture = makeFixture();
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: false } }));
+    writeFileSync(join(fixture.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const gateway = startFakeGateway([], { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { AI_AGENT: "fx" });
+    const refusal = "/mcp approve needs a person, so it does not run inside fx's own agent.";
+    const noApproval = () => expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+
+    await session.sendText("/mcp approve docs");
+    await session.waitForText(refusal, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    noApproval();
+
+    // The menu's Approve runs the same verb, after its own question.
+    await session.sendText("/mcp");
+    await session.waitForText("MCP servers", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("  Approve       /mcp approve docs", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("enter confirm     esc cancel", TIMEOUT);
+    await session.sendKeys("Enter");
+    const deadline = Date.now() + TIMEOUT;
+    while ((await session.captureFullScrollback()).split(refusal).length - 1 < 2) {
+      if (Date.now() > deadline) throw new Error("the /mcp menu's Approve showed no refusal");
+      await Bun.sleep(100);
+    }
+    await session.sendKeys("Escape");
+    await session.sendKeys("Escape");
+    await session.waitForComposer(TIMEOUT);
+    noApproval();
   },
   TEST_TIMEOUT,
 );

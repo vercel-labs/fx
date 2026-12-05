@@ -19,6 +19,7 @@ const types = @import("../shared/types.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
+const child_env = @import("../child_env/child_env.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -68,15 +69,8 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-const ai_agent_env = "AI_AGENT";
-const ai_agent_name = "fx";
-
-pub fn applyAgentEnvironment(environment: *std.process.Environ.Map) !void {
-    try environment.put(ai_agent_env, ai_agent_name);
-}
-
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
-    try applyAgentEnvironment(environment);
+    try child_env.apply(environment);
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 

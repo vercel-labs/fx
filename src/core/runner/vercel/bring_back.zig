@@ -85,8 +85,8 @@ const word_gone = "gone ";
 /// fit, and every file after it, is printed on stderr as `deferred <escaped path>`, where a backslash
 /// is written twice, a line feed as backslash n and a carriage return as backslash r. Other stderr
 /// notes are `root <stamp>`, `missing <stamp>` and `covered <stamp>` for each pending stamp,
-/// `skipped <size> <mtime>` for each file over the size limit, and `dropped <n>` for the ignored
-/// files that were not pushed, and `linked <n>` for the pending names whose folder in the sandbox is
+/// `skipped <size> <mtime>` for each file over the size limit that would otherwise come back, and
+/// `dropped <n>` for the ignored files that were not pushed, whatever their size, and `linked <n>` for the pending names whose folder in the sandbox is
 /// a link, which count as not regular files (N8).
 pub const script = fillLimits(script_source);
 
@@ -198,15 +198,12 @@ const script_source =
     \\fi
     \\check_list=()
     \\check_group() {
-    \\  local rec rest size mtime path
+    \\  local rec rest path
     \\  local -a recs
     \\  mapfile -d '' -t recs < "$2"
     \\  for rec in "${recs[@]}"; do
-    \\    size=${rec%%$'\t'*}
     \\    rest=${rec#*$'\t'}
-    \\    mtime=${rest%%$'\t'*}
     \\    path=${rest#*$'\t'}
-    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then continue; fi
     \\    check_list+=("${path#./}")
     \\  done
     \\}
@@ -245,11 +242,11 @@ const script_source =
     \\    fi
     \\    if [ -n "${seen[$key]:-}" ]; then continue; fi
     \\    seen[$key]=1
-    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
     \\    if [ -n "${ignored[$key]:-}" ] && [ -z "${pushed[$key]:-}" ] && { [ "${#roots[@]}" -eq 0 ] || ! under_root "$key"; }; then
     \\      dropped=$((dropped + 1))
     \\      continue
     \\    fi
+    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
     \\    if [ "$full" -eq 0 ] && [ $((count + 1)) -le @@MAX_FILES@@ ] && [ $((bytes + size)) -le @@MAX_BYTES@@ ]; then
     \\      keep+=("$path")
     \\      count=$((count + 1))
@@ -1505,15 +1502,12 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\fi
         \\check_list=()
         \\check_group() {
-        \\  local rec rest size mtime path
+        \\  local rec rest path
         \\  local -a recs
         \\  mapfile -d '' -t recs < "$2"
         \\  for rec in "${recs[@]}"; do
-        \\    size=${rec%%$'\t'*}
         \\    rest=${rec#*$'\t'}
-        \\    mtime=${rest%%$'\t'*}
         \\    path=${rest#*$'\t'}
-        \\    if [ "$size" -gt 67108864 ]; then continue; fi
         \\    check_list+=("${path#./}")
         \\  done
         \\}
@@ -1552,11 +1546,11 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\    fi
         \\    if [ -n "${seen[$key]:-}" ]; then continue; fi
         \\    seen[$key]=1
-        \\    if [ "$size" -gt 67108864 ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
         \\    if [ -n "${ignored[$key]:-}" ] && [ -z "${pushed[$key]:-}" ] && { [ "${#roots[@]}" -eq 0 ] || ! under_root "$key"; }; then
         \\      dropped=$((dropped + 1))
         \\      continue
         \\    fi
+        \\    if [ "$size" -gt 67108864 ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
         \\    if [ "$full" -eq 0 ] && [ $((count + 1)) -le 2000 ] && [ $((bytes + size)) -le 67108864 ]; then
         \\      keep+=("$path")
         \\      count=$((count + 1))

@@ -12393,6 +12393,8 @@ const FillStepAt = struct {
     live_rows: usize = 0,
     /// Raw rows, which extend the flow's last bytes.
     raw_rows: usize = 0,
+    /// The terminal's new width, applied before the frame as a resize is.
+    resize_cols: ?u16 = null,
     cut: ?PartialFrameSink = null,
 };
 
@@ -12425,13 +12427,7 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     var live: usize = 0;
     while (frames < 200) : (frames += 1) {
         if (frames > last_step and try fillWritten(&h)) break;
-        if (!frame_due and !h.shell.render_requests.hasPending()) {
-            std.debug.print("fill steps: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
-            return error.TestFillStalled;
-        }
-        frame_due = false;
-        h.shell.render_requests.pending_reasons = .empty;
-        h.shell.render_requests.clearPendingInvalidations();
+        // What lands before this frame asks for it as it does in fx.
         var cut: ?PartialFrameSink = null;
         for (steps) |step| if (step.frame == frames) {
             for (0..step.live_rows) |_| {
@@ -12444,8 +12440,20 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 var line_buf: [48]u8 = undefined;
                 _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "live prefix row {d}\n", .{live}), .unknown_raw);
             }
+            if (step.resize_cols) |cols| {
+                try screen.grid.resize(cols, 12);
+                try h.vt.resize(cols, 12);
+                try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, 12, 4), true);
+            }
             cut = step.cut;
         };
+        if (!frame_due and !h.shell.render_requests.hasPending()) {
+            std.debug.print("fill steps: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
+            return error.TestFillStalled;
+        }
+        frame_due = false;
+        h.shell.render_requests.pending_reasons = .empty;
+        h.shell.render_requests.clearPendingInvalidations();
         const before = h.shell.transcriptCommitDiagnostic();
         if (cut) |taken| {
             var partial = taken;
@@ -12562,6 +12570,75 @@ test "a live row while fx recovers from a cut after the last history slice: the 
     try expectFillStepsOver(20, &.{
         .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
         .{ .frame = 2, .live_rows = 2 },
+    });
+}
+
+test "two partial frames after the last history slice, then live rows: the rows the view passes stay owed" {
+    // Frame 1 writes the last owed rows and is cut in its repaint; the
+    // recovery frame is cut too, so a recovery recovers from a recovery.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .cut = .{ .file = undefined, .accept = 0 } },
+        .{ .frame = 3, .raw_rows = 1 },
+    });
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 3, .live_rows = 2 },
+    });
+}
+
+/// `n` partial frames in a row from `first`, the first cut `first_cut` and
+/// the rest taking none or all but 8 bytes of their frame by `pattern`'s
+/// bits, then raw and tool rows. With `rows_between` a raw row also lands
+/// before each cut after the first.
+fn expectCutsInARow(history_rows: usize, first: usize, first_cut: PartialFrameSink, n: usize, pattern: u8, rows_between: bool) !void {
+    var steps: [8]FillStepAt = undefined;
+    var len: usize = 0;
+    steps[len] = .{ .frame = first, .cut = first_cut };
+    len += 1;
+    for (1..n) |k| {
+        const cut: PartialFrameSink = if (pattern >> @intCast(k - 1) & 1 == 0)
+            .{ .file = undefined, .accept = 0 }
+        else
+            .{ .file = undefined, .leave = 8 };
+        steps[len] = .{ .frame = first + k, .cut = cut, .raw_rows = if (rows_between) 1 else 0 };
+        len += 1;
+    }
+    steps[len] = .{ .frame = first + n, .raw_rows = 1, .live_rows = 1 };
+    len += 1;
+    steps[len] = .{ .frame = first + n + 1, .live_rows = 2 };
+    len += 1;
+    expectFillStepsOver(history_rows, steps[0..len]) catch |err| {
+        std.debug.print("cuts in a row: history={d} first={d} n={d} pattern={b} rows_between={}\n", .{ history_rows, first, n, pattern, rows_between });
+        return err;
+    };
+}
+
+test "two to four partial frames in a row, after the last history slice and in the middle of a fill, then live rows: the fill ends stable" {
+    for (2..5) |n| {
+        for (0..@as(u8, 1) << @intCast(n - 1)) |pattern| {
+            for ([_]bool{ false, true }) |rows_between| {
+                try expectCutsInARow(20, 1, .{ .file = undefined, .leave = 8 }, n, @intCast(pattern), rows_between);
+                try expectCutsInARow(400, 2, .{ .file = undefined, .leave = 16 }, n, @intCast(pattern), rows_between);
+            }
+        }
+    }
+}
+
+test "a resize between a cut after the last history slice and its recovery, then live rows: every row lands once" {
+    // The resize's one-frame replay writes every row at the new width, so
+    // the recovery's debt at the old width is not carried over.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .resize_cols = 32 },
+        .{ .frame = 3, .raw_rows = 1, .live_rows = 1 },
+    });
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
+        .{ .frame = 2, .cut = .{ .file = undefined, .accept = 0 } },
+        .{ .frame = 3, .resize_cols = 52, .raw_rows = 1 },
+        .{ .frame = 4, .live_rows = 2 },
     });
 }
 

@@ -32,8 +32,6 @@ const Job = struct {
     step: Step,
     home: []u8,
     workspace_root: []u8,
-    /// Whether the step runs inside fx's own agent, which may not give trust. Read on the UI thread.
-    agent_is_fx: bool,
     /// For `apply`, the review the person answered yes to.
     listed: ?folder_trust.Review = null,
     result: Result = .none,
@@ -42,14 +40,14 @@ const Job = struct {
     /// The task that runs the step. `finish` awaits it.
     future: ?std.Io.Future(void) = null,
 
-    fn create(home: []const u8, workspace_root: []const u8, step: Step, agent_is_fx: bool) !*Job {
+    fn create(home: []const u8, workspace_root: []const u8, step: Step) !*Job {
         const a = std.heap.c_allocator;
         const home_copy = try a.dupe(u8, home);
         errdefer a.free(home_copy);
         const root_copy = try a.dupe(u8, workspace_root);
         errdefer a.free(root_copy);
         const job = try a.create(Job);
-        job.* = .{ .step = step, .home = home_copy, .workspace_root = root_copy, .agent_is_fx = agent_is_fx };
+        job.* = .{ .step = step, .home = home_copy, .workspace_root = root_copy };
         return job;
     }
 
@@ -59,7 +57,7 @@ const Job = struct {
         const gpa = std.heap.c_allocator;
         self.result = switch (self.step) {
             .review => .{ .review = folder_trust.review(gpa, .{ .home = self.home, .workspace_root = self.workspace_root }) },
-            .apply => .{ .apply = folder_trust.apply(gpa, self.home, &self.listed.?, self.agent_is_fx) },
+            .apply => .{ .apply = folder_trust.apply(gpa, self.home, &self.listed.?) },
         };
     }
 
@@ -123,8 +121,7 @@ pub const State = struct {
     /// Starts `step` as an `std.Io` task. For `apply`, the job takes `listed`; on a failure the caller still owns it.
     fn start(self: *State, home: []const u8, workspace_root: []const u8, step: Step, listed: ?folder_trust.Review) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
-        const agent_is_fx = hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
-        const job = try Job.create(home, workspace_root, step, agent_is_fx);
+        const job = try Job.create(home, workspace_root, step);
         // Set before the task starts, since the task reads it.
         job.listed = listed;
         job.future = io_mod.getIo().concurrent(Job.run, .{job}) catch |err| {
@@ -155,6 +152,7 @@ pub const changed_line = "The hooks changed since /trust listed them. Run /trust
 pub const nothing_line = "Nothing in this folder waits for trust.";
 pub const no_list_line = "Run /trust first: it lists the hooks that /trust yes turns on.";
 pub const usage_line = "/trust takes no words but yes: run /trust to list what it trusts, then /trust yes.";
+pub const agent_line = "/trust needs a person, so it does not run inside fx's own agent.";
 pub const busy_line = "/trust is still reading or saving. Wait for it to finish.";
 
 /// Runs `/trust` (no words) or `/trust yes`. `hooks_enabled` is whether this app runs hooks at all: when it does not,
@@ -162,6 +160,9 @@ pub const busy_line = "/trust is still reading or saving. Wait for it to finish.
 pub fn run(app: anytype, state: *State, rest: []const u8, hooks_enabled: bool) !void {
     const words = std.mem.trim(u8, rest, " \t");
     if (words.len > 0 and !std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
+    // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
+    // with hooks on or off. This is the one check on this path, and it comes before any file is read.
+    if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
     if (state.running()) return notice(app, .warning, busy_line);
     if (words.len == 0) return list(app, state, hooks_enabled);
     return confirm(app, state);
@@ -245,7 +246,6 @@ fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
     _ = applied catch |err| {
         const body = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TrustNeedsPerson => "/trust needs a person, so it does not run inside fx's own agent.",
             error.TrustRefused => "fx can't read its trust file, so /trust changes nothing. Run fx hook list to see why.",
             error.TrustFileBusy => "Another fx is saving the trust file. Run /trust again.",
             error.HooksChanged => changed_line,
@@ -355,6 +355,11 @@ const TestFolder = struct {
         return true;
     }
 
+    fn settingsFileExists(self: *const TestFolder) bool {
+        self.tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}) catch return false;
+        return true;
+    }
+
     fn deinit(self: *TestFolder, alloc: std.mem.Allocator) void {
         alloc.free(self.home);
         alloc.free(self.workspace);
@@ -380,7 +385,7 @@ test "/trust lists the folder's hooks and saves nothing, and /trust yes trusts t
     try testing.expectEqual(@as(usize, 4), app.notices.items.len);
     try testing.expectEqualStrings(heading, app.notices.items[0]);
     try testing.expectEqualStrings("  .fx/hooks.json", app.notices.items[1]);
-    try testing.expectEqualStrings("    PreToolUse shell: ./guard.sh", app.notices.items[2]);
+    try testing.expectEqualStrings("    guard  PreToolUse shell: ./guard.sh", app.notices.items[2]);
     try testing.expectEqualStrings(listed_last_line, app.last());
     try testing.expect(!folder.trustFileExists());
 
@@ -423,7 +428,7 @@ test "/trust yes refuses hooks that changed after /trust listed them, and saves 
     try testing.expect(!folder.trustFileExists());
 }
 
-test "/trust inside fx's own agent saves nothing, and other words get the usage line" {
+test "/trust inside fx's own agent is refused before it reads a hook file, and other words get the usage line" {
     const alloc = testing.allocator;
     var folder = try TestFolder.init(alloc);
     defer folder.deinit(alloc);
@@ -435,12 +440,73 @@ test "/trust inside fx's own agent saves nothing, and other words get the usage 
     var state: State = .{};
     defer state.deinit();
 
+    // Hooks wait, but the agent gets no list: the refusal comes first, and no step starts.
+    try run(&app, &state, "", true);
+    try testing.expect(!state.running());
+    try testing.expectEqual(@as(usize, 1), app.notices.items.len);
+    try testing.expectEqualStrings(agent_line, app.last());
+    try run(&app, &state, "yes", true);
+    try testing.expect(!state.running());
+    try testing.expectEqualStrings(agent_line, app.last());
+    try testing.expect(!folder.trustFileExists());
+    try testing.expect(!folder.settingsFileExists());
+    try run(&app, &state, "maybe", true);
+    try testing.expectEqualStrings(usage_line, app.last());
+}
+
+test "/trust with hooks off inside fx's own agent is refused, and trusts no .mcp.json server" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    try folder.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    try folder.env.put("AI_AGENT", "fx");
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    try run(&app, &state, "", false);
+    try testing.expectEqual(@as(usize, 1), app.notices.items.len);
+    try testing.expectEqualStrings(agent_line, app.last());
+    try testing.expectEqual(types.NoticeTone.warning, app.tones.items[0]);
+    try testing.expect(!folder.settingsFileExists());
+}
+
+test "/trust with hooks on and nothing waiting inside fx's own agent is refused, and /trust yes after a person's list too" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    // The person trusts the folder, so nothing waits any more.
     try trustStep(&app, &state, "", true);
     try trustStep(&app, &state, "yes", true);
-    try testing.expectEqualStrings("/trust needs a person, so it does not run inside fx's own agent.", app.last());
-    try testing.expect(!folder.trustFileExists());
-    try trustStep(&app, &state, "maybe", true);
-    try testing.expectEqualStrings(usage_line, app.last());
+    try testing.expectEqualStrings(trusted_line, app.last());
+    try trustStep(&app, &state, "", true);
+    try testing.expectEqualStrings(nothing_line, app.last());
+
+    try folder.env.put("AI_AGENT", "fx");
+    app.clear();
+    try run(&app, &state, "", true);
+    try testing.expect(!state.running());
+    try testing.expectEqualStrings(agent_line, app.last());
+
+    // A list the person asked for is not the agent's to answer: /trust yes is refused, and no step starts.
+    try folder.writeHooks("./other.sh");
+    _ = folder.env.orderedRemove("AI_AGENT");
+    try trustStep(&app, &state, "", true);
+    try testing.expectEqualStrings(listed_last_line, app.last());
+    try folder.env.put("AI_AGENT", "fx");
+    try run(&app, &state, "yes", true);
+    try testing.expect(!state.running());
+    try testing.expectEqualStrings(agent_line, app.last());
 }
 
 test "/trust with hooks off is the MCP trust: a folder with no servers has nothing to trust" {

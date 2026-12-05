@@ -761,6 +761,8 @@ class AcpClient {
     // The model-backed tests below start fx on the developer's own key.
     const inheritedEnv: Record<string, string | undefined> = fxChildEnv({}, { keepCredentials: true });
     if (opts?.omitHome) delete inheritedEnv.HOME;
+    // A test never plays sound, unless it sets FX_SOUND itself.
+    inheritedEnv.FX_SOUND = "0";
     for (const [key, value] of Object.entries(opts?.env ?? {})) {
       if (value === undefined) {
         delete inheritedEnv[key];
@@ -1059,7 +1061,7 @@ test("configured provider ACP loads no session whose connection changed, and say
       const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
       expect(loaded.error).toEqual({
         code: -32600,
-        message: "This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
+        message: "This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.",
       });
       expect(fixture.requests).toHaveLength(1);
     } finally { await client.close(); }
@@ -8452,12 +8454,14 @@ describe("acp: model-independent", () => {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await startNoticeSession(client, root.workspace, {});
 
+        // Each notice is its own paragraph, one blank line from the reply
+        // around it, for a client that joins every message into one text.
         const nudged = await noticeTurn(client, "Answer after an empty reply.");
         expect(nudged.notices).toEqual([]);
         expect(nudged.messages.map((message) => message.text)).toEqual([
           "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue.",
           "\n",
-          "ACP plain reply",
+          "\nACP plain reply",
         ]);
 
         const cut = await noticeTurn(client, "Answer past the output limit.");
@@ -8465,9 +8469,9 @@ describe("acp: model-independent", () => {
         expect(cut.messages.map((message) => message.text)).toEqual([
           "ACP plain length reply",
           "\n",
-          "The reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
+          "\nThe reply reached its output limit and was cut off. Asking the model to continue from where it stopped. The next requests allow 32000 output tokens.",
           "\n",
-          "ACP plain continued reply",
+          "\nACP plain continued reply",
         ]);
 
         expect(gateway.requests).toHaveLength(4);
@@ -18323,6 +18327,87 @@ describe("acp: model-independent", () => {
             if (title.endsWith("(risk: command may discard version-control state; safer: inspect git status first and revert only the intended files)")) return "discard";
             return title.includes("(risk:") ? title : null;
           });
+        expect(seen).toEqual(notes.map(([, note]) => note));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal after an assignment whose $( ) holds a pattern gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-pattern-substitution-note-");
+      // bash with extglob reads `@(a|b)#2` and `@(#a|b)` as one word, and zsh reads `test(N)#2` so, so the `#`
+      // starts no comment, the `)` after it closes the `$( )`, and every shell that reads the line runs `rm`.
+      const commands = [
+        "CI=$(printf %s @(a|b)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s test(N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(echo @(#a|b)) rm -rf /tmp/x",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`pattern_substitution_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal on the line after an su -c script's line with no program gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-next-line-note-");
+      // Every shell runs `rm` from these scripts: a line of redirections alone or of an assignment alone runs no
+      // program, and a comment runs to its newline. A here-document's body is no command.
+      const notes: [string, boolean][] = [
+        ["su -c '>/dev/null\nrm -rf /tmp/x'", true],
+        ["su -c 'CI=1 # quiet\nrm -rf /tmp/x'", true],
+        ["su -c 'CI=1\nsudo rm -rf /tmp/x'", true],
+        ["su -c '>/dev/null <<EOF\nrm -rf /tmp/x\nEOF'", false],
+      ];
+      const gateway = startFakeGateway([
+        ...notes.map(([command], index) => fakeShellRun(`su_next_line_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const seen = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
         expect(seen).toEqual(notes.map(([, note]) => note));
         expect(client.stderr).toBe("");
       } finally {

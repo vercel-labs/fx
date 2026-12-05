@@ -93,11 +93,6 @@ pub const Token = struct {
     end: usize,
 };
 
-/// Returns true when a command grant should preserve the full command text.
-fn command_requires_literal_pattern(token: []const u8) bool {
-    return command_hides_base_token(token);
-}
-
 fn command_hides_base_token(token: []const u8) bool {
     return is_shell_command(token) or
         is_delegating_command(token) or
@@ -340,6 +335,15 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
             i = std.mem.findScalarPos(u8, command, i, '\n') orelse break;
             continue;
         }
+        // A pattern's `(`, as in `@(a|b)` or `test(N)`, is read to its `)`
+        // as one piece: a `|` or `;` in it ends no command, a `#` in it or
+        // right after it starts no comment, and the word goes on after it.
+        if (ch == '(' and lex.opensPatternAt(command, i)) {
+            if (redirection != .none) return null;
+            i = shellTextEnd(command, i + 1, .pattern, 0) orelse return null;
+            word_start = false;
+            continue;
+        }
         // A line continuation keeps the state.
         if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         // The `&` or `|` of a redirection, as in `2>&1` or `>|out`, ends no command.
@@ -417,8 +421,10 @@ pub fn commandWordEnd(input: []const u8, start: usize) ?usize {
 }
 
 /// What ends the text `shellTextEnd` reads. A `command_word` is a `word`
-/// with the pieces that `commandWordEnd` adds.
-const ShellText = enum { word, command_word, double_quote, command, parameter, backquote };
+/// with the pieces that `commandWordEnd` adds. A `pattern` is the text of a
+/// ksh pattern or a zsh glob qualifier after its `(`, as in `@(a|b)` or
+/// `test(N)`, which its `)` ends.
+const ShellText = enum { word, command_word, double_quote, command, parameter, backquote, pattern };
 
 /// How deeply quotes and substitutions may nest before `word_end` gives up.
 const max_shell_nesting = 32;
@@ -476,10 +482,25 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             .double_quote => if (ch == '"') return i + 1,
             .parameter => if (ch == '}') return i + 1,
             .backquote => if (ch == '`') return i + 1,
+            // A `(` in a pattern opens a part of it, as in `@(a|*(b))`.
+            .pattern => if (ch == ')') {
+                if (parens == 0) return i + 1;
+                parens -= 1;
+            } else if (ch == '(') {
+                parens += 1;
+            },
             .command => if (ch == ')') {
                 if (parens == 0) return i + 1;
                 parens -= 1;
             } else if (ch == '(') {
+                // A pattern's `(`, as in `@(a|b)` or `test(N)`, is read to
+                // its `)`: a `#` in it or right after it starts no comment,
+                // and the word goes on after it.
+                if (lex.opensPatternAt(input, i)) {
+                    i = shellTextEnd(input, i + 1, .pattern, depth + 1) orelse return null;
+                    word_start = false;
+                    continue;
+                }
                 parens += 1;
             } else if (processSubstitutionOpen(input, i)) |open| {
                 // A `<( )` or `>( )` runs a command, read as a `$( )` is,
@@ -563,7 +584,7 @@ fn ansiCQuoteEnd(input: []const u8, start: usize) ?usize {
     return null;
 }
 
-pub fn is_env_assignment(token: []const u8) bool {
+fn is_env_assignment(token: []const u8) bool {
     const eq = std.mem.findScalar(u8, token, '=') orelse return false;
     if (eq == 0) return false;
     return is_env_name(token[0..eq]);
@@ -739,6 +760,13 @@ pub fn opensHereDocument(command: []const u8) bool {
         // after it, so the `#` of `<(echo 1)#2` starts no comment.
         if (processSubstitutionOpen(command, i)) |open| {
             i = shellTextEnd(command, open + 1, .command, 0) orelse return false;
+            word_start = false;
+            continue;
+        }
+        // A pattern's `(`, as in `@(a|b)`, is read to its `)`, and the word
+        // goes on after it, so the `#` of `@(a|b)#2 <<EOF` hides no `<<`.
+        if (ch == '(' and lex.opensPatternAt(command, i)) {
+            i = shellTextEnd(command, i + 1, .pattern, 0) orelse return false;
             word_start = false;
             continue;
         }
@@ -938,15 +966,15 @@ fn is_ascii_digit(ch: u8) bool {
     return ch >= '0' and ch <= '9';
 }
 
-test "literal pattern predicate covers delegated and privileged commands" {
-    try std.testing.expect(command_requires_literal_pattern("bash"));
-    try std.testing.expect(command_requires_literal_pattern("cmd"));
-    try std.testing.expect(command_requires_literal_pattern("env"));
-    try std.testing.expect(command_requires_literal_pattern("nice"));
-    try std.testing.expect(command_requires_literal_pattern("sudo"));
-    try std.testing.expect(command_requires_literal_pattern("doas"));
-    try std.testing.expect(command_requires_literal_pattern("su"));
-    try std.testing.expect(!command_requires_literal_pattern("grep"));
+test "shell, delegating, and privilege commands hide the base command" {
+    try std.testing.expect(command_hides_base_token("bash"));
+    try std.testing.expect(command_hides_base_token("cmd"));
+    try std.testing.expect(command_hides_base_token("env"));
+    try std.testing.expect(command_hides_base_token("nice"));
+    try std.testing.expect(command_hides_base_token("sudo"));
+    try std.testing.expect(command_hides_base_token("doas"));
+    try std.testing.expect(command_hides_base_token("su"));
+    try std.testing.expect(!command_hides_base_token("grep"));
 }
 
 test "analysis command tail leaves bare command unchanged" {
@@ -1092,6 +1120,40 @@ test "terminal segment reads substitutions and ANSI-C quotes as one word" {
     }
     // One that never closes names no segment.
     try std.testing.expect(terminal_exit_segment("grep $(echo a; b") == null);
+}
+
+test "a pattern's or glob qualifier's ( reads to its ), so a # in it or right after it starts no comment" {
+    // bash with extglob reads `@(a|b)#2` and `@(#a|b)` as one word, also in
+    // `$( )`, and zsh reads `test(N)#2` so: the `|` and `#` in them end no
+    // command and start no comment, so the command after the `;` or the
+    // newline is the last one.
+    for ([_][]const u8{
+        "echo @(a|b)#2; grep foo",
+        "echo @(#a|b); grep foo",
+        "echo test(N)#2; grep foo",
+        "echo @( )#2; grep foo",
+        "echo @(a|*(b))#2; grep foo",
+        "echo @\\\n(a|b)#2; grep foo",
+        "echo $(printf %s @(a|b)#2 | wc -c)\ngrep foo",
+        "echo $(printf %s @(#a|b) | wc -c)\ngrep foo",
+    }) |command| {
+        std.testing.expectEqualStrings("grep foo", terminal_exit_segment(command) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // An array's `(` and a function's empty `()` open no pattern, so a `#`
+    // after their `)` starts a comment, as bash and zsh read it.
+    try std.testing.expectEqualStrings("a=(1 2)", terminal_exit_segment("a=(1 2) #; grep foo").?);
+    try std.testing.expectEqualStrings("f()", terminal_exit_segment("f()# ; grep foo").?);
+    // A pattern that never closes names no segment.
+    try std.testing.expect(terminal_exit_segment("echo @(a|b; grep foo") == null);
+    // A word with such a pattern in `$( )` ends where the shell ends it, and
+    // a `<<` after the pattern's `#` opens a here-document.
+    const command = "CI=$(printf %s @(a|b)#2 | wc -c) rm";
+    try std.testing.expectEqual(@as(?usize, std.mem.find(u8, command, " rm")), word_end(command, 0));
+    try std.testing.expect(opensHereDocument("echo @(a|b)#2 <<EOF\nrm -rf /tmp/x\nEOF"));
+    try std.testing.expect(opensHereDocument("echo test(N)#2 <<EOF\nhi\nEOF"));
 }
 
 test "terminal segment keeps the last command before trailing comments and blank lines" {

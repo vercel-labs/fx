@@ -13,7 +13,9 @@ nothing a run writes can reach into it or out of it. Changes that are not
 committed are not in it, so a repository whose tracked files have such
 changes is refused: the run would measure HEAD and not the files on disk. The build outputs the programs also read, such as
 `zig-out/bin/fx-core.wasm`, are links in the snapshot to the repository's own
-entries, so the programs see the same build as in the repository.
+entries, at any depth and beside tracked files too, so the programs see the
+same build as in the repository. Each link is made inside the snapshot, never
+through a tracked link that leads out of it.
 """
 
 from __future__ import annotations
@@ -80,44 +82,66 @@ def require_committed(repo_root: pathlib.Path) -> None:
 
 
 def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None:
-    """Writes the tree of `commit` into `folder`, as `git archive` gives it."""
+    """Writes the tree of `commit` into `folder`, as `git archive` gives it.
+    The child and its pipes end with the read, whatever ends it: an error, or
+    the PgsoError that the cancellation guard raises on SIGINT or SIGTERM."""
     try:
         archive = subprocess.Popen(("git", "archive", "--format=tar", commit), cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as error:
         raise PgsoError(f"could not start git archive: {error}") from error
-    try:
-        with tarfile.open(fileobj=archive.stdout, mode="r|") as tree:
-            # `tar` keeps the tracked links and modes as git holds them, and
-            # refuses an entry whose own path leaves the folder.
-            tree.extractall(folder, filter="tar")
-        status = archive.wait(timeout=GIT_TIMEOUT_S)
-    except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as error:
-        archive.kill()
-        archive.wait()
-        raise PgsoError(f"could not write the snapshot of {commit}: {error}") from error
-    if status != 0:
-        reason = os.fsdecode(archive.stderr.read()).strip() if archive.stderr else ""
-        raise PgsoError(f"git archive {commit} failed: {reason}")
+    # Leaving the block closes both pipes and waits for the child.
+    with archive:
+        try:
+            with tarfile.open(fileobj=archive.stdout, mode="r|") as tree:
+                # `tar` keeps the tracked links and modes as git holds them, and
+                # refuses an entry whose own path leaves the folder.
+                tree.extractall(folder, filter="tar")
+            status = archive.wait(timeout=GIT_TIMEOUT_S)
+        except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as error:
+            raise PgsoError(f"could not write the snapshot of {commit}: {error}") from error
+        finally:
+            if archive.poll() is None:
+                archive.kill()
+        if status != 0:
+            reason = os.fsdecode(archive.stderr.read()).strip() if archive.stderr else ""
+            raise PgsoError(f"git archive {commit} failed: {reason}")
 
 
-def _link_outputs(source: pathlib.Path, destination: pathlib.Path, placed: set[tuple[str, ...]]) -> None:
-    """Links each entry of the repository's folder `source` from `destination`,
-    the same folder in the snapshot: files, folders, and links alike. Only a
-    folder on the way to a placed file is made in the snapshot and read one
-    level down, so the walk never leaves the placed files' own paths."""
-    destination.mkdir(parents=True, exist_ok=True)
-    for entry in sorted(os.scandir(source), key=lambda item: item.name):
-        below = {parts[1:] for parts in placed if parts[0] == entry.name}
-        target = destination / entry.name
-        if () in below:
-            continue
-        if below:
-            if entry.is_symlink() or not entry.is_dir():
-                raise PgsoError(f"{entry.path} is not a folder, so the snapshot cannot hold a placed file inside it")
-            _link_outputs(pathlib.Path(entry.path), target, below)
-        elif not os.path.lexists(target):
-            # A tracked file at the same path stays the tracked one.
-            os.symlink(entry.path, target)
+def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, placed: set[tuple[str, ...]]) -> None:
+    """Makes the snapshot `folder` hold every entry of the repository's
+    folder `name`. An entry the snapshot does not have, a file, a link, or a
+    folder with no tracked file in it, is linked whole; a folder the snapshot
+    also has, or that holds a placed path, is walked into, so an output beside
+    a tracked file is kept too. A tracked file stays the tracked one, and a
+    placed path is left for its own file. Each folder walked into is resolved
+    once, and one that leads outside the snapshot, through a tracked link, is
+    refused, so nothing is made outside it."""
+    root = folder.resolve()
+    for here, folders, files in os.walk(repo_root / name):
+        source = pathlib.Path(here)
+        relative = source.relative_to(repo_root)
+        destination = folder / relative
+        if not destination.resolve().is_relative_to(root):
+            raise PgsoError(f"{relative} leads outside the snapshot, so the outputs in it cannot be linked there")
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise PgsoError(f"the snapshot cannot hold the outputs in {relative}: {error}") from error
+        walked = []
+        for entry in sorted(files + folders):
+            parts = (relative / entry).parts
+            if parts in placed:
+                continue
+            target = destination / entry
+            holds_placed = any(path[: len(parts)] == parts for path in placed)
+            real_folder = entry in folders and not (source / entry).is_symlink()
+            if holds_placed and not real_folder:
+                raise PgsoError(f"{source / entry} is not a folder, so the snapshot cannot hold a placed file inside it")
+            if real_folder and (holds_placed or os.path.lexists(target)):
+                walked.append(entry)
+            elif not os.path.lexists(target):
+                os.symlink(source / entry, target)
+        folders[:] = walked
 
 
 def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -> None:
@@ -143,8 +167,8 @@ def repository_copy(
 ) -> Iterator[pathlib.Path]:
     """Yields a new snapshot of the repository's HEAD in which each relative
     path in `placed` holds its own file, and each other entry of a `linked`
-    folder, such as `zig-out`, is a link to the repository's. Removes the
-    snapshot when the block ends."""
+    folder, such as `zig-out`, that HEAD does not hold is a link to the
+    repository's, at any depth. Removes the snapshot when the block ends."""
     repo_root = repo_root.resolve()
     wanted = {}
     for relative, source in placed.items():
@@ -158,11 +182,9 @@ def repository_copy(
         emit_progress(f"{label}: running from a snapshot of {commit} at {folder}")
         _extract(repo_root, commit, folder)
         for name in linked:
-            parts = placed_parts(name)
-            inside = {key[len(parts):] for key in wanted if key[: len(parts)] == parts}
             # A placed file at the folder's own path takes its place whole.
-            if (repo_root / name).is_dir() and () not in inside:
-                _link_outputs(repo_root / name, folder / name, inside)
+            if (repo_root / name).is_dir() and placed_parts(name) not in wanted:
+                _link_outputs(repo_root, folder, name, set(wanted))
         for parts, source in wanted.items():
             _place(folder, parts, source)
         yield folder

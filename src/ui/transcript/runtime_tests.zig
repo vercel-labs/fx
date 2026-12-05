@@ -16317,6 +16317,8 @@ test "recovery growth does not release rows past the finality floor" {
             .flow = try alloc.dupe(u8, attempt_flow),
             .cursor_row = 4,
             .cursor_col = 1,
+            .history_catchup_pending = false,
+            .history_behind_live_view = false,
         } },
     };
     defer runtime.deinit(alloc);
@@ -16368,6 +16370,8 @@ fn installRetainedRowsReceiptForTest(
             .cursor_col = 1,
             // A rebase frame defers history it could not write.
             .normal_buffer_recovery_pending = rebase_pending,
+            .history_catchup_pending = false,
+            .history_behind_live_view = false,
         },
     };
 }

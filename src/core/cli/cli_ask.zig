@@ -1973,14 +1973,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
-    // Bind gateway chat traffic to a per-process connection pool and warm one
-    // connection in the background while the rest of startup continues.
-    if (io_mod.getenv("FX_BENCH") == null and startup.provider == .gateway) {
+    // Bind gateway chat traffic to a per-process connection pool whatever
+    // provider the run starts on, as the terminal does: a resumed session can
+    // still be on AI Gateway. Warm one connection in the background only when
+    // the run starts there.
+    if (io_mod.getenv("FX_BENCH") == null) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
 

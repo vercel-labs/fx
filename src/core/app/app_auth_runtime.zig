@@ -3833,6 +3833,8 @@ const TestTeamSelection = struct {
 };
 
 const TestAuth = struct {
+    /// Finished revocations that `takeRemoteRevocation` hands out, in order.
+    revocation_outcomes: [4]?auth_runtime.RemoteRevocationOutcome = @splat(null),
     startup_pending: bool = false,
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
@@ -3874,6 +3876,16 @@ const TestAuth = struct {
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
+
+    fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
+        for (&self.revocation_outcomes) |*slot| {
+            if (slot.*) |outcome| {
+                slot.* = null;
+                return outcome;
+            }
+        }
+        return null;
+    }
 
     fn credentialSource(self: *const TestAuth) ?credentials.Source {
         return self.active_source;
@@ -4928,6 +4940,23 @@ test "a team pick whose login or row is gone says what to do and keeps the team"
         try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
         try std.testing.expectEqualStrings(case.want, app.transcript.items);
     }
+}
+
+test "a cancelled sign-in's revocation says nothing, and a logout's failure still warns" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.revocation_outcomes = .{
+        .{ .source = .google_subscription, .failed = false, .retry_kept = false, .quiet = true },
+        .{ .source = .chatgpt_subscription, .failed = true, .retry_kept = true, .quiet = true },
+        null,
+        null,
+    };
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings("", app.transcript.items);
+
+    app.auth.revocation_outcomes[0] = .{ .source = .chatgpt_subscription, .failed = true, .retry_kept = false };
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings("The local Codex session was removed, but remote revocation could not be confirmed.\n", app.transcript.items);
 }
 
 test "a pick of a team fx knows it cannot use says why and sends no request" {

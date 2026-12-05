@@ -61,6 +61,11 @@
 \*                                paints the live view but keeps the receipt
 \*                                it started from, so it stays recovering and
 \*                                frames again with nothing changed (busy loop).
+\*   "mutant_recut_drops_behind"  a cut recovery frame after the last slice
+\*                                forgets that the frame it recovers from
+\*                                wrote rows behind the live view; rows the
+\*                                view passes then commit with no debt, and
+\*                                no frame writes them.
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
 \*   "mutant_stale_prepare"       a frame paints the live rows prepared by the
 \*                                frame before it, as a second frame source
@@ -108,13 +113,14 @@ VARIABLES
     key,        \* a key the person pressed waits to be read
     keyWork,    \* rows frames wrote while that key waited
     recovering, \* the last frame was cut; the next frame recovers from it
-    liveSincePartial \* the live view changed while fx recovers
+    liveSincePartial, \* the live view changed while fx recovers
+    behind      \* the cut frame, or one it recovers from, wrote rows behind the live view
 
 vars == <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
           gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork,
-          recovering, liveSincePartial>>
+          recovering, liveSincePartial, behind>>
 keyVars == <<key, keyWork>>
-recoveryVars == <<recovering, liveSincePartial>>
+recoveryVars == <<recovering, liveSincePartial, behind>>
 
 Blank == <<"blank">>
 Min(a, b) == IF a < b THEN a ELSE b
@@ -198,10 +204,12 @@ Init ==
     /\ keyWork = 0
     /\ recovering = FALSE
     /\ liveSincePartial = FALSE
+    /\ behind = FALSE
 
-\* A frame moves the debt: in the design whenever rows are owed; with the
-\* pacing flag only while the flag is set.
-CanMoveDebt == Variant # "mutant_pacing_flag" \/ paced
+\* A frame moves the debt: in the design whenever rows are owed. Only a
+\* planted bug clears `paced`: the pacing flag, or a debt the anchor does
+\* not record (`history_catchup_pending` in the code).
+CanMoveDebt == paced
 
 \* fx reads the keys between frames: a frame never follows one that ran
 \* while a key waited, until the key is read.
@@ -262,19 +270,29 @@ Frame ==
                /\ screen' = IF Variant = "current" /\ Gap > 0
                             THEN HistoryWindow(res[1], p2, ledger + counted)
                             ELSE PaintFrom(res[1], p2, painted)
-       /\ recovering' = FALSE /\ liveSincePartial' = FALSE
-       /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
+       /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE
+       \* mutant_recut_drops_behind: the recovery commits the rows the view
+       \* passed with no debt recorded, so no later frame moves them.
+       /\ paced' = IF Variant = "mutant_recut_drops_behind" /\ recovering /\ ~behind /\ liveSincePartial
+                   THEN FALSE ELSE paced
+       /\ UNCHANGED <<preLost, live, liveFinal, card, gen, alt, resets, changes, phase, key>>
 
 \* A frame the terminal took only part of (a slow or full terminal): it
 \* wrote the slice's first c rows. fx's commit receipt reports the rows that
 \* scrolled, and the recovery repaints the screen. The ledger moves only by
 \* the rows the terminal took, and the rows after them stay owed
 \* (`TranscriptRecoveryReceipt.history_catchup_pending` in the code).
+\* A recovery frame can be cut too, also after the last slice (Gap = 0): it
+\* owes what the frame it recovers from owed (`history_behind_live_view` in
+\* the code).
 FramePartial ==
-    /\ phase = "run" /\ KeysRead /\ ~alt /\ Gap > 0 /\ CanMoveDebt
+    /\ phase = "run" /\ KeysRead /\ ~alt
+    /\ (Gap > 0 /\ CanMoveDebt) \/ recovering
     /\ LET pub == Min(K, RelGap)
            slice == SubSeq(ViewFlow, ledger + 1, Min(Len(ViewFlow), ledger + pub + S))
-       IN \E c \in 0..(Len(slice) - 1):
+       \* c = Len(slice): every row reached the terminal, and the cut fell in
+       \* the repaint after them.
+       IN \E c \in 0..Len(slice):
             LET res == Write(screen, sb, pres + 1, SubSeq(slice, 1, c))
                 scrolled == Len(res[2]) - Len(sb)
                 p2 == Max(0, pres - scrolled)
@@ -299,6 +317,8 @@ FramePartial ==
                /\ prepLive' = Len(live)
                /\ idle' = 0
                /\ recovering' = TRUE /\ liveSincePartial' = FALSE
+               /\ behind' = IF Variant = "mutant_recut_drops_behind" THEN pub > 0
+                            ELSE pub > 0 \/ (recovering /\ behind)
     /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 LiveChange(l2, f2, rebase) ==
@@ -311,7 +331,7 @@ LiveChange(l2, f2, rebase) ==
     /\ idle' = 0
     /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, card, prepLive, gen, alt, written, prepared, resets, phase>>
-    /\ UNCHANGED keyVars /\ UNCHANGED recovering
+    /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind>>
 
 \* A tool row, an assistant row, a subagent row, or steering.
 LiveAppend == Len(live) < MaxLive /\ LiveChange(Append(live, 1), liveFinal, FALSE)
@@ -328,14 +348,14 @@ Submit ==
     /\ card' = TRUE /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
     /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, prepLive, paced,
-                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED recovering
+                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind>>
 \* The store adopts the prompt: its entry replaces the card.
 Adopt ==
     /\ phase = "run" /\ card
     /\ card' = FALSE /\ live' = Append(live, 1) /\ framed' = FALSE /\ idle' = 0
     /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, liveFinal, prepLive, paced,
-                   gen, alt, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars /\ UNCHANGED recovering
+                   gen, alt, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind>>
 
 \* A theme change repaints the screen; the rows keep their identity.
 Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
@@ -353,7 +373,7 @@ Resize ==
     /\ pres' = 0 /\ preLost' = TRUE
     /\ resets' = resets + 1 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
     /\ prepLive' = Len(live)
-    /\ recovering' = FALSE /\ liveSincePartial' = FALSE
+    /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE
     /\ UNCHANGED <<live, liveFinal, card, paced, gen, alt, changes, phase>> /\ UNCHANGED keyVars
 
 CtrlOOpen == phase = "run" /\ ~alt /\ alt' = TRUE /\ idle' = 0
@@ -373,7 +393,7 @@ SessionSwitch ==
     /\ paced' = TRUE
     /\ sb' = <<>> /\ screen' = [i \in 1..S |-> Blank] /\ pres' = 0 /\ preLost' = TRUE
     /\ ledger' = 0 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
-    /\ recovering' = FALSE /\ liveSincePartial' = FALSE
+    /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE
     /\ UNCHANGED <<alt, resets, changes, phase>> /\ UNCHANGED keyVars
 
 \* The person presses a key, and fx reads it.
@@ -440,5 +460,5 @@ KeyWaitsForOneSlice == key => keyWork <= K + S
 
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
           /\ key \in BOOLEAN /\ keyWork \in Nat
-          /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN
+          /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
 =============================================================================

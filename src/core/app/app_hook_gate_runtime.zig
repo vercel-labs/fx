@@ -308,7 +308,7 @@ fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRu
 fn trustHooks(alloc: std.mem.Allocator, home: []const u8) !void {
     var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = home });
     defer listed.deinit();
-    _ = try hooks_host.folder_trust.apply(alloc, home, &listed, false);
+    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
 }
 
 fn autoChange() Change {

@@ -2901,6 +2901,50 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(result.stderr).toBe(ranLine(1));
   }, TIMEOUT * 2);
 
+  // 70,000,000 bytes is past the 64 MiB limit on one file brought back (67,108,864 bytes).
+  const writeBigFile = (path: string) => `head -c 70000000 /dev/zero > ${path}`;
+
+  test("an ignored file over 64 MiB that was never pushed stays in the sandbox with no note (V9, N8)", async () => {
+    const repo = makeRepo("ignored-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await runRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`);
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(ranLine(0));
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("a file over 64 MiB that would come back stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("big");
+    git(repo, ["init", "-q"]);
+    try {
+      const result = await runRemote(repo, writeBigFile("big.bin"));
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "big.bin"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
+  test("an ignored file over 64 MiB under a bring-back root stays in the sandbox, and N8 names it (V9)", async () => {
+    const repo = makeRepo("root-big");
+    git(repo, ["init", "-q"]);
+    writeFileSync(join(repo, ".gitignore"), "zig-out/\n");
+    try {
+      const result = await spawnRemote(repo, `mkdir -p zig-out/bin && ${writeBigFile("zig-out/bin/app")}`, [], ["zig-out/bin"]).result;
+      expect(result.code).toBe(0);
+      expect(existsSync(join(repo, "zig-out", "bin", "app"))).toBe(false);
+      expect(result.stderr).toBe(`fx: 1 file not brought back: over 64 MiB\n${ranLine(0)}`);
+    } finally {
+      discardRepo(repo);
+    }
+  }, TIMEOUT * 2);
+
   test("a file changed on the Mac during the run stays as the Mac has it, and N9 counts it (V9, AC-12)", async () => {
     const repo = makeRepo("keep-mac");
     writeFileSync(join(repo, "a.txt"), "pushed\n");
