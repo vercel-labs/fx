@@ -78,8 +78,10 @@ test.skipIf(!tmuxAvailable())(
       expect(events.filter((event) => event === "terminal")).toHaveLength(1);
       // The card starts before it shows a row, and ends last.
       expect(events.indexOf("authoritative_started")).toBeLessThan(events.indexOf("progress"));
-      expect(events.at(-1)).toBe("terminal");
+      expect(events.filter((event) => event !== "diff_block").at(-1)).toBe("terminal");
     }
+    // The edit's diff block, once, from the messages too.
+    expect(sources.filter((line) => line.event === "diff_block")).toHaveLength(1);
   },
   TIMEOUT,
 );

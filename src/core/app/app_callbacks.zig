@@ -1322,6 +1322,7 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             if (messageReads(agent) != null) if (handoff.full_view) |view| {
                 tui_messages.keepCommittedDiff(view.lifecycle_id.call_id, handoff.tracker.raw_path, handoff.display_source_path, handoff.tracker.previous_content, view.after_content);
+                tui_messages.testSourceDiff(view.lifecycle_id.call_id, "engine");
             };
             return .{
                 .diff = publishCommittedDiff(app, agent, handoff),
