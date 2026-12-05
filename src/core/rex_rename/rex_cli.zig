@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
@@ -33,17 +35,19 @@ pub const Cli = struct {
     fn run(self: *const Cli, argv: []const []const u8, out: []u8) ?[]const u8 {
         if (self.cancel.load(.acquire)) return null;
         const io = io_mod.getIo();
-        var child = std.process.spawn(io, .{
+        const spawned = process_group.spawn(io, .{
             .argv = argv,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
             .pgid = 0,
-        }) catch |err| {
+        }, .{}) catch |err| {
             traceFailure("spawn", err);
             return null;
         };
+        var child = spawned.child;
         defer reap(io, &child);
+        defer process_group.release(spawned.slot);
 
         const pid = child.id orelse return null;
         const stdout = child.stdout orelse return null;
@@ -252,4 +256,18 @@ test "a cancelled rex call does not start" {
     var out: [64]u8 = undefined;
     const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
     try testing.expect(cli.capture(&.{"ls"}, &out) == null);
+}
+
+test "a rex call holds at the process door once a close saved" {
+    var fake = try Fake.create("#!/bin/sh\nexit 0\n");
+    defer fake.deinit();
+    const Call = struct {
+        fn run(rex_path: []const u8) void {
+            var cancel: std.atomic.Value(bool) = .init(false);
+            var out: [64]u8 = undefined;
+            const cli: Cli = .{ .rex_path = rex_path, .cancel = &cancel };
+            _ = cli.capture(&.{"ls"}, &out);
+        }
+    };
+    try testing.expect(try testing_close_hold.heldAfterSave(Call.run, .{fake.rex_path}));
 }

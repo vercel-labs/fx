@@ -718,7 +718,11 @@ Settled in the 2026-09-27 scope lock:
   resume (two listing paths) or don't convert.
 - **D9 Decision:** wasm persists through a JS-host L0 over the unchanged
   `sessionStore`. **Why:** embedders change nothing. **Alternative:** a new
-  append-style SDK API, or dropping wasm persistence.
+  append-style SDK API, or dropping wasm persistence. **Superseded** by D63
+  and the session sink (`src/core/session/session_sink.zig`): an app's store
+  keeps the snapshot format, and each store, the native log, the libfx
+  journal, and the snapshot store, keeps its own format behind one sink,
+  with no v2 manager over the JS store.
 - **D10 Decision:** each completed piece of a turn is appended as it happens,
   with no sync until the commit. **Why:** a crash keeps every finished piece,
   with no separate recovery snapshot. **Alternative:** one batch at commit, as

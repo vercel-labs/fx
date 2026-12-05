@@ -2,6 +2,7 @@
 //! clock and owns every effect, so tests choose the time.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -108,9 +109,9 @@ pub fn compose(alloc: Allocator, output: []const u8) Allocator.Error!Composed {
     const text = if (more == 0)
         try alloc.dupe(u8, shown_text.items)
     else if (shown_text.items.len == 0)
-        try alloc.print("+{d} more {s}", .{ more, if (more == 1) "line" else "lines" })
+        try fmt_rt.allocPrint(alloc, "+{d} more {s}", .{ more, if (more == 1) "line" else "lines" })
     else
-        try alloc.print("{s}\n+{d} more {s}", .{ shown_text.items, more, if (more == 1) "line" else "lines" });
+        try fmt_rt.allocPrint(alloc, "{s}\n+{d} more {s}", .{ shown_text.items, more, if (more == 1) "line" else "lines" });
     return .{ .text = text, .more_lines = more };
 }
 
@@ -128,8 +129,8 @@ pub const Held = struct {
 };
 
 fn writeAgo(writer: *std.Io.Writer, seconds: i64) std.Io.Writer.Error!void {
-    if (seconds < 120) return writer.print("{d}s", .{@max(seconds, 0)});
-    return writer.print("{d}m", .{@divFloor(seconds, 60)});
+    if (seconds < 120) return fmt_rt.print(writer, "{d}s", .{@max(seconds, 0)});
+    return fmt_rt.print(writer, "{d}m", .{@divFloor(seconds, 60)});
 }
 
 /// The one message that carries the events a monitor held: a first line that
@@ -151,12 +152,12 @@ pub fn digest(alloc: Allocator, held: []const Held, dropped: u64, now_ms: i64) A
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    if (total_dropped > 0) writer.print("+{d} earlier {s} dropped\n", .{ total_dropped, if (total_dropped == 1) "event" else "events" }) catch return error.OutOfMemory;
+    if (total_dropped > 0) fmt_rt.print(writer, "+{d} earlier {s} dropped\n", .{ total_dropped, if (total_dropped == 1) "event" else "events" }) catch return error.OutOfMemory;
     for (shown, 0..) |event, index| {
         if (index > 0 or total_dropped > 0) writer.writeByte('\n') catch return error.OutOfMemory;
         writer.writeByte('[') catch return error.OutOfMemory;
         writeAgo(writer, @divFloor(now_ms - event.at_ms, 1000)) catch return error.OutOfMemory;
-        writer.print(" ago]\n{s}\n", .{event.text}) catch return error.OutOfMemory;
+        fmt_rt.print(writer, " ago]\n{s}\n", .{event.text}) catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
 }
@@ -169,8 +170,8 @@ pub fn textHash(text: []const u8) u64 {
 /// The text of the last event: how the command ended.
 pub fn endedText(alloc: Allocator, how: Ended) Allocator.Error![]u8 {
     return switch (how) {
-        .exit_code => |code| alloc.print("monitor ended: the command exited with code {d}", .{code}),
-        .signal => |number| alloc.print("monitor ended: the command was killed by signal {d}", .{number}),
+        .exit_code => |code| fmt_rt.allocPrint(alloc, "monitor ended: the command exited with code {d}", .{code}),
+        .signal => |number| fmt_rt.allocPrint(alloc, "monitor ended: the command was killed by signal {d}", .{number}),
         .unknown => alloc.dupe(u8, "monitor ended: the command is no longer running"),
     };
 }

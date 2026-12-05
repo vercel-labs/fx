@@ -335,9 +335,11 @@ _ALLOWED_LINE = re.compile(r'^(?://!.*|test \{|\}|    _ = @import\("[^"]+"\);)?$
 
 
 def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = None) -> list[str]:
-    """Lists what is wrong with src/unit_test_files.zig: an import that is not
-    one of its list lines, a file with named tests that it leaves out, or a
-    listed file that is gone or has no named tests.
+    """Lists what is wrong with src/unit_test_files.zig, the one answer every
+    caller reads, `check` and the PGSO unit test shards alike: an import that
+    is not one of its list lines, a file with named tests that it leaves out,
+    or a listed file that is gone or has no named tests. Zig reads the imports
+    in any order, so their order is not checked.
     The module boundary checks skip this file, so it may import only files
     with tests of their own. `files` is `test_files(src)` when the caller has
     it already."""
