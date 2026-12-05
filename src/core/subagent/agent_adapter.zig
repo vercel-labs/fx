@@ -38,6 +38,7 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
+const libfx = @import("../../libfx/lib.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -507,49 +508,68 @@ fn snapshotRootPermissionMode(raw: *anyopaque) types.PermissionMode {
 }
 
 fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(childSocketCore(context), childSocketConfig(context), childSocketOptions(context));
+}
+
+fn childSocketCore(context: *Context) libfx.socket.Core {
+    const captures_workspace = context.turn.capturesWorkspace();
     return .{
         .ctx = context,
-        .observer = context.config.tool_context.observer,
-        .agent_stream_provider = context.config.tool_context.agent_stream_provider,
-        .tool_registry = context.config.tool_context.tool_registry,
-        .context_registry = context.config.context_registry,
-        .context_enabled = context.config.context_enabled,
-        .available_model_capabilities = availableModelCapabilities,
-        .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
-        .release_agent_terminal_lease = releaseAgentTerminalLease,
-        .live_tool_authority = context.turn.liveToolAuthorityProvider(),
-        .snapshot_root_permission_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
-        .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
         .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
-        .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermission,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
-        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
-        .resolve_command_placement = resolveCommandPlacement,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolAction,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
-        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
-        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .propagate_grant = discardGrant,
         .emit_event = emitLiveEvent,
-        .save_route_recovery_status = saveRouteRecoveryStatus,
         .refresh_gateway_credential = refreshGatewayCredential,
         .format_tool_execution_error = formatToolExecutionError,
-        .report_usage = reportUsage,
-        .record_usage = recordUsage,
+        .propagate_grant = discardGrant,
+        .start_workspace_capture = if (captures_workspace) startWorkspaceCapture else null,
+        .reach_workspace = if (captures_workspace) reachWorkspace else null,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+    };
+}
+
+fn childSocketConfig(context: *Context) libfx.socket.SocketConfig {
+    return .{
+        .agent_stream_provider = context.config.tool_context.agent_stream_provider,
+        .tool_registry = context.config.tool_context.tool_registry,
+        .context_registry = context.config.context_registry,
+        .context_enabled = context.config.context_enabled,
+        .observer = context.config.tool_context.observer,
+    };
+}
+
+fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
+    return .{
+        .store = .{ .child_log = recordUsage },
+        .live_root_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
+        .route_recovery_status = saveRouteRecoveryStatus,
+        .child = .{
+            .live_tool_authority = context.turn.liveToolAuthorityProvider(),
+            .tool_activity_recorder = context.turn.toolActivityRecorder(),
+        },
+        .terminals = releaseAgentTerminalLease,
+        .presentation = .{
+            .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+            .resolve_command_placement = resolveCommandPlacement,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolAction,
+            .describe_tool_action_denied = describeToolActionDenied,
+            .report_usage = reportUsage,
+        },
     };
 }
 
@@ -691,6 +711,157 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(lookups, fixture.lookups);
     try std.testing.expectEqual(@as(usize, 1), fixture.resolutions);
     try std.testing.expectEqual(@as(usize, 0), fixture.fetches);
+}
+
+/// A subagent's socket as `runtimeDeps` built it by hand before the shared
+/// builder. L15 changes no field of it.
+fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
+    return .{
+        .ctx = context,
+        .observer = context.config.tool_context.observer,
+        .agent_stream_provider = context.config.tool_context.agent_stream_provider,
+        .tool_registry = context.config.tool_context.tool_registry,
+        .context_registry = context.config.context_registry,
+        .context_enabled = context.config.context_enabled,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeChildSteeringBoundary,
+        .release_agent_terminal_lease = releaseAgentTerminalLease,
+        .live_tool_authority = context.turn.liveToolAuthorityProvider(),
+        .tool_activity_recorder = context.turn.toolActivityRecorder(),
+        .snapshot_root_permission_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
+        .append_runtime_context = appendRuntimeContext,
+        .append_static_context = appendStaticContext,
+        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
+        .snapshot_mcp_definition = snapshotMcpDefinition,
+        .check_tool_availability = checkToolAvailability,
+        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .request_tool_permission = requestToolPermission,
+        .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
+        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+        .resolve_command_placement = resolveCommandPlacement,
+        .describe_tool_action = describeToolAction,
+        .describe_tool_action_completed = describeToolAction,
+        .describe_tool_action_denied = describeToolActionDenied,
+        .permission_target_for_call = permissionTargetForCall,
+        .execute_tool_call = executeToolCall,
+        .publish_committed_file_handoff = publishCommittedFileHandoff,
+        .propagate_history_turn = propagateHistoryTurn,
+        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
+        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
+        .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .propagate_grant = discardGrant,
+        .emit_event = emitLiveEvent,
+        .save_route_recovery_status = saveRouteRecoveryStatus,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .format_tool_execution_error = formatToolExecutionError,
+        .report_usage = reportUsage,
+        .record_usage = recordUsage,
+    };
+}
+
+/// Fails when a subagent's socket, or the shared builder's from its parts,
+/// differs from the hand-built one.
+fn expectChildSocketIsBuilders(context: *Context) !void {
+    try libfx.socket.expectSameSocket(handBuiltChildSocket(context), runtimeDeps(context));
+    try libfx.socket.expectSameSocket(
+        handBuiltChildSocket(context),
+        libfx.socket.build(childSocketCore(context), childSocketConfig(context), childSocketOptions(context)),
+    );
+}
+
+test "a subagent's socket is the shared builder's, field for field, for a turn that captures its workspace and one that does not" {
+    const authority = @import("authority.zig");
+    const Fixture = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const root = parent.home;
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("socket-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "parent-model", .effort = .auto });
+    defer admission.deinit(alloc);
+    var output_context: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    var context = Context{
+        .config = .{
+            .host = host,
+            .tool_context = .{
+                .workspace_root = root,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 65536,
+                .max_read_file_lines = 400,
+                .max_read_file_line_len = 2000,
+                .max_command_output_bytes = 65536,
+                .api_key = "",
+                .model = "parent-model",
+                .provider = .grok,
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "",
+                .agent_step_limit = 8,
+                .permission_mode = .ask,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = turn.workerRuntime(),
+                .session = turn.sessionRuntime(),
+                .context_registry = registry,
+                .output_chunk_ctx = &output_context,
+                .on_output_chunk = Fixture.output,
+                .cancel_flag = &parent_cancel,
+            },
+            .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
+            .system_prompt = "",
+            .context_registry = registry,
+            .context_enabled = true,
+        },
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 1,
+    };
+
+    // A turn that does not capture the workspace.
+    try std.testing.expect(!turn.capturesWorkspace());
+    try expectChildSocketIsBuilders(&context);
+    const without_capture = runtimeDeps(&context);
+    // A child's turn reports its tool calls to its parent and saves only its
+    // usage in its own log: its turns reach the parent.
+    try std.testing.expect(without_capture.live_tool_authority != null);
+    try std.testing.expect(without_capture.tool_activity_recorder != null);
+    try std.testing.expect(without_capture.record_usage != null);
+    try std.testing.expect(without_capture.append_turn_piece == null);
+    try std.testing.expect(!without_capture.session_log_turns);
+    // The comparison sees the child's parts.
+    var other = without_capture;
+    other.tool_activity_recorder = null;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, other));
+    other = without_capture;
+    other.record_usage = null;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, other));
+
+    // A turn that captures the workspace.
+    if (comptime turn_capture.supported) {
+        turn.workspace_capture = .{ .home = root, .path = root };
+        defer turn.workspace_capture = null;
+        try std.testing.expect(turn.capturesWorkspace());
+        try expectChildSocketIsBuilders(&context);
+        try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, runtimeDeps(&context)));
+    }
 }
 
 fn takeChildSteeringBoundary(

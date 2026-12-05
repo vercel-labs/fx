@@ -31,6 +31,9 @@ pub const Event = turn_event.TurnEvent;
 /// answers and tool calls.
 pub const Socket = deps.AgentRuntimeDeps;
 
+/// `expectSameSocket`, which tests two sockets alike.
+pub const socket = @import("socket.zig");
+
 /// The session log's owner, one per process: its manager keeps one
 /// append-only log per session.
 pub const Store = session_adapter.Store;
@@ -98,6 +101,60 @@ pub const agent_frame = @import("../core/shared/agent_frame.zig");
 pub const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
 pub const model_capabilities = @import("../core/config/model_capabilities.zig");
 pub const mode_registry = @import("../core/modes/mode_registry.zig");
+
+// The engine areas the host (src/main.zig, src/core/app/, src/core/cli/) reaches through
+// these names (plan row L16); scripts/check_libfx_boundary.py closes each area as it lands.
+pub const compactor = @import("../core/compactor/compactor.zig");
+pub const skill_runtime = @import("../core/skills/skill_runtime.zig");
+pub const skill_contract = @import("../core/skills/skill_contract.zig");
+pub const skill_loading = @import("../core/skills/skill_loading.zig");
+pub const skill_invocation = @import("../core/skills/skill_invocation.zig");
+pub const skill_commands = @import("../core/skills/skill_commands.zig");
+pub const mcp_access_policy = @import("../core/mcp/access_policy.zig");
+pub const mcp_elicitation = @import("../core/mcp/elicitation.zig");
+pub const mcp_elicitation_interaction = @import("../core/mcp/elicitation_interaction.zig");
+pub const mcp_health = @import("../core/mcp/health.zig");
+pub const mcp_contract = @import("../core/mcp/mcp_contract.zig");
+pub const mcp_operation_control = @import("../core/mcp/operation_control.zig");
+pub const mcp_project_config = @import("../core/mcp/project_config.zig");
+pub const mcp_tool_lookup = @import("../core/mcp/tool_lookup.zig");
+pub const mcp_tool_result = @import("../core/mcp/tool_result.zig");
+pub const mcp_tool_search = @import("../core/mcp/tool_search.zig");
+pub const mcp_workspace_config = @import("../core/mcp/workspace_config.zig");
+pub const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
+pub const subagent_approval_registry = @import("../core/subagent/approval_registry.zig");
+pub const subagent_authority = @import("../core/subagent/authority.zig");
+pub const subagent_child_state = @import("../core/subagent/child_state.zig");
+pub const subagent_delivery_test_controls = @import("../core/subagent/delivery_test_controls.zig");
+pub const subagent_domain = @import("../core/subagent/domain.zig");
+pub const subagent_execution = @import("../core/subagent/execution.zig");
+pub const subagent_managed_owner = @import("../core/subagent/managed_owner.zig");
+pub const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+pub const subagent_reports = @import("../core/subagent/reports.zig");
+pub const subagent_tool_host = @import("../core/subagent/tool_host.zig");
+pub const subagent_usage_ledger = @import("../core/subagent/usage_ledger.zig");
+pub const captured_command = @import("../core/tooling/captured_command.zig");
+pub const model_request_budget = @import("../core/tooling/model_request_budget.zig");
+pub const shell_result_notice = @import("../core/tooling/shell_result_notice.zig");
+pub const tool_args = @import("../core/tooling/tool_args.zig");
+pub const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
+pub const tool_projection = @import("../core/tooling/tool_projection.zig");
+pub const tool_result_limits = @import("../core/tooling/tool_result_limits.zig");
+pub const tool_runtime = @import("../core/tooling/tool_runtime.zig");
+pub const tool_set = @import("../core/tooling/tool_set.zig");
+pub const tool_specs = @import("../core/tooling/tool_specs.zig");
+pub const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
+pub const web_search_contract = @import("../core/tooling/web_search_contract.zig");
+pub const web_search_policy = @import("../core/tooling/web_search_policy.zig");
+pub const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
+pub const approval_decision = @import("../core/permissions/approval_decision.zig");
+pub const command_admission = @import("../core/permissions/command_admission.zig");
+pub const direct_command = @import("../core/permissions/direct_command.zig");
+pub const permission_gate = @import("../core/permissions/permission_gate.zig");
+pub const permission_request = @import("../core/permissions/permission_request.zig");
+pub const permissions = @import("../core/permissions/permissions.zig");
+pub const review_record = @import("../core/permissions/review_record.zig");
+pub const session_permission_state = @import("../core/permissions/session_permission_state.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

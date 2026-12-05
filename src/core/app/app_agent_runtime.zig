@@ -5,7 +5,7 @@ const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
-const command_admission = @import("../permissions/command_admission.zig");
+const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const shared_theme = @import("../shared/theme.zig");
 const code_highlight = @import("../agent/presentation/code_highlight.zig");
@@ -29,8 +29,8 @@ const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
-const permissions = @import("../permissions/permissions.zig");
+const mcp_elicitation_interaction = @import("../../libfx/lib.zig").mcp_elicitation_interaction;
+const permissions = @import("../../libfx/lib.zig").permissions;
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -38,21 +38,21 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const session_runtime = @import("../session/session.zig");
 const result_store = @import("../session/result_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
-const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
+const subagent_agent_adapter = @import("../../libfx/lib.zig").subagent_agent_adapter;
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const subagent_domain = @import("../subagent/domain.zig");
-const subagent_execution = @import("../subagent/execution.zig");
-const subagent_authority = @import("../subagent/authority.zig");
+const subagent_domain = @import("../../libfx/lib.zig").subagent_domain;
+const subagent_execution = @import("../../libfx/lib.zig").subagent_execution;
+const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const diff = @import("../output/diff.zig");
-const tool_args = @import("../tooling/tool_args.zig");
+const tool_args = @import("../../libfx/lib.zig").tool_args;
 const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_projection_mod = @import("../tooling/tool_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
+const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
 const context_contract = @import("../workspace/context_contract.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
@@ -64,12 +64,12 @@ const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
-const tool_presentation = @import("../tooling/tool_presentation.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
-const toolbox = @import("../tooling/toolbox.zig");
-const skill_invocation = @import("../skills/skill_invocation.zig");
-const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../tooling/web_search_runtime.zig");
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
+const toolbox = @import("../../libfx/lib.zig").toolbox;
+const skill_invocation = @import("../../libfx/lib.zig").skill_invocation;
+const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
+const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -1403,14 +1403,15 @@ pub fn Runtime(comptime App: type) type {
                 else
                     null;
 
-            var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
-            if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
-            deps.cache_warmer = cacheWarmerFor(app, agent);
-            deps.compaction_failure = failure_provenance;
-            // Hiding a tool does not stop a call to it: a subagent's calls are
-            // decided against its admission, so `subagent` and any tool or
-            // integration outside it are refused.
-            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            const deps = app_callbacks.Bindings(App).agentTurnRuntimeDeps(app, agent, .{
+                .agent_stream_provider = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(job.provider).agent_stream_or_unavailable() else null,
+                .cache_warmer = cacheWarmerFor(app, agent),
+                .compaction_failure = failure_provenance,
+                // Hiding a tool does not stop a call to it: a subagent's calls are
+                // decided against its admission, so `subagent` and any tool or
+                // integration outside it are refused.
+                .live_tool_authority = if (childRun(agent)) |run| childLiveToolAuthority(run) else null,
+            });
             const semantic_presentation = app_callbacks.Bindings(App).semanticPresentationSink(agent);
             var config = buildQueuedPromptConfig(
                 app,
@@ -1508,12 +1509,11 @@ pub fn Runtime(comptime App: type) type {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
-            const provider_capabilities: provider_set.Bundle.Capabilities = if (comptime @hasDecl(App, "providerSet")) blk: {
-                const bundle = app.providerSet().select(job.provider);
-                deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
-                break :blk bundle.capabilities;
-            } else .{};
+            const bundle: ?provider_set.Bundle = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(job.provider) else null;
+            const deps = app_callbacks.Bindings(App).agentTurnRuntimeDeps(app, agent, .{
+                .agent_stream_provider = if (bundle) |selected| selected.agent_stream_or_unavailable() else null,
+            });
+            const provider_capabilities: provider_set.Bundle.Capabilities = if (bundle) |selected| selected.capabilities else .{};
             // A model whose provider writes the compaction block compacts
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
@@ -3012,7 +3012,7 @@ test "interactive app prepared file mutation callback applies app permission pol
 
 test "app prompt projection configures web search then blocks native execution" {
     const alloc = std.testing.allocator;
-    const web_search_contract = @import("../tooling/web_search_contract.zig");
+    const web_search_contract = @import("../../libfx/lib.zig").web_search_contract;
     const ProviderState = struct {
         calls: usize = 0,
     };

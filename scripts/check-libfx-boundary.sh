@@ -6,6 +6,10 @@
 # front door, except their own JavaScript host transports, src/acp/,
 # src/protocol/libfx/ and napi_fetch_state.zig. scripts/check_libfx_boundary.py follows the imports and
 # names each one that crosses or bypasses lib.zig.
+# The host (src/main.zig, src/core/app/, src/core/cli/) also reaches the engine
+# files the plan sends to libfx only through lib.zig: each direct import it still
+# makes is a line of scripts/libfx-host-baseline.txt, and a new import or a
+# stale line fails.
 
 set -euo pipefail
 
