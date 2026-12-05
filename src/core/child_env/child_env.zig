@@ -136,10 +136,6 @@ test "an identity's copy owns its names and equals the original" {
     try std.testing.expect(copy.agent.?.ptr != original.agent.?.ptr);
     try std.testing.expect(!copy.eql(.{ .session_id = "chat-1" }));
     try std.testing.expect(!copy.eql(.{ .session_id = "chat-2", .agent = "reviewer" }));
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, dupeAndFree, .{original});
-}
-
-fn dupeAndFree(alloc: std.mem.Allocator, identity: Identity) !void {
-    const copy = try identity.dupe(alloc);
-    copy.free(alloc);
+    // `terminal/contracts.zig` "owned action request cleans every allocation
+    // failure" runs `dupe` through every allocation failure.
 }
