@@ -104,6 +104,9 @@ function abandon(name: string): Promise<never> {
   onAbandoned(name);
   return new Promise<never>(() => {});
 }
+afterEach(() => {
+  onAbandoned = () => {};
+});
 
 async function withWorld(
   name: string,
@@ -184,12 +187,25 @@ for (const ending of ["returns", "throws"] as const) {
         release.resolve();
       }
       expect(await abandoned.promise).toBe(name);
+      // A run that settled would have run its callbacks before this
+      // macrotask, since a promise settles in microtasks.
+      await new Promise<void>((done) => setImmediate(done));
       expect({ settled, traced: runs.has(name) }).toEqual({ settled: "", traced: false });
     } finally {
       onAbandoned = () => {};
     }
   });
 }
+
+test("a withWorld body that throws with no timeout rejects with its own error and removes its home", async () => {
+  let home = "";
+  const run = withWorld("body-throws", {}, { procs: [] }, async (world) => {
+    home = world.home;
+    throw new Error("the body failed");
+  });
+  await expect(run).rejects.toThrow("the body failed");
+  expect({ homeExists: existsSync(home), live: live.has(home), traced: runs.has("body-throws") }).toEqual({ homeExists: false, live: false, traced: false });
+});
 
 test(
   "expired-concurrent-2: two fx processes refreshing the same expired login share one refresh and the other adopts",
