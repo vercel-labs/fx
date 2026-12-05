@@ -7206,7 +7206,7 @@ test "parse session detail args accepts explicit id flag" {
 
     try std.testing.expectEqual(output_contracts.OutputFormat.json, specific.format);
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("release.2026.06", id),
     }
 }
@@ -7219,7 +7219,7 @@ test "parse session detail args treats last after id flag as exact id" {
     defer specific.deinit(std.testing.allocator);
 
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("last", id),
     }
 }
