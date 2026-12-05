@@ -687,7 +687,6 @@ fn writeNewSessionResponse(
         defer session.settings_mutex.unlock(io_mod.getIo());
         server.lockCatalog(state.host);
         defer server.unlockCatalog(state.host);
-        try server.startModelCatalogRefreshLocked(state, session);
         try out.writer.writeAll("{\"sessionId\":");
         try writeJsonStr(session_id, &out.writer);
         try out.writer.writeAll(",\"configOptions\":[");
@@ -1669,7 +1668,6 @@ fn buildSessionAnswer(
     defer session.settings_mutex.unlock(io_mod.getIo());
     server.lockCatalog(state.host);
     defer server.unlockCatalog(state.host);
-    try server.startModelCatalogRefreshLocked(state, session);
     return session_join.writeAnswer(alloc, .{
         .mode_id = mode_id,
         .provider = session.provider,

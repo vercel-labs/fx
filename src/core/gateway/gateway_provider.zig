@@ -416,8 +416,10 @@ pub const CapabilityResolver = struct {
         kind: []const u8 = "refresh",
     };
 
-    /// Starts the due refresh, or joins the load in flight for the same provider
-    /// and access, and returns the caller's ticket. Null when nothing is due. The
+    /// Starts the due refresh, or joins the first load in flight for the same
+    /// provider and access, and returns the caller's ticket. Null when nothing is
+    /// due, or when a refresh is already in flight and the list is loaded: that
+    /// caller answers from the list it has. The
     /// caller holds `lock` only while this runs (null when it holds it already).
     pub fn beginRefresh(
         self: *CapabilityResolver,
@@ -437,6 +439,9 @@ pub const CapabilityResolver = struct {
         self.freeEndedAbandonedLoads(alloc);
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         if (self.pending_load) |load| {
+            // A refresh in flight answers a request that finds its list loaded
+            // at once. Only a cold load is joined: its list does not exist yet.
+            if (self.state != .idle) return null;
             load.waiters += 1;
             return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind };
         }
@@ -626,7 +631,9 @@ pub const CapabilityResolver = struct {
         access: credentials.CatalogAccess,
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
     ) void {
-        self.leaveLoadForOtherAccess(provider, access);
+        // The adopted list replaces the catalog whole, so a load in flight is
+        // stale even for the same key: it is left, unadopted.
+        self.abandonPendingLoad();
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;

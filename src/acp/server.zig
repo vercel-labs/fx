@@ -8217,6 +8217,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing value" });
     };
 
+    try loadDueCatalogForConfig(state, target_session, config_id);
     // A provider switch's network work runs before the settings lock, so no
     // other request on the session waits for it.
     var provider_prep: ?ProviderPrep = null;
@@ -8501,6 +8502,19 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     }
     try out.writer.writeAll("]}");
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+}
+
+/// The wait a config change makes before its settings lock: a due refresh of a
+/// list already loaded, which the reply then lists. A provider switch needs no
+/// list of the key it leaves, and a cold load is not joined: with no list yet,
+/// the reply answers from the catalog as it stands.
+fn loadDueCatalogForConfig(state: *ServerState, active: *ActiveSessionState, config_id: []const u8) model_capabilities.ResolveError!void {
+    if (std.mem.eql(u8, config_id, "provider")) return;
+    lockCatalog(state.host);
+    const loaded = state.host.capability_resolver.state == .ready;
+    unlockCatalog(state.host);
+    if (!loaded) return;
+    try loadCatalogForSession(state, active);
 }
 
 /// Loads the catalog when it is due, before a reply that lists its models. A
