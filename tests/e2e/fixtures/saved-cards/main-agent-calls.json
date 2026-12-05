@@ -1,0 +1,399 @@
+{
+  "log": [
+    {
+      "v": 1,
+      "seq": 14,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_running",
+      "data": {
+        "call_id": "saved_secret",
+        "tool_name": "shell",
+        "arguments_json": "{\"action\":\"run\",\"command\":\"printf 'ok\\\\n' # deploy --token sk-abcdefghijklmnopqrstuvwxyz123456\",\"yield_time_ms\":30000}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      }
+    },
+    {
+      "v": 1,
+      "seq": 15,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_call",
+      "data": {
+        "call_id": "saved_secret",
+        "tool_name": "shell",
+        "arguments_json": "{\"action\":\"run\",\"command\":\"printf 'ok\\\\n' # deploy --token sk-abcdefghijklmnopqrstuvwxyz123456\",\"yield_time_ms\":30000}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      },
+      "blobs": [
+        "name1",
+        "name2"
+      ]
+    },
+    {
+      "v": 1,
+      "seq": 16,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_result",
+      "data": {
+        "call_id": "saved_secret",
+        "tool_name": "shell",
+        "status": "success",
+        "artifact_ref": "result-name2.txt",
+        "tool_image_handle": null,
+        "output_bytes": 73,
+        "stored_bytes": 73,
+        "completeness": "complete",
+        "preview": "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":0,\"output_delta\":\"ok\\n\"}",
+        "provider_native": false,
+        "created_at_ms": 0,
+        "permission_feedback": [],
+        "committed_file_presentation": null,
+        "command_replay_ref": "fx-command-replay-name5-name1.bin",
+        "command_replay_bytes": 20,
+        "command_process_presentation": null,
+        "terminal_action_presentation": null
+      }
+    },
+    {
+      "v": 1,
+      "seq": 20,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_running",
+      "data": {
+        "call_id": "saved_denied",
+        "tool_name": "shell",
+        "arguments_json": "{\"action\":\"run\",\"command\":\"rm -f gone.txt\"}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      }
+    },
+    {
+      "v": 1,
+      "seq": 21,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_call",
+      "data": {
+        "call_id": "saved_denied",
+        "tool_name": "shell",
+        "arguments_json": "{\"action\":\"run\",\"command\":\"rm -f gone.txt\"}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      },
+      "blobs": [
+        "name3"
+      ]
+    },
+    {
+      "v": 1,
+      "seq": 22,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_result",
+      "data": {
+        "call_id": "saved_denied",
+        "tool_name": "shell",
+        "status": "failure",
+        "artifact_ref": "result-name3.txt",
+        "tool_image_handle": null,
+        "output_bytes": 288,
+        "stored_bytes": 288,
+        "completeness": "complete",
+        "preview": "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"shell\",\"message\":\"Tool access was denied by configured policy\",\"reason\":\"policy_denied\",\"denied\":true,\"suggestion\":\"The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.\"}}",
+        "provider_native": false,
+        "created_at_ms": 0,
+        "permission_feedback": [],
+        "committed_file_presentation": null,
+        "command_replay_ref": null,
+        "command_replay_bytes": null,
+        "command_process_presentation": null,
+        "terminal_action_presentation": null
+      }
+    },
+    {
+      "v": 1,
+      "seq": 26,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_running",
+      "data": {
+        "call_id": "saved_edit",
+        "tool_name": "edit_file",
+        "arguments_json": "{\"path\":\"desktop/src/main.ts\",\"old_string\":\"createTray } from\",\"new_string\":\"createTrayIcon } from\"}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      }
+    },
+    {
+      "v": 1,
+      "seq": 27,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_call",
+      "data": {
+        "call_id": "saved_edit",
+        "tool_name": "edit_file",
+        "arguments_json": "{\"path\":\"desktop/src/main.ts\",\"old_string\":\"createTray } from\",\"new_string\":\"createTrayIcon } from\"}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      },
+      "blobs": [
+        "name4"
+      ]
+    },
+    {
+      "v": 1,
+      "seq": 28,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_result",
+      "data": {
+        "call_id": "saved_edit",
+        "tool_name": "edit_file",
+        "status": "success",
+        "artifact_ref": "result-name4.txt",
+        "tool_image_handle": null,
+        "output_bytes": 38,
+        "stored_bytes": 38,
+        "completeness": "complete",
+        "preview": "edited desktop/src/main.ts (362 bytes)",
+        "provider_native": false,
+        "created_at_ms": 0,
+        "permission_feedback": [],
+        "committed_file_presentation": {
+          "path": "desktop/src/main.ts",
+          "kind": "edited",
+          "lines": [
+            {
+              "kind": "context",
+              "old_line": 1,
+              "new_line": 1,
+              "text": "import { createWindow } from \"./window\";"
+            },
+            {
+              "kind": "deletion",
+              "old_line": 2,
+              "new_line": null,
+              "text": "import { createTray } from \"./tray\";"
+            },
+            {
+              "kind": "addition",
+              "old_line": null,
+              "new_line": 2,
+              "text": "import { createTrayIcon } from \"./tray\";"
+            },
+            {
+              "kind": "context",
+              "old_line": 3,
+              "new_line": 3,
+              "text": ""
+            }
+          ],
+          "additions": 1,
+          "deletions": 1,
+          "truncated": false,
+          "previous_content": null,
+          "after_content": null,
+          "lifecycle_id": null,
+          "content_handle": null
+        },
+        "command_replay_ref": null,
+        "command_replay_bytes": null,
+        "command_process_presentation": null,
+        "terminal_action_presentation": null
+      }
+    },
+    {
+      "v": 1,
+      "seq": 29,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "file_review",
+      "data": {
+        "call_id": "saved_edit",
+        "lifecycle_id": {
+          "turn_id": 1,
+          "call_id": "saved_edit"
+        },
+        "rows": [
+          {
+            "kind": "context",
+            "old_line": 1,
+            "new_line": 1,
+            "text": "import { createWindow } from \"./window\";"
+          },
+          {
+            "kind": "deletion",
+            "old_line": 2,
+            "new_line": null,
+            "text": "import { createTray } from \"./tray\";"
+          },
+          {
+            "kind": "addition",
+            "old_line": null,
+            "new_line": 2,
+            "text": "import { createTrayIcon } from \"./tray\";"
+          },
+          {
+            "kind": "context",
+            "old_line": 3,
+            "new_line": 3,
+            "text": ""
+          },
+          {
+            "kind": "context",
+            "old_line": 4,
+            "new_line": 4,
+            "text": "const url = process.env.APP_URL ?? \"http://localhost:5173\";"
+          },
+          {
+            "kind": "context",
+            "old_line": 5,
+            "new_line": 5,
+            "text": ""
+          },
+          {
+            "kind": "context",
+            "old_line": 6,
+            "new_line": 6,
+            "text": "export function start() {"
+          },
+          {
+            "kind": "context",
+            "old_line": 7,
+            "new_line": 7,
+            "text": "  const tray = createTray();"
+          },
+          {
+            "kind": "elision",
+            "old_line": null,
+            "new_line": null,
+            "text": "9 unchanged lines ⋯"
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "seq": 33,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_running",
+      "data": {
+        "call_id": "saved_cancelled",
+        "tool_name": "shell",
+        "arguments_json": "{\"action\":\"run\",\"command\":\"sleep 30\",\"yield_time_ms\":60000}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      }
+    },
+    {
+      "v": 1,
+      "seq": 34,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "tool_call",
+      "data": {
+        "call_id": "saved_cancelled",
+        "tool_name": "shell",
+        "arguments_json": "{\"action\":\"run\",\"command\":\"sleep 30\",\"yield_time_ms\":60000}",
+        "argument_integrity": "valid",
+        "provisional_id": null,
+        "provider_result": null,
+        "final_identity": "valid",
+        "provenance": "fx_local"
+      }
+    },
+    {
+      "v": 1,
+      "seq": 35,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "cancelled_command",
+      "data": {
+        "call_id": "saved_cancelled"
+      }
+    },
+    {
+      "v": 1,
+      "seq": 36,
+      "ts": 0,
+      "kind": "item",
+      "turn": 1,
+      "type": "interruption",
+      "data": {
+        "reason": "cancelled",
+        "partial_text": null,
+        "command_replay_ref": null,
+        "command_replay_bytes": null,
+        "command_artifact_ref": null,
+        "files": [
+          {
+            "path": "desktop/src/main.ts",
+            "new_path": null,
+            "tool_call_id": "saved_edit",
+            "tool_name": "edit_file",
+            "action": "edit",
+            "status": "success",
+            "model_view_covers_full_file": false,
+            "stale": false
+          }
+        ],
+        "turn_summary": null
+      }
+    },
+    {
+      "v": 1,
+      "seq": 37,
+      "ts": 0,
+      "kind": "turn_interrupted",
+      "turn": 1,
+      "reason": "cancel"
+    }
+  ],
+  "blobs": {
+    "name1": "FXRPLY01\u0000\u0003\u0000\u0000\u0000\u0000\u0000\u0000\u0000ok\n",
+    "name2": "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":0,\"output_delta\":\"ok\\n\"}",
+    "name3": "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"shell\",\"message\":\"Tool access was denied by configured policy\",\"reason\":\"policy_denied\",\"denied\":true,\"suggestion\":\"The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.\"}}",
+    "name4": "edited desktop/src/main.ts (362 bytes)"
+  }
+}
