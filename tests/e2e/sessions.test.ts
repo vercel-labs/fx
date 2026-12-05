@@ -1961,14 +1961,29 @@ const compactionFaultReply = (tag: string) => `${tag}\n` + "Compaction fault ref
 const compactionFaultModel = "fixture/compaction-fault";
 const reopenText = "Compaction could not confirm saved context. Reopen the session before retrying.";
 
+// The summary keeps about 470 bytes of each user message and reply, so a
+// compaction line grows with the number of turns, not with their length.
+// Twelve more turns make the line more than 8 `ulimit -f` blocks of 1024
+// bytes, the size of a block on macOS (about 11.5 KB), which
+// `blocksInsideCompaction` needs. They also make the records line written just
+// before it longer, so a test that leaves one block of room past the log does
+// not add them.
+const compactionFaultSeeds = Array.from({ length: 12 }, (_, i) => ({
+  prompt: `Compaction fault seed ${i + 1}.`,
+  reply: `COMPACTION_FAULT_SEED_${i + 1}\n` + "Compaction fault reference line. ".repeat(30),
+}));
+
 /// A session of three turns whose long replies make a long compaction line,
-/// and a gateway that answers each prompt the tests send.
-async function seedCompactionFault(prefix: string) {
+/// then the turns of `compactionFaultSeeds` when `longLine` is set, and a
+/// gateway that answers each prompt the tests send.
+async function seedCompactionFault(prefix: string, longLine = false) {
   const fixture = createFixture(prefix);
+  const seeds = longLine ? compactionFaultSeeds : [];
   const pairs = [
     ["Compaction fault first.", compactionFaultReply("COMPACTION_FAULT_FIRST")],
     ["Compaction fault second.", compactionFaultReply("COMPACTION_FAULT_SECOND")],
     ["Compaction fault third.", compactionFaultReply("COMPACTION_FAULT_THIRD")],
+    ...seeds.map(({ prompt, reply }) => [prompt, reply]),
     ["Compaction fault fourth.", "COMPACTION_FAULT_FOURTH"],
     ["Compaction fault after the reopen.", "COMPACTION_FAULT_REOPENED"],
   ];
@@ -1988,6 +2003,7 @@ async function seedCompactionFault(prefix: string) {
   const id: string = JSON.parse(created.stdout).session_id;
   expect((await ask(fixture, gateway, ["--resume", id, "Compaction fault second."], faultEnv)).code).toBe(0);
   expect((await ask(fixture, gateway, ["--resume", id, "Compaction fault third."], faultEnv)).code).toBe(0);
+  for (const { prompt } of seeds) expect((await ask(fixture, gateway, ["--resume", id, prompt], faultEnv)).code).toBe(0);
   return { fixture, gateway, id, faultEnv, log: join(storeRoot(fixture.home), id, "log.jsonl") };
 }
 
@@ -2068,7 +2084,7 @@ test.skipIf(!tmuxAvailable())("a second /compact after the save the disk refused
 }, TIMEOUT * 4);
 
 test("a turn whose own compaction the disk refuses ends fx ask with the reopen advice and no further write", async () => {
-  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-compaction-fault-");
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-ask-compaction-fault-", true);
   const trace = join(fixture.root, "ask.trace.log");
   // At 10% of the window the fourth turn compacts the earlier ones first.
   const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
@@ -2094,7 +2110,7 @@ test("a turn whose own compaction the disk refuses ends fx ask with the reopen a
 }, TIMEOUT * 4);
 
 test.skipIf(!tmuxAvailable())("a turn whose own compaction the disk refuses shows the reopen advice in the app, not try again", async () => {
-  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-app-compaction-fault-");
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-app-compaction-fault-", true);
   const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
   try {
     const blocks = await blocksInsideCompaction(fixture, gateway, id, ["--resume", id, "Compaction fault fourth."], compactEnv);
@@ -2121,7 +2137,7 @@ test.skipIf(!tmuxAvailable())("a turn whose own compaction the disk refuses show
 }, TIMEOUT * 4);
 
 test("an ACP turn whose own compaction the disk refuses tells the client to reopen the session", async () => {
-  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-compaction-fault-");
+  const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-acp-compaction-fault-", true);
   const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
   let client: AcpRpc | undefined;
   try {
