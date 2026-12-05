@@ -11370,7 +11370,7 @@ test "three clients of a session get a card's target with its secrets masked, as
     try server.replayRunningCopy(member, alloc, session);
     try std.testing.expect(std.mem.find(u8, joiner_wire.bytes.items, "keys/[redacted]") != null);
     for ([_][]const u8{ owner_wire.bytes.items, wires[0].bytes.items, wires[1].bytes.items, joiner_wire.bytes.items }) |bytes| {
-        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget", "local_arguments", "localArguments" }) |needle| {
+        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget", "local_arguments", "localArguments", "local_display", "localDisplay" }) |needle| {
             try std.testing.expect(std.mem.find(u8, bytes, needle) == null);
         }
     }

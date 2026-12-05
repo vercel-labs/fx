@@ -1885,8 +1885,9 @@ test "shell lifecycle start and end carry command placement" {
 }
 
 // The wire carries a masked target; the leader TUI's own row and Ctrl+O
-// keep the full command, so core hands them the unmasked target in a field
-// that no message writes.
+// keep the full command, so core hands them what the call has, in fields
+// that no message writes: a streamed row's label, and a start's arguments
+// and display target, from which the leader names the target as core does.
 test "a call's start and a streamed row keep their unmasked target for the leader's own screen only" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -1899,12 +1900,19 @@ test "a call's start and a streamed row keep their unmasked target for the leade
     try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, shell, null, &.{}));
     const started = capture.events.items[0].authoritative_started;
     try std.testing.expectEqualStrings("echo [redacted]", started.target orelse "");
-    try std.testing.expectEqualStrings("echo " ++ secret, started.local_target orelse "");
+    try std.testing.expectEqualStrings("echo " ++ secret, (try leaderStartTarget(arena_state.allocator(), started)) orelse "");
+    const session = ToolCall{ .id = "session", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    const before = capture.events.items.len;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, session, "deploy --token " ++ secret, &.{}));
+    const resumed = capture.events.items[before].authoritative_started;
+    try std.testing.expectEqualStrings("deploy --token [redacted]", resumed.display_target orelse "");
+    try std.testing.expectEqualStrings("deploy --token " ++ secret, resumed.local_display_target orelse "");
 
     var statuses = ProvisionalToolStatuses{};
     defer statuses.deinit(alloc);
+    const streamed_at = capture.events.items.len;
     try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", null);
-    const provisional = capture.events.items[2].provisional;
+    const provisional = capture.events.items[streamed_at].provisional;
     try std.testing.expectEqualStrings("keys/[redacted]", provisional.target orelse "");
     try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
 }
@@ -1957,7 +1965,27 @@ fn startTargets(capture: *ProvisionalStatusTestCapture, arena: Allocator, case: 
     const before = capture.events.items.len;
     try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, case.display_target, &.{}));
     const started = capture.events.items[before].authoritative_started;
-    return .{ .target = started.target, .local_target = started.local_target };
+    return .{ .target = started.target, .local_target = try leaderStartTarget(arena, started) };
+}
+
+/// The start target the leader TUI names from its own fields, as core names
+/// the card's masked `target`: `plainActionTarget` on the call's unmasked
+/// arguments and display target. Null where the card names no target, as for
+/// a subagent call or arguments that are no JSON object.
+fn leaderStartTarget(arena: Allocator, started: @FieldType(types.ToolLifecycleEvent, "authoritative_started")) !?[]const u8 {
+    if (started.target == null) return null;
+    return tooling_presentation.plainActionTarget(arena, .{
+        .tool_registry = test_tool_registry,
+        .call = .{
+            .id = started.id.call_id,
+            .name = started.tool_name,
+            .arguments_json = started.local_arguments_json orelse "{}",
+            .resolved_display_target = started.resolved_display_target,
+            .command_placement = started.command_placement,
+        },
+        .display_target = started.local_display_target,
+        .command_placement = started.command_placement,
+    });
 }
 
 test "the leader's start target equals the card's target for a call with no secret" {

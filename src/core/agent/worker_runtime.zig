@@ -6161,7 +6161,7 @@ test "a copied start event keeps the leader's unmasked arguments, and a failed c
     const arguments = "{\"command\":\"echo sk-abcdefghijklmnopqrstuvwxyz123456\"}";
     const events = [_]types.ToolLifecycleEvent{
         .{ .provisional = .{ .id = .{ .turn_id = 1, .call_id = "a" }, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_target = "echo", .local_arguments_json = arguments } },
-        .{ .authoritative_started = .{ .id = .{ .turn_id = 1, .call_id = "b" }, .reconciles_provisional_call_id = null, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_target = "echo", .local_arguments_json = arguments } },
+        .{ .authoritative_started = .{ .id = .{ .turn_id = 1, .call_id = "b" }, .reconciles_provisional_call_id = null, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool }, .local_arguments_json = arguments, .display_target = "deploy --token [redacted]", .local_display_target = "deploy --token sk-abcdefghijklmnopqrstuvwxyz123456" } },
     };
     for (events) |event| {
         const copy = try dupeToolLifecycleEvent(alloc, event);
@@ -6173,6 +6173,13 @@ test "a copied start event keeps the leader's unmasked arguments, and a failed c
         };
         try std.testing.expectEqualStrings(arguments, copied);
         try std.testing.expect(copied.ptr != arguments.ptr);
+        if (copy == .authoritative_started) {
+            const local_display_target = copy.authoritative_started.local_display_target orelse return error.TestExpectedLocalDisplayTarget;
+            try std.testing.expectEqualStrings("deploy --token sk-abcdefghijklmnopqrstuvwxyz123456", local_display_target);
+            try std.testing.expect(local_display_target.ptr != event.authoritative_started.local_display_target.?.ptr);
+            try std.testing.expectEqualStrings("deploy --token [redacted]", copy.authoritative_started.display_target.?);
+            try std.testing.expect(copy.authoritative_started.display_target.?.ptr != event.authoritative_started.display_target.?.ptr);
+        }
         try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
             fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
                 freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));

@@ -465,6 +465,11 @@ pub const ToolLifecycleEvent = union(enum) {
         /// even where it equals `target`, since a front end words the row from
         /// whether there is one. Borrowed for this push only.
         display_target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: the display
+        /// target as the host resolved it, with its secrets, which the TUI's
+        /// rows and its start target read with `local_arguments_json`, as core
+        /// does. Borrowed for this push only.
+        local_display_target: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,
