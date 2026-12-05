@@ -8,7 +8,10 @@
 //!
 //! Lock order, for every path: the `ServedSession` lock (`mutex`), then the audience lock
 //! (`Entry.audience`), then the session's log lock (`Session.mutex`). The join and the TUI's
-//! commit (which frees the copy in the same audience hold) both keep it.
+//! commit (which frees the copy in the same audience hold) both keep it. No code takes the
+//! `ServedSession` lock while it holds an audience lock: a join copies what it needs from here
+//! before its audience hold, and `leave` releases this lock before it takes an audience lock
+//! (test "TUI leader: a connection that ends while another joins does not deadlock with the join").
 //!
 //! A session swap (`/new`, a switch, a resume, a close) retires the served session: it is marked
 //! closing under the lock, so a join that starts later is refused with the join's own closing
@@ -189,6 +192,8 @@ pub fn ServedSessionOf(comptime Handle: type) type {
         /// Retired entries that a join still holds, so a later join for the same id gets the
         /// closing answer. Each leaves the list when its last join unpins it.
         retired: ?*Entry = null,
+        /// Grows at each change of `current` or `retired`, so `leave` sees a list that moved.
+        entries_generation: u64 = 0,
         settings: Settings = .{},
 
         /// Caller frees it with `destroy`.
@@ -229,6 +234,7 @@ pub fn ServedSessionOf(comptime Handle: type) type {
                 if (self.retireLocked(old) == .kept) old.owns_handle = false;
             }
             self.current = entry;
+            self.entries_generation += 1;
         }
 
         /// What the caller of `retireSession` does with its handle.
@@ -252,6 +258,7 @@ pub fn ServedSessionOf(comptime Handle: type) type {
 
         fn retireLocked(self: *Self, entry: *Entry) Retire {
             self.current = null;
+            self.entries_generation += 1;
             entry.closing.store(true, .release);
             if (entry.pins > 0) {
                 debug_trace.logf("acp", "event=served_session_retired_pinned session={s} pins={d}", .{ entry.id, entry.pins });
@@ -340,6 +347,7 @@ pub fn ServedSessionOf(comptime Handle: type) type {
                 while (link.*) |retired| : (link = &retired.next_retired) {
                     if (retired != entry) continue;
                     link.* = retired.next_retired;
+                    self.entries_generation += 1;
                     break :close true;
                 }
                 break :close false;
@@ -392,14 +400,45 @@ pub fn ServedSessionOf(comptime Handle: type) type {
         }
 
         /// A connection's end: its records leave every served entry under the audience lock, so
-        /// nothing writes to its writer after this returns. The `ServedSession` lock keeps each entry
+        /// nothing writes to its writer after this returns. Each entry is pinned under the
+        /// `ServedSession` lock, which is released before any audience lock, so the entry stays
         /// alive while it is visited; an entry already freed dropped its members first.
+        /// It visits the entries one at a time and starts over when the entry list changed, since a
+        /// second visit of an entry takes nothing out; it allocates nothing, so it cannot fail.
         pub fn leave(self: *Self, connection_id: connection.ConnectionId) void {
-            self.mutex.lockUncancelable(io_mod.getIo());
-            defer self.mutex.unlock(io_mod.getIo());
-            if (self.current) |entry| self.leaveEntry(entry, connection_id);
+            var index: usize = 0;
+            var seen_generation: ?u64 = null;
+            while (true) {
+                const entry = entry: {
+                    self.mutex.lockUncancelable(io_mod.getIo());
+                    defer self.mutex.unlock(io_mod.getIo());
+                    if (seen_generation != self.entries_generation) {
+                        seen_generation = self.entries_generation;
+                        index = 0;
+                    }
+                    const found = self.entryAtLocked(index) orelse return;
+                    found.pins += 1;
+                    break :entry found;
+                };
+                self.leaveEntry(entry, connection_id);
+                self.unpin(entry);
+                index += 1;
+            }
+        }
+
+        /// The entry at `index`: the current one first, then the retired ones.
+        fn entryAtLocked(self: *Self, index: usize) ?*Entry {
+            var position: usize = 0;
+            if (self.current) |entry| {
+                if (index == 0) return entry;
+                position = 1;
+            }
             var retired = self.retired;
-            while (retired) |entry| : (retired = entry.next_retired) self.leaveEntry(entry, connection_id);
+            while (retired) |entry| : (retired = entry.next_retired) {
+                if (position == index) return entry;
+                position += 1;
+            }
+            return null;
         }
 
         fn leaveEntry(self: *Self, entry: *Entry, connection_id: connection.ConnectionId) void {

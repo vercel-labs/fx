@@ -207,7 +207,8 @@ fn handleLoad(state: *Connection, alloc: Allocator, msg: *jsonrpc.Message) !void
     // The joiner reads the session, never its cwd or MCP servers, as a follower in fx acp does.
     const answer = try buildAnswer(state, alloc, entry);
     defer alloc.free(answer);
-    var join: Join = .{ .entry = entry, .connection = state };
+    // Copied before the join's audience hold: no code takes the served-session lock under it.
+    var join: Join = .{ .entry = entry, .connection = state, .state = served.copyState() };
     try session_join.joinSession(join.view(), alloc, msg.id, .load, answer);
 }
 
@@ -238,6 +239,8 @@ fn buildAnswer(state: *Connection, alloc: Allocator, entry: *ServedSession.Entry
 const Join = struct {
     entry: *ServedSession.Entry,
     connection: *Connection,
+    /// The session's state when the join began, for a joiner that lists `sh.fx/sessionState`.
+    state: sh_fx.SessionState,
 
     fn view(self: *Join) session_join.View {
         return .{
@@ -320,10 +323,9 @@ const Join = struct {
     fn writeState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
         if (!extensions.contains(.session_state)) return;
         const self = of(ctx);
-        const state = self.connection.served.session.copyState();
         var params: std.Io.Writer.Allocating = .init(alloc);
         defer params.deinit();
-        try sh_fx.writeStateUpdateParams(&params.writer, self.entry.id, state, null);
+        try sh_fx.writeStateUpdateParams(&params.writer, self.entry.id, self.state, null);
         try writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
     }
 
@@ -754,7 +756,6 @@ fn leaveAsAnotherConnection(session: *ServedSession) void {
     session.leave(connection.newConnectionId());
 }
 
-// A deadlock here hangs the test; the run's `timeout` ends it.
 test "TUI leader: a connection that ends while another joins does not deadlock with the join" {
     const alloc = std.testing.allocator;
     var served: TestServed = undefined;
@@ -781,7 +782,9 @@ test "TUI leader: a connection that ends while another joins does not deadlock w
         served.session.mutex.unlock(io_mod.getIo());
         io_mod.sleep(std.time.ns_per_ms);
     }
+    const opened = io_mod.milliTimestamp();
     gate.open.store(true, .release);
     join_thread.join();
     leave_thread.join();
+    try std.testing.expect(io_mod.milliTimestamp() - opened < 1000);
 }
