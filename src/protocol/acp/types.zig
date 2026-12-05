@@ -345,6 +345,9 @@ pub const ToolPresentation = struct {
     /// On a provisional card: the label the model's provider gave the call when its arguments
     /// ended, with its secrets masked. It can hold control bytes.
     provider_label: ?[]const u8 = null,
+    /// `malformedJson` or `nonObjectJson` when the call's arguments were not JSON or not an
+    /// object; left out when they were valid.
+    argument_integrity: ?[]const u8 = null,
 };
 
 /// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
@@ -362,7 +365,7 @@ fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, firs
             try writeJsonStr(value, w);
         }
     }
-    inline for (.{ .{ "invoked_tool", "invokedTool" }, .{ "provider_label", "providerLabel" }, .{ "display_target", "displayTarget" } }) |field| {
+    inline for (.{ .{ "invoked_tool", "invokedTool" }, .{ "provider_label", "providerLabel" }, .{ "display_target", "displayTarget" }, .{ "argument_integrity", "argumentIntegrity" } }) |field| {
         if (@field(presentation, field[0])) |value| {
             if (wrote_any) try w.writeByte(',');
             wrote_any = true;

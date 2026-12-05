@@ -243,6 +243,7 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 .target = started.target,
                 .mcp_tool_available = started.mcp_tool_available,
                 .display_target = started.display_target,
+                .argument_integrity = started.argument_integrity,
             });
         },
         .terminal => |terminal| {
@@ -358,6 +359,8 @@ pub const CardPresentation = struct {
     invoked_tool: ?[]const u8 = null,
     /// The label the model's provider gave a provisional card's call, masked.
     label_value: ?[]const u8 = null,
+    /// Whether the call's arguments were JSON and an object.
+    argument_integrity: types.ToolArgumentIntegrity = .valid,
 };
 
 /// How a call ended, as the facts `sh.fx/toolCall`'s `outcome` carries,
@@ -491,10 +494,12 @@ fn toolPresentation(arena: Allocator, call: ToolCall, card: CardPresentation) Al
         .display_target = card.display_target,
         .invoked_tool = card.invoked_tool,
         .provider_label = card.label_value,
+        .argument_integrity = if (card.argument_integrity == .valid) null else try camelName(arena, @tagName(card.argument_integrity)),
     };
     const known = presentation.provisional or presentation.activity != null or presentation.group != null or presentation.replaces != null or
         presentation.target != null or presentation.path != null or presentation.placement != null or presentation.mcp_tool_available or
-        presentation.display_target != null or presentation.invoked_tool != null or presentation.provider_label != null;
+        presentation.display_target != null or presentation.invoked_tool != null or presentation.provider_label != null or
+        presentation.argument_integrity != null;
     return if (known) presentation else null;
 }
 
