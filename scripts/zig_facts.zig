@@ -16,6 +16,7 @@
 //!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
+//!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "code": HEX}                        only with --code
 //!
 //! `eql` holds each call of std.mem.eql, through any name the file gives
@@ -29,6 +30,11 @@
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
+//!
+//! `starts` holds each call that starts a process (`startsProcess`): a std
+//! spawn, run, exec, or fork, named through any constants as `eql` reads
+//! them, with the name of the innermost function it is in (null when none),
+//! whether an argument names something in std.testing, and the call's path.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -455,11 +461,102 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeAll("]]");
     }
     try out.writeByte(']');
+    try writeStarts(gpa, out, &source);
     if (code_wanted) {
         try out.writeAll(",\"code\":");
         try writeHex(out, try codeView(gpa, text));
     }
     try out.writeAll("}\n");
+}
+
+/// Writes `"starts"`: each call that starts a process, through any name the
+/// file gives std or the function, as [LINE, IN_TEST, FUNCTION, TESTING,
+/// [PART, ...]]: the innermost function it is in (null at container level),
+/// whether an argument names something in std.testing, and the call's path.
+fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    const node_count = tree.nodes.len;
+    // Each function body's tokens, with the function's name token.
+    var functions: std.ArrayList(struct { Ast.TokenIndex, Ast.TokenIndex, Ast.TokenIndex }) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) != .fn_decl) continue;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, node) orelse continue;
+        const name_token = proto.name_token orelse continue;
+        _, const body = tree.nodeData(node).node_and_node;
+        try functions.append(gpa, .{ tree.firstToken(body), tree.lastToken(body), name_token });
+    }
+    var starts: std.ArrayList(struct { u32, Ast.Node.Index, []const []const u8 }) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node) orelse continue;
+        const parts = switch (try source.resolve(call.ast.fn_expr, 0)) {
+            .import => |parts| parts,
+            else => continue,
+        };
+        if (!startsProcess(parts)) continue;
+        try starts.append(gpa, .{ source.line(tree.firstToken(node)), node, parts });
+    }
+    std.mem.sort(struct { u32, Ast.Node.Index, []const []const u8 }, starts.items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, Ast.Node.Index, []const []const u8 }, b: struct { u32, Ast.Node.Index, []const []const u8 }) bool {
+            return a[0] < b[0];
+        }
+    }.lessThan);
+    try out.writeAll(",\"starts\":[");
+    for (starts.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        const node = entry[1];
+        const token = tree.nodeMainToken(node);
+        try out.print("[{d},{d},", .{ entry[0], @intFromBool(source.inTest(token)) });
+        // The innermost function: of the bodies that hold the call, the one
+        // that starts last.
+        var inner: ?struct { Ast.TokenIndex, Ast.TokenIndex } = null;
+        for (functions.items) |function| {
+            if (function[0] <= token and token <= function[1] and (inner == null or function[0] > inner.?[0])) inner = .{ function[0], function[2] };
+        }
+        if (inner) |function| try writeHex(out, try source.name(function[1])) else try out.writeAll("null");
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node).?;
+        var testing = false;
+        for (call.ast.params) |param| {
+            switch (try source.resolve(param, 0)) {
+                .import => |parts| if (parts.len >= 2 and std.mem.eql(u8, parts[0], "std") and std.mem.eql(u8, parts[1], "testing")) {
+                    testing = true;
+                },
+                else => {},
+            }
+        }
+        try out.print(",{d},[", .{@intFromBool(testing)});
+        for (entry[2], 0..) |part, k| {
+            if (k > 0) try out.writeByte(',');
+            try writeHex(out, part);
+        }
+        try out.writeAll("]]");
+    }
+    try out.writeByte(']');
+}
+
+/// Whether the std function that `parts` names starts a process: a spawn,
+/// a run, an exec, or a fork, of std.process, std.posix, std.c, or std.os.
+fn startsProcess(parts: []const []const u8) bool {
+    if (parts.len < 3 or !std.mem.eql(u8, parts[0], "std")) return false;
+    const last = parts[parts.len - 1];
+    if (std.mem.eql(u8, parts[1], "process")) {
+        for ([_][]const u8{ "spawn", "spawnPath", "run", "replace", "replacePath" }) |name| {
+            if (parts.len == 3 and std.mem.eql(u8, last, name)) return true;
+        }
+        return false;
+    }
+    for ([_][]const u8{ "posix", "c", "os" }) |place| {
+        if (!std.mem.eql(u8, parts[1], place)) continue;
+        if (std.mem.startsWith(u8, last, "exec")) return true;
+        for ([_][]const u8{ "fork", "vfork", "clone", "clone3", "posix_spawn", "posix_spawnp", "system", "popen" }) |name| {
+            if (std.mem.eql(u8, last, name)) return true;
+        }
+    }
+    return false;
 }
 
 fn isMemEql(value: Value) bool {
