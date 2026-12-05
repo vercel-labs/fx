@@ -42,33 +42,32 @@ test("the fake Google server's stop ends a token reply onTokenRequest still hold
 // watcher opens only after the server. A child process starts the world with
 // Bun.serve made to throw: a watcher still open keeps it from exiting by
 // itself, so the test runs out of time, and the cleanup after it kills the
-// child.
+// child and removes its home.
 const children: Array<{ kill(): void }> = [];
+const homes: string[] = [];
 afterEach(() => {
   for (const child of children.splice(0)) child.kill();
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
 test("a fake Google world whose server fails to start leaves no watcher open", async () => {
   const home = mkdtempSync(join(tmpdir(), "fx-fake-google-start-"));
-  try {
-    mkdirSync(join(home, ".fx"));
-    const script = `
-      import { startFakeGoogleWorld } from ${JSON.stringify(join(import.meta.dir, "fake-google.ts"))};
-      Bun.serve = () => {
-        throw new Error("planted: the server fails to start");
-      };
-      try {
-        startFakeGoogleWorld({ home: ${JSON.stringify(home)} });
-        console.log("started");
-      } catch {
-        console.log("threw");
-      }
-    `;
-    const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
-    children.push(child);
-    const exitCode = await child.exited;
-    expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
+  homes.push(home);
+  mkdirSync(join(home, ".fx"));
+  const script = `
+    import { startFakeGoogleWorld } from ${JSON.stringify(join(import.meta.dir, "fake-google.ts"))};
+    Bun.serve = () => {
+      throw new Error("planted: the server fails to start");
+    };
+    try {
+      startFakeGoogleWorld({ home: ${JSON.stringify(home)} });
+      console.log("started");
+    } catch {
+      console.log("threw");
+    }
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+  children.push(child);
+  const exitCode = await child.exited;
+  expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
 }, 15_000);
