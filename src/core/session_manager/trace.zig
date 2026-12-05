@@ -367,6 +367,7 @@ pub const TurnTraces = struct {
             .compacted => "compacted",
             .turn_committed => "commit",
             .turn_interrupted => "interrupt",
+            .turn_cancelling => "mark",
             .set => "set",
             .closed => "closed",
             .snapshot, .child_spawned, .child_finished, .input_accepted, .input_delivered, .input_withdrawn => null,

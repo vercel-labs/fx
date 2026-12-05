@@ -8,6 +8,7 @@
 //! still read what the monitors printed; its next normal quit removes it.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -38,7 +39,7 @@ fn folderPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 
 /// The file a monitor's output goes to. Caller owns the result.
 pub fn filePath(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8) ![]u8 {
     if (!plainName(session_id) or !plainName(monitor_id)) return error.InvalidName;
-    const name = try alloc.print("{s}.log", .{monitor_id});
+    const name = try fmt_rt.allocPrint(alloc, "{s}.log", .{monitor_id});
     defer alloc.free(name);
     return profile_paths.rootPath(alloc, home, &.{ folder_name, session_id, name });
 }
@@ -55,7 +56,7 @@ pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monito
     var opened = try openForAppend(path);
     if (opened.size >= max_file_bytes) {
         opened.file.close(io);
-        const older = try alloc.print("{s}.1", .{path});
+        const older = try fmt_rt.allocPrint(alloc, "{s}.1", .{path});
         defer alloc.free(older);
         try std.Io.Dir.renameAbsolute(path, older, io);
         opened = try openForAppend(path);

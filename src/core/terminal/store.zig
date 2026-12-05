@@ -492,6 +492,14 @@ pub const ProfileStore = struct {
     /// (`tests/tla/terminal/TerminalLifecycle.tla` `NoIndexBeforeStartReturns`).
     starting: std.ArrayList([]u8) = .empty,
 
+    /// The folder above FX_HOME could not be opened. A link to nothing is
+    /// refused as NotDir, as the session store refuses it; a folder that is
+    /// not there stays FileNotFound, since this store does not make parents.
+    fn missingParentError(parent: []const u8) error{ NotDir, FileNotFound } {
+        const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), parent, .{ .follow_symlinks = false }) catch return error.FileNotFound;
+        return if (stat.kind == .sym_link) error.NotDir else error.FileNotFound;
+    }
+
     pub fn init(
         alloc: Allocator,
         home: []const u8,
@@ -507,11 +515,17 @@ pub const ProfileStore = struct {
         options: Options,
     ) !ProfileStore {
         try options.validate();
+        // The folder above FX_HOME may be a link, as macOS's /tmp is, so it is
+        // followed; fx's own folders below it still refuse links (D67).
+        const parent = profile_paths.rootParent(home);
         var home_dir = io_mod.VerifiedDir{
-            .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{
+            .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent, .{
                 .iterate = true,
-                .follow_symlinks = false,
-            }),
+                .follow_symlinks = true,
+            }) catch |err| switch (err) {
+                error.FileNotFound => return missingParentError(parent),
+                else => return err,
+            },
         };
         defer home_dir.close();
         var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(
@@ -6250,6 +6264,50 @@ fn test_persistence() contracts.StartPersistence {
         },
         .proof = .{ .bytes = @splat(7) },
     };
+}
+
+test "a symlink above FX_HOME is followed, and the profile store makes its folders under the real folder" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "link", "home" });
+    defer std.testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    var profile = try ProfileStore.init(std.testing.allocator, root, test_process_provider);
+    defer profile.deinit();
+    var sessions = try tmp.dir.openDir(io, "real/home/sessions", .{});
+    sessions.close(io);
+}
+
+test "a link at FX_HOME's own folder is refused, and a missing folder above FX_HOME is still FileNotFound" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "../elsewhere", "real/home", .{ .is_directory = true });
+    {
+        const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "real", "home" });
+        defer std.testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expectError(error.DurablePathUnsafe, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+    }
+    {
+        const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "missing", "home" });
+        defer std.testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expectError(error.FileNotFound, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+    }
 }
 
 fn test_options() Options {

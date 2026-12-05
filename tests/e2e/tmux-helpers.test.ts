@@ -60,7 +60,11 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DOCTOR_BEARER_UNSET",
+  "FX_TEST_HDR_MOD_UNSET",
+  "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
+  "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -2078,6 +2082,8 @@ function codeLines(text: string): string[] {
         if (c === "*" && next === "/") {
           inBlock = false;
           i += 1;
+          // The comment parts the code around it, as a space would.
+          code += " ";
         }
         continue;
       }
@@ -2171,7 +2177,13 @@ function heldReplyProblems(relative: string, text: string): { problems: string[]
       if (!stopped && after === 0) {
         let above = index - 1;
         while (above >= 0 && lines[above]!.trim() === "") above -= 1;
-        stopped = (lines[above] ?? "").includes(".stop(true)");
+        // Only the code after the line's last endPending: a stop before it
+        // is that endPending's own.
+        const aboveLine = lines[above] ?? "";
+        const aboveEnds = [...aboveLine.matchAll(/\bendPending\s*\(\s*[\w.]+\s*\)/g)];
+        const lastEnd = aboveEnds.at(-1);
+        const free = lastEnd === undefined ? aboveLine : aboveLine.slice(lastEnd.index! + lastEnd[0].length);
+        stopped = free.includes(".stop(true)");
       }
       after = match.index! + match[0].length;
       if (stopped) ends.push({ name: match[1]!, line: index });
@@ -2260,6 +2272,25 @@ test("heldReplyProblems reads a regex literal as one token, also with quotes, ba
   }
   // A slash after a value is a division, not a regex.
   expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+});
+
+test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "server.stop(true); endPending(a);", "endPending(b);")).problems).toEqual([
+    "a.ts:4: endPending(b) does not follow its own .stop(true)",
+    "a.ts:2: the server that holds replies in b never ends them after a stop",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("a"), serverWith("b"), "first.stop(true); endPending(a); second.stop(true);", "endPending(b);")).problems).toEqual([]);
+});
+
+test("heldReplyProblems keeps the code on both sides of a block comment apart", () => {
+  expect(heldReplyProblems("a.ts", heldSource('const f = (r) => { return/* held */untilStopped(pending, handle(r), "stopped"); };'))).toEqual({
+    problems: ["a.ts:1: the server that holds replies in pending never ends them after a stop"],
+    servers: 1,
+  });
+  expect(heldReplyProblems("a.ts", heldSource('import { untilStopped/* alias */as hold } from "./fixtures/held-replies";')).problems).toEqual([
+    "a.ts:1: imports untilStopped under another name",
+  ]);
+  expect(heldReplyProblems("a.ts", heldSource(serverWith("pending"), "server.stop(true);", "return/* done */endPending(pending);"))).toEqual({ problems: [], servers: 1 });
 });
 
 test("heldReplyProblems fails a call whose set it cannot read and an import under another name", () => {

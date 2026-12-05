@@ -277,17 +277,17 @@ fn isHelp(a: []const u8) bool {
 }
 
 const Flag = enum { yes, json };
-const VerbFlags = struct { docs: []const OptionDoc, ids: []const Flag };
+const VerbFlags = struct { docs: command_specs.PackedOptionList, ids: []const Flag };
 
-fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
+fn verbFlagsFor(comptime docs: command_specs.PackedOptionList) VerbFlags {
     const ids = comptime ids: {
-        var ids: [docs.len]Flag = undefined;
-        for (docs, &ids) |doc, *id| {
-            const name = cli_flags.flagName(doc)[2..];
+        var ids: [docs.items.len]Flag = undefined;
+        for (0..docs.items.len) |i| {
+            const name = cli_flags.flagName(docs.flag(i))[2..];
             var field: [name.len]u8 = undefined;
             for (name, &field) |c, *f| f.* = if (c == '-') '_' else c;
             const final = field;
-            id.* = @field(Flag, &final);
+            ids[i] = @field(Flag, &final);
         }
         break :ids ids;
     };
@@ -296,10 +296,10 @@ fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
 
 fn verbFlags(verb: Verb, surface: Surface) VerbFlags {
     return switch (verb) {
-        .add, .update => verbFlagsFor(&builtin_commands.mod_add_options),
-        .list => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_list_options) else verbFlagsFor(&.{}),
-        .show => if (surface == .cli) verbFlagsFor(&builtin_commands.mod_show_options) else verbFlagsFor(&.{}),
-        .enable, .disable, .remove => verbFlagsFor(&.{}),
+        .add, .update => verbFlagsFor(builtin_commands.mod_add_options),
+        .list => if (surface == .cli) verbFlagsFor(builtin_commands.mod_list_options) else verbFlagsFor(.empty),
+        .show => if (surface == .cli) verbFlagsFor(builtin_commands.mod_show_options) else verbFlagsFor(.empty),
+        .enable, .disable, .remove => verbFlagsFor(.empty),
     };
 }
 

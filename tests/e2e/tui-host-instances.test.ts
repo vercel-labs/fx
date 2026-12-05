@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
@@ -3180,6 +3180,39 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+
+  test(
+    "a secondary instance shows once that its sessions are not saved, when the sessions folder is a symlink",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      // $FX_HOME/sessions is a symlink, so the store refuses to open (D67).
+      mkdirSync(join(home, "elsewhere"));
+      symlinkSync(join(home, "elsewhere"), join(fxHome, "sessions"));
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-")));
+      const notice = "Sessions are not saved: fx could not open $FX_HOME/sessions (SessionPathUnsafe)";
+      const shownOnce = (pane: string) => pane.split(notice).length - 1 === 1;
+      try {
+        await withHost(answerByLetter, { instances: 2, remainOnExit: true, env: { FX_HOME: fxHome }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText(notice, 30_000);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(second)).toBe(true);
+          // Back to the first instance and again to the second: its view is built once, so the notice is not repeated.
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes(notice), 15_000);
+          await switchAgent(session, 2);
+          const again = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(again)).toBe(true);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "resuming brings each instance back in the profile it ran in",
