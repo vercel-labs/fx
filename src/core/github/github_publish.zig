@@ -1,5 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -98,7 +100,7 @@ fn buildPublishArgv(alloc: Allocator, workflow: Workflow, title: []const u8, bod
 }
 
 fn runPublishCommand(alloc: Allocator, argv: []const []const u8) !CompletedProcess {
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = argv,
     });
     return .{
@@ -322,4 +324,16 @@ test "publish transfers already-trimmed stdout ownership" {
     try std.testing.expect(result.ok);
     try std.testing.expect(result.text.ptr == stdout.ptr);
     try std.testing.expectEqualStrings("https://github.com/vercel-labs/fx/issues/2", result.text);
+}
+
+test "the publish command holds at the process door once a close saved" {
+    const Publish = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const result = runPublishCommand(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+            std.testing.allocator.free(result.stdout);
+            std.testing.allocator.free(result.stderr);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Publish.run, .{}));
 }

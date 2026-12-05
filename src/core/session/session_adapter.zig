@@ -254,7 +254,7 @@ pub const Store = struct {
         // Resolved as v1 resolves its sessions root, so a home reached
         // through a symlink (macOS `/var`) passes the no-follow opens below.
         const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
-            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={s} using=given", .{@errorName(err)});
+            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
             break :blk try alloc.dupe(u8, home);
         };
         errdefer alloc.free(owned_home);

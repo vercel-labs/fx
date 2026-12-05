@@ -721,23 +721,61 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PERMISSION_RELEASE",
 ] as const;
 
-/// The environment a test starts fx with: `inherited` without
-/// `DEFAULT_UNSET_ENV_KEYS`, with `FX_SOUND=0`, then `own` on top, so each key
-/// the caller sets, even one on that list, reaches fx as given. A test never
-/// plays sound unless it sets `FX_SOUND` itself: fx plays host audio through
-/// afplay on macOS even when its output goes to pipes. With `keepCredentials`
-/// the inherited credentials stay, for runs on the developer's own key, such
-/// as evals and live tests.
+/// How a test changes the environment it starts fx with: each name of
+/// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
+/// key the caller sets, even one on that list, reaches fx as given, and a key
+/// it sets to `undefined` is removed. A test never plays sound unless it sets
+/// `FX_SOUND` itself: fx plays host audio through afplay on macOS even when
+/// its output goes to pipes. With `keepCredentials` the inherited credentials
+/// stay, for runs on the developer's own key, such as evals and live tests.
+/// `fxChildEnv` applies the changes to a process's environment, and
+/// `fxPaneEnvArgs` writes them for a tmux pane's command.
+export function fxEnvChanges(
+  own: Record<string, string | undefined> = {},
+  options: { keepCredentials?: boolean } = {},
+): { unset: string[]; set: Record<string, string> } {
+  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
+  const set: Record<string, string> = { FX_SOUND: "0" };
+  const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
+  for (const [key, value] of Object.entries(own)) {
+    if (value === undefined) {
+      delete set[key];
+      unset.add(key);
+    } else {
+      set[key] = value;
+      unset.delete(key);
+    }
+  }
+  return { unset: [...unset], set };
+}
+
+/// The environment a test starts fx with: `inherited` with `fxEnvChanges`.
 export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
-  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
-  for (const key of DEFAULT_UNSET_ENV_KEYS) {
-    if (!kept.has(key)) delete env[key];
-  }
-  return { ...env, FX_SOUND: "0", ...own };
+  const changes = fxEnvChanges(own, options);
+  for (const key of changes.unset) delete env[key];
+  for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
+  return { ...env, ...changes.set };
+}
+
+/// `fxEnvChanges` as the arguments of `env` before a tmux pane's command,
+/// `-u NAME ... NAME=value ...`, each one quoted for the shell. A pane starts
+/// from the tmux server's environment, not from the client that asked for
+/// it, so a server that runs already, such as a developer's with
+/// `FX_SOUND=max`, would give the pane its own values without them.
+export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
+  const changes = fxEnvChanges(own);
+  return [
+    ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
+    ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),
+  ];
+}
+
+function shellQuoteArg(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 export async function runFx(

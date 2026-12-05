@@ -193,10 +193,6 @@ class StartDoor:
     exceptions: tuple[tuple[str, str, str], ...] = ()
 
 
-# The follow-up that moves the short helpers still outside the process door.
-PROCESS_DOOR_NEXT = "moves to the process door in FXC-3189"
-
-
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals (`globals`).
 ACTS = (
@@ -307,28 +303,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
                 ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),
                 ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
                 ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
-                ("src/builtins/skills.zig", "installFromGitHub", PROCESS_DOOR_NEXT),
-                ("src/core/app/trace_report.zig", "processMemorySnapshot", PROCESS_DOOR_NEXT),
-                ("src/core/cli/doctor_probes.zig", "spawn", PROCESS_DOOR_NEXT),
-                ("src/core/github/github_publish.zig", "runPublishCommand", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native.zig", "runClipboardCopy", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native.zig", "run_clipboard_process", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native.zig", "run_clipboard_read", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "loadFromChild", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "runInteractiveStore", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "storeValueMac", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "runMcpKeychainChild", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "storeMcpValueMacControlled", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "deleteMcpValueMac", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/native_keychain.zig", "deleteServiceItem", PROCESS_DOOR_NEXT),
-                ("src/core/hosts/url_opener.zig", "launchActual", PROCESS_DOOR_NEXT),
-                ("src/core/images/image_attachments.zig", "runBoundedChild", PROCESS_DOOR_NEXT),
-                ("src/core/notifications/sound.zig", "spawnSoundProcess", PROCESS_DOOR_NEXT),
-                ("src/core/rex_rename/rex_cli.zig", "run", PROCESS_DOOR_NEXT),
-                ("src/core/rex_rule/rex_cli.zig", "capture", PROCESS_DOOR_NEXT),
-                ("src/core/upgrade/upgrade_helpers.zig", "extractTarGz", PROCESS_DOOR_NEXT),
-                ("src/ui/shell_runtime.zig", "tmuxScreenIsClear", PROCESS_DOOR_NEXT),
-                ("src/ui/shell_runtime.zig", "runTmuxHistoryClear", PROCESS_DOOR_NEXT),
             ),
         ),
     ),

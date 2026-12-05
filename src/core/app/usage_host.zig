@@ -3,6 +3,7 @@
 //! reads with.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const usage = @import("../../usage/usage.zig");
 const client = @import("../../gateway/client.zig");
 const js_host_stream_provider = @import("../../gateway/js_host_stream_provider.zig");
@@ -137,7 +138,7 @@ fn fromParts(
             .bearer = bearer,
             .team = team,
             .subject = account orelse team orelse "",
-            .label = std.mem.print(label_buf, "{s} (fx login)", .{types.displayGatewayTeam(team_slug, team) orelse "no team"}) catch "fx login",
+            .label = fmt_rt.bufPrint(label_buf, "{s} (fx login)", .{types.displayGatewayTeam(team_slug, team) orelse "no team"}) catch "fx login",
         },
         .stored_key, .ai_gateway_api_key => .{
             .scope = .api_key,
@@ -215,7 +216,7 @@ fn send(
         .grok => .{ .grok = id },
         .gateway, .vercel_api => .none,
     } else .none;
-    const url = try alloc.print("{s}{s}", .{ origin, request.path });
+    const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ origin, request.path });
     defer alloc.free(url);
     const sent = if (comptime host_target.is_wasm)
         client.fetchUsageGetThroughHost(alloc, js_host_stream_provider.transport, request.bearer, request.team, account, url, cancel, pulse)

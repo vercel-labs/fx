@@ -1264,13 +1264,14 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false)))
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    mcpCallWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child)) continue;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !mcpCallWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1387,6 +1388,15 @@ pub fn Runtime(comptime App: type) type {
         /// its prompt as shown while main's screen holds it. A
         /// `/permissions remember` prompt isn't the worker's, so it doesn't
         /// count.
+        /// Whether a command's `fx mcp call` of `agent` waits for the app to
+        /// build its context, which a visit does (`serviceMcpCallBuilds`). A
+        /// hidden agent whose turns have ended has no other work, and the call
+        /// comes whether or not one runs.
+        fn mcpCallWaits(agent: *agents.Agent) bool {
+            if (comptime !agents.hasAgentField(App, "mcp_call")) return false;
+            return agent.mcp_call.hasPending();
+        }
+
         fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
             const prompt = &agent.approval_prompt;
             const shown = lent or (prompt.isActive() and prompt.rule_management == null);
@@ -3381,6 +3391,9 @@ pub fn Runtime(comptime App: type) type {
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
         fn parentRoutedApproval(child: *const ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
+            // A command's `fx mcp call` asks the person on the subagent's
+            // own worker, turn or not, and never main.
+            if (child.agent.approval_prompt.any_time) return false;
             return run.turn != null and run.startedByParent();
         }
 
@@ -3444,8 +3457,13 @@ pub fn Runtime(comptime App: type) type {
             // so its first view comes from it. Only a subagent's is read from
             // the host that started it.
             if (child.agent.role == .instance) {
-                buildView(app, agent, child.agent.session.agent.history.items) catch |err| {
+                const instance_history = child.agent.session.agent.history.items;
+                buildView(app, agent, instance_history) catch |err| {
                     debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                };
+                // A fresh instance says after its welcome that its sessions are not saved, once: its view is built once.
+                if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
                 };
                 return;
             }

@@ -21,6 +21,7 @@ const server = @import("server.zig");
 const sessions = @import("sessions.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const session_sink = @import("../core/session/session_sink.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const types = @import("../core/shared/types.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -162,7 +163,7 @@ const Page = struct {
 const Context = struct {
     state: *server.ServerState,
     session_id: []const u8,
-    v2: *Session,
+    sink: session_sink.SessionSink,
     limit: usize,
 };
 
@@ -197,7 +198,7 @@ fn replayRegion(ctx: Context, alloc: Allocator, region: *Region, stop: u64, limi
     };
     var visitor: Visitor = .{ .ctx = ctx, .alloc = alloc, .region = region, .limit = limit };
     const from: ?LogCursor = if (region.start) |turn| turn.cursor else null;
-    return ctx.v2.visitHistoryRange(alloc, from, stop, &visitor) catch |err| switch (err) {
+    return ctx.sink.visitHistoryRange(alloc, from, stop, &visitor) catch |err| switch (err) {
         PageError.HistoryPageFull => false,
         else => |other| return other,
     };
@@ -237,7 +238,7 @@ fn buildPage(ctx: Context, alloc: Allocator, request: Request) !Page {
     }
     while (!reached_top and total < ctx.limit) {
         const before: ?LogCursor = if (above) |turn| turn.cursor else null;
-        const start: ?Session.PageTurn = switch (try ctx.v2.historyPageStart(alloc, before)) {
+        const start: ?Session.PageTurn = switch (try ctx.sink.historyPageStart(alloc, before)) {
             .start => null,
             .at => |turn| turn,
             .damaged => {
@@ -341,7 +342,7 @@ fn findSources(ctx: Context, alloc: Allocator, before: ?LogCursor, misses: []con
     var missing = misses.len;
     var above = before orelse return labels;
     while (missing > 0) {
-        const start: ?Session.PageTurn = switch (try ctx.v2.historyPageStart(alloc, above)) {
+        const start: ?Session.PageTurn = switch (try ctx.sink.historyPageStart(alloc, above)) {
             .start => null,
             .at => |turn| turn,
             .damaged => break,
@@ -366,16 +367,16 @@ fn findSources(ctx: Context, alloc: Allocator, before: ?LogCursor, misses: []con
 /// Sends the newest page of the active session's history, the marker that
 /// ends it, and then the titles of its read rows whose saving calls are on
 /// older pages. Returns what the load's reply says is above the page.
-pub fn sendNewestPage(state: *server.ServerState, alloc: Allocator, session_id: []const u8, v2: *Session) !LoadPages {
-    return sendNewestPageWithLimit(state, alloc, session_id, v2, page_updates);
+pub fn sendNewestPage(state: *server.ServerState, alloc: Allocator, session_id: []const u8, sink: session_sink.SessionSink) !LoadPages {
+    return sendNewestPageWithLimit(state, alloc, session_id, sink, page_updates);
 }
 
-fn sendNewestPageWithLimit(state: *server.ServerState, alloc: Allocator, session_id: []const u8, v2: *Session, limit: usize) !LoadPages {
-    const ctx: Context = .{ .state = state, .session_id = session_id, .v2 = v2, .limit = limit };
+fn sendNewestPageWithLimit(state: *server.ServerState, alloc: Allocator, session_id: []const u8, sink: session_sink.SessionSink, limit: usize) !LoadPages {
+    const ctx: Context = .{ .state = state, .session_id = session_id, .sink = sink, .limit = limit };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const end = (try v2.historyEnd(arena)) orelse {
+    const end = (try sink.historyEnd(arena)) orelse {
         try sendNewestEnd(state, alloc, session_id);
         return .{ .damaged = true };
     };
@@ -447,8 +448,8 @@ fn handleHistoryWithLimit(state: *server.ServerState, alloc: Allocator, msg: *js
     const not_loaded: jsonrpc.RpcError = .{ .code = jsonrpc.ErrorCode.invalid_params, .message = "Session is not loaded" };
     const active = if (state.active_session) |*value| value else return state.writer.writeError(alloc, msg.id, not_loaded);
     if (!std.mem.eql(u8, active.session_id, request.session_id)) return state.writer.writeError(alloc, msg.id, not_loaded);
-    const v2 = active.v2 orelse return state.writer.writeError(alloc, msg.id, .{ .code = jsonrpc.ErrorCode.invalid_params, .message = "Session has no history pages" });
-    const ctx: Context = .{ .state = state, .session_id = active.session_id, .v2 = v2, .limit = limit };
+    if (!active.sink.readsHistoryPages()) return state.writer.writeError(alloc, msg.id, .{ .code = jsonrpc.ErrorCode.invalid_params, .message = "Session has no history pages" });
+    const ctx: Context = .{ .state = state, .session_id = active.session_id, .sink = active.sink, .limit = limit };
     const page = try olderPage(ctx, arena, request.cursor);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -501,10 +502,10 @@ fn olderPage(ctx: Context, alloc: Allocator, cursor: Cursor) !Page {
 /// Whether the log still holds the lines `cursor` names: its end line, and
 /// a page start at its start.
 fn validCursor(ctx: Context, alloc: Allocator, cursor: Cursor) !bool {
-    if (!try ctx.v2.hasHistoryLine(alloc, cursor.end)) return false;
+    if (!try ctx.sink.hasHistoryLine(alloc, cursor.end)) return false;
     const start = cursor.start orelse return true;
     if (start.offset > cursor.end.offset) return false;
-    return ctx.v2.isHistoryPageStart(alloc, start);
+    return ctx.sink.isHistoryPageStart(alloc, start);
 }
 
 fn writeHistoryResult(w: *std.Io.Writer, page: Page) !void {
@@ -724,7 +725,7 @@ fn pageToTop(state: *server.ServerState, a: Allocator, dir: std.Io.Dir, limit: u
         limit: usize,
         pages: LoadPages = .{},
         fn call(self: *@This(), s: *server.ServerState, alloc: Allocator) !void {
-            self.pages = try sendNewestPageWithLimit(s, alloc, s.active_session.?.session_id, s.active_session.?.v2.?, self.limit);
+            self.pages = try sendNewestPageWithLimit(s, alloc, s.active_session.?.session_id, s.active_session.?.sink, self.limit);
         }
     };
     var newest: Newest = .{ .limit = limit };
@@ -925,14 +926,14 @@ test "a history cursor keeps naming the same page while the chat grows" {
     defer first.close(io_mod.getIo());
     var chat = try loadChat(&tmp, a, first, 5, 20);
     defer chat.state.deinit();
-    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .v2 = chat.state.active_session.?.v2.?, .limit = 4 };
-    const end = (try ctx.v2.historyEnd(a)).?;
+    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
+    const end = (try ctx.sink.historyEnd(a)).?;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
     const before = try buildPage(ctx, a, .{ .older = above });
     // New turns go at the log's end, as they do while the chat is open.
     const language = types.ConversationLanguage.default();
-    for (0..3) |index| try ctx.v2.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("later {d}", .{index}) }, .assistant = @constCast("more") } }, language);
+    for (0..3) |index| try ctx.sink.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("later {d}", .{index}) }, .assistant = @constCast("more") } }, language);
     try testing.expect(try validCursor(ctx, a, above));
     const after = try buildPage(ctx, a, .{ .older = above });
     try testing.expect(!after.damaged);
@@ -955,8 +956,8 @@ test "a history cursor on a log rewritten since answers damaged, never other lin
     defer first.close(io_mod.getIo());
     var chat = try loadChat(&tmp, a, first, 9, 20);
     defer chat.state.deinit();
-    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .v2 = chat.state.active_session.?.v2.?, .limit = 4 };
-    const end = (try ctx.v2.historyEnd(a)).?;
+    const ctx: Context = .{ .state = &chat.state, .session_id = chat.state.active_session.?.session_id, .sink = chat.state.active_session.?.sink, .limit = 4 };
+    const end = (try ctx.sink.historyEnd(a)).?;
     const newest = try buildPage(ctx, a, .{ .newest = end });
     const above = newest.above.?;
 
@@ -1031,8 +1032,8 @@ test "a page cut from a stopped turn stays as the load saw it when a later turn 
         .params_raw = try a.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ id, workspace }),
     };
     try sessions.handleLoadSession(&state, a, &load_msg);
-    const v2 = state.active_session.?.v2.?;
-    const ctx: Context = .{ .state = &state, .session_id = state.active_session.?.session_id, .v2 = v2, .limit = 2 };
+    const v2 = state.active_session.?.sink.v2;
+    const ctx: Context = .{ .state = &state, .session_id = state.active_session.?.session_id, .sink = state.active_session.?.sink, .limit = 2 };
     const newest = try buildPage(ctx, a, .{ .newest = (try v2.historyEnd(a)).? });
     const above = newest.above.?;
     try testing.expect(above.part > 0);
