@@ -10027,7 +10027,7 @@ test "three clients of a session get the same bytes for subagent calls, and only
 // Pins whether a dynamic tool was there when fx described its call, at the
 // start and at the end, which fx's terminal words the row by ("Running MCP"
 // or "Working"): only the client that lists `sh.fx/toolPresentation` gets it,
-// as `mcpAvailable` on the card and on the outcome, and the tool can go away
+// as `mcpToolAvailable` on the card and on the outcome, and the tool can go away
 // between the two. The others keep their bytes (R-S14c2-draw, row text A).
 test "three clients of a session get the same bytes for dynamic tool calls, and only the client that lists sh.fx/toolPresentation learns whether each tool was there" {
     const alloc = std.testing.allocator;
@@ -10104,10 +10104,10 @@ test "three clients of a session get the same bytes for dynamic tool calls, and 
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
     ++ "\n", only_tool_call);
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpAvailable":true}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpToolAvailable":true}}}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpAvailable":true}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","mcpAvailable":true}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpToolAvailable":true}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","mcpToolAvailable":true}}}}}}
     ++ "\n", owner);
 }
 
