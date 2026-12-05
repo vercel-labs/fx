@@ -45,7 +45,9 @@
 (* Planted bugs (Planted, the knob in the config): tui-lock-before-listen    *)
 (* (ListenFirst), tui-exit-holding (NormalExitClears), takeover-skipped      *)
 (* (DeadFolderTakenOver), takeover-own-folder (LiveFolderKept), and          *)
-(* joiner-dup and copy-outside-lock (LoadSeesAll). Witness-* configs use the *)
+(* joiner-dup and copy-outside-lock (LoadSeesAll), release-before-commit      *)
+(* (CopyHoldsUntilCommit), release-outside-hold (CommitAndReleaseTogether).   *)
+(* Witness-* configs use the                                                    *)
 (* witness invariants, which must be violated, so the model is not vacuous.  *)
 (*                                                                         *)
 (* Tui = {} is fx acp alone (AcpTuiLeader-acp-only.cfg). Records = FALSE is  *)
@@ -338,7 +340,13 @@ TurnStart == HolderOpen /\ J!Start /\ UNCHANGED <<leaderVars, readerVars>>
 \* copy before the owner has it, and the update then arrives live a second time.
 \* Without the planted bug, Send does both at once.
 TurnSend == HolderOpen /\ Planted /= "copy-outside-lock" /\ J!Send /\ UNCHANGED <<leaderVars, readerVars>>
-TurnSave == HolderOpen /\ Len(runItems) = sent /\ J!Save /\ UNCHANGED <<leaderVars, readerVars>>
+\* The commit and the copy's release run in one hold of the audience lock (prompt.zig:4468-4482,
+\* "the copy goes in this same hold"), so a turn is saved only while no join holds that lock.
+\* The two planted orders split the save and run it outside the hold (SplitSave, below).
+TurnSave ==
+    /\ HolderOpen /\ Planted \notin {"release-before-commit", "release-outside-hold"}
+    /\ Len(runItems) = sent /\ ~J!Blocked
+    /\ J!Save /\ UNCHANGED <<leaderVars, readerVars>>
 
 CopyFirst ==
     /\ HolderOpen /\ Planted = "copy-outside-lock"
@@ -361,6 +369,37 @@ Deliver ==
 TurnSendTail == HolderOpen /\ J!SendTail /\ UNCHANGED <<leaderVars, readerVars>>
 TurnRelease == HolderOpen /\ J!Release /\ UNCHANGED <<leaderVars, readerVars>>
 
+\* The two planted save orders, each run outside the audience hold. Both split the save
+\* into its commit and its release, so a join can read between the two steps.
+SplitSave == {"release-before-commit", "release-outside-hold"}
+
+\* Planted release-before-commit: the copy is freed while the turn is still running and
+\* not yet in the log, so a joiner reads neither. CopyHoldsUntilCommit must be violated.
+ReleaseEarly ==
+    /\ HolderOpen /\ Planted = "release-before-commit"
+    /\ phase = "running" /\ copy /= <<>>
+    /\ copy' = <<>> /\ dropped' = FALSE
+    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars>>
+
+\* The commit of a split save: the log takes the turn; the copy keeps it until its release.
+TurnCommit ==
+    /\ HolderOpen /\ Planted \in SplitSave
+    /\ phase = "running" /\ Len(runItems) = sent
+    /\ phase' = "saved" /\ log' = log \o runItems
+    /\ UNCHANGED <<turn, sent, runItems, copy, dropped, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars>>
+
+\* Planted release-outside-hold: the copy is freed after the commit, outside the audience
+\* hold, so a join in between reads the turn from the log and from the copy. CommitAndReleaseTogether
+\* must be violated.
+LateRelease ==
+    /\ HolderOpen /\ Planted = "release-outside-hold"
+    /\ phase = "saved" /\ copy /= <<>>
+    /\ copy' = <<>> /\ dropped' = FALSE
+    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars>>
+
 Next ==
     \/ \E p \in Procs :
         \/ Start(p) \/ Listen(p) \/ Fail(p) \/ Lock(p) \/ Takeover(p)
@@ -369,6 +408,7 @@ Next ==
     \/ JoinListLoad \/ JoinListResume \/ JoinAnswer \/ JoinClose \/ MutJoinLoad
     \/ TurnStart \/ TurnSend \/ TurnSave \/ TurnSendTail \/ TurnRelease
     \/ CopyFirst \/ Deliver
+    \/ ReleaseEarly \/ TurnCommit \/ LateRelease
 
 \* Weak fairness: a holder that can record its socket does so, and a holder that
 \* can remove a dead folder does so.
@@ -446,6 +486,15 @@ DropIsNoted == J!DropIsNoted
 \* joiner (AcpTuiLeaderJoinToday). A holder's crash closes the reader's connection
 \* even when it never joined (DropTurn), so "closed" is allowed here.
 NoJoinListed == joiner[Reader] \in {"out", "closed"}
+
+\* While a turn runs and before its save, the copy keeps every update it did not drop, so a
+\* join that reads the log and the copy cannot miss an update (the release follows the commit).
+CopyHoldsUntilCommit ==
+    phase = "running" => \A i \in DOMAIN runItems : runItems[i] \in J!Range(copy) \/ dropped
+
+\* A turn's update is never in the log and in the copy at once: the commit and the copy's
+\* release run in one hold of the audience lock, so no join reads the turn twice.
+CommitAndReleaseTogether == ~(\E x \in J!Range(log) : x \in J!Range(copy))
 
 \* Witnesses: each must be violated, so the model is not vacuous.
 WitnessJoined == joiner[Reader] \notin {"loaded", "resumed"}

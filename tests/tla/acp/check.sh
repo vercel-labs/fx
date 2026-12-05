@@ -339,6 +339,10 @@ MCAcpTuiLeader AcpTuiLeader-joiner-dup LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-joiner-dup-others -
 MCAcpTuiLeader AcpTuiLeader-copy-outside-lock LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-copy-outside-lock-others -
+MCAcpTuiLeader AcpTuiLeader-release-before-commit CopyHoldsUntilCommit
+MCAcpTuiLeader AcpTuiLeader-release-before-commit-others -
+MCAcpTuiLeader AcpTuiLeader-release-outside-hold CommitAndReleaseTogether
+MCAcpTuiLeader AcpTuiLeader-release-outside-hold-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
