@@ -177,12 +177,6 @@ pub const replay_options = [_]command_specs.OptionDoc{
 /// `fx hook` options for list, show, enable, and disable: `--json` only.
 pub const hook_options = [_]command_specs.OptionDoc{json_option};
 
-/// `--all` for `fx hook trust`: every hook that waits for trust.
-const hook_all_option = command_specs.OptionDoc{ .flag = "--all", .description = "Trust every hook that waits for trust" };
-
-/// `fx hook trust` options.
-const hook_trust_options = [_]command_specs.OptionDoc{ json_option, hook_all_option };
-
 /// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
 const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
 
@@ -199,13 +193,14 @@ const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .descr
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
 
 /// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
-pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_all_option, hook_match_option, hook_input_option, hook_limit_option };
+pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_match_option, hook_input_option, hook_limit_option };
 
 /// `fx hook` subcommands. `ls` names the list action and is not listed.
 const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
     .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
-    .{ .usage = "trust ID", .description = "Trust a hook so it runs; --all trusts every hook waiting for trust", .options = &hook_trust_options },
+    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_options },
+    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_options },
     .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_options },
     .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_options },
     .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
@@ -444,6 +439,11 @@ pub const top_level_specs = [_]TopLevelSpec{
         .usage = "hook <command> ...",
         .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
         .subcommands = &hook_subcommands,
+        .details = &.{
+            "A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.",
+            "A change to a hook file stops its hooks until you trust them again.",
+            "A folder's trust covers the scripts its hooks run: a changed script runs without asking again.",
+        },
     },
     .{
         .kind = .mod,
@@ -900,7 +900,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
@@ -918,7 +918,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
-    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust", .completion_description = "trust this folder's .mcp.json servers, including ones added later", .presentation_category = .extensions },
+    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };

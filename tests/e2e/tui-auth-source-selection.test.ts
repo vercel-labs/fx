@@ -5108,12 +5108,14 @@ tmuxTest(
         },
       }),
     );
-    const trustRes = await runFx(["hook", "trust", "model-waiter"], {
+    // The person trusts the folder, which turns on its one hook.
+    const trustRes = await runFx(["hook", "trust", "--json"], {
       cwd: workspace,
       env: { HOME: home, AI_AGENT: undefined },
       timeoutMs: TIMEOUT,
     });
     expect(trustRes.code).toBe(0);
+    expect(JSON.parse(trustRes.stdout).trusted).toEqual(["model-waiter"]);
 
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
@@ -5247,10 +5249,10 @@ async function startRefusedCards(
   mkdirSync(join(workspace, ".fx"), { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
   writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
-  for (const id of ids) {
-    const trusted = await runFx(["hook", "trust", id], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
-    expect(trusted.code).toBe(0);
-  }
+  // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
+  const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+  expect(trusted.code).toBe(0);
+  expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   const tracePath = join(home, "trace.log");
@@ -5504,8 +5506,10 @@ tmuxTest(
         },
       }),
     );
-    const trusted = await runFx(["hook", "trust", "first-close-post"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    // The person trusts the folder, which turns on its one hook.
+    const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
     expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(["first-close-post"]);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     const tracePath = join(home, "trace.log");
