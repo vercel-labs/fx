@@ -147,6 +147,15 @@ fn keychainBackend() KeychainBackend {
     return native_keychain_backend;
 }
 
+/// Asks only for presence, so the WebAssembly builds, which reach
+/// `presence` but never write the Keychain, leave out the native writers.
+fn keychainPresence() native_keychain.Error!host_contract.SecretStorePresence {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake.presence();
+    }
+    return native_keychain.oauthSessionPresence();
+}
+
 pub fn presence() host_contract.SecretStorePresence {
     const file_presence = session_presence.profileFile(
         auth_file_name,
@@ -155,7 +164,7 @@ pub fn presence() host_contract.SecretStorePresence {
     if (storageBackend() == .profile_file or file_presence == .present) {
         return file_presence;
     }
-    const keychain_presence = keychainBackend().presence() catch
+    const keychain_presence = keychainPresence() catch
         return .unavailable;
     if (keychain_presence == .present) return .present;
     if (file_presence == .missing and keychain_presence == .missing) {
