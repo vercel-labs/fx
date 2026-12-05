@@ -474,7 +474,7 @@ pub const State = struct {
         debug_trace.logf(
             "input",
             "paste continued owner={s} bytes={d} reason=start_marker_after_end_marker",
-            .{ @tagName(self.owner), self.carried_bytes },
+            .{ @tagName(self.owner), self.byteCount() },
         );
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
@@ -1017,7 +1017,8 @@ test "generated same-epoch suffixes never join the paste and are all counted" {
     // including more end markers and paste starts. None of it may join the
     // paste, and every byte must be counted for the dropped-input notice.
     // A suffix that opens with a start marker is a terminal's next block and
-    // continues the paste, so such a suffix gets a CR in front here.
+    // continues the paste, so such a suffix gets a CR in front
+    // (`expectSuffixDroppedWhole`).
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x1379);
     const random = prng.random();
@@ -1040,21 +1041,69 @@ test "generated same-epoch suffixes never join the paste and are all counted" {
                 else => try suffix.append(alloc, random.int(u8)),
             }
         }
-        if (std.mem.startsWith(u8, suffix.items, paste_start_marker)) try suffix.insert(alloc, 0, '\r');
-
-        var state: State = .{};
-        defer state.deinit(alloc);
-        state.begin(.composer, std.math.maxInt(usize));
-        for (payload.items) |byte| try state.consumeByte(alloc, byte);
-        for (paste_end_marker) |byte| try state.consumeByte(alloc, byte);
-        for (suffix.items) |byte| try state.consumeByte(alloc, byte);
-
-        try std.testing.expectEqualStrings(payload.items, state.buffer.items);
-        try std.testing.expectEqual(
-            Settlement{ .finish = .{ .dropped_suffix_bytes = suffix.items.len } },
-            state.settleDeliveryEpoch(),
-        );
+        try expectSuffixDroppedWhole(alloc, payload.items, &suffix);
     }
+
+    // Each start of a start marker, alone, is a suffix the generator can
+    // build too.
+    for (1..paste_start_marker.len + 1) |len| {
+        suffix.clearRetainingCapacity();
+        try suffix.appendSlice(alloc, paste_start_marker[0..len]);
+        try expectSuffixDroppedWhole(alloc, "payload", &suffix);
+    }
+}
+
+/// Checks that `suffix`, after an end marker in the same delivery, never
+/// joins `payload` and is counted whole. A suffix that a terminal's next
+/// block could open, a start marker or the start of one, gets a CR in front.
+fn expectSuffixDroppedWhole(alloc: Allocator, payload: []const u8, suffix: *std.ArrayList(u8)) !void {
+    const opens_next_block = std.mem.startsWith(u8, suffix.items, paste_start_marker) or
+        (suffix.items.len > 0 and std.mem.startsWith(u8, paste_start_marker, suffix.items));
+    if (opens_next_block) try suffix.insert(alloc, 0, '\r');
+
+    var state: State = .{};
+    defer state.deinit(alloc);
+    state.begin(.composer, std.math.maxInt(usize));
+    for (payload) |byte| try state.consumeByte(alloc, byte);
+    for (paste_end_marker) |byte| try state.consumeByte(alloc, byte);
+    for (suffix.items) |byte| try state.consumeByte(alloc, byte);
+
+    try std.testing.expectEqualStrings(payload, state.buffer.items);
+    try std.testing.expectEqual(
+        Settlement{ .finish = .{ .dropped_suffix_bytes = suffix.items.len } },
+        state.settleDeliveryEpoch(),
+    );
+}
+
+test "a continued paste's trace counts the bytes its owner holds" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "paste-continued.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    // A decision prompt discards a paste but still counts its bytes.
+    var decision: State = .{};
+    defer decision.deinit(alloc);
+    decision.begin(.decision_prompt, std.math.maxInt(usize));
+    for ("ab" ++ paste_end_marker ++ paste_start_marker) |byte| try decision.consumeByte(alloc, byte);
+
+    var composer: State = .{};
+    defer composer.deinit(alloc);
+    composer.begin(.composer, std.math.maxInt(usize));
+    for ("one" ++ paste_end_marker ++ paste_start_marker) |byte| try composer.consumeByte(alloc, byte);
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "paste continued owner=decision_prompt bytes=2 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "paste continued owner=composer bytes=3 ") != null);
 }
 
 test "traced reset reports dropped captures and clears only paste state" {
@@ -1362,6 +1411,7 @@ test "paste_framing keeps its laws on fuzzed bytes" {
             "plain text\n",
             "before\x1b[201~after",
             "one\r\ntwo\r\n",
+            "first\x1b[201~\x1b[200~second\x1b[201~",
         }) ++ @import("fuzz_corpus").paste_framing.*),
     });
 }
