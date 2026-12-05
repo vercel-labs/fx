@@ -18379,6 +18379,47 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal on the line after an su -c script's line with no program gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-next-line-note-");
+      // Every shell runs `rm` from these scripts: a line of redirections alone or of an assignment alone runs no
+      // program, and a comment runs to its newline. A here-document's body is no command.
+      const notes: [string, boolean][] = [
+        ["su -c '>/dev/null\nrm -rf /tmp/x'", true],
+        ["su -c 'CI=1 # quiet\nrm -rf /tmp/x'", true],
+        ["su -c 'CI=1\nsudo rm -rf /tmp/x'", true],
+        ["su -c '>/dev/null <<EOF\nrm -rf /tmp/x\nEOF'", false],
+      ];
+      const gateway = startFakeGateway([
+        ...notes.map(([command], index) => fakeShellRun(`su_next_line_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const seen = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(seen).toEqual(notes.map(([, note]) => note));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "explicit rejection blocks execution with a failed terminal status",
     async () => {
       const root = createIsolatedRoot("fx-acp-permission-reject-");
