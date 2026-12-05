@@ -194,6 +194,54 @@ const text_key_file_unreadable = "fx could not read or check the gateway endpoin
 const text_unsupported = "The gateway endpoint is not available in this build of fx; no other credential was selected.";
 const text_override_too_long = "FX_GATEWAY_BASE_URL or FX_GATEWAY_CHAT_URL is longer than 128 bytes, so fx can't use it with the gateway endpoint. Shorten or unset it; no other credential was selected.";
 
+/// The retry status's words while the endpoint `route` names does not take
+/// the connection, such as when the program that serves it is not running:
+/// its address, in place of "Offline", which would send the person to their
+/// network. Null for any other route, and when the words do not fit `buf`.
+pub fn notAnsweringCause(buf: []u8, route: gateway_route.GatewayRoute) ?[]const u8 {
+    const endpoint = switch (route) {
+        .endpoint => |endpoint| endpoint,
+        .public, .unavailable => return null,
+    };
+    var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    return std.mem.print(buf, "Gateway endpoint {s} is not answering", .{endpoint.base.copyTo(&base_buf)}) catch null;
+}
+
+/// The failure's words when fx stops trying the endpoint `route` names: the
+/// address and what to do. Null as for `notAnsweringCause`.
+pub fn notAnsweringDetail(buf: []u8, route: gateway_route.GatewayRoute) ?[]const u8 {
+    const endpoint = switch (route) {
+        .endpoint => |endpoint| endpoint,
+        .public, .unavailable => return null,
+    };
+    var base_buf: [gateway_route.max_url_bytes]u8 = undefined;
+    return std.mem.print(
+        buf,
+        "the gateway endpoint at {s} is not answering; start the program that serves it, or change gateway_endpoint.base_url",
+        .{endpoint.base.copyTo(&base_buf)},
+    ) catch null;
+}
+
+test "a gateway endpoint that does not answer is named by its address, and no other route is" {
+    var buf: [160]u8 = undefined;
+    const route: gateway_route.GatewayRoute = .{ .endpoint = try gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    try std.testing.expectEqualStrings("Gateway endpoint http://127.0.0.1:8787 is not answering", notAnsweringCause(&buf, route).?);
+    var detail_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "the gateway endpoint at http://127.0.0.1:8787 is not answering; start the program that serves it, or change gateway_endpoint.base_url",
+        notAnsweringDetail(&detail_buf, route).?,
+    );
+    try std.testing.expect(notAnsweringCause(&buf, .public) == null);
+    try std.testing.expect(notAnsweringCause(&buf, .unavailable) == null);
+    try std.testing.expect(notAnsweringDetail(&detail_buf, .public) == null);
+    // The longest base an override allows still fits the status line's 160
+    // bytes, or gives no words, so the status keeps its general cause.
+    var long_base: [gateway_route.max_url_bytes]u8 = @splat('9');
+    @memcpy(long_base[0.."http://127.0.0.1:".len], "http://127.0.0.1:");
+    const long_route: gateway_route.GatewayRoute = .{ .endpoint = try gateway_route.resolve(&long_base, .{ .chat_url = "http://127.0.0.1:1" }) };
+    if (notAnsweringCause(&buf, long_route)) |text| try std.testing.expect(text.len <= buf.len);
+}
+
 // ---------------------------------------------------------------------------
 // Files and environment.
 

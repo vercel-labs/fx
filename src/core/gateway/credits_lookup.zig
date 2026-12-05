@@ -191,6 +191,7 @@ const Task = struct {
                 .if_needed,
                 self.renewal_account_id,
                 null,
+                self.route,
             ) catch |err| {
                 // A cancel is no renewal failure: the lookup ends with no message.
                 if (err == error.Cancelled) {

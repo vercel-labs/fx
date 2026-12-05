@@ -2494,7 +2494,7 @@ fn runNonInteractiveWithDeps(
                 .loaded => |loaded| loaded,
                 .failure => |failure| {
                     const error_name = @errorName(failure.failure.asError());
-                    const message = try modelListFailureMessage(alloc, failure.failure, startup.provider);
+                    const message = try modelListFailureMessage(alloc, failure.failure, startup.provider, catalog_access.gatewayRoute());
                     defer alloc.free(message);
                     if (opts.format == .json) {
                         try writeJsonCommandFailureCode(
@@ -4379,9 +4379,14 @@ fn modelDetails(
 }
 
 /// What `fx models` says when it could not load the catalog. A connection fx
-/// could not make is named as one. The caller owns the text.
-fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId) Allocator.Error![]u8 {
+/// could not make is named as one, and a saved gateway endpoint by its
+/// address. The caller owns the text.
+fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId, route: types.GatewayRoute) Allocator.Error![]u8 {
     if (failure.category == .transport) {
+        var detail_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+        if (gateway_endpoint.notAnsweringDetail(&detail_buf, route)) |detail| {
+            return alloc.print("could not list models: {s}", .{detail});
+        }
         return alloc.print(
             "could not list models: couldn't connect to {s}; check your network connection or firewall",
             .{model_catalog.serviceName(provider)},

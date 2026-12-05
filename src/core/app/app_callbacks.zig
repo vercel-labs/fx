@@ -513,6 +513,7 @@ pub fn Bindings(comptime App: type) type {
             mode: auth_runtime.CredentialRefreshMode,
             expected_account_id: ?[]const u8,
             rejected_token: ?[]const u8,
+            route: types.GatewayRoute,
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
@@ -527,6 +528,7 @@ pub fn Bindings(comptime App: type) type {
                 mode,
                 expected_account_id,
                 rejected_token,
+                route,
             )) orelse return null;
             var owns_refreshed = true;
             defer if (owns_refreshed) refreshed.deinit(std.heap.c_allocator);

@@ -990,16 +990,19 @@ fn loadStoredFxLoginCredential(alloc: std.mem.Allocator) !?Credential {
     return takeCredentialFromSession(&session, null);
 }
 
-/// Reads the stored credential of a source fx can refresh, as saved, and
-/// never calls the issuer, even for an expired one. Null for every other
-/// source and when nothing is stored. The caller owns the result.
+/// Reads the stored credential of a source fx reads again after a 401
+/// (`sourceRereadsAfterRejection`), as saved, and never calls the issuer,
+/// even for an expired one. For the gateway endpoint that is its settings
+/// object and its key file, checked as at load. Null for every other source
+/// and when nothing is stored. The caller owns the result.
 pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
     return switch (source) {
         .fx_login => loadStoredFxLoginCredential(alloc),
         .chatgpt_subscription => loadStoredChatGptCredential(alloc),
         .grok_subscription => loadStoredGrokCredential(alloc),
         .google_subscription => loadStoredGoogleCredential(alloc),
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .gateway_endpoint => null,
+        .gateway_endpoint => try loadGatewayEndpointCredential(alloc),
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => null,
     };
 }
 
@@ -1349,6 +1352,15 @@ pub fn sourceRefreshable(source: Source) bool {
         .gateway_endpoint,
         => false,
     };
+}
+
+/// Whether fx reads `source` from its store again after the gateway answers
+/// 401, and sends once more when the store holds a different credential: the
+/// sources fx refreshes, and the gateway endpoint, whose key file the program
+/// that serves the endpoint can rewrite while fx runs. The endpoint has no
+/// issuer, so fx never refreshes it.
+pub fn sourceRereadsAfterRejection(source: Source) bool {
+    return sourceRefreshable(source) or source == .gateway_endpoint;
 }
 
 test "stored key label discloses the backend that answered" {

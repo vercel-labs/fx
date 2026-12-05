@@ -35,6 +35,7 @@ const runtime_profile = @import("../../hosts/runtime_profile.zig");
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
+const gateway_endpoint = @import("../../gateway_endpoint/gateway_endpoint.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
@@ -7332,7 +7333,7 @@ const StoredSignInWatch = struct {
 };
 
 fn jobSignIn(job: QueuedPrompt) credential_renewal.SignIn {
-    return .{ .source = job.credential_source, .account_id = job.account_id };
+    return .{ .source = job.credential_source, .account_id = job.account_id, .route = job.route };
 }
 
 /// Takes `credential` for the job, which owns it from here on. When the host
@@ -11547,10 +11548,24 @@ fn processQueuedPromptLoop(
                     false;
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
-                const failure_diagnostic = named_wait orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
+                // A saved gateway endpoint that takes no connection is named
+                // by its address: its program is not running, which "Offline"
+                // and "connection refused" do not say.
+                const endpoint_down = failure_cause == .connectivity_lost and job.route == .endpoint;
+                var endpoint_detail_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+                const endpoint_detail = if (endpoint_down) gateway_endpoint.notAnsweringDetail(&endpoint_detail_buf, job.route) else null;
+                const failure_diagnostic = named_wait orelse if (endpoint_detail) |detail|
+                    types.ModelFailureDiagnostic.init(detail)
+                else
+                    types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
                 // The retry status names the wait in the same words.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else null;
+                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired|
+                    agent_stream_provider.expiredWaitCause(&cause_text_buf, expired)
+                else if (endpoint_down)
+                    gateway_endpoint.notAnsweringCause(&cause_text_buf, job.route)
+                else
+                    null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -11729,7 +11744,7 @@ fn processQueuedPromptLoop(
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRereadsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,

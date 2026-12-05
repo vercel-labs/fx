@@ -66,14 +66,18 @@ fn io(_: ?*anyopaque) std.Io {
 
 /// A newer token for a sign-in the provider refused, which another fx process
 /// saved since this one read it: the stored fx login for the same team, or
-/// the stored Codex or Grok sign-in for the same account. Never refreshes the
-/// sign-in; an API key has nothing to renew.
+/// the stored Codex or Grok sign-in for the same account, or the key the
+/// gateway endpoint's key file holds now. Never refreshes the sign-in; any
+/// other API key has nothing to renew.
 fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u8 {
     const sign_in: auth_runtime.SharedSignIn = switch (renewal.scope) {
-        .member => .{ .source = .fx_login, .team = renewal.team },
-        .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id },
-        .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id },
-        .api_key => return null,
+        .member => .{ .source = .fx_login, .team = renewal.team, .route = .public },
+        .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id, .route = .public },
+        .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id, .route = .public },
+        .api_key => return switch (renewal.gateway) {
+            .endpoint => |base| renewEndpointKey(alloc, base, renewal.rejected),
+            .public => null,
+        },
     };
     var stored = (auth_runtime.storedReplacement(alloc, sign_in, renewal.rejected) catch return null) orelse {
         debug_trace.logf("usage", "refused sign-in has no newer stored token scope={t}", .{renewal.scope});
@@ -81,6 +85,31 @@ fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u
     };
     defer stored.deinit(alloc);
     debug_trace.logf("usage", "refused sign-in renewed from the store scope={t}", .{renewal.scope});
+    return alloc.dupe(u8, stored.token) catch null;
+}
+
+/// The key the gateway endpoint's key file holds now, when it differs from
+/// the refused one and the settings still name the address the fetch went
+/// to. Allocated with `alloc`.
+fn renewEndpointKey(alloc: Allocator, base: types.gateway_route.Url, rejected: []const u8) ?[]u8 {
+    var stored = (credentials.loadStoredSource(alloc, .gateway_endpoint) catch |err| {
+        debug_trace.logf("usage", "gateway endpoint key not read err={s}", .{@errorName(err)});
+        return null;
+    }) orelse return null;
+    defer stored.deinit(alloc);
+    const at_same_address = switch (stored.gatewayRoute()) {
+        .endpoint => |endpoint| std.mem.eql(u8, endpoint.base.bytes[0..endpoint.base.len], base.bytes[0..base.len]),
+        .public, .unavailable => false,
+    };
+    if (!at_same_address) {
+        debug_trace.logf("usage", "gateway endpoint key not renewed reason=address_changed", .{});
+        return null;
+    }
+    if (std.mem.eql(u8, stored.token, rejected)) {
+        debug_trace.logf("usage", "gateway endpoint key not renewed reason=unchanged", .{});
+        return null;
+    }
+    debug_trace.logf("usage", "refused gateway endpoint key renewed from its key file", .{});
     return alloc.dupe(u8, stored.token) catch null;
 }
 
@@ -289,15 +318,45 @@ test "a refused /usage sign-in renews only to a newer stored token for the same 
     // Another fx process renewed the login after this one read it.
     try home.store("rotated-token", "team-id", stored_login_testing.far_future_ms);
 
-    const renewed = renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-id", .account_id = null }).?;
+    const renewed = renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-id", .account_id = null, .gateway = .public }).?;
     defer alloc.free(renewed);
     try std.testing.expectEqualStrings("rotated-token", renewed);
     // The store still holds the refused token: nothing newer to send.
-    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "rotated-token", .team = "team-id", .account_id = null }) == null);
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "rotated-token", .team = "team-id", .account_id = null, .gateway = .public }) == null);
     // Another team's login is never sent.
-    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null }) == null);
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null, .gateway = .public }) == null);
     // An API key has nothing to renew.
-    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null }) == null);
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null, .gateway = .public }) == null);
+}
+
+test "a refused /usage gateway endpoint key renews from its key file only at the same address" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("HOME", home);
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}}" });
+    const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    try key_file.writeStreamingAll(io_mod.getIo(), "vck_new\n");
+    key_file.close(io_mod.getIo());
+
+    const here: usage.Gateway = .{ .endpoint = try types.gateway_route.Url.init("http://127.0.0.1:8787") };
+    const renewed = renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_old", .team = null, .account_id = null, .gateway = here }).?;
+    defer alloc.free(renewed);
+    try std.testing.expectEqualStrings("vck_new", renewed);
+    // The key file still holds the refused key.
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_new", .team = null, .account_id = null, .gateway = here }) == null);
+    // The fetch went to another address than the settings name now.
+    const elsewhere: usage.Gateway = .{ .endpoint = try types.gateway_route.Url.init("http://127.0.0.1:8788") };
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_old", .team = null, .account_id = null, .gateway = elsewhere }) == null);
 }
 
 test "the usage label names a login's team only by a valid team name" {

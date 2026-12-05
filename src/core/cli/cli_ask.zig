@@ -2836,6 +2836,7 @@ fn refreshGatewayCredential(
     mode: auth_runtime.CredentialRefreshMode,
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
+    route: types.GatewayRoute,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
@@ -2854,6 +2855,7 @@ fn refreshGatewayCredential(
         mode,
         expected_account_id,
         rejected_token,
+        route,
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
@@ -12639,5 +12641,5 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     var refresh: CancelBeforeGatedCodexSend = .{ .cancel = &ctx.worker.worker_cancel_requested };
     ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
 
-    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null, .public));
 }

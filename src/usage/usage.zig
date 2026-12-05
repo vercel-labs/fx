@@ -83,6 +83,9 @@ pub const Renewal = struct {
     rejected: []const u8,
     team: ?[]const u8,
     account_id: ?[]const u8,
+    /// Where the refused fetch went. A gateway endpoint key is renewed only
+    /// at this address.
+    gateway: Gateway,
 };
 
 /// The sign-in `/usage` reads with. The bearer is borrowed only for the call
@@ -823,6 +826,7 @@ const Job = struct {
             .rejected = self.bearer,
             .team = self.team,
             .account_id = self.account_id,
+            .gateway = self.gateway,
         }) orelse return false;
         self.rejected = self.bearer;
         self.bearer = fresh;

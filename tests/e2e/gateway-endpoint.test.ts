@@ -254,6 +254,33 @@ describe("gateway endpoint", () => {
     expect(gateway.seen).toEqual([]);
   }, TIMEOUT);
 
+  test("fx ask and fx models name an endpoint that is not running by its address, and fx ask gives up after its retry budget", async () => {
+    const { fixture, gateway } = setUp();
+    // Nothing listens on the saved address now, as when the program that
+    // serves the endpoint is closed. A stopped server reports port 0, so the
+    // address is read first.
+    const baseUrl = gateway.baseUrl;
+    const address = gateway.address;
+    gateway.stop();
+    // The connection is refused by the system, not by the egress gate.
+    const allow = { FX_TEST_EGRESS_ALLOW: address };
+    const onlyTheEndpoint = (egress: string[]) => expect(egress.filter((line) => line !== `connect ${address}`)).toEqual([]);
+    const detail = `the gateway endpoint at ${baseUrl} is not answering`;
+
+    const ask = await fx(fixture, ["ask", "Say the answer."], { ...allow, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "3000" });
+    expect(ask.code).not.toBe(0);
+    expect(ask.stdout + ask.stderr).toContain(`Gateway endpoint ${baseUrl} is not answering · next try in`);
+    expect(ask.stdout + ask.stderr).toContain(detail);
+    expect(ask.stdout + ask.stderr).not.toContain("Offline");
+    expect(ask.egress).toContain(`connect ${address}`);
+    onlyTheEndpoint(ask.egress);
+
+    const models = await fx(fixture, ["models"], allow);
+    expect(models.code).not.toBe(0);
+    expect(models.stderr).toContain(`could not list models: ${detail}`);
+    onlyTheEndpoint(models.egress);
+  }, TIMEOUT);
+
   test("fx teams refuses while the endpoint is selected", async () => {
     const { fixture, gateway } = setUp();
     gateway.plan();

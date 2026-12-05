@@ -856,6 +856,7 @@ pub fn refreshModelCredential(
     mode: auth_runtime.CredentialRefreshMode,
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
+    route: types.GatewayRoute,
 ) !?[]u8 {
     const state: *ServerState = @ptrCast(@alignCast(raw));
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
@@ -869,6 +870,7 @@ pub fn refreshModelCredential(
         mode,
         expected_account_id,
         rejected_token,
+        route,
     )) orelse return null;
     defer refreshed.deinit(state.alloc);
 

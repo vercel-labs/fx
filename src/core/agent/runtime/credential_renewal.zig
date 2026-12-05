@@ -21,6 +21,9 @@ const TraceContext = debug_trace.TraceContext;
 pub const SignIn = struct {
     source: ?types.CredentialSource,
     account_id: ?[]const u8 = null,
+    /// Where the request goes; a gateway endpoint key read at another
+    /// address is not taken.
+    route: types.GatewayRoute,
 };
 
 /// What the host gave after a 401. Both credentials are owned by the caller;
@@ -77,9 +80,12 @@ fn loadCheckingSignIn(
     google_sign_in_required: *bool,
 ) Allocator.Error!?RefreshedGatewayCredential {
     const source = sign_in.source orelse return null;
-    if (!credentials.sourceRefreshable(source)) return null;
+    if (!credentials.sourceRereadsAfterRejection(source)) return null;
+    // The gateway endpoint has no issuer: only a read of its key file can
+    // give it another key (`auth_runtime.refreshCredentialForAccount`).
+    if (source == .gateway_endpoint and mode != .reload and mode != .stored) return null;
     const refresh = deps.refresh_gateway_credential orelse return null;
-    return refresh(deps.ctx, alloc, source, mode, sign_in.account_id, rejected_token) catch |err| {
+    return refresh(deps.ctx, alloc, source, mode, sign_in.account_id, rejected_token, sign_in.route) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.GoogleSignInRequired) google_sign_in_required.* = true;
         if (err == error.Cancelled) {
@@ -132,7 +138,7 @@ pub fn renewRejected(
 }
 
 const RefreshCancelled = struct {
-    fn refresh(_: *anyopaque, _: Allocator, _: types.CredentialSource, _: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?RefreshedGatewayCredential {
+    fn refresh(_: *anyopaque, _: Allocator, _: types.CredentialSource, _: CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8, _: types.GatewayRoute) anyerror!?RefreshedGatewayCredential {
         return error.Cancelled;
     }
 };
@@ -153,7 +159,7 @@ test "a cancelled sign-in refresh traces credential_refresh_cancelled, not crede
     var deps: AgentRuntimeDeps = undefined;
     deps.ctx = &marker;
     deps.refresh_gateway_credential = RefreshCancelled.refresh;
-    try std.testing.expect((try load(&deps, alloc, .{ .source = .fx_login }, .stored, null, .{})) == null);
+    try std.testing.expect((try load(&deps, alloc, .{ .source = .fx_login, .route = .public }, .stored, null, .{})) == null);
 
     const io = io_mod.getIo();
     var file = try std.Io.Dir.openFileAbsolute(io, trace_path, .{});

@@ -2033,7 +2033,7 @@ test "model cache fetches with the stored token of a shared sign-in and never re
     try home.install(alloc);
     defer home.deinit();
     const access = credentials.catalogAccessForCredential(.fx_login, "launch-token", "team-a", .public);
-    const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a" };
+    const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a", .route = .public };
 
     // Another fx process refreshed the login after this one read it.
     {

@@ -386,7 +386,7 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
 /// refused token, or another team's sign-in.
 fn adoptStoredCredential(snapshot: *Snapshot) bool {
     const alloc = std.heap.c_allocator;
-    const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
+    const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team, snapshot.route) orelse {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason=not_shared", .{});
         return false;
     };

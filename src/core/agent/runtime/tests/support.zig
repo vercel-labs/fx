@@ -779,6 +779,8 @@ pub const FakeAgentRuntimeDeps = struct {
     credential_refresh_force_successes: ?usize = null,
     credential_refresh_force_count: usize = 0,
     last_credential_refresh_expected_account: ?[]u8 = null,
+    /// The route of the last refresh request.
+    last_credential_refresh_route: ?types.GatewayRoute = null,
     enable_interactive_notices: bool = false,
     enable_recovery_checkpoint: bool = false,
     /// Wire `start_workspace_capture` and log each of its steps, and each
@@ -1156,8 +1158,9 @@ pub const FakeAgentRuntimeDeps = struct {
         return self.default_model_capabilities;
     }
 
-    fn refreshGatewayCredential(raw: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) !?runtime_deps.RefreshedGatewayCredential {
+    fn refreshGatewayCredential(raw: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8, route: types.GatewayRoute) !?runtime_deps.RefreshedGatewayCredential {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.last_credential_refresh_route = route;
         if (mode == .stored) {
             self.credential_stored_reads += 1;
             const stored = self.credential_stored_token orelse return null;

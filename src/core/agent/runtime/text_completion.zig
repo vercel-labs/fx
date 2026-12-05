@@ -585,7 +585,7 @@ pub const CompactorCaller = struct {
         const alloc = std.heap.c_allocator;
         const rejected = try alloc.dupe(u8, self.api_key);
         defer secret.zeroAndFree(alloc, rejected);
-        const renewal = try credential_renewal.renewRejected(deps, alloc, .{ .source = self.credential_source, .account_id = self.account_id }, rejected, trace_ctx);
+        const renewal = try credential_renewal.renewRejected(deps, alloc, .{ .source = self.credential_source, .account_id = self.account_id, .route = self.route }, rejected, trace_ctx);
         // Only the newest credential is kept. It is kept even when it is the
         // rejected token, as an agent turn keeps it: the host's reload can
         // free the credential this caller borrowed, as ACP's does, so a later

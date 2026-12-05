@@ -256,7 +256,7 @@ fn rejectedAsStale(sent: Sent, sign_in: ?auth_runtime.SharedSignIn) bool {
     const failure = sentFailure(sent) orelse return false;
     return auth_transition.decideAuthReplay(.{
         .authentication_rejected = failure.kind == .unauthorized,
-        .refreshable = failure.renews_credential_on_replay or if (sign_in) |shared| credentials.sourceRefreshable(shared.source) else false,
+        .refreshable = failure.renews_credential_on_replay or if (sign_in) |shared| credentials.sourceRereadsAfterRejection(shared.source) else false,
         .delivery_safe = true,
         .already_replayed = false,
     }) == .refresh_and_replay;
@@ -524,7 +524,7 @@ pub const Task = struct {
             .prompt_excerpt = self.prompt_excerpt,
             .cancel_flag = &self.cancel_requested,
             .shared_sign_in = if (self.reads_shared_sign_in)
-                auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team)
+                auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team, self.route)
             else
                 null,
         }) catch |err| {
@@ -880,7 +880,7 @@ const SharedLoginGateway = struct {
             .gateway_team = team,
             .prompt_excerpt = "fix the renderer",
             .cancel_flag = cancelled,
-            .shared_sign_in = auth_runtime.SharedSignIn.forSource(.fx_login, null, team),
+            .shared_sign_in = auth_runtime.SharedSignIn.forSource(.fx_login, null, team, .public),
         };
     }
 };

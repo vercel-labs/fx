@@ -722,6 +722,7 @@ fn refreshGatewayCredential(
     mode: auth_runtime.CredentialRefreshMode,
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
+    route: types.GatewayRoute,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const context: *Context = @ptrCast(@alignCast(raw));
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
@@ -740,6 +741,7 @@ fn refreshGatewayCredential(
         mode,
         expected_account_id,
         rejected_token,
+        route,
     )) orelse return null;
     defer refreshed.deinit(context.turn.alloc);
     if (context.config.tool_context.credential_source != refreshed.source or
@@ -1612,5 +1614,5 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
         .cancel = &cancel,
         .subagent_id = 0,
     };
-    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(&context, alloc, .chatgpt_subscription, .force, null, null));
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(&context, alloc, .chatgpt_subscription, .force, null, null, .public));
 }
