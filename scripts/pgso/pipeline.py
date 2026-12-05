@@ -746,11 +746,24 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     zero_filled.unlink()
     cleanup_input = compacted
     if paths.selector in ("fx", "unit_tests"):
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        compacted.unlink()
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
         run_checked(
-            ir_size_argv(toolchain, "cold-memops", compacted, memops),
+            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
             cwd=paths.root,
             env=os.environ.copy(),
             timeout_s=300,
@@ -758,7 +771,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        compacted.unlink()
+        tail_merged.unlink()
         cleanup_input = memops
     run_checked(
         (
