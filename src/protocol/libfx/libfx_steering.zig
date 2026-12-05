@@ -1152,6 +1152,27 @@ test "a libfx input no turn takes runs in the next turn when no journal holds it
     try std.testing.expectEqualStrings("keep this", drained.texts[0]);
 }
 
+test "a held libfx input that the host withdraws before the next turn does not run in it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "withdraw me", "in_2");
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+
+    // No turn took it, so withdraw_steer takes it back (sh-fx.md "Host steering").
+    try std.testing.expect(runtime.hasInput("in_2"));
+    try std.testing.expect(runtime.withdraw(alloc, "in_2"));
+    try std.testing.expect(!runtime.hasInput("in_2"));
+    try std.testing.expect(!runtime.withdraw(alloc, "in_2"));
+
+    runtime.open(alloc);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 0), drained.texts.len);
+}
+
 test "a held libfx input leaves with the session when the session closes" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
