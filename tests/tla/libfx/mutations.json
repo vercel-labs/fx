@@ -134,6 +134,22 @@
       "breaks": "The engine stats a target outside the workspace itself to pick an always grant's root instead of taking the host's answer.",
       "change": "GrantRoot records the read as \"engine\" instead of \"host\" (only when Bug is engine_grant_stat)",
       "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_walks_change",
+      "config": "sockets-mutation-engine-walks-change.cfg",
+      "others": "sockets-mutation-engine-walks-change-others.cfg",
+      "breaks": "The engine walks a typed file change's target on disk itself instead of asking the host through the socket.",
+      "change": "PrepareChange records the read as \"engine\" instead of \"host\" (only when Bug is engine_walks_change)",
+      "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_reviews",
+      "config": "sockets-mutation-engine-reviews.cfg",
+      "others": "sockets-mutation-engine-reviews-others.cfg",
+      "breaks": "The engine makes an automatic review or its /trace record itself instead of through the host's permission socket and trace sink.",
+      "change": "ReuseReviewHold records the hand as \"engine\" instead of \"host\" (only when Bug is engine_reviews)",
+      "expect": "ReviewThroughSocket"
     }
   ]
 }

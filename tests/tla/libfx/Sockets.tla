@@ -173,7 +173,8 @@ Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
          "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
          "drop_on_failure", "own_credential", "authority_kept", "engine_hooks",
-         "engine_stats", "engine_resolves", "engine_grant_stat"}
+         "engine_stats", "engine_resolves", "engine_grant_stat",
+         "engine_walks_change", "engine_reviews"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -212,7 +213,8 @@ VARIABLES
     holds,          \* the calls whose authority from the host the engine holds now
     authAsked,      \* history: the calls the engine asked the host's authority for
     ownHooks,       \* history: the calls the engine ran a user hook for without the hooks socket
-    wsReads         \* history: who read the workspace for the engine, "host" or "engine"
+    wsReads,        \* history: who read the workspace for the engine, "host" or "engine"
+    reviewHands     \* history: who made an automatic review or its record, "host" or "engine"
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
@@ -221,7 +223,7 @@ hookVars == <<hooksOn, hookLog, req, stepCalls>>
 leaseVars == <<lease, tracked, write, writes, turn>>
 providerVars == <<via, refused, reads>>
 authVars == <<holds, authAsked>>
-wsVars == <<wsReads>>
+wsVars == <<wsReads, reviewHands>>
 vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The lease part runs only when a config overrides these (MCSocketsLease.tla).
@@ -248,6 +250,16 @@ EngineResolvesToday == FALSE
 \* an always grant's root, as the code did it before L18c-2
 \* (sockets-grant-root-today.cfg).
 EngineGrantStatToday == FALSE
+\* EngineWalksChangeToday is the engine's own walk of a typed file change's
+\* target, through the host's tool_admission.prepareFileMutationCall that it
+\* imports, as the code did it before L18d (sockets-change-walk-today.cfg).
+EngineWalksChangeToday == FALSE
+\* The review part runs only when a config overrides ReviewOn
+\* (MCSocketsReview.tla). EngineReviewsToday is the engine's own call of the
+\* host's recordReusedReviewHold, as the code did it before L18d
+\* (sockets-review-today.cfg).
+ReviewOn == FALSE
+EngineReviewsToday == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -316,6 +328,7 @@ TypeOK ==
     /\ authAsked \subseteq Ids
     /\ ownHooks \subseteq Ids
     /\ wsReads \subseteq {"host", "engine"}
+    /\ reviewHands \subseteq {"host", "engine"}
 
 Init ==
     /\ registry = InitRegistry
@@ -353,6 +366,7 @@ Init ==
     /\ authAsked = {}
     /\ ownHooks = {}
     /\ wsReads = {}
+    /\ reviewHands = {}
 
 HostRegister(t) ==
     /\ t \in Names
@@ -705,7 +719,7 @@ StampSource ==
     /\ power = "on"
     /\ nextId > 0
     /\ wsReads' = wsReads \cup {IF Bug = "engine_stats" \/ EngineStatsToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED NotWorkspace
+    /\ UNCHANGED <<NotWorkspace, reviewHands>>
 
 \* Before a ready call runs, the engine needs the paths it acts on, resolved
 \* on disk, and asks the host for them through the socket. The planted defect
@@ -717,7 +731,7 @@ ResolveTargets(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_resolves" \/ EngineResolvesToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED NotWorkspace
+    /\ UNCHANGED <<NotWorkspace, reviewHands>>
 
 \* When the engine offers an always grant for a path outside the workspace,
 \* the grant's root depends on whether the target is an existing folder, which
@@ -730,7 +744,35 @@ GrantRoot(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_grant_stat" \/ EngineGrantStatToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED NotWorkspace
+    /\ UNCHANGED <<NotWorkspace, reviewHands>>
+
+\* Before a typed file change (write_file, edit_file) runs, the engine needs
+\* the host's walk of its target on disk, and asks for it through the socket
+\* (Socket.prepare_file_mutation). The planted defect engine_walks_change makes
+\* the engine walk it itself, as tool_preparation.zig and orchestrator.zig did
+\* before L18d through the host's tool_admission (EngineWalksChangeToday).
+PrepareChange(c) ==
+    /\ WorkspaceOn
+    /\ power = "on"
+    /\ c \in pending
+    /\ Ready(c)
+    /\ wsReads' = wsReads \cup {IF Bug = "engine_walks_change" \/ EngineWalksChangeToday THEN "engine" ELSE "host"}
+    /\ UNCHANGED <<NotWorkspace, reviewHands>>
+
+\* The review part. An automatic review runs only in the host's answer to a
+\* permission question (Socket.request_tool_permission), so the engine never
+\* reviews. When the turn reuses a caution or a held review for a call, the
+\* engine records it for /trace through the trace sink (lib.trace_sink), which
+\* the host fills. The planted defect engine_reviews makes the engine make the
+\* review or its record itself, as orchestrator.zig did before L18d by calling
+\* the host's tool_admission.recordReusedReviewHold (EngineReviewsToday).
+ReuseReviewHold(c) ==
+    /\ ReviewOn
+    /\ power = "on"
+    /\ c \in pending
+    /\ Ready(c)
+    /\ reviewHands' = reviewHands \cup {IF Bug = "engine_reviews" \/ EngineReviewsToday THEN "engine" ELSE "host"}
+    /\ UNCHANGED <<NotWorkspace, wsReads>>
 
 PowerOff ==
     /\ power = "on"
@@ -771,6 +813,8 @@ Next ==
     \/ StampSource
     \/ \E c \in Ids : ResolveTargets(c)
     \/ \E c \in Ids : GrantRoot(c)
+    \/ \E c \in Ids : PrepareChange(c)
+    \/ \E c \in Ids : ReuseReviewHold(c)
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -887,9 +931,16 @@ HooksThroughSocket == ownHooks = {}
 
 \* 14. The engine reads the workspace only through the socket: the stamp of
 \* each instruction file it delivered, the paths each call acts on, and
-\* whether an external grant's target is a folder come from the host. The
-\* planted defects engine_stats, engine_resolves and engine_grant_stat each
-\* break it and no other rule.
+\* whether an external grant's target is a folder, and the walk of a typed
+\* file change's target come from the host. The planted defects engine_stats,
+\* engine_resolves, engine_grant_stat and engine_walks_change each break it
+\* and no other rule.
 WorkspaceThroughSocket == wsReads \subseteq {"host"}
+
+\* 15. The engine reaches the automatic reviewer only through the socket: a
+\* review runs in the host's answer to a permission question, and each review
+\* record the engine makes goes through the trace sink the host fills. The
+\* planted defect engine_reviews breaks it and no other rule.
+ReviewThroughSocket == reviewHands \subseteq {"host"}
 
 ====

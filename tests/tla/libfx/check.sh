@@ -31,6 +31,8 @@
 #   engine-stats           the engine stats an instruction file itself WorkspaceThroughSocket
 #   engine-resolves        the engine resolves a call's paths itself   WorkspaceThroughSocket
 #   engine-grant-stat      the engine stats a grant's target itself    WorkspaceThroughSocket
+#   engine-walks-change    the engine walks a file change itself       WorkspaceThroughSocket
+#   engine-reviews         the engine makes a review record itself     ReviewThroughSocket
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
@@ -39,8 +41,10 @@
 # sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall,
 # sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket, and
 # sockets-mutation-engine-stats-others.cfg,
-# sockets-mutation-engine-resolves-others.cfg and
-# sockets-mutation-engine-grant-stat-others.cfg for WorkspaceThroughSocket.
+# sockets-mutation-engine-resolves-others.cfg,
+# sockets-mutation-engine-grant-stat-others.cfg and
+# sockets-mutation-engine-walks-change-others.cfg for WorkspaceThroughSocket,
+# and sockets-mutation-engine-reviews-others.cfg for ReviewThroughSocket.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -63,7 +67,15 @@
 # WorkspaceThroughSocket must fail there. sockets-targets-today.cfg is the
 # code before L18c-2 (history): the engine resolved a call's paths on disk
 # itself, so WorkspaceThroughSocket must fail there too, and so must
-# sockets-grant-root-today.cfg: the engine stat'd an external grant's target.
+# sockets-grant-root-today.cfg: the engine stat'd an external grant's target,
+# and sockets-change-walk-today.cfg, the code before L18d: the engine walked a
+# typed file change's target through the host's tool_admission.
+#
+# sockets-review.cfg, sockets-review-today.cfg and the engine-reviews configs
+# run the review part (MCSocketsReview.tla): a reused review hold's /trace
+# record. sockets-review-today.cfg is the code before L18d (history): the
+# engine called the host's recordReusedReviewHold itself, so
+# ReviewThroughSocket must fail there.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -138,6 +150,13 @@ MCSocketsWorkspace sockets-mutation-engine-resolves-others -
 MCSocketsWorkspace sockets-grant-root-today WorkspaceThroughSocket
 MCSocketsWorkspace sockets-mutation-engine-grant-stat WorkspaceThroughSocket
 MCSocketsWorkspace sockets-mutation-engine-grant-stat-others -
+MCSocketsWorkspace sockets-change-walk-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-walks-change WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-walks-change-others -
+MCSocketsReview sockets-review -
+MCSocketsReview sockets-review-today ReviewThroughSocket
+MCSocketsReview sockets-mutation-engine-reviews ReviewThroughSocket
+MCSocketsReview sockets-mutation-engine-reviews-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins
