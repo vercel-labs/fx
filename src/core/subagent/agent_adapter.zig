@@ -32,6 +32,7 @@ const types = @import("../shared/types.zig");
 const io_mod = @import("../shared/io.zig");
 const domain = @import("domain.zig");
 const execution = @import("execution.zig");
+const managed_execution = @import("../execution/managed_execution.zig");
 const profiles = @import("../profiles/profiles.zig");
 const authority_mod = @import("authority.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -322,6 +323,9 @@ pub fn run(
     defer toolbox_arena_state.deinit();
     const arena_for_toolbox = toolbox_arena_state.allocator();
     const deps = runtimeDeps(&context);
+    // After the turn's end, which stops these commands when the parent
+    // stopped the turn, and before its work's end reaches the host.
+    defer keepSteeredTurn(config, turn.child_id, trace_context.turn_id);
     agent_runtime.processAgentPrompt(
         &turn.sessionRuntime().agent,
         &deps,
@@ -385,6 +389,23 @@ pub fn run(
         return mapped;
     };
     return finalRunOutcome(context.turn_outcome);
+}
+
+/// Leaves child `child_id`'s turn `turn_id` with its host when that turn
+/// ended with a command that steering moved to the background still running,
+/// so the child's close stops it, as the terminal app's close does
+/// (`tool_host.Runtime.keepSteeredTurn`).
+fn keepSteeredTurn(config: Config, child_id: ?[]const u8, turn_id: u64) void {
+    const id = child_id orelse return;
+    const registry = config.tool_context.managed_executions orelse return;
+    config.host.keepSteeredTurn(id, turn_id, .{ .context = registry, .marked_fn = steeringMarked }) catch |err| {
+        debug_trace.logf("subagent", "steered turn not kept child_id={s} turn_id={d} err={s} dropped=close_command_stop", .{ id, turn_id, @errorName(err) });
+    };
+}
+
+fn steeringMarked(raw: *anyopaque, turn_id: u64) bool {
+    const registry: *managed_execution.Runtime = @ptrCast(@alignCast(raw));
+    return registry.hasSteeringDetached(turn_id);
 }
 
 fn finalRunOutcome(outcome: ?types.TurnPresentationOutcome) error{ProviderFailed}!execution.RunOutcome {
