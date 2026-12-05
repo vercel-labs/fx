@@ -73,11 +73,10 @@ pub fn emit(updates: *TurnUpdates, host: Host, event: agent_runtime.TurnEvent) !
         .notice => |notice| if (notice.plain) |text| try turn_updates.pushSystemNotice(updates, text),
         .turn_failure_notice => |notice| if (notice.plain) |text| try turn_updates.pushTurnFailureNotice(updates, text),
         .hook_notice => |notice| try turn_updates.pushHookNotice(updates, notice.tone, notice.text),
-        .context_notice => |text| try pushContextNotice(updates, host, text),
+        .context_notice => |text| try pushContextNotice(updates, host, text, .{ .kind = .context_notice }),
         // The same path: once per session, as a notice where the client
-        // shows them. ACP sends a notice as plain text, so the topic is not
-        // shown.
-        .session_notice => |notice| try pushContextNotice(updates, host, notice.text),
+        // shows them. Only a client that lists `sh.fx/fxText` gets its topic.
+        .session_notice => |notice| try pushContextNotice(updates, host, notice.text, .{ .kind = .session_notice, .topic = notice.topic }),
         .http_error => |failure| try turn_updates.pushHttpError(updates, failure.status, failure.detail, failure.credential_source),
     }
 }
@@ -256,14 +255,9 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
     }
 }
 
-fn pushContextNotice(updates: *TurnUpdates, host: Host, text: []const u8) !void {
+fn pushContextNotice(updates: *TurnUpdates, host: Host, text: []const u8, meta: acp_types.FxTextMeta) !void {
     if (!try host.vtable.claim_context_notice(host.context, updates.alloc, text)) return;
-    const with = updates.noticeParams(.info, text) catch |err| {
-        debug_trace.logf("acp", "dropped a context notice reason={s}", .{@errorName(err)});
-        return;
-    };
-    defer if (with) |params| updates.alloc.free(params);
-    turn_updates.deliverContextNotice(updates, with, text);
+    turn_updates.deliverContextNotice(updates, text, meta);
 }
 
 fn pushCommandOutputComplete(updates: *TurnUpdates, lifecycle_id: ?types.ToolLifecycleId) !void {

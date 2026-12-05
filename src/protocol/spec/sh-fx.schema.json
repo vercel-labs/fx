@@ -391,7 +391,8 @@
       "description": "The value of sh.fx/fxText in the _meta of an agent_message_chunk or a notice that carries text fx wrote, not the model. A chunk without the key is the model's reply; on a notice, kind is its topic. Peers ignore fields they don't know, and read a kind they don't know as fx's text of no special kind.",
       "type": "object",
       "properties": {
-        "kind": { "description": "Which of fx's texts the chunk or notice carries: turnFailure, savedReply, diffPreview, httpFailure, or restart. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "kind": { "description": "Which of fx's texts the chunk or notice carries: turnFailure, savedReply, diffPreview, httpFailure, restart, contextNotice, or sessionNotice. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "topic": { "description": "For a sessionNotice: the notice's topic, such as served model.", "type": "string", "minLength": 1 },
         "replacesMessageId": { "description": "For a restart: the messageId of the message whose text the restart drops. Absent when no text of the reply came before it.", "type": "string", "minLength": 1 }
       },
       "required": ["kind"]

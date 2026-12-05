@@ -479,6 +479,9 @@ pub const TurnUpdates = struct {
         plain,
         /// A context notice's chunk, which carries `sh.fx/contextNotice`.
         context_notice,
+        /// A context notice's chunk for a client that lists both marks: `sh.fx/contextNotice`, and
+        /// `sh.fx/fxText` with its kind.
+        context_fx_text: acp_types.FxTextMeta,
         /// Text fx wrote, which carries `sh.fx/fxText` with its kind.
         fx_text: acp_types.FxTextMeta,
     };
@@ -494,6 +497,7 @@ pub const TurnUpdates = struct {
             .plain => try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain),
             .context_notice => try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain),
             .fx_text => |meta| try acp_types.writeFxTextChunk(&update.writer, message_id, plain, meta),
+            .context_fx_text => |meta| try acp_types.writeContextNoticeFxTextChunk(&update.writer, message_id, plain, meta),
         }
         return self.updateParams(update.writer.buffered());
     }
@@ -1344,37 +1348,40 @@ pub fn deliverNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const u8, fal
 }
 
 /// Sends a context notice as `deliverNotice` does with `.shared`. A member that shows notices takes
-/// `with`. A member that lists `sh.fx/contextNotice` and shows none takes the text as agent text marked
-/// with that capability, so a client that hides the marked text keeps the model's own text. Any other
-/// member that shows no notices takes the text it took before. Display only: a failed send is traced
-/// and the turn goes on.
-pub fn deliverContextNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const u8) void {
+/// the notice, marked with `meta` in `sh.fx/fxText` when it lists that. A member that shows none takes
+/// the text as agent text: marked with `sh.fx/contextNotice` when it lists that, so a client that
+/// hides the marked text keeps the model's own text, and with `meta` beside it when it lists
+/// `sh.fx/fxText`. A member that lists neither takes the text it took before. Display only: a failed
+/// send is traced and the turn goes on.
+pub fn deliverContextNotice(ctx: *TurnUpdates, text: []const u8, meta: acp_types.FxTextMeta) void {
     const audience = ctx.sink.hold();
     defer audience.release();
     var fresh: acp_types.MessageIdBuffer = undefined;
     const message_id: ?[]const u8 = if (!audience.lacks(.notices)) null else ctx.fallbackMessageId(audience, &fresh, .notices);
-    if (with) |notice| {
-        audience.deliver(ctx.alloc, "session/update", .notices, notice, null) catch |err| {
-            debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        };
+    const plain_notice = ctx.noticeParams(.info, text) catch |err| return dropContextNotice(text, err);
+    defer if (plain_notice) |params| ctx.alloc.free(params);
+    if (plain_notice) |plain| {
+        const marked = (ctx.markedNoticeParams(.info, text, meta) catch |err| return dropContextNotice(text, err)).?;
+        defer ctx.alloc.free(marked);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = true, .listed = false } }, plain, null) catch |err| dropContextNotice(text, err);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = true, .listed = true } }, marked, null) catch |err| dropContextNotice(text, err);
     }
     const id = message_id orelse return;
-    const marked = ctx.textParams(id, text, .context_notice) catch |err| {
-        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        return;
+    const marks = [_]struct { listed: bool, fx_text: bool, mark: TurnUpdates.TextMark }{
+        .{ .listed = true, .fx_text = true, .mark = .{ .context_fx_text = meta } },
+        .{ .listed = true, .fx_text = false, .mark = .context_notice },
+        .{ .listed = false, .fx_text = true, .mark = .{ .fx_text = meta } },
+        .{ .listed = false, .fx_text = false, .mark = .plain },
     };
-    defer ctx.alloc.free(marked);
-    const plain = ctx.agentTextParams(id, text) catch |err| {
-        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        return;
-    };
-    defer ctx.alloc.free(plain);
-    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = true } }, marked, null) catch |err| {
-        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
-    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = false } }, plain, null) catch |err| {
-        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
+    for (marks) |version| {
+        const params = ctx.textParams(id, text, version.mark) catch |err| return dropContextNotice(text, err);
+        defer ctx.alloc.free(params);
+        audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = version.listed, .fx_text = version.fx_text } }, params, null) catch |err| dropContextNotice(text, err);
+    }
+}
+
+fn dropContextNotice(text: []const u8, err: anyerror) void {
+    debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
 }
 
 /// The text that ends a turn on an error, such as a provider's error event or

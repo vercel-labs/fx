@@ -158,16 +158,41 @@ pub fn writeContextNoticeChunk(w: *std.Io.Writer, message_id: []const u8, text: 
 /// message whose text the restart drops, when there is one.
 pub const FxTextMeta = struct {
     kind: sh_fx.FxTextKind,
+    /// A session notice's topic, such as `served model`.
+    topic: ?[]const u8 = null,
     replaces_message_id: ?[]const u8 = null,
 };
 
 fn writeFxTextMeta(w: *std.Io.Writer, meta: FxTextMeta) !void {
-    try w.writeAll("\"_meta\":{\"sh.fx/fxText\":{\"kind\":");
+    try w.writeAll("\"_meta\":{");
+    try writeFxTextEntry(w, meta);
+    try w.writeByte('}');
+}
+
+/// The `"sh.fx/fxText":{...}` entry of a `_meta` object.
+fn writeFxTextEntry(w: *std.Io.Writer, meta: FxTextMeta) !void {
+    try w.writeAll("\"sh.fx/fxText\":{\"kind\":");
     try writeJsonStr(meta.kind.jsonName(), w);
+    if (meta.topic) |topic| {
+        try w.writeAll(",\"topic\":");
+        try writeJsonStr(topic, w);
+    }
     if (meta.replaces_message_id) |id| {
         try w.writeAll(",\"replacesMessageId\":");
         try writeJsonStr(id, w);
     }
+    try w.writeByte('}');
+}
+
+/// A context notice's agent text chunk for a client that lists both `sh.fx/contextNotice` and
+/// `sh.fx/fxText`: the older mark, and the notice's kind beside it.
+pub fn writeContextNoticeFxTextChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8, meta: FxTextMeta) !void {
+    try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
+    try writeJsonStr(message_id, w);
+    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("},\"_meta\":{\"sh.fx/contextNotice\":{},");
+    try writeFxTextEntry(w, meta);
     try w.writeAll("}}");
 }
 

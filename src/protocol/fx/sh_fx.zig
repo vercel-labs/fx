@@ -107,6 +107,10 @@ pub const FxTextKind = enum {
     http_failure,
     /// A reply that starts again: the text of the attempt before it is dropped.
     restart,
+    /// A context notice, such as skill descriptions fx shortened.
+    context_notice,
+    /// A session notice with its topic, such as the model that served the turn.
+    session_notice,
 
     pub fn jsonName(self: FxTextKind) []const u8 {
         return switch (self) {
@@ -115,6 +119,8 @@ pub const FxTextKind = enum {
             .diff_preview => "diffPreview",
             .http_failure => "httpFailure",
             .restart => "restart",
+            .context_notice => "contextNotice",
+            .session_notice => "sessionNotice",
         };
     }
 };

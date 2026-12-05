@@ -30,8 +30,8 @@ pub const Need = union(enum) {
     /// `listed`, and its `sh.fx/steerInput` is `steer_input`.
     steer_chunk: struct { listed: bool, steer_input: bool },
     /// A context notice's text: a member that does not show notices takes `with` when its listing of
-    /// `sh.fx/contextNotice` is `listed`.
-    context_text: struct { listed: bool },
+    /// `sh.fx/contextNotice` is `listed` and its listing of `sh.fx/fxText` is `fx_text`.
+    context_text: struct { listed: bool, fx_text: bool },
     /// fx's own text that a member shows as a notice or reads as a message: a member takes `with`
     /// when it shows notices as `notices` says and its listing of `sh.fx/fxText` is `listed`.
     fx_text_notice: struct { notices: bool, listed: bool },

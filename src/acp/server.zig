@@ -2094,7 +2094,8 @@ fn memberTakes(member: *const Member, need: Need) bool {
         .prompt_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(member, chunk.sender),
         .steer_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and
             member.sendsSteerInput() == chunk.steer_input,
-        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
+        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed and
+            member.extensions.contains(.fx_text) == text.fx_text,
         .fx_text_notice => |text| member.client_notices == text.notices and member.extensions.contains(.fx_text) == text.listed,
         .tool_card => |card| member.extensions.contains(.tool_call) == card.tool_call and
             (member.extensions.contains(.tool_call) and member.extensions.contains(.tool_presentation)) == card.presentation,
