@@ -2331,3 +2331,27 @@ test("the cleanup after each test runs every step, newest first, also when one t
   expect(ran).toEqual(["last", "throws", "first"]);
   expect(afterTest).toEqual([]);
 });
+
+// A world whose last start step throws stops what it started, so a test that
+// catches the throw leaves no server running. A child process starts the
+// world: a server still running keeps it from exiting by itself, so the test
+// runs out of time, and the cleanup after it kills the child.
+test("a shared-login world whose login write fails stops its issuer and gateway", async () => {
+  const dir = tempHome("fx-shared-world-start-");
+  // A file where the home should be, so writing the login under it throws.
+  const home = join(dir, "not-a-folder");
+  writeFileSync(home, "");
+  const script = `
+    import { startSharedLoginWorld } from ${JSON.stringify(join(import.meta.dir, "shared-login-fakes.ts"))};
+    try {
+      startSharedLoginWorld({ home: ${JSON.stringify(home)} });
+      console.log("started");
+    } catch {
+      console.log("threw");
+    }
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+  afterTest.push(() => child.kill());
+  const exitCode = await child.exited;
+  expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
+}, TIMEOUT);

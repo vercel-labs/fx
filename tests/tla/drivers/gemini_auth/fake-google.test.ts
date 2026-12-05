@@ -1,8 +1,8 @@
 // The fake Google server's own contract: its stop ends a token reply the
 // driver still holds, so a case that fails before it releases the hold does
 // not leave the handler parked.
-import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeGoogleWorld } from "./fake-google";
@@ -37,3 +37,38 @@ test("the fake Google server's stop ends a token reply onTokenRequest still hold
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// A world whose server fails to start leaves nothing running: its file
+// watcher opens only after the server. A child process starts the world with
+// Bun.serve made to throw: a watcher still open keeps it from exiting by
+// itself, so the test runs out of time, and the cleanup after it kills the
+// child.
+const children: Array<{ kill(): void }> = [];
+afterEach(() => {
+  for (const child of children.splice(0)) child.kill();
+});
+
+test("a fake Google world whose server fails to start leaves no watcher open", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-fake-google-start-"));
+  try {
+    mkdirSync(join(home, ".fx"));
+    const script = `
+      import { startFakeGoogleWorld } from ${JSON.stringify(join(import.meta.dir, "fake-google.ts"))};
+      Bun.serve = () => {
+        throw new Error("planted: the server fails to start");
+      };
+      try {
+        startFakeGoogleWorld({ home: ${JSON.stringify(home)} });
+        console.log("started");
+      } catch {
+        console.log("threw");
+      }
+    `;
+    const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+    children.push(child);
+    const exitCode = await child.exited;
+    expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 15_000);
