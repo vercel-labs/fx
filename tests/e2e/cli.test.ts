@@ -10136,6 +10136,8 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(pty.output()).not.toContain("Select a Vercel team");
       expect(pty.output()).not.toContain("Team [");
       expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      // Vercel granted the login before the team list; fx keeps it for the next start to revoke.
+      expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("picker-refresh-token");
     } finally {
       await pty?.dispose();
       issuer.stop();
@@ -10401,6 +10403,8 @@ describe("fx login Token Pass status", () => {
       expect(r.stderr).toContain("fx login: Vercel teams could not be loaded");
       expect(r.stdout).not.toContain("Signed in to Vercel.");
       expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      // The new login that fx did not save is kept for the next start to revoke.
+      expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("cli-refresh-token");
     } finally {
       gateway.stop();
       issuer.stop();
