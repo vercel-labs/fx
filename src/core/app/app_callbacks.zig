@@ -1218,22 +1218,22 @@ pub fn Bindings(comptime App: type) type {
             return app.resolveCommandPlacement(agent, arena, call);
         }
 
-        fn agentDescribeToolAction(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentDescribeToolAction(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.describeToolActionWithAdvertised(agent, arena, call, display_target, advertised_dynamic_tool_names);
+            return app.describeToolActionWithFacts(agent, arena, call, display_target, mcp_tool_available);
         }
 
-        fn agentDescribeToolActionCompleted(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentDescribeToolActionCompleted(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.describeToolActionCompletedWithAdvertised(agent, arena, call, display_target, advertised_dynamic_tool_names);
+            return app.describeToolActionCompletedWithFacts(agent, arena, call, display_target, mcp_tool_available);
         }
 
-        fn agentDescribeToolActionDenied(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentDescribeToolActionDenied(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
+            return app.describeToolActionDeniedWithFacts(agent, arena, call, display_target, label, mcp_tool_available);
         }
 
         fn agentDynamicToolAvailable(ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -2594,17 +2594,17 @@ const FakeApp = struct {
         return null;
     }
 
-    fn describeToolActionWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         _ = self;
         return arena.print("run {s}", .{call.name});
     }
 
-    fn describeToolActionCompletedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         _ = self;
         return arena.print("done {s}", .{call.name});
     }
 
-    fn describeToolActionDeniedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         _ = self;
         return arena.print("denied {s} {s}", .{ call.name, label });
     }
@@ -3790,13 +3790,13 @@ const CallbackSessionApp = struct {
     fn resolveUnselectedMcpTool(_: *@This(), _: anytype, _: Allocator, _: []const u8) !?tool_mcp_runtime.SelectedTool {
         return null;
     }
-    fn describeToolActionWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionWithFacts(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, "");
     }
-    fn describeToolActionCompletedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, "");
     }
-    fn describeToolActionDeniedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, "");
     }
     fn permissionTargetForCallWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {

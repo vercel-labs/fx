@@ -1303,7 +1303,7 @@ pub noinline fn startToolVisibleLifecycle(
         arena,
         call,
         display_target,
-        advertised_dynamic_tool_names,
+        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     ) else null;
     // A target is a fact for every client, so it is named from the masked arguments, as the
     // card's `rawInput` is, and a display target has its secrets masked too.
@@ -1409,7 +1409,7 @@ fn finishDeferredToolStatus(
         call,
         null,
         types.context_deferred_tool_status_label,
-        advertised_dynamic_tool_names,
+        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     );
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
@@ -1442,7 +1442,7 @@ fn finishDeniedToolStatusInternal(
         call,
         display_target,
         label,
-        advertised_dynamic_tool_names,
+        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     );
     const command_artifact_handle = if (activityKindForCall(arena, hooks.tool_registry, call) == .command)
         try commandArtifactHandle(arena, command_result_json)
@@ -1492,7 +1492,7 @@ pub fn finishCancelledToolStatus(
         call,
         display_target,
         label,
-        advertised_dynamic_tool_names,
+        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     );
     const command_activity = activityKindForCall(
         arena,
@@ -1572,7 +1572,7 @@ pub fn publishSubagentCompletionPreview(
             arena,
             call,
             null,
-            advertised_dynamic_tool_names,
+            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         ),
         .failure => try hooks.describe_tool_action_denied(
             hooks.ctx,
@@ -1580,7 +1580,7 @@ pub fn publishSubagentCompletionPreview(
             call,
             null,
             try tooling_presentation.subagentFailureLabel(call, result.model_output),
-            advertised_dynamic_tool_names,
+            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         ),
     };
     const line = if (result.subagent_completion) |status|
@@ -1652,7 +1652,7 @@ pub fn finishExecutedToolStatus(
             call,
             display_target,
             decision.label,
-            advertised_dynamic_tool_names,
+            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         );
         break :blk if (decision.detail) |detail|
             try arena.print("{s}: {s}", .{ base, detail })
@@ -1668,7 +1668,7 @@ pub fn finishExecutedToolStatus(
             arena,
             call,
             display_target,
-            advertised_dynamic_tool_names,
+            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
         ),
         .failure => blk: {
             const base = try hooks.describe_tool_action_denied(
@@ -1677,7 +1677,7 @@ pub fn finishExecutedToolStatus(
                 call,
                 display_target,
                 try tooling_presentation.subagentFailureLabel(call, display_result),
-                advertised_dynamic_tool_names,
+                dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
             );
             if (std.mem.eql(u8, call.name, "shell")) {
                 if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
@@ -2613,7 +2613,7 @@ pub fn finishCommittedFileStatus(
         arena,
         call,
         display_target,
-        advertised_dynamic_tool_names,
+        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     );
     const line = try formatToolStatusWithStats(
         arena,
@@ -2770,10 +2770,10 @@ const ProvisionalStatusTestCapture = struct {
     fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: types.PermissionMode, _: []const types.PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
         return .{ .decision = .once, .execution_authority = .ordinary };
     }
-    fn describeToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.print("started {s}", .{call.name});
     }
-    fn describeDeniedToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeDeniedToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
     fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
@@ -4377,7 +4377,7 @@ test "terminal path scope failure appends the exact status detail" {
             _: ToolCall,
             _: ?[]const u8,
             label: []const u8,
-            _: []const []const u8,
+            _: bool,
         ) ![]const u8 {
             return target.print("{s} start", .{label});
         }
