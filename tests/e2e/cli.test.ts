@@ -1413,6 +1413,94 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
+    "fx login codex whose terminal closes while its model list hangs exits 129 and keeps the login",
+    async () => {
+      const home = createIsolatedTestHome();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let modelsAsked!: () => void;
+      const asked = new Promise<void>((resolve) => { modelsAsked = resolve; });
+      const claims = Buffer.from(JSON.stringify({
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_cli" },
+      })).toString("base64url");
+      const codex = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/oauth/authorize") {
+            const callback = new URL(url.searchParams.get("redirect_uri")!.replace("localhost", "127.0.0.1"));
+            callback.searchParams.set("code", "codex-code");
+            callback.searchParams.set("state", url.searchParams.get("state")!);
+            return Response.redirect(callback.toString(), 302);
+          }
+          if (url.pathname === "/token") {
+            return Response.json({ access_token: `header.${claims}.signature`, refresh_token: "codex-refresh", expires_in: 3600 });
+          }
+          if (url.pathname === "/models") {
+            // The login is saved; the model list waits while the terminal closes.
+            modelsAsked();
+            await held;
+            return Response.json({ models: [] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${codex.port}`;
+      // fx opens the sign-in page with `open` or `xdg-open`; these log it.
+      const bin = join(home, "opener-bin");
+      mkdirSync(bin, { recursive: true });
+      const opened = join(home, "opened.log");
+      for (const name of ["open", "xdg-open"]) {
+        writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\nexit 0\n`);
+        chmodSync(join(bin, name), 0o700);
+      }
+      try {
+        // A needle fx never prints: the helper closes the terminal at its
+        // 8 s deadline, while the model list still waits.
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["login", "codex"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          env: {
+            HOME: home,
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: undefined,
+            FX_TEST_CHATGPT_ISSUER_URL: base,
+            FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+            FX_TEST_CHATGPT_REVOKE_URL: `${base}/revoke`,
+            FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+          },
+        });
+        const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
+        await untilChangeWithin(home, openedLine, 6000, "fx to open the Codex sign-in page");
+        // The browser follows the page to fx's callback.
+        fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
+        const first = await Promise.race([asked.then(() => "models"), run.then(() => "exit")]);
+        expect(first).toBe("models");
+        const result = await run;
+        expect(result).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+        // The provider switch never finished, so the saved provider is not Codex.
+        const settingsPath = join(home, ".fx", "settings.json");
+        const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
+        expect(settings.provider).not.toBe("codex");
+      } finally {
+        release();
+        codex.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
     "FXC-2532: fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
