@@ -173,13 +173,8 @@ OVERLAY_MAX_NONZERO_SHARE = 0.25
 OVERLAY_GUARD_BYTES = 64
 OVERLAY_MAX_ALIGN = 16
 OVERLAY_BLOB = b"pgso.overlaid_constants"
-OVERLAY_COLD_BLOB = b"pgso.overlaid_constants.cold"
-OVERLAY_ENSURE_FN = b"pgso.ensure_overlaid"
 INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
 COMPRESS_MIN_SAVINGS_BYTES = 128
-OVERLAY_CALL_ESTIMATE_BYTES = 8
-OVERLAY_ENSURE_OVERHEAD_BYTES = 128
-OVERLAY_SIZE_THRESHOLDS = (0, 64, 128, 256)
 # zero-fill-globals: writable globals at least this large whose nonzero
 # defined bytes fit in ZERO_FILL_MAX_STORED_BYTES move to zero-fill.
 ZERO_FILL_MIN_BYTES = 4096
@@ -205,10 +200,6 @@ PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
 ATOMIC_ORDERING_ACQUIRE = 4
 INT_EQ = 32
-# Use preserve_mostcc (GPRs only) rather than preserve_allcc: LLVM 22's
-# AArch64 `-homogeneous-prolog-epilog` miscomputes 32-byte `q`-register pair
-# offsets when outlining a `preserve_allcc` prologue.
-PRESERVE_MOST_CC = 14
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 OUTLINED_PREFIX = "outlined_ir_func"
 
@@ -301,16 +292,6 @@ class Llvm:
         self.AddAttr = f("LLVMAddAttributeAtIndex", None, P, C.c_uint, P)
         self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
-        self.GetStringAttrAt = f("LLVMGetStringAttributeAtIndex", P, P, C.c_uint, C.c_char_p, C.c_uint)
-        self.GetMDKindID = f("LLVMGetMDKindIDInContext", C.c_uint, P, C.c_char_p, C.c_uint)
-        self.GlobalCopyAllMetadata = f("LLVMGlobalCopyAllMetadata", P, P, C.POINTER(C.c_size_t))
-        self.DisposeValueMetadataEntries = f("LLVMDisposeValueMetadataEntries", None, P)
-        self.MDEntryKind = f("LLVMValueMetadataEntriesGetKind", C.c_uint, P, C.c_uint)
-        self.MDEntryMD = f("LLVMValueMetadataEntriesGetMetadata", P, P, C.c_uint)
-        self.MDAsValue = f("LLVMMetadataAsValue", P, P, P)
-        self.MDNumOperands = f("LLVMGetMDNodeNumOperands", C.c_uint, P)
-        self.MDOperands = f("LLVMGetMDNodeOperands", None, P, C.POINTER(P))
-        self.GetMDString = f("LLVMGetMDString", C.c_void_p, P, C.POINTER(C.c_uint))
         self.CallSiteEnumAttr = f("LLVMGetCallSiteEnumAttribute", P, P, C.c_uint, C.c_uint)
         self.EnumAttrValue = f("LLVMGetEnumAttributeValue", C.c_ulonglong, P)
         self.FirstBlock = f("LLVMGetFirstBasicBlock", P, P)
@@ -386,12 +367,9 @@ class Llvm:
         self.BuildLoad2 = f("LLVMBuildLoad2", P, P, P, P, C.c_char_p)
         self.BuildSub = f("LLVMBuildSub", P, P, P, P, C.c_char_p)
         self.BuildRet = f("LLVMBuildRet", P, P, P)
-        self.BuildRetVoid = f("LLVMBuildRetVoid", P, P)
         self.BuildBr = f("LLVMBuildBr", P, P, P)
         self.BuildCondBr = f("LLVMBuildCondBr", P, P, P, P, P)
         self.SetOrdering = f("LLVMSetOrdering", None, P, C.c_int)
-        self.SetFunctionCallConv = f("LLVMSetFunctionCallConv", None, P, C.c_uint)
-        self.SetInstructionCallConv = f("LLVMSetInstructionCallConv", None, P, C.c_uint)
         self.VoidTy = f("LLVMVoidTypeInContext", P, P)
         self.PositionAtEnd = f("LLVMPositionBuilderAtEnd", None, P, P)
         self.AppendBlock = f("LLVMAppendBasicBlockInContext", P, P, P, C.c_char_p)
@@ -824,85 +802,6 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
     return blob, offsets
 
 
-def _function_entry_count(llvm: Llvm, ctx, fn, prof_kind: int) -> int | None:
-    """Returns `fn`'s PGO `function_entry_count` from `!prof` metadata, `None`
-    when no `!prof` metadata is attached, or `-1` (fail closed) when `!prof`
-    metadata is duplicated, malformed, or uses a non-u64 count."""
-    count = C.c_size_t()
-    entries = llvm.GlobalCopyAllMetadata(fn, C.byref(count))
-    if not entries:
-        return None
-    saw_prof = False
-    found: int | None = None
-    try:
-        for i in range(count.value):
-            if llvm.MDEntryKind(entries, i) == prof_kind:
-                if saw_prof:
-                    return -1
-                saw_prof = True
-                md_val = llvm.MDAsValue(ctx, llvm.MDEntryMD(entries, i))
-                nops = llvm.MDNumOperands(md_val)
-                if nops < 2:
-                    return -1
-                ops = (P * nops)()
-                llvm.MDOperands(md_val, ops)
-                if not ops[0] or not ops[1]:
-                    return -1
-                slen = C.c_uint()
-                tag_ptr = llvm.GetMDString(ops[0], C.byref(slen))
-                if (
-                    not tag_ptr
-                    or C.string_at(tag_ptr, slen.value) != b"function_entry_count"
-                    or not llvm.IsAConstantInt(ops[1])
-                    or llvm.IntWidth(llvm.TypeOf(ops[1])) > 64
-                ):
-                    return -1
-                found = int(llvm.ConstZExt(ops[1]))
-    finally:
-        llvm.DisposeValueMetadataEntries(entries)
-    return found if saw_prof else None
-
-
-def _is_strictly_cold_for_overlay(llvm: Llvm, ctx, fn, minsize: int, prof_kind: int) -> bool:
-    """True only when `fn` is `minsize`, not marked `"nooutline"` (startup
-    functions), and has zero PGO entry count whenever `!prof` metadata exists."""
-    if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize):
-        return False
-    if llvm.GetStringAttrAt(fn, FUNCTION_INDEX, b"nooutline", 9):
-        return False
-    entry_count = _function_entry_count(llvm, ctx, fn, prof_kind)
-    return entry_count is None or entry_count == 0
-
-
-def _cold_direct_functions(
-    llvm: Llvm, ctx, value, minsize: int, prof_kind: int, depth: int = 0
-) -> frozenset | None:
-    """Returns the set of strictly cold functions referencing `value` when every
-    transitive user is an instruction in a strictly cold function, or `None` if
-    any hot, startup (`nooutline`), nonzero-profile-count function, global
-    initializer, or deep constant expression uses it."""
-    funcs = set()
-    use = llvm.FirstUse(value)
-    while use:
-        user = llvm.GetUser(use)
-        if llvm.IsAInstruction(user):
-            fn = llvm.BlockParent(llvm.InstParent(user))
-            if not _is_strictly_cold_for_overlay(llvm, ctx, fn, minsize, prof_kind):
-                return None
-            funcs.add(fn)
-        elif llvm.IsAGlobalValue(user) or depth >= 4:
-            return None
-        elif llvm.IsConstant(user):
-            nested = _cold_direct_functions(llvm, ctx, user, minsize, prof_kind, depth + 1)
-            if nested is None:
-                return None
-            funcs.update(nested)
-        else:
-            return None
-        use = llvm.NextUse(use)
-    return frozenset(funcs)
-
-
 def _resolve_inflate_once(llvm: Llvm, mod):
     """Returns `(fn, alias_or_none)` for `__pgso_inflate_once` (directly or
     through Zig's export alias) if defined in `mod`, else `(None, None)`."""
@@ -1012,40 +911,11 @@ def _emit_inflate_guard(
     llvm.BuildBr(builder, ready_block)
 
 
-def _replace_with_aliases(llvm: Llvm, i8, i64, mod, blob, members: list, offsets: list[int]) -> None:
-    for (_, _, _, _, _, glob), base in zip(members, offsets):
-        index = (P * 1)(llvm.ConstInt(i64, base, 0))
-        target = llvm.ConstGEP2(i8, blob, index, 1) if base else blob
-        # One alias per member keeps each reference its own symbol, so
-        # codegen does not share a blob base across a function's offsets.
-        name = llvm.name(glob).encode()
-        llvm.SetValueName2(glob, b"", 0)
-        alias = llvm.AddAlias2(mod, llvm.GlobalValueType(glob), 0, target, name)
-        llvm.SetLinkage(alias, INTERNAL_LINKAGE)
-        llvm.SetUnnamedAddress(alias, GLOBAL_UNNAMED_ADDR)
-        llvm.ReplaceAllUses(glob, alias)
-        llvm.DeleteGlobal(glob)
-
-
-def _insert_entry_call_after_allocas(llvm: Llvm, builder, fn, callee, callee_ty, cc: int) -> None:
-    """Inserts a 0-arg call to `callee` in `fn`'s entry block right after any
-    leading static `alloca`s so it dominates every use in `fn` without turning
-    entry allocas into dynamic stack allocations."""
-    entry = llvm.EntryBlock(fn)
-    inst = llvm.FirstInstruction(entry)
-    while inst and llvm.IsAAllocaInst(inst):
-        inst = llvm.NextInstruction(inst)
-    llvm.PositionBefore(builder, inst)
-    call = llvm.BuildCall2(builder, callee_ty, callee, (P * 0)(), 0, b"")
-    llvm.SetInstructionCallConv(call, cc)
-
-
 def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
-    minsize = llvm.kind("minsize")
-    members = _overlay_members(llvm, mod, td, minsize)
+    members = _overlay_members(llvm, mod, td, llvm.kind("minsize"))
     summary = {
         "pass": "overlay-constants",
         "members": len(members),
@@ -1054,128 +924,26 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
         "blob_bytes": 0,
     }
     if members:
-        base_blob, base_offsets = _pack(members)
-        inflate = _find_inflate_once(llvm, ctx, mod)
-        best = None
-        if inflate is not None:
-            prof_kind = llvm.GetMDKindID(ctx, b"prof", 4)
-            cold_funcs_by_glob = {
-                m[5]: _cold_direct_functions(llvm, ctx, m[5], minsize, prof_kind)
-                for m in members
-            }
-            best_cost = len(base_blob)
-            for threshold in OVERLAY_SIZE_THRESHOLDS:
-                cold_members = [
-                    m for m in members
-                    if m[1] >= threshold and cold_funcs_by_glob[m[5]]
-                ]
-                if not cold_members:
-                    continue
-                cold_set = {m[5] for m in cold_members}
-                uncomp_members = [m for m in members if m[5] not in cold_set]
-                uncomp_blob, uncomp_offsets = _pack(uncomp_members) if uncomp_members else (bytearray(), [])
-                cold_blob, cold_offsets = _pack(cold_members)
-                cold_z = zlib.compress(bytes(cold_blob), level=9, wbits=-15)
-                callers = set()
-                for m in cold_members:
-                    callers.update(cold_funcs_by_glob[m[5]])
-                est_cost = (
-                    len(uncomp_blob)
-                    + len(cold_z)
-                    + OVERLAY_CALL_ESTIMATE_BYTES * len(callers)
-                    + OVERLAY_ENSURE_OVERHEAD_BYTES
-                )
-                if est_cost + COMPRESS_MIN_SAVINGS_BYTES <= len(base_blob) and est_cost < best_cost:
-                    best_cost = est_cost
-                    best = (
-                        uncomp_members,
-                        uncomp_blob,
-                        uncomp_offsets,
-                        cold_members,
-                        cold_blob,
-                        cold_offsets,
-                        cold_z,
-                        callers,
-                    )
-        if best is not None:
-            (
-                uncomp_members,
-                uncomp_blob,
-                uncomp_offsets,
-                cold_members,
-                cold_blob,
-                cold_offsets,
-                cold_z,
-                callers,
-            ) = best
-            if uncomp_members:
-                blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(uncomp_blob)), OVERLAY_BLOB)
-                llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(uncomp_blob), len(uncomp_blob), 1))
-                llvm.SetGlobalConstant(blob, 1)
-                llvm.SetLinkage(blob, INTERNAL_LINKAGE)
-                llvm.SetUnnamedAddress(blob, GLOBAL_UNNAMED_ADDR)
-                llvm.SetAlignment(blob, max(m[2] for m in uncomp_members))
-                _replace_with_aliases(llvm, i8, i64, mod, blob, uncomp_members, uncomp_offsets)
-
-            cold_buf, cold_z_glob, cold_state = _emit_compressed_blob(
-                llvm,
-                ctx,
-                mod,
-                bytes(cold_blob),
-                cold_z,
-                OVERLAY_COLD_BLOB,
-                OVERLAY_BLOB + b".z",
-                OVERLAY_BLOB + b".state",
-                max(m[2] for m in cold_members),
-                unnamed_buf=True,
-            )
-            _replace_with_aliases(llvm, i8, i64, mod, cold_buf, cold_members, cold_offsets)
-
-            ensure_ty = llvm.FunctionType(llvm.VoidTy(ctx), (P * 0)(), 0, 0)
-            ensure_fn = llvm.AddFunction(mod, OVERLAY_ENSURE_FN, ensure_ty)
-            llvm.SetLinkage(ensure_fn, INTERNAL_LINKAGE)
-            llvm.SetFunctionCallConv(ensure_fn, PRESERVE_MOST_CC)
-            for attribute in ("noinline", "minsize", "optsize", "nounwind", "cold"):
-                llvm.AddAttr(ensure_fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
-            builder = llvm.CreateBuilder(ctx)
-            entry_bb = llvm.AppendBlock(ctx, ensure_fn, b"entry")
-            done_bb = llvm.AppendBlock(ctx, ensure_fn, b"done")
-            llvm.PositionAtEnd(builder, entry_bb)
-            _emit_inflate_guard(
-                llvm,
-                ctx,
-                builder,
-                ensure_fn,
-                inflate[0],
-                inflate[1],
-                cold_state,
-                cold_buf,
-                len(cold_blob),
-                cold_z_glob,
-                len(cold_z),
-                done_bb,
-            )
-            llvm.PositionAtEnd(builder, done_bb)
-            llvm.BuildRetVoid(builder)
-
-            for caller in sorted(callers, key=llvm.name):
-                _insert_entry_call_after_allocas(llvm, builder, caller, ensure_fn, ensure_ty, PRESERVE_MOST_CC)
-
-            summary["blob_bytes"] = len(uncomp_blob) + len(cold_z)
-            summary["uncompressed_blob_bytes"] = len(uncomp_blob)
-            summary["compressed_members"] = len(cold_members)
-            summary["compressed_raw_bytes"] = len(cold_blob)
-            summary["compressed_blob_bytes"] = len(cold_z)
-            summary["ensure_call_sites"] = len(callers)
-        else:
-            summary["blob_bytes"] = len(base_blob)
-            blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(base_blob)), OVERLAY_BLOB)
-            llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(base_blob), len(base_blob), 1))
-            llvm.SetGlobalConstant(blob, 1)
-            llvm.SetLinkage(blob, INTERNAL_LINKAGE)
-            llvm.SetUnnamedAddress(blob, GLOBAL_UNNAMED_ADDR)
-            llvm.SetAlignment(blob, max(m[2] for m in members))
-            _replace_with_aliases(llvm, i8, i64, mod, blob, members, base_offsets)
+        packed, offsets = _pack(members)
+        summary["blob_bytes"] = len(packed)
+        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(packed)), OVERLAY_BLOB)
+        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(packed), len(packed), 1))
+        llvm.SetGlobalConstant(blob, 1)
+        llvm.SetLinkage(blob, INTERNAL_LINKAGE)
+        llvm.SetUnnamedAddress(blob, GLOBAL_UNNAMED_ADDR)
+        llvm.SetAlignment(blob, max(m[2] for m in members))
+        for (_, _, _, _, _, glob), base in zip(members, offsets):
+            index = (P * 1)(llvm.ConstInt(i64, base, 0))
+            target = llvm.ConstGEP2(i8, blob, index, 1) if base else blob
+            # One alias per member keeps each reference its own symbol, so
+            # codegen does not share a blob base across a function's offsets.
+            name = llvm.name(glob).encode()
+            llvm.SetValueName2(glob, b"", 0)
+            alias = llvm.AddAlias2(mod, llvm.GlobalValueType(glob), 0, target, name)
+            llvm.SetLinkage(alias, INTERNAL_LINKAGE)
+            llvm.SetUnnamedAddress(alias, GLOBAL_UNNAMED_ADDR)
+            llvm.ReplaceAllUses(glob, alias)
+            llvm.DeleteGlobal(glob)
     summary["saved_bytes"] = summary["member_bytes"] - summary["blob_bytes"]
     llvm.save(mod, output)
     return summary

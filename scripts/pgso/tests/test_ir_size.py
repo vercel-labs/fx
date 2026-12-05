@@ -2518,118 +2518,6 @@ class CompressPgsoBlobsTests(LlvmCase):
         self.assertIn("call void @__pgso_inflate_once(", cleaned)
         self.assertIn("define void @__pgso_inflate_once(", cleaned)
 
-    def test_overlay_constants_compresses_cold_direct_members_and_keeps_hot_and_global_uncompressed(self) -> None:
-        # Three sparse 1024-byte constants:
-        # - @cold_big: only read in a cold (minsize) function -> compressed cold blob
-        # - @hot_big: read in a hot (non-minsize) function -> stays uncompressed
-        # - @global_big: referenced by a global table -> stays uncompressed
-        cold_bytes = "i8 42, " + ", ".join(["i8 0"] * 1023)
-        hot_bytes = "i8 7, " + ", ".join(["i8 0"] * 1023)
-        glob_bytes = "i8 9, " + ", ".join(["i8 0"] * 1023)
-        ir = (
-            self.INFLATE_DEF
-            + f"@cold_big = internal unnamed_addr constant [1024 x i8] [{cold_bytes}], align 8\n"
-            + f"@hot_big = internal unnamed_addr constant [1024 x i8] [{hot_bytes}], align 8\n"
-            + f"@global_big = internal unnamed_addr constant [1024 x i8] [{glob_bytes}], align 8\n"
-            + "@table = internal constant [1 x ptr] [ptr @global_big], align 8\n"
-            + "define i8 @cold_reader() minsize {\n"
-            + "entry:\n"
-            + "  %slot = alloca i8, align 1\n"
-            + "  %v = load i8, ptr @cold_big, align 1\n"
-            + "  store i8 %v, ptr %slot, align 1\n"
-            + "  %out = load i8, ptr %slot, align 1\n"
-            + "  ret i8 %out\n"
-            + "}\n"
-            + "define i8 @hot_reader() {\n"
-            + "entry:\n"
-            + "  %v = load i8, ptr @hot_big, align 1\n"
-            + "  ret i8 %v\n"
-            + "}\n"
-            + "define ptr @table_reader() minsize {\n"
-            + "entry:\n"
-            + "  %p = load ptr, ptr @table, align 8\n"
-            + "  ret ptr %p\n"
-            + "}\n"
-        )
-        source = self.assemble("overlay_compress", ir)
-        result, output = self.run_pass("overlay-constants", source)
-        self.assertEqual(0, result.returncode, result.stderr)
-        summary = json.loads(result.stdout)
-        self.assertEqual(1, summary.get("compressed_members"), summary)
-        self.assertGreater(summary["compressed_raw_bytes"], summary["compressed_blob_bytes"])
-        self.assertEqual(1, summary.get("ensure_call_sites"), summary)
-
-        cleaned = self.cleaned_ir(output)
-        self.assertIn("@pgso.overlaid_constants.z = internal unnamed_addr constant", cleaned)
-        self.assertIn("@pgso.overlaid_constants.cold = internal unnamed_addr global", cleaned)
-        self.assertIn("@pgso.overlaid_constants.state = internal global i8 0", cleaned)
-        self.assertIn("define internal preserve_mostcc void @pgso.ensure_overlaid()", cleaned)
-        self.assertIn("load atomic i8, ptr @pgso.overlaid_constants.state acquire, align 1", cleaned)
-        # Hot function must NEVER call ensure_overlaid.
-        hot_body = cleaned.split("define i8 @hot_reader()")[1].split("}")[0]
-        self.assertNotIn("pgso.ensure_overlaid", hot_body)
-        # Cold function calls ensure_overlaid AFTER its entry-block alloca.
-        cold_body = cleaned.split("define i8 @cold_reader()")[1].split("}")[0]
-        self.assertIn("call preserve_mostcc void @pgso.ensure_overlaid()", cold_body)
-        self.assertLess(
-            cold_body.index("alloca i8"),
-            cold_body.index("call preserve_mostcc void @pgso.ensure_overlaid()"),
-        )
-        # Table reader uses @global_big through uncompressed @pgso.overlaid_constants, no ensure call.
-        table_body = cleaned.split("define ptr @table_reader()")[1].split("}")[0]
-        self.assertNotIn("pgso.ensure_overlaid", table_body)
-
-    def test_overlay_constants_never_injects_ensure_into_nooutline_or_nonzero_prof_functions(self) -> None:
-        cold_bytes = "i8 42, " + ", ".join(["i8 0"] * 1023)
-        startup_bytes = "i8 13, " + ", ".join(["i8 0"] * 1023)
-        trained_bytes = "i8 17, " + ", ".join(["i8 0"] * 1023)
-        synthetic_bytes = "i8 19, " + ", ".join(["i8 0"] * 1023)
-        wide_bytes = "i8 23, " + ", ".join(["i8 0"] * 1023)
-        ir = (
-            self.INFLATE_DEF
-            + f"@zero_cold = internal unnamed_addr constant [1024 x i8] [{cold_bytes}], align 8\n"
-            + f"@startup_const = internal unnamed_addr constant [1024 x i8] [{startup_bytes}], align 8\n"
-            + f"@trained_const = internal unnamed_addr constant [1024 x i8] [{trained_bytes}], align 8\n"
-            + f"@synthetic_const = internal unnamed_addr constant [1024 x i8] [{synthetic_bytes}], align 8\n"
-            + f"@wide_const = internal unnamed_addr constant [1024 x i8] [{wide_bytes}], align 8\n"
-            + "define i8 @zero_reader() minsize !prof !0 {\n"
-            + "  %v = load i8, ptr @zero_cold, align 1\n"
-            + "  ret i8 %v\n"
-            + "}\n"
-            + 'define i8 @startup_reader() minsize "nooutline" !prof !0 {\n'
-            + "  %v = load i8, ptr @startup_const, align 1\n"
-            + "  ret i8 %v\n"
-            + "}\n"
-            + "define i8 @trained_reader() minsize !prof !1 {\n"
-            + "  %v = load i8, ptr @trained_const, align 1\n"
-            + "  ret i8 %v\n"
-            + "}\n"
-            + "define i8 @synthetic_reader() minsize !prof !2 {\n"
-            + "  %v = load i8, ptr @synthetic_const, align 1\n"
-            + "  ret i8 %v\n"
-            + "}\n"
-            + "define i8 @wide_reader() minsize !prof !3 {\n"
-            + "  %v = load i8, ptr @wide_const, align 1\n"
-            + "  ret i8 %v\n"
-            + "}\n"
-            + '!0 = !{!"function_entry_count", i64 0}\n'
-            + '!1 = !{!"function_entry_count", i64 1}\n'
-            + '!2 = !{!"synthetic_function_entry_count", i64 1}\n'
-            + '!3 = !{!"function_entry_count", i128 18446744073709551616}\n'
-        )
-        source = self.assemble("overlay_startup_guard", ir)
-        result, output = self.run_pass("overlay-constants", source)
-        self.assertEqual(0, result.returncode, result.stderr)
-        summary = json.loads(result.stdout)
-        self.assertEqual(1, summary.get("compressed_members"), summary)
-        self.assertEqual(1, summary.get("ensure_call_sites"), summary)
-        cleaned = self.cleaned_ir(output)
-        self.assertIn("call preserve_mostcc void @pgso.ensure_overlaid()", cleaned.split("define i8 @zero_reader()")[1].split("}")[0])
-        self.assertNotIn("pgso.ensure_overlaid", cleaned.split("define i8 @startup_reader()")[1].split("}")[0])
-        self.assertNotIn("pgso.ensure_overlaid", cleaned.split("define i8 @trained_reader()")[1].split("}")[0])
-        self.assertNotIn("pgso.ensure_overlaid", cleaned.split("define i8 @synthetic_reader()")[1].split("}")[0])
-        self.assertNotIn("pgso.ensure_overlaid", cleaned.split("define i8 @wide_reader()")[1].split("}")[0])
-
     def test_zig_export_alias_for_inflate_once_is_resolved_and_internalized(self) -> None:
         alias_def = (
             "@__pgso_inflate_once = alias void (ptr, ptr, i64, ptr, i64), ptr @core.shared.pgso_inflate.__pgso_inflate_once\n"
@@ -2665,7 +2553,7 @@ class CompressPgsoBlobsTests(LlvmCase):
         # Keep the export alias intact so public-symbols-before == public-symbols-after.
         self.assertIn("@__pgso_inflate_once = alias", cleaned)
 
-    def test_end_to_end_native_inflate_of_error_names_and_cold_overlays(self) -> None:
+    def test_end_to_end_native_inflate_of_error_names(self) -> None:
         zig = shutil.which("zig")
         llvm_link = LLVM_BIN / "llvm-link"
         llc = LLVM_BIN / "llc"
@@ -2688,39 +2576,18 @@ class CompressPgsoBlobsTests(LlvmCase):
             cwd=self.root,
         )
 
-        # Build a driver IR module with:
-        # - a 25-entry __zig_error_name_table (compressible)
-        # - a cold 1024-byte sparse constant read only in @cold_check (minsize)
-        # - a hot 1024-byte sparse constant read in @hot_check (non-minsize)
+        # Build a driver IR module with a compressible 25-entry error name table.
         decls = []
         entries = ["{ ptr, i64 } undef"]
         for i in range(1, 25):
             text = f"SessionStoreUnavailableError_{i:02d}"
             decls.append(f'@e{i} = internal unnamed_addr constant [{len(text) + 1} x i8] c"{text}\\00", align 1\n')
             entries.append(f"{{ ptr, i64 }} {{ ptr @e{i}, i64 {len(text)} }}")
-        cold_arr = ", ".join(["i8 42" if i == 0 else ("i8 77" if i == 511 else "i8 0") for i in range(1024)])
-        hot_arr = ", ".join(["i8 11" if i == 0 else ("i8 22" if i == 511 else "i8 0") for i in range(1024)])
         driver_ir = (
             "".join(decls)
             + f"@__zig_error_name_table = internal unnamed_addr constant [25 x {{ ptr, i64 }}] [{', '.join(entries)}], align 8\n"
-            + f"@cold_const = internal unnamed_addr constant [1024 x i8] [{cold_arr}], align 8\n"
-            + f"@hot_const = internal unnamed_addr constant [1024 x i8] [{hot_arr}], align 8\n"
-            + "define internal i32 @hot_check() noinline {\n"
+            + "define internal i32 @cold_check(i64 %idx) noinline minsize {\n"
             + "entry:\n"
-            + "  %p0 = load i8, ptr @hot_const, align 1\n"
-            + "  %p1_at = getelementptr inbounds i8, ptr @hot_const, i64 511\n"
-            + "  %p1 = load i8, ptr %p1_at, align 1\n"
-            + "  %a = zext i8 %p0 to i32\n"
-            + "  %b = zext i8 %p1 to i32\n"
-            + "  %s = add i32 %a, %b\n"
-            + "  ret i32 %s\n"
-            + "}\n"
-            + "define internal i32 @cold_check(i64 %idx, <2 x i64> %v0, <2 x i64> %v1) noinline minsize {\n"
-            + "entry:\n"
-            + "  %slot = alloca i32, align 4\n"
-            + "  %c0 = load i8, ptr @cold_const, align 1\n"
-            + "  %c1_at = getelementptr inbounds i8, ptr @cold_const, i64 511\n"
-            + "  %c1 = load i8, ptr %c1_at, align 1\n"
             + "  %ep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %idx\n"
             + "  %name_ptr = load ptr, ptr %ep, align 8\n"
             + "  %len_at = getelementptr inbounds nuw i8, ptr %ep, i64 8\n"
@@ -2728,40 +2595,22 @@ class CompressPgsoBlobsTests(LlvmCase):
             + "  %first = load i8, ptr %name_ptr, align 1\n"
             + "  %nul_at = getelementptr inbounds i8, ptr %name_ptr, i64 %len\n"
             + "  %nul = load i8, ptr %nul_at, align 1\n"
-            + "  %e0 = extractelement <2 x i64> %v0, i32 0\n"
-            + "  %e1 = extractelement <2 x i64> %v0, i32 1\n"
-            + "  %e2 = extractelement <2 x i64> %v1, i32 0\n"
-            + "  %e3 = extractelement <2 x i64> %v1, i32 1\n"
-            + "  %vsum1 = add i64 %e0, %e1\n"
-            + "  %vsum2 = add i64 %e2, %e3\n"
-            + "  %vsum = add i64 %vsum1, %vsum2\n"
-            + "  %vs = trunc i64 %vsum to i32\n"
-            + "  %s0 = zext i8 %c0 to i32\n"
-            + "  %s1 = zext i8 %c1 to i32\n"
             + "  %s2 = zext i8 %first to i32\n"
             + "  %s3 = trunc i64 %len to i32\n"
             + "  %s4 = zext i8 %nul to i32\n"
-            + "  %t1 = add i32 %s0, %s1\n"
-            + "  %t2 = add i32 %t1, %s2\n"
-            + "  %t3 = add i32 %t2, %s3\n"
-            + "  %t4 = add i32 %t3, %s4\n"
-            + "  %t5 = add i32 %t4, %vs\n"
-            + "  store i32 %t5, ptr %slot, align 4\n"
-            + "  %out = load i32, ptr %slot, align 4\n"
-            + "  ret i32 %out\n"
+            + "  %t1 = add i32 %s2, %s3\n"
+            + "  %t2 = add i32 %t1, %s4\n"
+            + "  ret i32 %t2\n"
             + "}\n"
             + "define i32 @main() {\n"
             + "entry:\n"
-            + "  %h = call i32 @hot_check()\n"
-            + "  %c1 = call i32 @cold_check(i64 1, <2 x i64> <i64 1, i64 2>, <2 x i64> <i64 3, i64 4>)\n"
-            + "  %c2 = call i32 @cold_check(i64 24, <2 x i64> <i64 1, i64 2>, <2 x i64> <i64 3, i64 4>)\n"
-            + "  ; hot = 11+22 = 33; cold = 42+77+'S'(83)+31+0+(1+2+3+4) = 243 (same for 1 and 24)\n"
-            + "  %ok_h = icmp eq i32 %h, 33\n"
-            + "  %ok_1 = icmp eq i32 %c1, 243\n"
-            + "  %ok_2 = icmp eq i32 %c2, 243\n"
-            + "  %a = and i1 %ok_h, %ok_1\n"
-            + "  %b = and i1 %a, %ok_2\n"
-            + "  %rc = select i1 %b, i32 0, i32 1\n"
+            + "  %c1 = call i32 @cold_check(i64 1)\n"
+            + "  %c2 = call i32 @cold_check(i64 24)\n"
+            + "  ; 'S'(83) + 31 + 0 = 114 (same for 1 and 24)\n"
+            + "  %ok_1 = icmp eq i32 %c1, 114\n"
+            + "  %ok_2 = icmp eq i32 %c2, 114\n"
+            + "  %ok = and i1 %ok_1, %ok_2\n"
+            + "  %rc = select i1 %ok, i32 0, i32 1\n"
             + "  ret i32 %rc\n"
             + "}\n"
         )
@@ -2784,12 +2633,7 @@ class CompressPgsoBlobsTests(LlvmCase):
         linked_bc = self.root / "e2e_linked.bc"
         subprocess.run([str(llvm_link), str(driver_bc), str(inflate_bc), "-o", str(linked_bc)], check=True)
 
-        r1, over_bc = self.run_pass("overlay-constants", linked_bc)
-        self.assertEqual(0, r1.returncode, r1.stderr)
-        s1 = json.loads(r1.stdout)
-        self.assertEqual(1, s1.get("compressed_members"), s1)
-
-        r2, err_bc = self.run_pass("compact-error-names", over_bc)
+        r2, err_bc = self.run_pass("compact-error-names", linked_bc)
         self.assertEqual(0, r2.returncode, r2.stderr)
         s2 = json.loads(r2.stdout)
         self.assertTrue(s2.get("compressed"), s2)
