@@ -3,6 +3,7 @@
 //! target (R3.2, R3.5); written atomically only after an explicit yes (R3.4).
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const config_write = @import("config_write.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -76,7 +77,7 @@ fn copyRequiredText(arena: Allocator, value: ?std.json.Value, max: usize) ParseE
 
 pub fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(.{
+    json_encode.value(.{
         .version = record.version,
         .team_id = record.team_id,
         .project_id = record.project_id,

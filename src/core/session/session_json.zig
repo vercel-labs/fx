@@ -242,12 +242,200 @@ pub fn parseLegacySummaryStreaming(
     };
 }
 
+pub const ChunkedScanner = struct {
+    scanner: std.json.Scanner,
+    source: *std.Io.Reader,
+    buf: [4096]u8 = undefined,
+    eof: bool = false,
+
+    pub fn init(alloc: Allocator, source: *std.Io.Reader) ChunkedScanner {
+        return .{
+            .scanner = std.json.Scanner.initStreaming(alloc),
+            .source = source,
+        };
+    }
+
+    pub fn deinit(self: *ChunkedScanner) void {
+        self.scanner.deinit();
+    }
+
+    fn refill(self: *ChunkedScanner) !void {
+        if (self.eof) return error.UnexpectedEndOfInput;
+        const n = self.source.readSliceShort(&self.buf) catch |err| return err;
+        if (n == 0) {
+            self.scanner.endInput();
+            self.eof = true;
+        } else {
+            self.scanner.feedInput(self.buf[0..n]);
+        }
+    }
+
+    pub fn next(self: *ChunkedScanner) !std.json.Token {
+        while (true) {
+            return self.scanner.next() catch |err| switch (err) {
+                error.BufferUnderrun => {
+                    try self.refill();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    pub fn peekNextTokenType(self: *ChunkedScanner) !std.json.TokenType {
+        while (true) {
+            return self.scanner.peekNextTokenType() catch |err| switch (err) {
+                error.BufferUnderrun => {
+                    try self.refill();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    pub fn nextAllocMax(
+        self: *ChunkedScanner,
+        alloc: Allocator,
+        when: std.json.AllocWhen,
+        max_value_len: usize,
+    ) !std.json.Token {
+        const token_type = try self.peekNextTokenType();
+        switch (token_type) {
+            .number, .string => {
+                var value_list: std.ArrayList(u8) = .empty;
+                errdefer value_list.deinit(alloc);
+                while (true) {
+                    const tok = try self.next();
+                    switch (tok) {
+                        .partial_number, .partial_string => |slice| {
+                            if (slice.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, slice);
+                        },
+                        .partial_string_escaped_1 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .partial_string_escaped_2 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .partial_string_escaped_3 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .partial_string_escaped_4 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .number, .string => |slice| {
+                            if (value_list.items.len == 0 and when == .alloc_if_needed) {
+                                if (slice.len > max_value_len) return error.ValueTooLong;
+                                return tok;
+                            }
+                            if (slice.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, slice);
+                            return if (token_type == .number)
+                                .{ .allocated_number = try value_list.toOwnedSlice(alloc) }
+                            else
+                                .{ .allocated_string = try value_list.toOwnedSlice(alloc) };
+                        },
+                        else => return error.SyntaxError,
+                    }
+                }
+            },
+            else => return self.next(),
+        }
+    }
+
+    pub fn skipValue(self: *ChunkedScanner) !void {
+        var depth: usize = 0;
+        while (true) {
+            const tok = try self.next();
+            switch (tok) {
+                .object_begin, .array_begin => depth += 1,
+                .object_end, .array_end => {
+                    if (depth == 0) return error.SyntaxError;
+                    depth -= 1;
+                    if (depth == 0) return;
+                },
+                .partial_number,
+                .partial_string,
+                .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => {},
+                .end_of_document => return error.UnexpectedEndOfInput,
+                else => {
+                    if (depth == 0) return;
+                },
+            }
+        }
+    }
+
+    /// Reads one complete JSON value from the stream into `arena` and parses it
+    /// with the shared slice-based `std.json.Value` parser so no second
+    /// `Value.jsonParse` instantiation is generated for a streaming reader.
+    pub fn parseValueLeaky(
+        self: *ChunkedScanner,
+        arena: Allocator,
+        options: std.json.ParseOptions,
+    ) !std.json.Value {
+        _ = try self.peekNextTokenType();
+        var raw: std.ArrayList(u8) = .empty;
+        var chunk_start = self.scanner.cursor;
+        var depth: usize = 0;
+        while (true) {
+            const tok = self.scanner.next() catch |err| switch (err) {
+                error.BufferUnderrun => {
+                    if (chunk_start < self.scanner.input.len) {
+                        try raw.appendSlice(arena, self.scanner.input[chunk_start..]);
+                    }
+                    try self.refill();
+                    chunk_start = 0;
+                    continue;
+                },
+                else => return err,
+            };
+            switch (tok) {
+                .object_begin, .array_begin => depth += 1,
+                .object_end, .array_end => {
+                    if (depth == 0) return error.SyntaxError;
+                    depth -= 1;
+                    if (depth == 0) break;
+                },
+                .partial_number,
+                .partial_string,
+                .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => {},
+                .end_of_document => return error.UnexpectedEndOfInput,
+                else => {
+                    if (depth == 0) break;
+                },
+            }
+        }
+        const tail = self.scanner.input[chunk_start..self.scanner.cursor];
+        const slice: []const u8 = if (raw.items.len == 0)
+            tail
+        else blk: {
+            try raw.appendSlice(arena, tail);
+            break :blk raw.items;
+        };
+        const trimmed = std.mem.trimStart(u8, slice, ":, \t\r\n");
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, options);
+    }
+};
+
 fn parseLegacySummaryStreamingImpl(
     comptime LegacySummary: type,
     alloc: Allocator,
     source: *std.Io.Reader,
 ) !LegacySummary {
-    var reader = std.json.Reader.init(alloc, source);
+    var reader = ChunkedScanner.init(alloc, source);
     defer reader.deinit();
     try expectToken(try reader.next(), .object_begin);
 
@@ -1171,7 +1359,7 @@ fn summaryComplete(
 }
 
 fn readStringOwned(
-    reader: *std.json.Reader,
+    reader: *ChunkedScanner,
     alloc: Allocator,
     max_len: usize,
 ) ![]u8 {
@@ -1187,7 +1375,7 @@ fn readStringOwned(
 }
 
 fn readOptionalStringOwned(
-    reader: *std.json.Reader,
+    reader: *ChunkedScanner,
     alloc: Allocator,
     max_len: usize,
 ) !?[]u8 {
@@ -1203,7 +1391,7 @@ fn readOptionalStringOwned(
     };
 }
 
-fn readI64Token(reader: *std.json.Reader, alloc: Allocator) !i64 {
+fn readI64Token(reader: *ChunkedScanner, alloc: Allocator) !i64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -1214,7 +1402,7 @@ fn readI64Token(reader: *std.json.Reader, alloc: Allocator) !i64 {
     return std.fmt.parseInt(i64, raw, 10) catch error.InvalidSessionFormat;
 }
 
-fn readU64Token(reader: *std.json.Reader, alloc: Allocator) !u64 {
+fn readU64Token(reader: *ChunkedScanner, alloc: Allocator) !u64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {

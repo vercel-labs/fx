@@ -2,6 +2,7 @@
 //! clock and owns every effect, so tests choose the time.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -190,7 +191,7 @@ pub fn frame(alloc: Allocator, label: []const u8, id: []const u8, body: []const 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.writeAll(agent_frame.monitor_header) catch return error.OutOfMemory;
-    std.json.Stringify.value(.{
+    json_encode.value(.{
         .agent = label,
         .child_id = id,
         .source = "monitor",

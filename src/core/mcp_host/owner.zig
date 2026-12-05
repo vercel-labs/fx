@@ -14,6 +14,7 @@
 //! and the `stop` flag end it the same way, and the engine's deinit stops
 //! every server it still runs.
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
@@ -1320,7 +1321,7 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
             if (called.answer) |call| {
                 // Only out of memory fails here. The call still ends, without
                 // its answer's detail, and this line says why none came.
-                answer = std.json.Stringify.valueAlloc(a, call, .{}) catch |err| blk: {
+                answer = json_encode.valueAlloc(a, call, .{}) catch |err| blk: {
                     debug_trace.logf("mcp-owner", "owner call answer dropped reason=out of memory err={s}", .{@errorName(err)});
                     break :blk null;
                 };

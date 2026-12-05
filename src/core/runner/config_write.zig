@@ -6,6 +6,7 @@
 //! comes from `fx_home`, which the host sets, never from model or tool input.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -202,7 +203,7 @@ fn configWithRemote(
     try root.object.put(arena, "remote", try remoteValue(arena, destination, confirmed_at));
 
     var out: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out.writer) catch return error.OutOfMemory;
+    json_encode.value(root, .{ .whitespace = .indent_2 }, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.written();
 }

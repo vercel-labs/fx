@@ -1,6 +1,7 @@
 //! The native/Wasm adapter for the shared semantic observer. This deliberately
 //! projects safe fields instead of serializing requests, history, or replay state.
 const std = @import("std");
+const json_encode = @import("../core/shared/json_encode.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const types = @import("../core/shared/types.zig");
@@ -74,7 +75,7 @@ pub const Bridge = struct {
         if (!self.enabled) return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        std.json.Stringify.value(WireEvent{ .bridge = self, .step = step, .event = event }, .{}, &out.writer) catch |err| {
+        json_encode.value(WireEvent{ .bridge = self, .step = step, .event = event }, .{}, &out.writer) catch |err| {
             debug_trace.logf("hooks", "event encoding failed err={s}", .{@errorName(err)});
             return;
         };

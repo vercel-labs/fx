@@ -506,6 +506,7 @@ test {
     _ = @import("core/shared/json_comparison.zig");
     _ = @import("core/shared/json_decode.zig");
     _ = @import("core/shared/json_depth.zig");
+    _ = @import("core/shared/json_encode.zig");
     _ = @import("core/shared/language_script.zig");
     _ = @import("core/shared/leased_lock.zig");
     _ = @import("core/shared/lexical_relevance.zig");

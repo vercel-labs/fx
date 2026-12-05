@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -49,7 +50,7 @@ pub fn terminalActionFieldCorrectionJson(
 ) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(.{ .@"error" = .{
+    json_encode.value(.{ .@"error" = .{
         .code = terminal_action_field_error_code,
         .action = correction.action,
         .invalid_fields = correction.invalid_fields,

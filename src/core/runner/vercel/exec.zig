@@ -4,6 +4,7 @@
 //! and it never allocates from the run's arena.
 
 const std = @import("std");
+const json_encode = @import("../../shared/json_encode.zig");
 const io_mod = @import("../../shared/io.zig");
 const api = @import("api.zig");
 const credentials = @import("credentials.zig");
@@ -609,7 +610,7 @@ fn encodeBody(alloc: Allocator, request: Request) Allocator.Error![]u8 {
     const args = [_][]const u8{ "-c", wrapper, "fx", request.stamp, request.cwd, request.command };
     const timeout: i64 = if (request.timeout_ms) |ms| ms + request.grace_ms else default_timeout_ms;
     var out: std.Io.Writer.Allocating = .init(alloc);
-    std.json.Stringify.value(Body{
+    json_encode.value(Body{
         .args = &args,
         .cwd = request.root,
         .env = .{ .object = env },

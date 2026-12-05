@@ -6,6 +6,7 @@
 //! came.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const elicitation = @import("elicitation.zig");
@@ -304,7 +305,7 @@ fn parseRequestMap(
         const method = request.object.get("method") orelse return error.InvalidInputRequired;
         if (method != .string) return error.InvalidInputRequired;
 
-        const key = try std.json.Stringify.valueAlloc(alloc, entry.key_ptr.*, .{});
+        const key = try json_encode.valueAlloc(alloc, entry.key_ptr.*, .{});
         errdefer alloc.free(key);
         const payload: RequestPayload = if (std.mem.eql(u8, method.string, "sampling/createMessage"))
             .{ .unsupported = .sampling }

@@ -19,6 +19,7 @@
 //! leave room for the rest of it is not saved (`max_bytes`).
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const profiles = @import("profiles.zig");
 const types = @import("../shared/types.zig");
 
@@ -85,7 +86,7 @@ const Wire = struct {
 /// profile left unset. The caller checks `fits`. The text belongs to `arena`.
 pub fn encode(arena: Allocator, started: StartedWith) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(Wire{
+    json_encode.value(Wire{
         .from = @tagName(started.source),
         .mod = if (started.source == .mod) started.mod_name else null,
         .permission_mode = if (started.permission_mode) |mode| @tagName(mode) else null,

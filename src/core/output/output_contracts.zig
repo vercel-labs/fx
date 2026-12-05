@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -1582,7 +1583,7 @@ pub const McpLocalSnapshot = struct {
         for (self.servers, 0..) |server, index| {
             if (index > 0) try writer.writeByte(',');
             const result = self.resultFor(server.configured_name);
-            try std.json.Stringify.value(.{
+            try json_encode.value(.{
                 .name = server.configured_name,
                 .source = server.source,
                 .scope = server.scope,
@@ -2457,7 +2458,7 @@ pub const StatusSnapshot = struct {
         }
         if (self.commands.len > 0) {
             try writer.writeAll(",\"commands\":");
-            try std.json.Stringify.value(self.commands, .{}, writer);
+            try json_encode.value(self.commands, .{}, writer);
         }
         try writer.writeAll(",\"workspace\":");
         try text_utils.writeJsonCompact(self.workspace_root, writer);
