@@ -1073,3 +1073,37 @@ test "a file change and an outcome whose paths are not UTF-8 give the TUI the pa
     try std.testing.expectEqual(@as(?bool, true), recorder.created);
     try std.testing.expect(std.mem.endsWith(u8, recorder.lines.items[recorder.lines.items.len - 1], " path=/o/d\xffr/x.txt"));
 }
+
+// The host's review of a change has one notice row when no line was added or
+// removed, and one after its last row when it left rows out at its limit
+// (`diff.captureReviewLines`). A file change sends neither row, only the
+// counts they come from, so the reader writes them (R-S14c2-draw D11).
+test "a file change's review gets the host's notice rows for no change and for rows left out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var recorder = Recorder{ .arena = arena };
+    var reader = Reader{};
+    defer reader.deinit(std.testing.allocator);
+    for ([_][]const u8{ "same", "cut" }) |call| {
+        const id: types.ToolLifecycleId = .{ .turn_id = 7, .call_id = call };
+        reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .started, .id = id, .local_arguments_json = "{\"path\":\"a.txt\"}" }, "session/update", try updateParams(arena, try arena.print(
+            \\{{"sessionUpdate":"tool_call","toolCallId":"{s}","name":"write_file","title":"Writing","kind":"edit","status":"pending","_meta":{{"sh.fx/toolCall":{{"internal":false,"activity":"write"}}}}}}
+        , .{call})));
+    }
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .diff, .id = .{ .turn_id = 7, .call_id = "same" } }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"same","_meta":{"sh.fx/toolCall":{"diff":{"path":"/w/a.txt","displayPath":"a.txt","created":true,"additions":0,"deletions":0,"truncated":false,"preview":[],"review":[]}}}}
+    ));
+    reader.message(std.testing.allocator, recorder.draw(), .{ .kind = .diff, .id = .{ .turn_id = 7, .call_id = "cut" } }, "session/update", try updateParams(arena,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"cut","_meta":{"sh.fx/toolCall":{"diff":{"path":"/w/a.txt","displayPath":"a.txt","additions":3,"deletions":0,"truncated":false,"preview":[],"review":[{"op":"add","newLine":1,"text":"one"}],"reviewTruncated":true,"reviewOmittedRows":2}}}}
+    ));
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (recorder.lines.items) |line| if (std.mem.startsWith(u8, line, "diff ") or std.mem.startsWith(u8, line, "  ")) try rows.append(arena, line);
+    try std.testing.expectEqualStrings(
+        \\diff same /w/a.txt shown=a.txt +0/-0 preview=0 review=1
+        \\  notice null null No content changes 0
+        \\diff cut /w/a.txt shown=a.txt +3/-0 preview=0 review=2
+        \\  addition null 1 one 0
+        \\  notice null null 2 more rows not saved ⋯ 0
+    , try std.mem.join(arena, "\n", rows.items));
+}

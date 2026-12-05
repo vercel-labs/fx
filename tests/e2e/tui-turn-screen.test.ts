@@ -260,6 +260,39 @@ pinnedTest(
   TIMEOUT * 2,
 );
 
+// A new empty file, which the host's preview words as "empty file", and a new
+// file whose path is long enough, once its control bytes are written as text,
+// for the host to cut it at its start. The pins are the screen and Ctrl+O.
+const EMPTY_DONE = "PIN_EMPTY_DONE";
+// Six folders of 200 control bytes each: 1,200 bytes on disk, about 4,800 as text.
+const CUT_FOLDERS = Array.from({ length: 6 }, () => "\u0001".repeat(200));
+const CUT_PATH = [...CUT_FOLDERS, "cut.txt"].join("/");
+
+pinnedTest(
+  "the TUI draws a new empty file and a file whose path the host cuts the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    mkdirSync(join(root.workspace, ...CUT_FOLDERS), { recursive: true });
+    const gateway = startDynamicFakeGateway((body) => {
+      const { toolResults } = lastUserTurn(body);
+      if (toolResults === 0) return storyReply({ text: "I will add the empty notes file.", calls: [{ name: "write_file", input: { path: "notes/empty.md", content: "" } }] });
+      if (toolResults === 1) return storyReply({ text: "I will write the deep file.", calls: [{ name: "write_file", input: { path: CUT_PATH, content: "deep\n" } }] });
+      return storyReply({ text: EMPTY_DONE });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 120 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Add the empty notes file and the deep file.");
+    await session.waitForReplyAndTurnEnd(EMPTY_DONE, TIMEOUT);
+    const screen = await session.waitForComposer(TIMEOUT);
+    expectGolden("empty-and-cut-screen", normalizeScreen(screen, root.root));
+    expectGolden("empty-and-cut-full-transcript", normalizeScreen(await fullTranscript(session), root.root));
+  },
+  TIMEOUT * 2,
+);
+
 // A long reply gives the manual compaction work to do; the pin is what the
 // screen shows after the reply.
 const SEED_DONE = "PIN_SEED_DONE";
