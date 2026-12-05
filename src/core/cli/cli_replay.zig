@@ -33,12 +33,12 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 const ReplayFlag = enum { frames, golden, frames_dir, json };
-const replay_flag_ids = cli_flags.idTable(ReplayFlag, &builtin_commands.replay_options);
+const replay_flag_ids = cli_flags.idTable(ReplayFlag, builtin_commands.replay_options);
 
 pub fn parseArgs(args: []const [:0]const u8) Error!Options {
     var opts: Options = .{};
     var positional_seen = false;
-    var parser: cli_flags.Parser = .init(&builtin_commands.replay_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.replay_options, args);
     while (parser.next() catch return flagError(parser.failure.?)) |item| switch (item) {
         .positional => |arg| {
             if (positional_seen) return Error.TooManyArgs;
@@ -463,7 +463,7 @@ fn replyParseError(
 }
 
 fn argsContainJson(args: []const [:0]const u8) bool {
-    return cli_flags.hasJsonFlag(.init(&builtin_commands.replay_options, args));
+    return cli_flags.hasJsonFlag(.init(builtin_commands.replay_options, args));
 }
 
 const ProcessOutput = struct {

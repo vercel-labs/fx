@@ -529,6 +529,18 @@ pub fn prepareCredential(
     );
 }
 
+/// `prepareCredential` for a credential the caller already read with
+/// `credentials.resolveForProvider` in `.refresh_if_needed` mode, as ACP's
+/// startup does, so the store is not read a second time. Takes
+/// `resolution.credential`; the caller owns the result.
+pub fn prepareReadCredential(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    resolution: *credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    return prepareResolvedCredential(alloc, provider, io_mod.milliTimestamp(), resolution);
+}
+
 fn prepareResolvedCredential(
     alloc: Allocator,
     provider: model_provider.ProviderId,
@@ -2775,7 +2787,7 @@ pub fn loadStatusSnapshotForProvider(
         error.OutOfMemory => return err,
         // The store could not be interrogated, so its contents are unknown rather than absent.
         else => blk: {
-            debug_trace.logf("auth", "status snapshot failed step=resolve err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "status snapshot failed step=resolve err={t}", .{err});
             break :blk credentials.Resolution{ .stored_key_status = .unavailable };
         },
     };

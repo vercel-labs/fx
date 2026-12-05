@@ -16,6 +16,8 @@
 //!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
+//!      "decls": [[FIRST, LAST, TEST, PUB, HEX or null], ...],
+//!      "uses": [[LINE, HEX], ...],
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
 //!      "code": HEX}                        only with --code
@@ -31,6 +33,14 @@
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
+//!
+//! `decls` holds each top-level declaration, in source order: its first and
+//! last lines, whether it is a test and whether it is `pub` (1 or 0), and the
+//! name it declares, or null for a test or a `comptime` block. `uses` holds
+//! each name the parser reads as a reference to something in scope, and that
+//! a top-level declaration of this file declares, with its line, in no
+//! order. A field's or a declaration's own name, an enum value, and a name
+//! after a dot are not references.
 //!
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
@@ -483,6 +493,58 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         }
         try out.writeAll("]]");
     }
+    try out.writeAll("],\"decls\":[");
+    var top_names: std.StringHashMapUnmanaged(void) = .empty;
+    for (tree.rootDecls(), 0..) |decl, n| {
+        if (n > 0) try out.writeByte(',');
+        const named = declName(tree, decl);
+        try out.print("[{d},{d},{d},{d},", .{
+            source.line(tree.firstToken(decl)),
+            source.line(tree.lastToken(decl)),
+            @intFromBool(tree.nodeTag(decl) == .test_decl),
+            @intFromBool(named.public),
+        });
+        if (named.token) |token| {
+            try writeHex(out, tree.tokenSlice(token));
+            try top_names.put(gpa, tree.tokenSlice(token), {});
+        } else {
+            try out.writeAll("null");
+        }
+        try out.writeByte(']');
+    }
+    // In an enum or a union, a field written as a bare name, such as
+    // `enum { idle, wait }`, parses as the field's type, but it names the
+    // field, as AstGen reads it (`full.ContainerField.convertToNonTupleLike`).
+    var field_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        var buffer: [2]Ast.Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, node) orelse continue;
+        if (tree.nodeTag(node) == .root) continue;
+        switch (tree.tokenTag(container.ast.main_token)) {
+            .keyword_enum, .keyword_union => {},
+            else => continue,
+        }
+        for (container.ast.members) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            if (!field.ast.tuple_like) continue;
+            const type_expr = field.ast.type_expr.unwrap() orelse continue;
+            if (tree.nodeTag(type_expr) == .identifier) try field_names.put(gpa, type_expr, {});
+        }
+    }
+    try out.writeAll("],\"uses\":[");
+    var uses: usize = 0;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) != .identifier or field_names.contains(node)) continue;
+        const token = tree.nodeMainToken(node);
+        if (!top_names.contains(tree.tokenSlice(token))) continue;
+        if (uses > 0) try out.writeByte(',');
+        uses += 1;
+        try out.print("[{d},", .{source.line(token)});
+        try writeHex(out, tree.tokenSlice(token));
+        try out.writeByte(']');
+    }
     try out.writeByte(']');
     try writeStarts(gpa, out, &source);
     if (wanted.calls) try writeCalls(gpa, out, &source);
@@ -491,6 +553,15 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try writeHex(out, try codeView(gpa, text));
     }
     try out.writeAll("}\n");
+}
+
+/// The name token of a top-level declaration and whether it is `pub`; no
+/// token for a test or a `comptime` block.
+fn declName(tree: *const Ast, decl: Ast.Node.Index) struct { token: ?Ast.TokenIndex, public: bool } {
+    if (tree.fullVarDecl(decl)) |var_decl| return .{ .token = var_decl.ast.mut_token + 1, .public = var_decl.visib_token != null };
+    var buffer: [1]Ast.Node.Index = undefined;
+    if (tree.fullFnProto(&buffer, decl)) |proto| return .{ .token = proto.name_token, .public = proto.visib_token != null };
+    return .{ .token = null, .public = false };
 }
 
 /// How many bytes of a callee or an argument `calls` keeps.

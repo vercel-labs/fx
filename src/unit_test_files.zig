@@ -478,6 +478,7 @@ test {
     _ = @import("core/session/session_projection.zig");
     _ = @import("core/session/session_relationship_index_codec.zig");
     _ = @import("core/session/session_replay.zig");
+    _ = @import("core/session/session_sink.zig");
     _ = @import("core/session/session_store.zig");
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/session/session_title_generation.zig");
@@ -537,6 +538,7 @@ test {
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");
     _ = @import("core/shared/testing_allocator.zig");
+    _ = @import("core/shared/testing_close_hold.zig");
     _ = @import("core/shared/testing_event.zig");
     _ = @import("core/shared/testing_listener.zig");
     _ = @import("core/shared/testing_pid.zig");

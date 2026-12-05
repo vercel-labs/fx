@@ -50,6 +50,7 @@
 //! belongs to the turn it arrives in; a follow-up waits for the turn that
 //! runs it.
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -199,7 +200,7 @@ pub const Cursor = struct {
     }
 
     fn writeWith(self: Cursor, writer: *std.Io.Writer, event: Event, stored: ?*const session_codec.StoredImages) !Cursor {
-        try writer.print("{{\"v\":{d},\"seq\":{d},\"turn\":{d},\"type\":\"{s}\"", .{
+        try fmt_rt.print(writer, "{{\"v\":{d},\"seq\":{d},\"turn\":{d},\"type\":\"{s}\"", .{
             event.eventVersion(stored),
             self.next_seq,
             self.turn,
@@ -221,7 +222,7 @@ pub const Cursor = struct {
                         try session_codec.writeRecoveryCheckpointDeltaNamingImages(writer, progress.checkpoint, delta.from, .{ .stored = names })
                     else
                         try session_codec.writeRecoveryCheckpointDelta(writer, progress.checkpoint, delta.from);
-                    try writer.print(",\"base\":{d},\"steps\":{d}", .{ delta.base_seq, progress.checkpoint.execution.tool_steps.len });
+                    try fmt_rt.print(writer, ",\"base\":{d},\"steps\":{d}", .{ delta.base_seq, progress.checkpoint.execution.tool_steps.len });
                 } else if (stored) |names| {
                     try session_codec.writeRecoveryCheckpointNamingImages(writer, progress.checkpoint, .{ .stored = names });
                 } else {
@@ -271,7 +272,7 @@ pub const Cursor = struct {
                 try text_utils.writeJsonCompact(result.id, writer);
                 try writer.writeAll(",\"name\":");
                 try text_utils.writeJsonCompact(result.name, writer);
-                try writer.print(",\"status\":\"{s}\",\"output\":", .{if (result.failed) "failure" else "success"});
+                try fmt_rt.print(writer, ",\"status\":\"{s}\",\"output\":", .{if (result.failed) "failure" else "success"});
                 try text_utils.writeJsonCompact(result.output, writer);
                 if (result.images.len > 0) {
                     try writer.writeAll(",\"images\":");
@@ -279,7 +280,7 @@ pub const Cursor = struct {
                 }
                 try writer.writeByte('}');
             },
-            .turn_resumed => |crashes| try writer.print(",\"data\":{{\"crashes\":{d}}}", .{crashes}),
+            .turn_resumed => |crashes| try fmt_rt.print(writer, ",\"data\":{{\"crashes\":{d}}}", .{crashes}),
         }
         try writer.writeByte('}');
         return .{
@@ -491,7 +492,7 @@ fn writeOpenTurnWith(
     }
     // Only a turn that counted a death writes the key, so an older fx reads the
     // same bytes it always did, and a reader that ignores it still reads the turn.
-    if (crashes > 0) try writer.print("\"crashes\":{d},", .{crashes});
+    if (crashes > 0) try fmt_rt.print(writer, "\"crashes\":{d},", .{crashes});
     try writer.writeAll("\"progress\":");
     if (stored) |names|
         try session_codec.writeRecoveryCheckpointNamingImages(writer, progress, .{ .stored = names })
