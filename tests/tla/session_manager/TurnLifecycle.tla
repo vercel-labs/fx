@@ -9,6 +9,8 @@
 (* job; here a crash keeps the log exactly as written. Every interrupt    *)
 (* reason (host: cancel, failed; manager: closed, crash) is one           *)
 (* "interrupt": the turn rules do not depend on it (D21).                 *)
+(* endOpenTurnAsClosed() ends the open turn as close() does and keeps the *)
+(* session open, for a host that gives the turn up with nobody's answer.  *)
 (*                                                                         *)
 (* Design: system-design.md kinds table and "Fold".                       *)
 (***************************************************************************)
@@ -22,9 +24,10 @@ Kinds == HostKinds \cup {"created", "closed"}
 VARIABLES
     log,     \* the session log as a sequence of kinds
     status,  \* "new", "open", "closed" or "down"
-    fresh    \* TRUE right after open(.resume), until the next turn starts
+    fresh,   \* TRUE right after open(.resume), until the next turn starts
+    gaveUp   \* TRUE right after endOpenTurnAsClosed(), until the next step
 
-vars == <<log, status, fresh>>
+vars == <<log, status, fresh, gaveUp>>
 
 Count(l, k) == Cardinality({i \in 1..Len(l) : l[i] = k})
 Ends(l) == Count(l, "commit") + Count(l, "interrupt")
@@ -45,17 +48,20 @@ TypeOK ==
     /\ log \in Seq(Kinds)
     /\ status \in {"new", "open", "closed", "down"}
     /\ fresh \in BOOLEAN
+    /\ gaveUp \in BOOLEAN
 
 Init ==
     /\ log = <<>>
     /\ status = "new"
     /\ fresh = FALSE
+    /\ gaveUp = FALSE
 
 \* The first turn publishes the session with line 1 (D2).
 Create ==
     /\ status = "new"
     /\ log' = <<"created">>
     /\ status' = "open"
+    /\ gaveUp' = FALSE
     /\ UNCHANGED fresh
 
 \* A host asks to append k; only valid kinds are written.
@@ -65,6 +71,7 @@ Write(k) ==
     /\ Valid(log, k)
     /\ log' = Append(log, k)
     /\ fresh' = (fresh /\ k # "start")
+    /\ gaveUp' = FALSE
     /\ UNCHANGED status
 
 \* close(): an open turn is interrupted, then `closed` is appended.
@@ -76,11 +83,25 @@ Close ==
                  ELSE Append(log, "closed")
     /\ status' = "closed"
     /\ fresh' = FALSE
+    /\ gaveUp' = FALSE
+
+\* endOpenTurnAsClosed(): a host gives up its open turn with nobody's
+\* answer. The manager ends it with turn_interrupted, reason closed, the line
+\* close() writes for it, and the session stays open, so the turn resumes as
+\* one a closed window left. With no turn open it writes nothing.
+EndOpenTurn ==
+    /\ status = "open"
+    /\ IsOpen(log)
+    /\ Len(log) < MaxLen
+    /\ log' = Append(log, "interrupt")
+    /\ gaveUp' = TRUE
+    /\ UNCHANGED <<status, fresh>>
 
 \* fx dies with the session open.
 Crash ==
     /\ status = "open"
     /\ status' = "down"
+    /\ gaveUp' = FALSE
     /\ UNCHANGED <<log, fresh>>
 
 \* open(.resume): a turn left open by a crash gets turn_interrupted.
@@ -90,11 +111,13 @@ Reopen ==
     /\ log' = IF IsOpen(log) THEN Append(log, "interrupt") ELSE log
     /\ status' = "open"
     /\ fresh' = TRUE
+    /\ gaveUp' = FALSE
 
 Next ==
     \/ Create
     \/ \E k \in HostKinds : Write(k)
     \/ Close
+    \/ EndOpenTurn
     \/ Crash
     \/ Reopen
 
@@ -121,6 +144,11 @@ ClosedOnlyBetweenTurns ==
 
 \* After open(.resume), no turn from the previous owner is still open.
 NoStaleTurnAfterReopen == fresh => ~IsOpen(log)
+
+\* After endOpenTurnAsClosed(), no turn is open, so the next resume finds
+\* the given-up turn interrupted, and the session can still be written.
+GivenUpTurnEnded == gaveUp => ~IsOpen(log)
+GivenUpSessionStaysOpen == gaveUp => status = "open"
 
 (* Action property: the log is only ever extended, never rewritten. *)
 AppendOnly == [][Prefix(log, log')]_vars
