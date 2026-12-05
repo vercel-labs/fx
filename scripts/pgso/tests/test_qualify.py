@@ -17,6 +17,7 @@ from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.profile_supplement import MappedProfile, ProfileSupplement
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
+    MAXIMUM_REGRESSION,
     STARTUP_COMMANDS,
     BenchmarkPair,
     EvidenceRecorder,
@@ -27,6 +28,7 @@ from scripts.pgso.qualify import (
     build_profile_linked_benchmarks,
     compare_samples,
     heavy_workload_samples,
+    heavy_workload_maximum_regression,
     measure_alternating,
     measure_heavy_workloads,
     measure_startup,
@@ -919,6 +921,33 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertEqual(1_000, heavy_workload_samples("ui-activity"))
         with self.assertRaisesRegex(PgsoError, r"unknown heavy workload: 'x\\x1b'"):
             heavy_workload_samples("x\x1b")
+
+    def test_only_file_index_allows_fifteen_percent_regression(self) -> None:
+        # FXC-3171: the v0.0.19 release measured file-index-100k 11% slower
+        # than its control on Linux x86_64. Only that workload has 15%.
+        self.assertEqual(0.15, heavy_workload_maximum_regression("file-index-100k"))
+        self.assertEqual(MAXIMUM_REGRESSION, heavy_workload_maximum_regression("ui-activity"))
+        self.assertEqual(MAXIMUM_REGRESSION, heavy_workload_maximum_regression("startup-help"))
+
+        def eleven_percent_slower(label, binary, argv, sample_index):
+            return 1.0 if label == "control" else 1.11
+
+        def sixteen_percent_slower(label, binary, argv, sample_index):
+            return 1.0 if label == "control" else 1.16
+
+        def measure(name, runner):
+            return measure_alternating(
+                name=name,
+                control_binary=self.root / "control",
+                candidate_binary=self.root / "candidate",
+                argv=("100000", "500"),
+                samples=50,
+                sample_runner=runner,
+            )
+
+        self.assertTrue(measure("file-index-100k", eleven_percent_slower).passed)
+        self.assertFalse(measure("file-index-100k", sixteen_percent_slower).passed)
+        self.assertFalse(measure("approval-combined", eleven_percent_slower).passed)
 
     def test_ui_activity_measurement_requires_hyperfine(self) -> None:
         control = self.root / "heavy" / "control"

@@ -17387,6 +17387,25 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
     }
 }
 
+test "a name after a quoted blank or with a digit first opens no array, so its ( is a glob qualifier" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // zsh with extendedglob reads `x\ a=` and `1a=` as no assignment, so the
+    // `(#qN)` after each is a glob qualifier, its `#` starts no comment, and
+    // `ls` runs.
+    for ([_][]const u8{
+        "echo x\\ a=(#qN); ls -la",
+        "echo 1a=(#qN); ls -la",
+        "echo x\\;a=(#qN); ls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
 test "a \\ at the end of a comment or a here-document line joins no array's name or (" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

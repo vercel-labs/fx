@@ -18289,6 +18289,52 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal whose name or option a line continuation splits after a $, or after a line with no program, gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-joined-word-note-");
+      // Every shell runs `rm` here: it removes each `\\<newline>` pair before it splits words, also after the `$` of
+      // an assignment, and a line of redirections alone or one that a comment ends runs no program.
+      const notes: [string, string | null][] = [
+        ["CI=$(echo 1) r\\\nm -rf /tmp/x", "remove"],
+        ["su -c 'CI=$(echo 1) s\\\nudo rm -rf /tmp/x'", "remove"],
+        ["su -c 'CI=$(echo 1) sudo -\\\nu root rm -rf /tmp/x'", "remove"],
+        ["CI=$(echo 1) git reset -\\\n-hard", "discard"],
+        [">/dev/null\nnohup rm -rf /tmp/x", "remove"],
+        ["CI=1 # quiet\nnohup rm -rf /tmp/x", "remove"],
+        // `-n` takes `3`, so shred gets no file.
+        ["CI=$(echo 1) shred -\\\nn 3", null],
+      ];
+      const gateway = startFakeGateway([
+        ...notes.map(([command], index) => fakeShellRun(`joined_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const seen = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => {
+            const title = String(message.params.toolCall.title);
+            if (title.endsWith("(risk: command may remove files forcefully; safer: inspect targets first)")) return "remove";
+            if (title.endsWith("(risk: command may discard version-control state; safer: inspect git status first and revert only the intended files)")) return "discard";
+            return title.includes("(risk:") ? title : null;
+          });
+        expect(seen).toEqual(notes.map(([, note]) => note));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a removal after an assignment whose $( ) holds a pattern gets its note",
     async () => {
       const root = createIsolatedRoot("fx-acp-pattern-substitution-note-");

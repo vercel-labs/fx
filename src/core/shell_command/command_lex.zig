@@ -474,10 +474,17 @@ pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
     start = endBeforeContinuations(command, start - 1);
     if (start > 0 and command[start - 1] == '+') start = endBeforeContinuations(command, start - 1);
     const name_end = start;
+    // The name's first byte, which may be no digit: bash and zsh read
+    // `1a=(x)` as no assignment.
+    var first = start;
     while (start > 0 and (std.ascii.isAlphanumeric(command[start - 1]) or command[start - 1] == '_')) {
+        first = start - 1;
         start = endBeforeContinuations(command, start - 1);
     }
-    return start < name_end and (start == 0 or std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null);
+    if (start == name_end or std.ascii.isDigit(command[first])) return false;
+    // A blank or an operator that a `\` quotes is part of the word, as in
+    // `x\ a=(`, so the name starts no word there.
+    return start == 0 or (std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null and !escapedAt(command, start - 1));
 }
 
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
@@ -1005,6 +1012,18 @@ test "an array's ( follows its name and = past line continuations" {
         .{ .before = "+=", .array = false },
         .{ .before = "\\\n=", .array = false },
         .{ .before = "a", .array = false },
+        // A name starts with no digit, and a `\` before a blank or an
+        // operator makes it part of the word before, so none of these
+        // assigns: bash and zsh read `x\ a=(1)` as one word.
+        .{ .before = "1a=", .array = false },
+        .{ .before = "x 9_=", .array = false },
+        .{ .before = "x\\ a=", .array = false },
+        .{ .before = "x\\;a=", .array = false },
+        .{ .before = "x\\(a+=", .array = false },
+        // A `\` that another `\` quotes leaves the blank a blank.
+        .{ .before = "x\\\\ a=", .array = true },
+        .{ .before = "_a=", .array = true },
+        .{ .before = "a1_=", .array = true },
     }) |case| {
         std.testing.expectEqual(case.array, opensArrayAt(case.before, case.before.len)) catch |err| {
             std.debug.print("before: {s}\n", .{case.before});
