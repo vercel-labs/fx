@@ -37,7 +37,7 @@ import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
-import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, startChildSteeringGateway } from "./child-steering";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, childSteeringStopFailure, startChildSteeringGateway } from "./child-steering";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -18841,3 +18841,27 @@ test("fx ask: a parent's stop of a subagent turn stops the command its steering 
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90_000);
+
+// A child whose turn after the parent's message ends on its own leaves the
+// command that message moved to the background running. The TUI's close of
+// that child ends it within the same bound as a stop, and so does fx ask's,
+// before fx ask exits.
+for (const ending of ["finish", "fail"] as const) {
+  test(`fx ask: a parent's close of a subagent whose turn ${ending === "finish" ? "finished" : "failed"} after its message stops the command its steering moved to the background`, async () => {
+    const root = createFixtureRoot(`ask-child-steered-close-${ending}`);
+    const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), MODEL, ending);
+    try {
+      const result = await runAskChildSteering(root, run.gateway, join(root.root, "trace.log"));
+      expect(result.stderr).not.toContain("panic");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain(CHILD_STEERING_DONE);
+      expect(run.state.steeredChildBody).toContain("steering_notice");
+      expect(run.state.aliveWhenSteered).toBe(true);
+      // Measured in the parent's turn, after the close, while fx ask runs.
+      expect(run.state.stoppedAfterStop, childSteeringStopFailure(run.state)).toBe(true);
+    } finally {
+      run.cleanup();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+}
