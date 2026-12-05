@@ -881,9 +881,12 @@ pub fn handleResumeSession(state: *server.ServerState, alloc: Allocator, msg: *j
 /// instead of opening the store again. Returns false when no other connection
 /// has it, so the request takes the normal path.
 ///
-/// The answer is built under `shared.mutex`, which keeps the session alive. The
-/// join writes it after the replay and before it lists the connection, so a
-/// follower's answer always comes before its first live update (`joinSession`).
+/// The join holds a use of the session (`SharedSessions.retain`), which keeps it alive, and
+/// no lock that the whole process shares, so a join that waits for its client delays no
+/// other session. A close takes the session out of the table and then waits for the use;
+/// a join whose session's close was decided is refused. The join writes the answer after
+/// the replay and before the connection goes live, so a follower's answer always comes
+/// before its first live update (`joinSession`).
 /// The request's `systemPrompt` applies as it does on a load of an open session, from the
 /// next turn. Its hooks are traced and not applied: a follower only watches the session.
 fn followSharedSession(
@@ -898,13 +901,13 @@ fn followSharedSession(
     // A follow exists only where `server.follow_supported` holds.
     if (comptime !server.follow_supported) return false;
     const shared = &state.host.shared;
-    shared.mutex.lockUncancelable(io_mod.getIo());
-    defer shared.mutex.unlock(io_mod.getIo());
-    const session = shared.findLocked(session_id) orelse {
+    // `tests/tla/acp/AcpSessionReaders.tla` BeginRequest: a follower's request retains the session.
+    const session = shared.retain(session_id) orelse {
         // The owner closed it, so this connection's older follow of it has ended.
         server.forgetFollowing(state, session_id);
         return false;
     };
+    defer shared.release(session);
     const main_record = server.holdMain(session);
     defer main_record.drop();
     if (main_record.connection_id == state.connection_id) return false;
