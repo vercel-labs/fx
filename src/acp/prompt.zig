@@ -11141,7 +11141,7 @@ test "a file change says created only for a file that did not exist before" {
             .arguments_json = "{}",
             .target = case.file,
         } } } });
-        const path = try std.fmt.allocPrint(alloc, "/tmp/workspace/{s}", .{case.file});
+        const path = try alloc.print("/tmp/workspace/{s}", .{case.file});
         defer alloc.free(path);
         _ = turn_messages.keepCommittedDiff(&ctx.updates, case.call, .{ .path = path, .old_text = case.old_text, .new_text = case.new_text }, case.file);
     }
