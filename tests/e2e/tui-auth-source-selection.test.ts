@@ -723,6 +723,8 @@ function startFakeChatGptOAuth(
     modelsResponse?: () => Promise<Response | void>;
     revokeStatus?: number;
     revokeDelayMs?: number;
+    /** Holds each revocation's answer until the test settles it. */
+    revokeHold?: Promise<void>;
   } = {},
 ) {
   const accessToken = chatgptAccessToken();
@@ -762,6 +764,7 @@ function startFakeChatGptOAuth(
       });
       if (url.pathname === "/oauth/revoke") {
         if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
+        if (options.revokeHold) await options.revokeHold;
         // OpenAI answers a revocation with an empty 200, also for a token it no longer knows.
         return new Response(null, { status: options.revokeStatus ?? 200 });
       }
@@ -1838,12 +1841,17 @@ async function waitForRemoval(path: string): Promise<void> {
 }
 
 /** Writes a record of kept sign-outs, as `pending_revocation.zig` keeps it. */
-function writeKeptSignOuts(testHome: string, file: string, entries: Array<Record<string, string | number>>): string {
+function writeKeptSignOuts(
+  testHome: string,
+  file: string,
+  entries: Array<Record<string, string | number>>,
+  extra: Record<string, number> = {},
+): string {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
   const path = join(fxDir, file);
-  writeFileSync(path, JSON.stringify({ version: 1, entries }) + "\n", { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({ version: 1, entries, ...extra }) + "\n", { mode: 0o600 });
   chmodSync(path, 0o600);
   return path;
 }
@@ -1957,8 +1965,11 @@ tmuxTest("a TUI that quits during the start retry leaves a record it did not rea
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   gateway = startFakeGateway([]);
-  // The Codex revocation holds the start retry, so the quit comes before it reaches Grok.
-  const options = { revokeDelayMs: 8_000 };
+  // The Codex revocation holds the start retry until the quit, so the retry never reaches Grok.
+  let releaseRevoke!: () => void;
+  const options: { revokeHold?: Promise<void> } = {
+    revokeHold: new Promise<void>((resolve) => { releaseRevoke = resolve; }),
+  };
   chatgptOauth = startFakeChatGptOAuth(options);
   writeKeptSignOuts(home, CODEX_PENDING_FILE, [
     { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
@@ -1974,11 +1985,50 @@ tmuxTest("a TUI that quits during the start retry leaves a record it did not rea
   // The retry did not reach Grok, so its record is still there to report.
   expect(existsSync(grokPending)).toBe(true);
 
-  options.revokeDelayMs = 0;
+  options.revokeHold = undefined;
+  releaseRevoke();
   session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
   await session.waitForComposer(TIMEOUT);
   await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
   await waitForRemoval(grokPending);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("a TUI that quits during the start retry puts back the counts it took, and the next start tells their sum once", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-restore-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  // The Codex revocation holds the start retry, after it took the record's count of 2, until the quit.
+  let releaseRevoke!: () => void;
+  const options: { revokeHold?: Promise<void> } = {
+    revokeHold: new Promise<void>((resolve) => { releaseRevoke = resolve; }),
+  };
+  chatgptOauth = startFakeChatGptOAuth(options);
+  const codexPending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ], { dropped: 2 });
+  const grokPending = join(home, ".fx", "grok-revocations.json");
+  writeFileSync(grokPending, "{invalid-json", { mode: 0o600 });
+  const env = { ...chatgptOauth.env, FX_MODEL: undefined };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await waitForCodexRevocations(1);
+  await session.sendText("/quit");
+  await session.waitForSessionEnd(TIMEOUT);
+  // The quit came before the TUI told the count, so `stop` put it back.
+  expect(JSON.parse(readFileSync(codexPending, "utf8")).dropped).toBe(2);
+  expect(existsSync(grokPending)).toBe(true);
+
+  options.revokeHold = undefined;
+  releaseRevoke();
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  // Codex's 2 and Grok's unreadable record, told together once.
+  await session.waitForText("3 earlier sign-outs were dropped", TIMEOUT);
+  await waitForRemoval(grokPending);
+  const pane = (await session.capturePane()).replace(/\s+/g, " ");
+  expect(pane.split("dropped before fx could revoke").length - 1).toBe(1);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
