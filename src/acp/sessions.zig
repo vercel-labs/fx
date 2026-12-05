@@ -5737,6 +5737,88 @@ test "a session/load replays a failed shell call with its saved display output, 
     , normalized);
 }
 
+test "a session/load replays a saved subagent call with its report, as these bytes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.host.cfg.allow_acp_mcp = false;
+    state.host.cfg.home_override = home_path;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    const session = server.firstSession(&state).?;
+    const v2 = session.v2.?;
+    var calls = [_]types.ToolCall{.{
+        .id = "call_child",
+        .name = "subagent",
+        .arguments_json = "{\"request\":{\"action\":\"message\",\"agent\":\"inspector\",\"message\":\"Inspect the workspace.\"}}",
+    }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = try arena.dupe(u8, "call_child"),
+        .tool_name = try arena.dupe(u8, "subagent"),
+        .status = .success,
+        .output = try arena.dupe(u8, "child inspection complete"),
+        .output_bytes = 25,
+        .stored_output_bytes = 25,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = try arena.dupe(u8, "Delegate workspace inspection.") },
+        .assistant = try arena.dupe(u8, "The inspector reports back."),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    try v2.prepareTurn(&turn);
+    try v2.commitTurn(turn, types.ConversationLanguage.default());
+    const sid = try arena.dupe(u8, session.session_id);
+    server.closeSession(&state, session);
+
+    var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+    defer load_capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = load_capture };
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{sid}),
+    };
+    try handleLoadSession(&state, arena, &load_msg);
+    try load_capture.sync(io_mod.getIo());
+    var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+    defer read_back.close(io_mod.getIo());
+    const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+    defer alloc.free(out);
+    const info_line = std.mem.indexOf(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
+    const replay = out[0 .. (std.mem.lastIndexOfScalar(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
+    const normalized = try std.mem.replaceOwned(u8, alloc, replay, sid, "<sid>");
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Delegate workspace inspection."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_child","name":"subagent","title":"inspector · Inspect the workspace.","kind":"other","status":"pending","rawInput":{"request":{"action":"message","agent":"inspector","message":"Inspect the workspace."}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_child","status":"completed","content":[{"type":"content","content":{"type":"text","text":"child inspection complete"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"The inspector reports back."}}}}
+        \\
+    , normalized);
+}
+
 test "eb03: ACP session/load and session/resume report pending accepted inputs once without altering history" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
