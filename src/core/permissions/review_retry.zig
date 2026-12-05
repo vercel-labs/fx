@@ -85,8 +85,8 @@ pub const Failure = struct {
     }
 
     /// The failure for a provider's failed answer. Its HTTP status decides
-    /// when it has one, and a used-up quota or a needed account change
-    /// cannot pass by waiting.
+    /// when it has one, and a used-up quota, a needed account change, or a
+    /// cyber policy block cannot pass by waiting.
     pub fn ofProvider(failed: stream_provider.Failure) Failure {
         var failure: Failure = if (failed.http_status) |status|
             .ofHttpStatus(@backingInt(status), failed.retry_after_seconds)
@@ -94,9 +94,9 @@ pub const Failure = struct {
             .rate_limited => .{ .kind = .rate_limited, .retry_after_ms = retryAfterMs(.rate_limited, failed.retry_after_seconds) },
             .server_error, .bad_gateway, .unavailable, .gateway_timeout => .{ .kind = .server, .retry_after_ms = retryAfterMs(.server, failed.retry_after_seconds) },
             .unauthorized, .forbidden => .{ .kind = .sign_in },
-            .invalid_request, .request_too_large, .quota_exhausted, .provider_error => .{ .kind = .rejected },
+            .invalid_request, .request_too_large, .quota_exhausted, .provider_error, .cyber_policy => .{ .kind = .rejected },
         };
-        if (failed.kind == .quota_exhausted or failed.daily_limit or failed.needs_account_change) {
+        if (failed.kind == .quota_exhausted or failed.kind == .cyber_policy or failed.daily_limit or failed.needs_account_change) {
             failure.kind = .rejected;
             failure.retry_after_ms = null;
         }
@@ -361,6 +361,9 @@ test "a provider's failed answer is sent again only when waiting can help" {
         .{ .failed = .{ .kind = .invalid_request, .http_status = .bad_request }, .kind = .rejected },
         .{ .failed = .{ .kind = .quota_exhausted, .http_status = .too_many_requests }, .kind = .rejected },
         .{ .failed = .{ .kind = .bad_gateway }, .kind = .server },
+        // A cyber policy block is never sent again, whatever its status.
+        .{ .failed = .{ .kind = .cyber_policy, .http_status = .service_unavailable }, .kind = .rejected },
+        .{ .failed = .{ .kind = .cyber_policy }, .kind = .rejected },
     };
     for (cases) |case| try testing.expectEqual(case.kind, Failure.ofProvider(case.failed).kind);
     try testing.expectEqual(@as(?u32, 4_000), Failure.ofProvider(cases[0].failed).retry_after_ms);
