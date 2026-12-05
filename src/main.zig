@@ -11205,12 +11205,12 @@ test "a subagent's programs get its names below the chat, the subagent that star
 
     // Without its name, helper's programs name no subagent.
     reviewer.name = try alloc.dupe(u8, "reviewer");
-    App.AgentsAppRuntime.installChildRun(&app, helper, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, helper, try testChildRun(alloc, &resolver, false, null));
     try std.testing.expect(helper.agent.child_run.?.programIdentity().agent == null);
 
     helper.name = try alloc.dupe(u8, "helper");
-    App.AgentsAppRuntime.installChildRun(&app, helper, try testChildRun(alloc, &resolver, false, null));
-    App.AgentsAppRuntime.installChildRun(&app, reviewer, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, helper, try testChildRun(alloc, &resolver, false, null));
+    try App.AgentsAppRuntime.installChildRun(&app, reviewer, try testChildRun(alloc, &resolver, false, null));
     const helper_identity = helper.agent.child_run.?.programIdentity();
     try std.testing.expectEqualStrings("reviewer/helper", helper_identity.agent.?);
     try std.testing.expectEqualStrings("reviewer", reviewer.agent.child_run.?.programIdentity().agent.?);
