@@ -509,11 +509,12 @@ test "direct commands receive fx agent environment" {
 
     try std.testing.expect(std.mem.find(u8, without_session.output, "AI_AGENT=fx") != null);
     try std.testing.expect(std.mem.find(u8, without_session.output, "FX_SESSION_ID=") == null);
+    try std.testing.expect(std.mem.find(u8, without_session.output, "FX_AGENT=") == null);
     try std.testing.expect(std.mem.find(u8, without_session.output, "DIRECT_EXTRA_SECRET=") == null);
 
     const with_session = try executeDirectReadOnly(.{
         .max_command_output_bytes = 4096,
-        .identity = .{ .session_id = "direct-session-1" },
+        .identity = .{ .session_id = "direct-session-1", .agent = "reviewer" },
         .extra_environment = &extra,
     }, std.testing.allocator, .{
         .command = "env",
@@ -524,6 +525,7 @@ test "direct commands receive fx agent environment" {
 
     try std.testing.expect(std.mem.find(u8, with_session.output, "AI_AGENT=fx") != null);
     try std.testing.expect(std.mem.find(u8, with_session.output, "FX_SESSION_ID=direct-session-1") != null);
+    try std.testing.expect(std.mem.find(u8, with_session.output, "FX_AGENT=reviewer") != null);
     try std.testing.expect(std.mem.find(u8, with_session.output, "DIRECT_EXTRA_SECRET=") == null);
 }
 

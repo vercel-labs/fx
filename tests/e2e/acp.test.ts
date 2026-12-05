@@ -1438,6 +1438,36 @@ test("ACP shell completed and replayed updates show the command output", async (
   }
 }, 45000);
 
+test("an ACP chat's commands get the chat's id in FX_SESSION_ID and no FX_AGENT", async () => {
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "shell", { request: {
+      action: "run",
+      command: "printf 'IDS=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+    } }, "call_ids"));
+  let client: AcpClient | undefined;
+  try {
+    // An outer fx's values, which no command may see.
+    client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Report the ids.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    const output = prompt.messages
+      .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_ids")
+      .filter((message: any) => message.params.update.status === "completed")
+      .map((message: any) => JSON.stringify(message.params.update.content))
+      .join("\n");
+    expect(output).toContain(`IDS=${created.result.sessionId}/unset`);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 // A loaded session sends the toolbox menu its first request sent, so each
 // request still starts with the whole request before it, and a skill added
 // since arrives as a change note at the end of the turn
