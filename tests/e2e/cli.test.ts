@@ -3407,6 +3407,67 @@ describe("cli: resumed token calibration", () => {
   // its compaction decision traces it: "null" when it had none.
   const firstPriorInputTokens = (trace: string) => trace.match(/event=decision .*?prior_input_tokens=(\S+)/)?.[1];
 
+  // fx ask binds its AI Gateway connection pool whatever provider it starts
+  // on, so a resumed gateway session reuses one connection, as the terminal
+  // and fx acp do.
+  test(
+    "fx ask --resume of an AI Gateway session from a profile on another provider retries on one gateway connection",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      const unavailable = new Response(JSON.stringify({ error: { message: "provider temporarily unavailable" } }), {
+        status: 503,
+        headers: { "content-type": "application/json", "retry-after": "0" },
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("POOL_SEED_DONE"),
+        unavailable,
+        fakeGatewayFinalText("POOL_RESUME_DONE"),
+      ]);
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "resume-pool-key",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      const ask = async (args: string[], prompt: string) => {
+        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        return JSON.parse(stdout) as { session_id: string; answer?: string };
+      };
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ models: { gateway: FAKE_GATEWAY_MODEL }, session_titles: false }));
+        const first = await ask([], "Seed the gateway session.");
+        const seeded = gateway.completionConnectionCount();
+        // The profile now starts on another provider; the resumed session
+        // stays on AI Gateway.
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.4" }, session_titles: false }));
+        const resumed = await ask(["--resume", first.session_id], "Continue on the gateway.");
+        expect(JSON.stringify(resumed)).toContain("POOL_RESUME_DONE");
+        expect(gateway.requests).toHaveLength(3);
+        // The 503 and its retry share one connection.
+        expect(gateway.completionConnectionCount() - seeded).toBe(1);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "fx ask --resume starts uncalibrated after a compaction that kept a turn and a failed request",
     async () => {
