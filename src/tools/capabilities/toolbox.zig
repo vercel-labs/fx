@@ -199,6 +199,7 @@ fn hasSkill(ctx: tool_dispatch.DispatchContext, name: []const u8) bool {
     if (isSkillLocation(name)) return true;
     const locations = ctx.skill_locations orelse return false;
     for (locations.skills) |skill| {
+        if (skill.disable_model_invocation) continue;
         if (std.mem.eql(u8, skill.name, name)) return true;
     }
     return false;
@@ -211,16 +212,20 @@ const small_server_tools: usize = 10;
 const small_server_bytes: usize = 8 * 1024;
 
 /// A skill's instructions, a tool's arguments, or an MCP server's tools.
-/// `kind` picks one. Without it, a name is opened as what the menu lists it
-/// under, looked up as a skill, a tool, then a server; a skill's name the
-/// menu also lists as a server or tool opens nothing and names both, since
-/// either could be meant (`toolbox.lookupOf` decides it in the same order).
+/// `kind` picks one, and skill-only arguments (`resource` or `offset`) pick a
+/// skill. Otherwise a name is opened as what the menu lists it under, looked up
+/// as a visible skill, a tool, then a server; a visible skill's name the menu
+/// also lists as a server or tool opens nothing and names both, since either
+/// could be meant (`toolbox.lookupOf` decides it in the same order). A name
+/// admitted as a behind-toolbox built-in, an MCP tool, or a listed MCP server
+/// never falls through to reading a skill.
 fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.kind) |kind| return switch (kind) {
         .skill => openSkillOrNothing(ctx, input),
         .tool => (try openTool(ctx, input)) orelse nothingNamed(ctx, "tool", input.target),
         .mcp_server => (try openServer(ctx, input)) orelse (try changedServer(ctx, input.target)) orelse nothingNamed(ctx, "MCP server", input.target),
     };
+    if (input.resource != null or input.offset != null) return openSkillOrNothing(ctx, input);
     if (hasSkill(ctx, input.target)) {
         if (alsoListedAs(ctx, input.target)) |other| return tool_dispatch.failureWithScalar(
             ctx,
@@ -232,8 +237,12 @@ fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.D
     if (try openTool(ctx, input)) |result| return result;
     if (try openServer(ctx, input)) |result| return result;
     if (try changedServer(ctx, input.target)) |result| return result;
-    // A skill installed since the turn started isn't in the catalog yet;
-    // reading it by name finds it.
+    if (alsoListedAs(ctx, input.target) != null or core_types.isMcpToolName(input.target)) {
+        return nothingInMenu(ctx, input.target);
+    }
+    // A skill installed since the turn started, or a manual-only skill, isn't
+    // in the visible menu; reading it by name finds it (and lookupOf admitted
+    // it under `skill`).
     return openSkillOrNothing(ctx, input);
 }
 
@@ -270,6 +279,14 @@ fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []co
     );
 }
 
+fn nothingInMenu(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    return tool_dispatch.failureWithScalar(
+        ctx,
+        "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
+        .{model_context_encoding.scalar(name)},
+    );
+}
+
 /// A built-in or MCP tool's definition, or null when no tool has `name`.
 fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const runner = ctx.toolbox_run orelse return null;
@@ -277,6 +294,7 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
     defer arena_state.deinit();
     const described = runner.describe(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled => return error.Cancelled,
         else => null,
     };
     const description = described orelse return null;
@@ -388,20 +406,17 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
     const result = try openSkill(ctx, input);
     if (result != .failure or !skill_invocation.isNotFound(result.failure)) return result;
     result.deinit(ctx.allocator);
-    return tool_dispatch.failureWithScalar(
-        ctx,
-        "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
-        .{model_context_encoding.scalar(input.target)},
-    );
+    return nothingInMenu(ctx, input.target);
 }
 
 fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
-    const location = try skillLocation(ctx, arena_state.allocator(), input);
+    const chunked = input.offset != null or ctx.context_limits.skill_chunk_bytes.source != .compiled_default;
+    const location = try skillLocation(ctx, arena_state.allocator(), input, chunked);
     var args: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer args.deinit();
-    writeSkillArgs(&args.writer, input, location) catch return error.OutOfMemory;
+    writeSkillArgs(&args.writer, input, location, chunked) catch return error.OutOfMemory;
     const decoded = try skill_impl.decode(ctx, args.written());
     switch (decoded) {
         .failure => |reason| return .{ .failure = reason },
@@ -412,32 +427,56 @@ fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispa
     }
 }
 
-/// The location to read a skill at, as the skill tool reads a catalog
-/// skill: its whole files. Null leaves the skill tool's named form, which
-/// reads in chunks when `skill_chunk_bytes` is set, continues an `offset`,
-/// finds a skill installed since the turn began, and says which skills a
-/// shared name could mean.
-fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *const Input) Allocator.Error!?[]const u8 {
-    if (input.offset != null) return null;
-    // A set chunk limit asks for chunks; a whole read past it would load
-    // nothing.
-    if (ctx.context_limits.skill_chunk_bytes.source != .compiled_default) return null;
-    if (isSkillLocation(input.target)) return input.target;
+/// The retained location to read a skill at. Model-visible skills take
+/// precedence over `disable-model-invocation` copies sharing the same name so
+/// adding a hidden copy never breaks an advertised bare name or leaks the
+/// hidden path. A hidden skill in a root omitted from `locations.roots` keeps
+/// its retained canonical path so whole-file reads match visible skills without
+/// adding the hidden root to the prompt namespace.
+fn skillLocation(
+    ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
+    input: *const Input,
+    chunked: bool,
+) Allocator.Error!?[]const u8 {
+    if (isSkillLocation(input.target)) return if (chunked) null else input.target;
     const locations = ctx.skill_locations orelse return null;
-    var found: ?[]const u8 = null;
-    for (locations.skills) |skill| {
-        if (!std.mem.eql(u8, skill.name, input.target)) continue;
-        if (found != null) return null;
-        found = skill.path;
-    }
-    return locations.locationOf(arena, found orelse return null) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-    };
+    const path = retainedSkillPath(locations.skills, input.target) orelse return null;
+    return (try locations.locationOf(arena, path)) orelse path;
 }
 
-fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8) std.Io.Writer.Error!void {
-    try w.writeAll(if (location != null) "{\"location\":" else "{\"name\":");
-    try text_utils.writeJsonCompact(location orelse input.target, w);
+fn retainedSkillPath(skills: []const @import("../../core/skills/skill_contract.zig").Skill, name: []const u8) ?[]const u8 {
+    var visible: ?[]const u8 = null;
+    var visible_count: usize = 0;
+    var hidden: ?[]const u8 = null;
+    var hidden_count: usize = 0;
+    for (skills) |skill| {
+        if (!std.mem.eql(u8, skill.name, name)) continue;
+        if (skill.disable_model_invocation) {
+            hidden_count += 1;
+            hidden = skill.path;
+        } else {
+            visible_count += 1;
+            visible = skill.path;
+        }
+    }
+    if (visible_count == 1) return visible;
+    if (visible_count > 1) return null;
+    return if (hidden_count == 1) hidden else null;
+}
+
+fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8, chunked: bool) std.Io.Writer.Error!void {
+    if (chunked) {
+        try w.writeAll("{\"name\":");
+        try text_utils.writeJsonCompact(input.target, w);
+        if (location) |value| {
+            try w.writeAll(",\"location\":");
+            try text_utils.writeJsonCompact(value, w);
+        }
+    } else {
+        try w.writeAll(if (location != null) "{\"location\":" else "{\"name\":");
+        try text_utils.writeJsonCompact(location orelse input.target, w);
+    }
     if (input.resource) |resource| {
         try w.writeAll(",\"resource\":");
         try text_utils.writeJsonCompact(resource, w);
@@ -1087,4 +1126,129 @@ test "toolbox decode parses its arguments in the scratch allocator and leaves on
     // The turn keeps the input's copy. The parse, another copy, went back
     // when decode returned.
     try std.testing.expect(turn.requested_bytes < input.target.len + 4096);
+}
+
+test "toolbox open routes hidden skill resources, whole reads, server collisions, and visible-first opens" {
+    const io = @import("../../core/shared/io.zig").getIo();
+    const io_mod = @import("../../core/shared/io.zig");
+    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const Helper = struct {
+        fn open(ctx: tool_dispatch.DispatchContext, args: []const u8) !tool_dispatch.ToolResult {
+            const decoded = try decode(ctx, args);
+            defer decoded.input.deinit(ctx.allocator);
+            return call(ctx, decoded.input);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "skills/manual-only/references");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "skills/manual-only/SKILL.md",
+        .data = "---\nname: manual-only\ndescription: Manual only.\ndisable-model-invocation: true\n---\nMAIN_BODY\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/manual-only/references/guide.md", .data = "FIRST_LINE\nSECOND_LINE\n" });
+    const big_guide = try alloc.alloc(u8, 22 * 1024);
+    defer alloc.free(big_guide);
+    @memset(big_guide, 'a');
+    @memcpy(big_guide[big_guide.len - "\nBIG_GUIDE_TAIL_LINE\n".len ..], "\nBIG_GUIDE_TAIL_LINE\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/manual-only/references/big.md", .data = big_guide });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
+    defer alloc.free(skills_dir);
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills/manual-only");
+    defer alloc.free(skill_path);
+    const skills = [_]skill_contract.Skill{.{
+        .name = "manual-only",
+        .description = "Manual only.",
+        .path = skill_path,
+        .source = .global_fx,
+        .disable_model_invocation = true,
+    }};
+    const locations: skill_contract.Locations = .{ .namespace = 0, .roots = &.{}, .skills = &skills };
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+        .skill_locations = &locations,
+    };
+
+    // Resource, offset, and >20 KB whole-file read work even when roots is empty.
+    const res = try Helper.open(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
+    defer res.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, res.success, "FIRST_LINE\nSECOND_LINE\n") != null);
+
+    const off = try Helper.open(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\",\"offset\":11}");
+    defer off.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, off.success, "SECOND_LINE\n") != null and std.mem.find(u8, off.success, "FIRST_LINE") == null);
+
+    const big = try Helper.open(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/big.md\"}");
+    defer big.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, big.success, "complete=\"true\"") != null and std.mem.find(u8, big.success, "BIG_GUIDE_TAIL_LINE") != null);
+
+    // Colliding MCP server: bare open opens server (or fails if unavailable, never reading the hidden skill);
+    // `resource` still routes to the hidden skill.
+    var server_ctx = ctx;
+    server_ctx.toolbox_mcp_servers = &.{"manual-only"};
+    const unavail = try Helper.open(server_ctx, "{\"open\":\"manual-only\"}");
+    defer unavail.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, unavail.failure, "Nothing named manual-only") != null);
+
+    server_ctx.mcp_call_capability = BallastFixture.mcp;
+    const srv = try Helper.open(server_ctx, "{\"open\":\"manual-only\"}");
+    defer srv.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, srv.success, "Tools of MCP server manual-only") != null);
+
+    const srv_res = try Helper.open(server_ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
+    defer srv_res.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, srv_res.success, "FIRST_LINE\nSECOND_LINE\n") != null);
+
+    // Visible + hidden copy sharing a name: bare whole and offset opens resolve the visible copy.
+    try tmp.dir.createDirPath(io, "root-a/review");
+    try tmp.dir.createDirPath(io, "root-b/review");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root-a/review/SKILL.md", .data = "---\nname: review\ndescription: Visible.\n---\nVISIBLE_REVIEW_BODY\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root-b/review/SKILL.md", .data = "---\nname: review\ndescription: Hidden.\ndisable-model-invocation: true\n---\nHIDDEN_REVIEW_BODY\n" });
+    const root_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-a");
+    defer alloc.free(root_a);
+    const visible_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-a/review");
+    defer alloc.free(visible_path);
+    const hidden_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-b/review");
+    defer alloc.free(hidden_path);
+    const colliding = [_]skill_contract.Skill{
+        .{ .name = "review", .description = "Visible.", .path = visible_path, .source = .workspace_fx },
+        .{ .name = "review", .description = "Hidden.", .path = hidden_path, .source = .global_fx, .disable_model_invocation = true },
+    };
+    const colliding_locations: skill_contract.Locations = .{ .namespace = 5, .roots = &.{root_a}, .skills = &colliding };
+    var colliding_ctx = ctx;
+    colliding_ctx.skill_locations = &colliding_locations;
+    for ([_][]const u8{ "{\"open\":\"review\"}", "{\"open\":\"review\",\"offset\":0}" }) |args| {
+        const r = try Helper.open(colliding_ctx, args);
+        defer r.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, r.success, "VISIBLE_REVIEW_BODY") != null and std.mem.find(u8, r.success, "HIDDEN_REVIEW_BODY") == null);
+    }
+
+    // Cancellation from `runner.describe` propagates instead of falling through
+    // to "Nothing named ...".
+    const CancellingRunner = struct {
+        fn describe(_: *anyopaque, _: Allocator, _: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
+            return error.Cancelled;
+        }
+        fn search(_: *anyopaque, _: Allocator, _: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
+            return &.{};
+        }
+        fn explain(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+            return .{ .model = "" };
+        }
+    };
+    var cancel_state: u8 = 0;
+    var cancel_ctx = ctx;
+    cancel_ctx.toolbox_run = .{
+        .context = &cancel_state,
+        .describe_fn = CancellingRunner.describe,
+        .search_fn = CancellingRunner.search,
+        .explain_texts_fn = CancellingRunner.explain,
+    };
+    try std.testing.expectError(error.Cancelled, Helper.open(cancel_ctx, "{\"open\":\"mcp_fixture_echo\"}"));
 }

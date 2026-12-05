@@ -1278,10 +1278,7 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
             break :stale .{ .unavailable = .{ .model = texts.model, .display = texts.display } };
         } else null,
     };
-    if (!spec.model_visible) return null;
-    // Toolbox opens only the built-ins its menu lists: the ones this agent
-    // is offered behind toolbox.
-    if (!containsName(state.runtime.toolbox_behind, tool)) return null;
+    if (!toolbox.opensBehindBuiltin(state.runtime.tool_registry, state.runtime.toolbox_behind, tool)) return null;
     return .{ .definition = .{ .json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema) } };
 }
 

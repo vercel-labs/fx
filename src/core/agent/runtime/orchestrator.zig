@@ -3563,12 +3563,13 @@ fn toolboxSubject(
     call: ToolCall,
     locations: ?*const skill_contract.Locations,
     servers: []const []const u8,
+    behind: []const []const u8,
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
     if (!toolbox.isCall(call.name) or call.argument_integrity != .valid) return null;
     if (try toolboxRunSubject(deps, arena, call, advertised_tools, advertised_names)) |subject| return subject;
-    const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
+    const lookup = (try toolbox.lookupOf(arena, call, locations, servers, behind, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
     debug_trace.logf("toolbox", "lookup admitted as call={s} permission={s}", .{ call.id, lookup.permission });
@@ -8040,17 +8041,35 @@ fn keepExplicitSkillNote(
     return cut;
 }
 
+/// Skills visible to this turn: root turns keep manual-only skills for explicit
+/// user invocation, while model-started subagent turns omit them so assistant
+/// delegation cannot discover or trigger them.
+fn turnSkillCatalog(
+    arena: Allocator,
+    origin: runtime_config.TurnOrigin,
+    catalog: skill_invocation.Catalog,
+) Allocator.Error!skill_invocation.Catalog {
+    if (origin != .subagent) return catalog;
+    var kept: std.ArrayList(skill_runtime.Skill) = .empty;
+    for (catalog.skills) |skill| {
+        if (skill.disable_model_invocation) continue;
+        try kept.append(arena, skill);
+    }
+    return .{ .skills = kept.items, .diagnostics = catalog.diagnostics };
+}
+
 fn prepareSkillCatalog(
     alloc: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
+    catalog: skill_invocation.Catalog,
     context_window: ?u32,
 ) !?skill_runtime.BoundedPromptSection {
-    if (config.skill_catalog.skills.len == 0 and config.skill_catalog.diagnostics.len == 0) return null;
+    if (catalog.skills.len == 0 and catalog.diagnostics.len == 0) return null;
     var section = try skill_runtime.buildSkillPrompt(
         alloc,
-        config.skill_catalog.skills,
-        config.skill_catalog.diagnostics,
+        catalog.skills,
+        catalog.diagnostics,
         config.context_limits,
         context_window,
         config.workspace_root,
@@ -8148,6 +8167,7 @@ fn appendSkillEntries(
     var listed: std.ArrayList(skill_runtime.Skill) = .empty;
     var descriptions_limited: usize = 0;
     for (skills) |skill| {
+        if (skill.disable_model_invocation) continue;
         // Listed once, as in the skill catalog the menu replaces, though the
         // copies still share their name, so that name opens by location.
         if (skill_runtime.listsSameSkill(listed.items, skill)) continue;
@@ -8156,8 +8176,9 @@ fn appendSkillEntries(
             try entries.append(arena, .{ .kind = .skill, .name = skill.name });
             continue;
         }
-        // A name two skills share opens by location, as the catalog has it.
+        // A name two model-visible skills share opens by location, as the catalog has it.
         const shared = for (skills) |other| {
+            if (other.disable_model_invocation) continue;
             if (other.path.ptr != skill.path.ptr and std.mem.eql(u8, other.name, skill.name)) break true;
         } else false;
         const open_as = if (shared) try skill_section.?.locations.locationOf(arena, skill.path) else null;
@@ -8287,6 +8308,72 @@ test "the toolbox menu lists a skill copied into two folders once" {
     var kept_entries: std.ArrayList(toolbox.Entry) = .empty;
     _ = try appendSkillEntries(arena, &kept_entries, &section, .{}, true);
     try std.testing.expectEqual(toolbox.entriesHash(entries.items), toolbox.entriesHash(kept_entries.items));
+}
+
+test "the toolbox menu omits disable-model-invocation skills and keeps its hash stable" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const visible_only = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "Review a change.", .path = "/workspace/.fx/skills/review", .source = .workspace_fx },
+    };
+    const with_hidden = [_]skill_runtime.Skill{
+        visible_only[0],
+        .{
+            .name = "manual-deploy",
+            .description = text_utils.repeat("x", 300),
+            .path = "/workspace/.fx/skills/manual-deploy",
+            .source = .workspace_fx,
+            .disable_model_invocation = true,
+        },
+    };
+    var base_section = try skill_runtime.buildSkillPrompt(alloc, &visible_only, &.{}, .{}, null, null);
+    defer base_section.deinit(alloc);
+    var hidden_section = try skill_runtime.buildSkillPrompt(alloc, &with_hidden, &.{}, .{}, null, null);
+    defer hidden_section.deinit(alloc);
+
+    var base_entries: std.ArrayList(toolbox.Entry) = .empty;
+    const base_limited = try appendSkillEntries(arena, &base_entries, &base_section, .{}, false);
+    var hidden_entries: std.ArrayList(toolbox.Entry) = .empty;
+    const hidden_limited = try appendSkillEntries(arena, &hidden_entries, &hidden_section, .{}, false);
+    var kept_entries: std.ArrayList(toolbox.Entry) = .empty;
+    _ = try appendSkillEntries(arena, &kept_entries, &hidden_section, .{}, true);
+
+    try std.testing.expectEqual(@as(usize, 0), base_limited);
+    try std.testing.expectEqual(@as(usize, 0), hidden_limited);
+    try std.testing.expectEqual(@as(usize, 1), hidden_entries.items.len);
+    try std.testing.expectEqualStrings("review", hidden_entries.items[0].name);
+    try std.testing.expectEqual(toolbox.entriesHash(base_entries.items), toolbox.entriesHash(hidden_entries.items));
+    try std.testing.expectEqual(toolbox.entriesHash(hidden_entries.items), toolbox.entriesHash(kept_entries.items));
+
+    const base_menu = try toolbox.render(arena, base_entries.items, .{});
+    const hidden_menu = try toolbox.render(arena, hidden_entries.items, .{});
+    try std.testing.expectEqualStrings(base_menu, hidden_menu);
+    try std.testing.expect(std.mem.find(u8, hidden_menu, "manual-deploy") == null);
+
+    // When a visible skill and a hidden skill share a name across roots, only
+    // the visible skill is listed and it keeps its bare name (no open_as churn).
+    const colliding = [_]skill_runtime.Skill{
+        .{ .name = "deploy", .description = "Visible deploy.", .path = "/workspace/.fx/skills/deploy", .source = .workspace_fx },
+        .{ .name = "deploy", .description = "Manual deploy.", .path = "/home/.fx/skills/deploy", .source = .global_fx, .disable_model_invocation = true },
+    };
+    var colliding_section = try skill_runtime.buildSkillPrompt(alloc, &colliding, &.{}, .{}, null, null);
+    defer colliding_section.deinit(alloc);
+    var colliding_entries: std.ArrayList(toolbox.Entry) = .empty;
+    _ = try appendSkillEntries(arena, &colliding_entries, &colliding_section, .{}, false);
+    try std.testing.expectEqual(@as(usize, 1), colliding_entries.items.len);
+    try std.testing.expectEqualStrings("Visible deploy.", colliding_entries.items[0].description);
+    try std.testing.expect(colliding_entries.items[0].open_as == null);
+
+    // Model-started subagents omit manual-only skills from their turn catalog;
+    // root turns retain them for explicit user invocation.
+    const root_catalog = try turnSkillCatalog(arena, .root, .{ .skills = &with_hidden });
+    try std.testing.expectEqual(@as(usize, 2), root_catalog.skills.len);
+    const subagent_catalog = try turnSkillCatalog(arena, .subagent, .{ .skills = &with_hidden });
+    try std.testing.expectEqual(@as(usize, 1), subagent_catalog.skills.len);
+    try std.testing.expectEqualStrings("review", subagent_catalog.skills[0].name);
 }
 
 test "an unconfigured skill description is cut to the catalog's 200 characters in the menu" {
@@ -8486,13 +8573,14 @@ fn processQueuedPromptInner(
             return;
         }
     }
-    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
+    const turn_skill_catalog = try turnSkillCatalog(arena, config.origin, config.skill_catalog);
+    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, turn_skill_catalog, request_capabilities.context_window) else null;
     defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
     defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
     if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
-            const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
+            const prepared = skill_invocation.buildExplicitPromptSection(arena, turn_skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
@@ -13500,7 +13588,7 @@ fn processQueuedPromptLoop(
         // carries; the assistant's call and its result stay toolbox.
         const toolbox_subjects = try arena.alloc(?ToolCall, prepared_tool_calls.len);
         for (prepared_tool_calls, toolbox_subjects) |prepared_call, *subject| subject.* = switch (prepared_call) {
-            .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
+            .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, config.toolbox_behind, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
             .blocked, .provider_executed => null,
         };
         var hook_stop_reason: ?[]const u8 = null;

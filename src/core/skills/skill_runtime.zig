@@ -1113,6 +1113,7 @@ fn appendSkillCandidate(
         .description = description,
         .path = path,
         .source = root.source,
+        .disable_model_invocation = candidate.metadata.disable_model_invocation,
         .read_authority = read_authority,
         .mod_label = mod_label,
         .metadata_inode = file_stat.inode,
@@ -2014,6 +2015,7 @@ fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
         .description = description,
         .path = path,
         .source = previous.source,
+        .disable_model_invocation = candidate.metadata.disable_model_invocation,
         .read_authority = authority,
         .mod_label = mod_label,
         .metadata_inode = stat.inode,
@@ -2079,6 +2081,7 @@ fn compactCloneSkills(
             .description = description,
             .path = path,
             .source = skill.source,
+            .disable_model_invocation = skill.disable_model_invocation,
             .read_authority = authority,
             .mod_label = mod_label,
             .metadata_inode = skill.metadata_inode,
@@ -2324,6 +2327,7 @@ fn catalogMatches(runtime: *const Runtime, catalog: LoadedCatalog) bool {
             !std.mem.eql(u8, active.description, refreshed.description) or
             !std.mem.eql(u8, active.path, refreshed.path) or
             active.source != refreshed.source or
+            active.disable_model_invocation != refreshed.disable_model_invocation or
             !optionalStringEqual(active.read_authority, refreshed.read_authority) or
             !skillFingerprintEqual(active, refreshed))
         {
@@ -3377,6 +3381,7 @@ pub fn buildSkillPrompt(
     defer identity_scratch.deinit();
     var withheld: usize = 0;
     for (skills) |skill| {
+        if (skill.disable_model_invocation) continue;
         if (!try tool_result_limits.modelProjectionPreservesText(identity_scratch.allocator(), skill.name) or
             !try tool_result_limits.modelProjectionPreservesText(identity_scratch.allocator(), skill.path))
         {
@@ -7194,4 +7199,96 @@ test "a generation free on the owner thread takes no store lock, and the backgro
     store_lock.release(ops.io);
     try std.testing.expect(waitForAbsentForTest(old_path));
     try std.testing.expect(dirExistsForTest(runtime.items[0].path));
+}
+
+test "disable-model-invocation skills are discovered, cloned, matched explicitly, and hidden from buildSkillPrompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(&tmp, "skills/visible/SKILL.md",
+        \\---
+        \\name: visible
+        \\description: Visible skill
+        \\---
+        \\Visible body.
+    );
+    try writeTempFile(&tmp, "skills/manual-deploy/SKILL.md",
+        \\---
+        \\name: manual-deploy
+        \\description: Manual deploy only
+        \\disable-model-invocation: true
+        \\---
+        \\Deploy body.
+    );
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
+    defer alloc.free(managed_root);
+
+    var discovery = try loadVisibleSkills(alloc, null, null, managed_root, test_managed_root_policy);
+    defer discovery.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), discovery.skills.len);
+    try std.testing.expectEqual(@as(usize, 0), discovery.diagnostics.len);
+
+    var saw_visible = false;
+    var saw_manual = false;
+    for (discovery.skills) |skill| {
+        if (std.mem.eql(u8, skill.name, "visible")) {
+            saw_visible = true;
+            try std.testing.expect(!skill.disable_model_invocation);
+        } else if (std.mem.eql(u8, skill.name, "manual-deploy")) {
+            saw_manual = true;
+            try std.testing.expect(skill.disable_model_invocation);
+        }
+    }
+    try std.testing.expect(saw_visible and saw_manual);
+
+    // Compact cloning preserves disable_model_invocation.
+    const replacements = [_]?Skill{ null, null };
+    const compact = try compactCloneSkills(alloc, discovery.skills, &replacements);
+    defer compact.deinit(alloc);
+    try std.testing.expectEqual(discovery.skills[0].disable_model_invocation, compact.skills[0].disable_model_invocation);
+    try std.testing.expectEqual(discovery.skills[1].disable_model_invocation, compact.skills[1].disable_model_invocation);
+
+    // catalogMatches distinguishes a toggled disable_model_invocation flag.
+    var toggled = discovery.skills[0];
+    toggled.disable_model_invocation = !toggled.disable_model_invocation;
+    var runtime: Runtime = .{ .dir = @constCast(managed_root), .items = discovery.skills };
+    const same_catalog: LoadedCatalog = .{ .dir = @constCast(managed_root), .skills = discovery.skills };
+    try std.testing.expect(catalogMatches(&runtime, same_catalog));
+    var changed_skills = [_]Skill{ toggled, discovery.skills[1] };
+    const changed_catalog: LoadedCatalog = .{ .dir = @constCast(managed_root), .skills = &changed_skills };
+    try std.testing.expect(!catalogMatches(&runtime, changed_catalog));
+
+    // buildSkillPrompt omits hidden skills without changing namespace or bytes.
+    const visible_only = [_]Skill{findSkillByName(discovery.skills, "visible").?};
+    var without_hidden = try buildSkillPrompt(alloc, &visible_only, &.{}, .{}, null, null);
+    defer without_hidden.deinit(alloc);
+    var with_hidden = try buildSkillPrompt(alloc, discovery.skills, &.{}, .{}, null, null);
+    defer with_hidden.deinit(alloc);
+
+    try std.testing.expectEqualStrings(without_hidden.text, with_hidden.text);
+    try std.testing.expectEqual(without_hidden.locations.namespace, with_hidden.locations.namespace);
+    try std.testing.expect(std.mem.find(u8, with_hidden.text, "visible") != null);
+    try std.testing.expect(std.mem.find(u8, with_hidden.text, "manual-deploy") == null);
+    try std.testing.expect(with_hidden.notice == null);
+
+    // When every skill is hidden, buildSkillPrompt emits empty text and no notice.
+    const hidden_only = [_]Skill{findSkillByName(discovery.skills, "manual-deploy").?};
+    var all_hidden = try buildSkillPrompt(alloc, &hidden_only, &.{}, .{}, null, null);
+    defer all_hidden.deinit(alloc);
+    try std.testing.expectEqualStrings("", all_hidden.text);
+    try std.testing.expect(all_hidden.notice == null);
+    try std.testing.expectEqual(@as(usize, 1), all_hidden.locations.skills.len);
+
+    // Explicit user invocation forms still match hidden skills.
+    for ([_][]const u8{
+        "$manual-deploy run it",
+        "/manual-deploy now",
+        "use the manual-deploy skill to deploy",
+    }) |prompt| {
+        const selections = try collectExplicitSkillSelections(alloc, prompt, discovery.skills);
+        defer alloc.free(selections);
+        try std.testing.expectEqual(@as(usize, 1), selections.len);
+        try std.testing.expectEqualStrings("manual-deploy", discovery.skills[selections[0].skill].name);
+    }
 }
