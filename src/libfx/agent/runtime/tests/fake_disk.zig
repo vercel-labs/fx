@@ -223,7 +223,7 @@ pub fn prepareFileMutation(
     defer components.deinit(arena);
     var start = anchor_end + 1;
     while (start <= canonical.len) {
-        const end = std.mem.indexOfScalarPos(u8, canonical, start, '/') orelse canonical.len;
+        const end = std.mem.findScalarPos(u8, canonical, start, '/') orelse canonical.len;
         try components.append(arena, .{ .start = start, .end = end });
         start = end + 1;
     }
