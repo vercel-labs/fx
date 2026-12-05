@@ -1860,6 +1860,9 @@ pub const Persistence = struct {
     /// session `fx -c` opens left a turn unfinished.
     interrupted_turn_hint_pending: bool = false,
     shutdown_failure: ?anyerror = null,
+    /// Why the sessions store did not open at startup, when the session was
+    /// not a resume (`required` false), so the start notice can name it.
+    open_failure: ?anyerror = null,
     /// On the heap, so the pointer every session keeps survives `App.init`
     /// copying the app after it opens the store (`adoptStore`).
     v2_store: ?*session_adapter.Store = null,
@@ -1873,7 +1876,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 45) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 46) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1920,6 +1923,7 @@ pub const Persistence = struct {
         storage.pending_resume_yielded = false;
         storage.interrupted_turn_hint_pending = false;
         storage.shutdown_failure = null;
+        storage.open_failure = null;
         storage.v2_store = null;
         storage.v2 = null;
         storage.tool_identities = .{};

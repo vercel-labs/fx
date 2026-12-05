@@ -1211,6 +1211,39 @@ test("a v2 session saved before model identity existed emits one <fx-context-upd
   }
 }, TIMEOUT * 3);
 
+test("fx ask under FX_HOME whose parent is a dangling link warns, answers, and exits 0", async () => {
+  const fixture = createFixture("fx-v2-dangling-home-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("DANGLING_ANSWER")]);
+  try {
+    // The folder above FX_HOME is a link to a folder that does not exist.
+    symlinkSync("missing", join(fixture.root, "dangling"));
+    const result = await ask(fixture, gateway, ["Question under a dangling FX_HOME."], { FX_HOME: join(fixture.root, "dangling", "home") });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("fx ask: warning: session persistence unavailable; error=NotDir; continuing without saving");
+    expect(JSON.parse(result.stdout).output).toBe("DANGLING_ANSWER");
+    expect(existsSync(join(fixture.root, "missing"))).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask under FX_HOME whose parent is missing makes the parent and saves", async () => {
+  const fixture = createFixture("fx-v2-missing-parent-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("MISSING_PARENT_ANSWER")]);
+  try {
+    const home = join(fixture.root, "made-parent", "home");
+    const result = await ask(fixture, gateway, ["Question under a missing FX_HOME parent."], { FX_HOME: home });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout).output).toBe("MISSING_PARENT_ANSWER");
+    expect(readdirSync(join(home, "sessions", "v2")).filter((name) => !name.startsWith(".") && !name.startsWith("index"))).toHaveLength(1);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("an ask saves only to the store, and --no-save writes nothing", async () => {
   const fixture = createFixture("fx-v2-flag-");
   const gateway = startFakeGateway([
@@ -2385,6 +2418,54 @@ test.skipIf(!tmuxAvailable())("the interactive app resumes a session with a shel
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("the interactive app saves under FX_HOME when a folder above it is a symlink, and resumes there", async () => {
+  const fixture = createFixture("fx-v2-fxhome-link-");
+  const gateway = replyToLatest([
+    ["Question under a linked FX_HOME.", "LINKED_HOME_FIRST"],
+    ["Continue under a linked FX_HOME.", "LINKED_HOME_CONTINUE"],
+  ]);
+  try {
+    // The folder above FX_HOME is a symlink, as macOS's /tmp is to /private/tmp.
+    mkdirSync(join(fixture.root, "real", "home"), { recursive: true });
+    symlinkSync(join(fixture.root, "real"), join(fixture.root, "link"));
+    const fxHome = join(fixture.root, "link", "home");
+    const first = await startApp(fixture, gateway, [], true, { FX_HOME: fxHome });
+    await first.session.sendText("Question under a linked FX_HOME.");
+    await first.session.waitForReplyAndTurnEnd("LINKED_HOME_FIRST", TIMEOUT);
+    await quitApp(first);
+    // The same names savedSessionIds counts under $HOME/.fx: session folders, not the index.
+    expect(readdirSync(join(fixture.root, "real", "home", "sessions", "v2")).filter((name) => !name.startsWith(".") && !name.startsWith("index"))).toHaveLength(1);
+
+    const again = await startApp(fixture, gateway, ["-c"], true, { FX_HOME: fxHome });
+    expect(await scrollbackContains(again.session, "LINKED_HOME_FIRST")).toContain("LINKED_HOME_FIRST");
+    await again.session.sendText("Continue under a linked FX_HOME.");
+    await again.session.waitForText("LINKED_HOME_CONTINUE", TIMEOUT);
+    await quitApp(again);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test.skipIf(!tmuxAvailable())("the interactive app says at start that its sessions are not saved when the sessions folder is a symlink", async () => {
+  const fixture = createFixture("fx-v2-unsaved-notice-");
+  const gateway = replyToLatest([]);
+  try {
+    // $FX_HOME/sessions is a symlink, so the store refuses to open (D67).
+    const fxHome = join(fixture.root, "profile");
+    mkdirSync(join(fixture.root, "elsewhere"));
+    mkdirSync(fxHome);
+    symlinkSync(join(fixture.root, "elsewhere"), join(fxHome, "sessions"));
+    const app = await startApp(fixture, gateway, [], false, { FX_HOME: fxHome });
+    await app.session.waitForText("Sessions are not saved: fx could not open $FX_HOME/sessions (SessionPathUnsafe)", TIMEOUT);
+    await app.session.waitForComposer(TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
 
 test.skipIf(!tmuxAvailable())("an app quit before its first prompt leaves no session and no folder outside the manager", async () => {
   const fixture = createFixture("fx-v2-app-pristine-");
