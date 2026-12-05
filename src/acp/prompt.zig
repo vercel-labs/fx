@@ -4693,9 +4693,11 @@ fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !v
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const stored_id = session.sink.id() orelse return;
+    // A failed write goes back to the runtime, which decides, as on every
+    // host (`cli_ask.zig` appendTurnPiece).
     const intent = session.sink.turnProgress(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ stored_id, @errorName(err) });
-        return;
+        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s}", .{ stored_id, @errorName(err) });
+        return err;
     };
     try session.sink.store(intent);
 }
@@ -9491,6 +9493,41 @@ test "ACP prompt agent config carries request options from active session" {
     }
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
     try std.testing.expect(tool_ctx.ultrafast_mode);
+}
+
+test "ACP returns a tool-call write the session refuses to the runtime" {
+    // As `cli_ask.zig` "fx ask returns a tool-call write the session refuses
+    // to the runtime": ACP used to trace the error and return.
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    state.active_session.?.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    }) };
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.append_turn_piece.?(deps.ctx, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
+    _ = session_adapter.closeOpenTurns();
+    const running = [_]types.ToolCall{.{ .id = "call_1", .name = "write_file", .arguments_json = "{}" }};
+    try std.testing.expectError(error.TurnEndHeld, deps.append_turn_piece.?(deps.ctx, .{
+        .user = .{ .text = @constCast("another prompt") },
+        .execution = .{},
+        .running_calls = &running,
+    }));
 }
 
 test "a report turn that yields stops as yielded and leaves its journal turn open" {

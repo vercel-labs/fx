@@ -78,7 +78,7 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
          "guard_asks", "no_guard", "tool_death_uncounted",
          "rerun_death_uncounted", "guard_late", "no_cancel_mark",
-         "close_ignores_cancel"}
+         "close_ignores_cancel", "tools_run_unsaved"}
 
 Procs == {1, 2}
 Reqs  == 1..MaxReq
@@ -476,6 +476,24 @@ Respond(p) ==
           /\ ps' = [ps EXCEPT ![p] = [@ EXCEPT !.pc = "final", !.auto = FALSE]]
     /\ UNCHANGED <<lock, faults, fate, deaths, stranded, up, split, closeAsked>>
 
+\* The response's tool calls arrive, but their save fails, as a full disk
+\* fails it. The turn ends as failed with its record, and no tool runs: a
+\* tool runs only once the log holds its call (G-008 design fact 3; every
+\* host's `append_turn_piece` returns the error, and the runtime ends the
+\* turn). Planted defect tools_run_unsaved: the host traces the error and
+\* the tools run anyway, as `fx ask` and `fx acp` did before.
+ToolsSaveFails(p) ==
+    /\ ~Today
+    /\ ps[p].pc = "flight" /\ CanFault
+    /\ faults' = faults + 1
+    /\ IF Bug = "tools_run_unsaved"
+       THEN /\ ps' = [ps EXCEPT ![p] = [@ EXCEPT !.pc = "tools", !.auto = FALSE]]
+            /\ UNCHANGED <<turn, fate>>
+       ELSE /\ turn' = [turn EXCEPT !.st = "failed", !.rec = NoRec]
+            /\ fate' = [fate EXCEPT ![Cur] = "cancel"]
+            /\ ps' = [ps EXCEPT ![p] = Idle(Cur)]
+    /\ UNCHANGED <<lock, answered, deaths, stranded, up, split, closeAsked>>
+
 \* The turn with the final answer commits.
 Finish(p) ==
     /\ ps[p].pc = "final"
@@ -683,7 +701,7 @@ Next ==
         \/ Launch(p) \/ Prompt(p) \/ UserContinue(p) \/ Enter(p) \/ Steer(p) \/ Esc(p)
         \/ EscAsk(p) \/ CancelMark(p) \/ EscEnd(p)
         \/ Quit(p) \/ Rerun(p) \/ RerunDone(p) \/ Save(p) \/ LateSave(p)
-        \/ Respond(p) \/ Finish(p) \/ ToolsDone(p) \/ Fail(p) \/ Retry(p)
+        \/ Respond(p) \/ ToolsSaveFails(p) \/ Finish(p) \/ ToolsDone(p) \/ Fail(p) \/ Retry(p)
         \/ NeedFail(p) \/ EndFail(p) \/ Kill(p) \/ Close(p) \/ Upgrade(p)
         \/ Hold(p) \/ Relaunch(p) \/ CancelRestart(p) \/ YieldSaveFails(p)
 
@@ -747,5 +765,9 @@ HeldOnlyWhileRestartWaits == \A p \in Procs : ps[p].pc = "held" => up.pending
 
 \* An exit after a cancelled restart is a plain exit, not the restart.
 CancelledRestartStays == ~up.stray
+
+\* The turn's tool calls run only while the log holds them, so a launch
+\* after any end knows which calls may have run.
+ToolsRunSaved == \A p \in Procs : ps[p].pc = "tools" => turn.work = "tools"
 
 =============================================================================

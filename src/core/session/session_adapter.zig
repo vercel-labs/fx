@@ -3158,6 +3158,7 @@ pub const Session = struct {
         running: Running,
         record: types.RecoveryRecordWrite,
     ) !void {
+        if (running.calls.len > 0 and write_test_controls.toolCallsWriteFails()) return error.NoSpaceLeft;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
