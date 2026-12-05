@@ -666,6 +666,23 @@ pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, c
     try w.writeAll("}}]}");
 }
 
+/// A command output's update for a client that lists `sh.fx/toolPresentation`: the content
+/// every client gets, and in `sh.fx/toolCall` the stream the chunk came on and, when its text
+/// differs from the command's bytes, those bytes in base64.
+pub fn writeToolCallOutputUpdate(w: *std.Io.Writer, tool_call_id: []const u8, content_text: []const u8, stream: []const u8, raw_base64: ?[]const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(content_text, w);
+    try w.writeAll("}}],\"_meta\":{\"sh.fx/toolCall\":{\"output\":{\"stream\":");
+    try writeJsonStr(stream, w);
+    if (raw_base64) |raw| {
+        try w.writeAll(",\"rawBase64\":");
+        try writeJsonStr(raw, w);
+    }
+    try w.writeAll("}}}}");
+}
+
 /// The leader socket's answer, written as `_meta["sh.fx/leader"]`: this
 /// process's pid and the sessions it leads.
 pub const LeaderMeta = struct {

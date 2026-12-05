@@ -183,14 +183,15 @@ pub const TurnUpdates = struct {
         while (self.command_output_tails.pop()) |popped| {
             var tail = popped;
             defer self.alloc.free(tail.call_id);
-            for (&tail.streams.values) |*output| {
-                if (output.pending_len == 0) continue;
-                const text = output.finish(self.alloc) catch |err| {
+            var streams = tail.streams.iterator();
+            while (streams.next()) |entry| {
+                if (entry.value.pending_len == 0) continue;
+                const sent = entry.value.finishWithBytes(self.alloc) catch |err| {
                     debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
                     continue;
                 };
-                defer self.alloc.free(text);
-                self.sendToolCallOutputText(tail.call_id, text) catch |err| {
+                defer sent.deinit(self.alloc);
+                self.sendCommandOutputText(tail.call_id, entry.key, sent.text, sent.bytes) catch |err| {
                     debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
                 };
             }
@@ -857,14 +858,6 @@ pub const TurnUpdates = struct {
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .in_progress, plain);
         try self.sendUpdate(out.writer.buffered());
     }
-    pub fn sendToolCallOutputText(self: *TurnUpdates, tool_call_id: []const u8, text: []const u8) !void {
-        const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain);
-        try self.sendUpdate(out.writer.buffered());
-    }
     pub fn sendWebSearchProgress(self: *TurnUpdates, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -893,7 +886,7 @@ pub const TurnUpdates = struct {
         self.command_output_mutex.lockUncancelable(io);
         defer self.command_output_mutex.unlock(io);
         const held = self.commandOutputTailIndex(call_id);
-        if (held == null and std.unicode.utf8ValidateSlice(chunk)) return self.sendToolCallOutputText(call_id, chunk);
+        if (held == null and std.unicode.utf8ValidateSlice(chunk)) return self.sendCommandOutputText(call_id, stream, chunk, chunk);
         const index = held orelse index: {
             const owned_id = try self.alloc.dupe(u8, call_id);
             errdefer self.alloc.free(owned_id);
@@ -901,10 +894,39 @@ pub const TurnUpdates = struct {
             break :index self.command_output_tails.items.len - 1;
         };
         const tail = &self.command_output_tails.items[index];
-        const text = try tail.streams.getPtr(stream).append(self.alloc, chunk);
-        defer self.alloc.free(text);
+        const sent = try tail.streams.getPtr(stream).appendWithBytes(self.alloc, chunk);
+        defer sent.deinit(self.alloc);
         if (!tail.held()) self.alloc.free(self.command_output_tails.swapRemove(index).call_id);
-        if (text.len > 0) try self.sendToolCallOutputText(call_id, text);
+        if (sent.text.len > 0) try self.sendCommandOutputText(call_id, stream, sent.text, sent.bytes);
+    }
+
+    /// Sends one update of a command's output: `text`, with escape sequences taken out, to
+    /// every member, and to each member that lists `sh.fx/toolPresentation` also the stream it
+    /// came on and, when the text differs from `bytes`, the command's bytes it stands for in
+    /// base64. Joined in order, a stream's bytes are the command's own. The bytes ride only on
+    /// an update every member gets, so no member gets more output than the text carries.
+    fn sendCommandOutputText(self: *TurnUpdates, tool_call_id: []const u8, stream: command_output_content.Stream, text: []const u8, bytes: []const u8) !void {
+        const plain = try stripAnsiAlloc(self.alloc, text);
+        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain);
+        if (!self.anyTakesPresentation()) return self.sendUpdate(out.writer.buffered());
+        const raw_base64: ?[]u8 = if (std.mem.eql(u8, plain, bytes)) null else raw: {
+            const encoded = try self.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+            break :raw @constCast(std.base64.standard.Encoder.encode(encoded, bytes));
+        };
+        defer if (raw_base64) |raw| self.alloc.free(raw);
+        var presented: std.Io.Writer.Allocating = .init(self.alloc);
+        defer presented.deinit();
+        try acp_types.writeToolCallOutputUpdate(&presented.writer, tool_call_id, plain, @tagName(stream), raw_base64);
+        const with = try self.updateParams(presented.writer.buffered());
+        defer self.alloc.free(with);
+        const without = try self.updateParams(out.writer.buffered());
+        defer self.alloc.free(without);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .tool_card = .{ .tool_call = true, .presentation = true } }, with, without);
     }
     /// Sends what a call's command output held back, escaped, once its
     /// output ends or its card gets its final update. A yielded command that
@@ -918,11 +940,12 @@ pub const TurnUpdates = struct {
         const index = self.commandOutputTailIndex(call_id) orelse return;
         var tail = self.command_output_tails.swapRemove(index);
         defer self.alloc.free(tail.call_id);
-        for (&tail.streams.values) |*output| {
-            if (output.pending_len == 0) continue;
-            const text = try output.finish(self.alloc);
-            defer self.alloc.free(text);
-            try self.sendToolCallOutputText(call_id, text);
+        var streams = tail.streams.iterator();
+        while (streams.next()) |entry| {
+            if (entry.value.pending_len == 0) continue;
+            const sent = try entry.value.finishWithBytes(self.alloc);
+            defer sent.deinit(self.alloc);
+            try self.sendCommandOutputText(call_id, entry.key, sent.text, sent.bytes);
         }
     }
     /// Caller holds `command_output_mutex`.

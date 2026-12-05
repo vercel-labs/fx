@@ -423,6 +423,15 @@
           "required": ["server", "tool"]
         },
         "provisional": { "description": "A card for a call whose arguments still stream, before the call starts. Always true when present.", "const": true },
+        "output": {
+          "description": "On each tool_call_update with a command's output: the stream the chunk came on, and the command's exact bytes for the chunk in base64 when its content.text differs from them. A client joins a stream's bytes in order before it decodes them, and escapes or strips control bytes before it shows them.",
+          "type": "object",
+          "properties": {
+            "stream": { "description": "stdout or stderr. Later streams may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "rawBase64": { "description": "The command's exact bytes for this chunk, in base64.", "type": "string", "contentEncoding": "base64" }
+          },
+          "required": ["stream"]
+        },
         "diff": { "description": "An edit's file change, on a tool_call_update of its own after the completed update.", "$ref": "#/$defs/FileChange" },
         "progress": {
           "description": "A running web fetch's or web search's progress, on a tool_call_update of its own.",

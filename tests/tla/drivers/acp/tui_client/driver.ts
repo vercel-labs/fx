@@ -25,7 +25,8 @@
 //
 // The story covers these hook points: the loop's events (text, progress,
 // model calls, a tool's card), a call's start and completion (a shell call,
-// a shell command that exits 2, a shell request with an invalid field, a
+// a shell command whose output holds an escape sequence and a byte that is
+// not UTF-8 and that exits 2, a shell request with an invalid field, a
 // call that a deny rule refuses, a read whose arguments stream in first, so
 // its provisional row shows before the call starts, an MCP call, a web fetch that fails, and a
 // file edit with its committed diff and deferred completion), command
@@ -104,7 +105,8 @@ async function replies() {
     helpers.fakeGatewayToolCall(MCP_OPEN_ID, "toolbox", { open: MCP_TOOL }),
     helpers.fakeGatewayToolCall(MCP_RUN_ID, "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
     helpers.fakeGatewayToolCall(FETCH_ID, "web_fetch", { url: FETCH_URL }),
-    helpers.fakeGatewayToolCall(EXIT_ID, "shell", { action: "run", command: "sh -c 'exit 2'", yield_time_ms: 30_000 }),
+    // Prints a colored word and a byte that is not UTF-8, so its output carries raw bytes, then exits 2.
+    helpers.fakeGatewayToolCall(EXIT_ID, "shell", { action: "run", command: "sh out.sh", yield_time_ms: 30_000 }),
     // A zero time limit is an invalid field, so the shell refuses the request before it runs.
     helpers.fakeGatewayToolCall(INVALID_ID, "shell", { action: "run", command: "true", timeout_ms: 0 }),
     // The settings' deny rule refuses every glob.
@@ -140,6 +142,7 @@ class Folder {
     })}\n`);
     writeFileSync(join(this.workspace, "note.txt"), "TUI_CLIENT_NOTE\n");
     writeFileSync(join(this.workspace, "main.ts"), MAIN_TS);
+    writeFileSync(join(this.workspace, "out.sh"), "printf '\\033[31mred\\033[0m \\377\\n'\nexit 2\n");
   }
 
   dispose() {
