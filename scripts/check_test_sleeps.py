@@ -6,10 +6,11 @@ only go down.
 
 It counts the sleep calls in the test code of each Zig file under src/. Test
 code is each top-level test, and each top-level declaration that is not `pub`
-and that only test code uses, such as a fixture or a helper. The check reads
-each file in the code view of Zig's own parser (scripts/zig_facts.py), so a
-comment or a string does not count, and CI keeps src/ in `zig fmt` form, so
-each top-level declaration starts at the start of its line. A sleep call is a
+and that only test code uses, such as a fixture or a helper. Zig's own parser
+(scripts/zig_facts.py) gives the declarations and the uses of their names, so
+a field, a method, or an enum value with the same name is not a use, and the
+check reads each file in its code view, so a comment or a string does not
+count. A sleep call is a
 call of `sleep`, of `nanosleep`, or of a name that starts with `sleep` and a
 capital letter, such as `io.sleep(...)` or `sleepBlocking(...)`; a function's
 own declaration is not a call.
@@ -30,12 +31,12 @@ Usage:
 
 from __future__ import annotations
 
+import bisect
 import json
 import pathlib
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
 
 from scripts import zig_facts
 from scripts.zig_imports import display
@@ -44,50 +45,22 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASELINE = pathlib.Path("scripts") / "test_sleep_baseline.json"
 SLEEP_CALL = re.compile(r"(?<![A-Za-z0-9_])(?:nano)?sleep(?:[A-Z][A-Za-z0-9_]*)?\s*\(")
 DECLARATION = re.compile(r"\bfn\s+$")
-TOP_LEVEL = re.compile(r"[A-Za-z_@]")
-TEST = re.compile(r"test\b")
-NAMED = re.compile(r"(pub\s+)?(?:(?:inline|noinline|export|extern|threadlocal)\s+)*(?:fn|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)")
-# A name after a dot is a field or a method, such as `child.wait()`, and
-# never the top-level declaration of that name.
-NAME = re.compile(r"(?<![.\w@])[A-Za-z_][A-Za-z0-9_]*")
 
 
-@dataclass
-class Part:
-    """One top-level declaration: its first line and its lines."""
-
-    first: int
-    lines: list[str] = field(default_factory=list)
-
-    def is_test(self) -> bool:
-        return TEST.match(self.lines[0]) is not None
-
-    def private_name(self) -> str | None:
-        """The name it declares, unless it is `pub`, which code in other
-        files can use."""
-        named = NAMED.match(self.lines[0])
-        return named.group(2) if named and not named.group(1) else None
-
-
-def parts(code: str) -> list[Part]:
-    found: list[Part] = []
-    for number, line in enumerate(code.split("\n"), start=1):
-        if TOP_LEVEL.match(line):
-            found.append(Part(number))
-        if found:
-            found[-1].lines.append(line)
-    return found
-
-
-def test_parts(found: list[Part]) -> set[int]:
-    """The index of each part that is test code: a test, or a private
-    declaration that some code uses and only test code uses."""
+def parts_in_test_code(facts: zig_facts.Facts) -> list[tuple[int, int]]:
+    """The first and last lines of each top-level declaration in one file that
+    is test code: a test, or a declaration that is not `pub` and that some
+    code uses and only test code uses. A use is a reference Zig's parser
+    reads, so a field, a method, or an enum value of the same name is not one."""
+    decls = facts.decls
+    first_lines = [first for first, _, _, _, _ in decls]
     users: dict[str, set[int]] = defaultdict(set)
-    for index, part in enumerate(found):
-        for name in set(NAME.findall("\n".join(part.lines))):
-            users[name].add(index)
-    tests = {index for index, part in enumerate(found) if part.is_test()}
-    helpers = {index: users[name] - {index} for index, part in enumerate(found) if not part.is_test() and (name := part.private_name())}
+    for line, name in facts.uses:
+        at = bisect.bisect_right(first_lines, line) - 1
+        if at >= 0 and line <= decls[at][1]:
+            users[name].add(at)
+    tests = {index for index, (_, _, is_test, _, _) in enumerate(decls) if is_test}
+    helpers = {index: users[name] - {index} for index, (_, _, is_test, public, name) in enumerate(decls) if not is_test and not public and name is not None}
     grew = True
     while grew:
         grew = False
@@ -95,18 +68,21 @@ def test_parts(found: list[Part]) -> set[int]:
             if index not in tests and used_by and used_by <= tests:
                 tests.add(index)
                 grew = True
-    return tests
+    return [(decls[index][0], decls[index][1]) for index in sorted(tests)]
 
 
-def sleep_lines(code: str) -> list[int]:
-    """The line of each sleep call in the test code of one file's code view,
-    one entry for each call."""
-    found = parts(code)
+def sleep_lines(facts: zig_facts.Facts) -> list[int]:
+    """The line of each sleep call in the test code of one file, one entry
+    for each call."""
+    if facts.code is None:
+        return []
+    code_lines = facts.code.split("\n")
     lines = []
-    for index in sorted(test_parts(found)):
-        for number, line in enumerate(found[index].lines, start=found[index].first):
+    for first, last in parts_in_test_code(facts):
+        for number in range(first, last + 1):
+            line = code_lines[number - 1]
             lines += [number for call in SLEEP_CALL.finditer(line) if not DECLARATION.search(line[: call.start()])]
-    return sorted(lines)
+    return lines
 
 
 def sleeps(root: pathlib.Path) -> dict[str, list[int]]:
@@ -117,7 +93,7 @@ def sleeps(root: pathlib.Path) -> dict[str, list[int]]:
     for path, facts in zig_facts.read(root, paths, code=True).items():
         if facts.error is not None:
             raise zig_facts.FactsError(f"{display(path)}: {facts.error}")
-        lines = sleep_lines(facts.code) if facts.tests_start is not None and facts.code is not None else []
+        lines = sleep_lines(facts) if facts.tests_start is not None else []
         if lines:
             found[path] = lines
     return dict(sorted(found.items()))

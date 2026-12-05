@@ -3,8 +3,8 @@
 Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
-variables, std.mem.eql calls, and the file with its comments and strings
-blanked (see that file for the exact facts). The first use builds the tool
+variables, std.mem.eql calls, top-level declarations and the references to
+their names, and the file with its comments and strings blanked (see that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
 source and the Zig version, so every checkout shares the build; later uses
 run that binary.
@@ -63,6 +63,12 @@ class Facts:
     # starts at.
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
+    # Each top-level declaration: its first and last lines, whether it is a
+    # test, whether it is `pub`, and its name, or None.
+    decls: tuple[tuple[int, int, bool, bool, str | None], ...] = ()
+    # Each reference to a name that a top-level declaration declares, as its
+    # line and the name; a field's name or a name after a dot is not one.
+    uses: tuple[tuple[int, str], ...] = ()
     code: str | None = None
 
 
@@ -193,6 +199,8 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
                 for number, in_test, values in entry["eql"]
             ),
+            decls=tuple((first, last, bool(is_test), bool(public), None if name is None else text(name)) for first, last, is_test, public, name in entry["decls"]),
+            uses=tuple((number, text(name)) for number, name in entry["uses"]),
             code=text(entry["code"]) if "code" in entry else None,
         )
     if set(found) != set(names):

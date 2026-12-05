@@ -98,6 +98,22 @@ class TreeTests(unittest.TestCase):
         )
         self.assertEqual(sleeps.sleeps(self.root), {"src/a.zig": [8]})
 
+    def test_a_field_method_or_enum_value_of_the_same_name_is_not_a_use(self) -> None:
+        # Production code declares a field, a method and an enum value named
+        # `wait`; the top-level `wait` that only a test uses is still test code.
+        helper = 'fn wait(io: std.Io) void {\n    io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\n\ntest "t" {\n    wait(std.testing.io);\n}\n'
+        production = {
+            "field": "pub const Gate = struct {\n    wait: bool = false,\n};\n",
+            "method": "pub const Gate = struct {\n    pub fn wait(self: *Gate) void {\n        _ = self;\n    }\n};\n",
+            "enum": "pub const State = enum { idle, wait };\n",
+        }
+        for kind, text in production.items():
+            with self.subTest(kind=kind):
+                source = 'const std = @import("std");\n\n' + text + "\n" + helper
+                self.write("src/a.zig", source)
+                line = source.split("\n").index("    io.sleep(.fromMilliseconds(5), .awake) catch {};") + 1
+                self.assertEqual(sleeps.sleeps(self.root), {"src/a.zig": [line]})
+
     def test_counts_that_match_the_baseline_pass(self) -> None:
         self.write("src/a.zig", COUNTED)
         self.baseline({"src/a.zig": 4})
