@@ -114,12 +114,7 @@ fn innerParseFromValue(
             else => error.UnexpectedToken,
         },
         .int, .comptime_int => return switch (source) {
-            .float => |f| {
-                if (@round(f) != f) return error.InvalidNumber;
-                if (f > @as(@TypeOf(f), @floatFromInt(std.math.maxInt(T)))) return error.Overflow;
-                if (f < @as(@TypeOf(f), @floatFromInt(std.math.minInt(T)))) return error.Overflow;
-                return @intFromFloat(f);
-            },
+            .float => |f| floatToInt(T, f),
             .integer => |i| {
                 if (i > std.math.maxInt(T)) return error.Overflow;
                 if (i < std.math.minInt(T)) return error.Overflow;
@@ -1173,6 +1168,25 @@ fn parseDecimalInt(slice: []const u8, max_pos: u128, max_neg: u128) IntParseErro
     return .{ .negative = negative, .magnitude = mag };
 }
 
+fn floatToInt(comptime T: type, f: f64) error{ InvalidNumber, Overflow }!T {
+    if (!std.math.isFinite(f)) return error.InvalidNumber;
+    if (@round(f) != f) return error.InvalidNumber;
+    const info = @typeInfo(T).int;
+    if (info.bits == 0) {
+        return if (f == 0) 0 else error.Overflow;
+    }
+    const max_exclusive: f64 = comptime if (info.signedness == .unsigned)
+        std.math.ldexp(@as(f64, 1.0), info.bits)
+    else
+        std.math.ldexp(@as(f64, 1.0), info.bits - 1);
+    const min_inclusive: f64 = comptime if (info.signedness == .unsigned)
+        0.0
+    else
+        -std.math.ldexp(@as(f64, 1.0), info.bits - 1);
+    if (f < min_inclusive or f >= max_exclusive) return error.Overflow;
+    return @intFromFloat(f);
+}
+
 fn sliceToInt(comptime T: type, slice: []const u8) IntParseError!T {
     if (json.isNumberFormattedLikeAnInteger(slice))
         return std.fmt.parseInt(T, slice, 10);
@@ -1905,4 +1919,19 @@ test "parseFromValueLeaky matches std.json on scalars, structs, optionals, and s
             }
         }
     }
+
+    // Values at 2^64 (u64) and 2^63 (i64) round up in f64 and must return
+    // error.Overflow rather than panicking in @intFromFloat.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = 18446744073709551616.0 }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = 18446744073709551615.0 }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = 9223372036854775808.0 }, .{}));
+    try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = 9223372036854775807.0 }, .{}));
+    try testing.expectEqual(std.math.minInt(i64), try parseFromValueLeaky(i64, arena, .{ .float = -9223372036854775808.0 }, .{}));
+    try testing.expectEqual(@as(u64, 0), try parseFromValueLeaky(u64, arena, .{ .float = -0.0 }, .{}));
+    try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.nan(f64) }, .{}));
+    try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.inf(f64) }, .{}));
+    try testing.expectError(error.InvalidNumber, parseFromValueLeaky(i64, arena, .{ .float = -std.math.inf(f64) }, .{}));
 }
