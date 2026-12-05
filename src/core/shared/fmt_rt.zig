@@ -67,57 +67,59 @@ const SpecResult = union(enum) {
     err: []const u8,
 };
 
+const InvokeMode = enum {
+    writer,
+    alloc,
+    buf,
+};
+
 pub inline fn print(writer: *std.Io.Writer, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
-    const compiled = comptime compileOrError(fmt, @TypeOf(args));
-    if (comptime compiled.word_count == 0) {
-        return formatInto(writer, compiled.tmpl, &empty_words);
-    }
-    var words: [compiled.word_count]u64 = undefined;
-    packWords(compiled, args, &words);
-    return formatInto(writer, compiled.tmpl, &words);
+    return invoke(.writer, writer, fmt, args);
 }
 
 pub inline fn allocPrint(alloc: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error![]u8 {
-    const compiled = comptime compileOrError(fmt, @TypeOf(args));
-    if (comptime compiled.word_count == 0) {
-        return allocFormat(alloc, compiled.tmpl, &empty_words);
-    }
-    var words: [compiled.word_count]u64 = undefined;
-    packWords(compiled, args, &words);
-    return allocFormat(alloc, compiled.tmpl, &words);
+    return invoke(.alloc, alloc, fmt, args);
 }
 
 pub inline fn bufPrint(buf: []u8, comptime fmt: []const u8, args: anytype) BufPrintError![]u8 {
-    const compiled = comptime compileOrError(fmt, @TypeOf(args));
-    if (comptime compiled.word_count == 0) {
-        return bufFormat(buf, compiled.tmpl, &empty_words);
-    }
-    var words: [compiled.word_count]u64 = undefined;
-    packWords(compiled, args, &words);
-    return bufFormat(buf, compiled.tmpl, &words);
+    return invoke(.buf, buf, fmt, args);
 }
 
-fn compileOrError(comptime fmt: []const u8, comptime ArgsType: type) CompiledTemplate {
-    return switch (comptime compileTemplate(fmt, ArgsType)) {
-        .ok => |c| c,
-        .err => |msg| @compileError(msg),
+fn invokeReturnType(comptime mode: InvokeMode) type {
+    return switch (mode) {
+        .writer => std.Io.Writer.Error!void,
+        .alloc => Allocator.Error![]u8,
+        .buf => BufPrintError![]u8,
     };
 }
 
-inline fn packWords(comptime compiled: CompiledTemplate, args: anytype, words: *[compiled.word_count]u64) void {
-    const names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+inline fn invoke(comptime mode: InvokeMode, target: anytype, comptime fmt: []const u8, args: anytype) invokeReturnType(mode) {
+    const ArgsType = @TypeOf(args);
+    const compiled = comptime compileOrError(fmt, ArgsType);
+    if (comptime compiled.word_count == 0) {
+        return dispatchFormat(mode, target, compiled.tmpl, &empty_words);
+    }
+    const info = @typeInfo(ArgsType).@"struct";
+    var words: [compiled.word_count]u64 = undefined;
     comptime var wi: usize = 0;
     inline for (0..compiled.arg_count) |idx| {
-        const val = @field(args, names[idx]);
+        const FieldType = info.field_types[idx];
         switch (compiled.kinds[idx]) {
             .slice => {
-                const slice: []const u8 = switch (@typeInfo(@TypeOf(val))) {
+                // Take the address of the live `args` field (not a block-local copy) for runtime
+                // by-value arrays so the slice stays valid for the full `dispatchFormat` call.
+                const slice: []const u8 = switch (@typeInfo(FieldType)) {
                     .pointer => |p| switch (p.size) {
-                        .slice, .one => val,
-                        .many => std.mem.span(val),
+                        .slice, .one => @field(args, info.field_names[idx]),
+                        .many => std.mem.span(@field(args, info.field_names[idx])),
                         else => comptime unreachable,
                     },
-                    .array => &val,
+                    .array => if (info.field_attrs[idx].@"comptime") blk: {
+                        const static = struct {
+                            const data = info.field_attrs[idx].defaultValue(FieldType).?;
+                        };
+                        break :blk &static.data;
+                    } else &@field(args, info.field_names[idx]),
                     else => comptime unreachable,
                 };
                 words[wi] = @intFromPtr(slice.ptr);
@@ -125,20 +127,36 @@ inline fn packWords(comptime compiled: CompiledTemplate, args: anytype, words: *
                 wi += 2;
             },
             .u64_val => {
-                words[wi] = @intCast(val);
+                words[wi] = @intCast(@field(args, info.field_names[idx]));
                 wi += 1;
             },
             .i64_val => {
-                const signed: i64 = @intCast(val);
+                const signed: i64 = @intCast(@field(args, info.field_names[idx]));
                 words[wi] = @bitCast(signed);
                 wi += 1;
             },
             .u8_val => {
-                words[wi] = @intCast(val);
+                words[wi] = @intCast(@field(args, info.field_names[idx]));
                 wi += 1;
             },
         }
     }
+    return dispatchFormat(mode, target, compiled.tmpl, &words);
+}
+
+inline fn dispatchFormat(comptime mode: InvokeMode, target: anytype, tmpl: [*:0]const u8, words: [*]const u64) invokeReturnType(mode) {
+    return switch (mode) {
+        .writer => formatInto(target, tmpl, words),
+        .alloc => allocFormat(target, tmpl, words),
+        .buf => bufFormat(target, tmpl, words),
+    };
+}
+
+fn compileOrError(comptime fmt: []const u8, comptime ArgsType: type) CompiledTemplate {
+    return switch (comptime compileTemplate(fmt, ArgsType)) {
+        .ok => |c| c,
+        .err => |msg| @compileError(msg),
+    };
 }
 
 noinline fn allocFormat(alloc: Allocator, tmpl: [*:0]const u8, words: [*]const u64) Allocator.Error![]u8 {
@@ -642,6 +660,52 @@ test "fmt_rt matches std.fmt on {x}, {X}, hex byte slices, and {c}" {
     // {c} ASCII, control, high bytes, and padded alignment.
     try expectMatchesStd("{c}{c}{c}{c}", .{ @as(u8, 'A'), @as(u8, 0), @as(u8, 1), @as(u8, 0xff) });
     try expectMatchesStd("{c} {c:4} {c:<4} {c:>4} {c:^5} {c:*>3}", .{ 'Z', @as(u8, 'x'), @as(u8, 'x'), @as(u8, 'x'), @as(u8, 'x'), @as(u8, 'x') });
+}
+
+noinline fn testMakeRuntimeArray(seed: u8) [4]u8 {
+    return .{ seed, seed + 1, seed + 2, seed + 3 };
+}
+
+test "fmt_rt keeps by-value function-result arrays alive across formatting" {
+    const alloc = std.testing.allocator;
+    var seed_a: u8 = 'a';
+    var seed_b: u8 = 'w';
+    var seed_hex: u8 = 0x1a;
+    _ = .{ &seed_a, &seed_b, &seed_hex };
+    const const_arr = [3]u8{ 'X', 'Y', 'Z' };
+
+    const expected = "abcd|wxyz|1a1b1c1d|XYZ|42";
+
+    const got_alloc = try allocPrint(alloc, "{s}|{s}|{x}|{s}|{d}", .{
+        testMakeRuntimeArray(seed_a),
+        testMakeRuntimeArray(seed_b),
+        testMakeRuntimeArray(seed_hex),
+        const_arr,
+        42,
+    });
+    defer alloc.free(got_alloc);
+    try std.testing.expectEqualStrings(expected, got_alloc);
+
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    try print(&aw.writer, "{s}|{s}|{x}|{s}|{d}", .{
+        testMakeRuntimeArray(seed_a),
+        testMakeRuntimeArray(seed_b),
+        testMakeRuntimeArray(seed_hex),
+        const_arr,
+        42,
+    });
+    try std.testing.expectEqualStrings(expected, aw.writer.buffered());
+
+    var buf: [64]u8 = undefined;
+    const got_buf = try bufPrint(&buf, "{s}|{s}|{x}|{s}|{d}", .{
+        testMakeRuntimeArray(seed_a),
+        testMakeRuntimeArray(seed_b),
+        testMakeRuntimeArray(seed_hex),
+        const_arr,
+        42,
+    });
+    try std.testing.expectEqualStrings(expected, got_buf);
 }
 
 test "fmt_rt matches std.fmt on mixed multi-arg templates up to max_args" {
