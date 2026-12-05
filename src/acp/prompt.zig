@@ -10361,6 +10361,210 @@ test "a review row too long for any part ends the review there, marked on the fi
     server.releaseRunningCopy(session, .turn_ended);
 }
 
+// Pins the bytes each client of a shared session gets for a command's
+// output: a colored chunk, a byte that is not UTF-8, a character split
+// across two chunks, and a chunk on stderr. Only the client that lists
+// `sh.fx/toolPresentation` gets each chunk's stream, and the command's exact
+// bytes in base64 when the chunk's text differs from them; joined in order,
+// those bytes are the command's own.
+test "three clients of a session get the same bytes for a command's output, and only the client that lists sh.fx/toolPresentation gets its stream and raw bytes" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh out.sh\"}",
+        .target = "sh out.sh",
+    } } } });
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "\x1b[31mred\x1b[0m\n");
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "bad \xff byte\n");
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "caf\xc3");
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "\xa9 ok\n");
+    try ctx.updates.sendCommandOutput("call_1", .stderr, "warn\n");
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const head =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":
+    ;
+    const card = head ++
+        \\{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"sh out.sh"}
+    ;
+    const red = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"red\n"}}]
+    ;
+    const bad = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"bad \\xff byte\n"}}]
+    ;
+    const caf = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"caf"}}]
+    ;
+    const ok = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"é ok\n"}}]
+    ;
+    const warn = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"warn\n"}}]
+    ;
+    const updates = red ++ "}}}\n" ++ bad ++ "}}}\n" ++ caf ++ "}}}\n" ++ ok ++ "}}}\n" ++ warn ++ "}}}\n";
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n" ++ updates, neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n" ++ updates, only_tool_call);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"sh out.sh"}}}}}
+    ++ "\n" ++ red ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout","rawBase64":"G1szMW1yZWQbWzBtCg=="}}}}}}
+    ++ "\n" ++ bad ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout","rawBase64":"YmFkIP8gYnl0ZQo="}}}}}}
+    ++ "\n" ++ caf ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}}}
+    ++ "\n" ++ ok ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}}}
+    ++ "\n" ++ warn ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stderr"}}}}}}
+    ++ "\n", owner);
+}
+
+// A card's target is a fact every client that lists sh.fx/toolPresentation
+// gets, so a secret in a command or a streamed path is masked in it, as it
+// is in the card's arguments (X161). The bytes come from core's own start
+// and streamed row, so the test covers where the target is named.
+test "three clients of a session get a card's target with its secrets masked, as its arguments are" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var statuses: runtime_tool_presentation.ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+    try statuses.publish(&deps, alloc, 7, "stream_1", "read_file", .read, "Reading", "keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt", null);
+    const call: ToolCall = .{
+        .id = "call_1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"curl -H 'key: sk-abcdefghijklmnopqrstuvwxyz123456' https://example.com\"}",
+    };
+    _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, call, null, &.{});
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const card =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"curl -H 'key: [redacted]' https://example.com"}
+    ;
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n", neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"keys/[redacted]"}}}}}
+    ++ "\n" ++ card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"curl -H 'key: [redacted]' https://example.com"}}}}}
+    ++ "\n", owner);
+
+    // A client that joins now gets the turn's copy. No client's bytes, and no
+    // joiner's, hold the secret or the leader's local target.
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner: server.ServerState = .{ .alloc = alloc, .host = &test_host, .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write), .connection_id = 9 };
+    defer joiner.deinit();
+    try server.joinMemberForTest(session, &joiner);
+    const member = session.members.items[session.members.items.len - 1];
+    member.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    try server.replayRunningCopy(member, alloc, session);
+    try std.testing.expect(std.mem.find(u8, joiner_wire.bytes.items, "keys/[redacted]") != null);
+    for ([_][]const u8{ owner_wire.bytes.items, wires[0].bytes.items, wires[1].bytes.items, joiner_wire.bytes.items }) |bytes| {
+        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget" }) |needle| {
+            try std.testing.expect(std.mem.find(u8, bytes, needle) == null);
+        }
+    }
+}
+
 /// The 32-character id that follows the first `key` at or after `from` in `bytes`.
 fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
     const at = std.mem.findPos(u8, bytes, from, key) orelse return null;
