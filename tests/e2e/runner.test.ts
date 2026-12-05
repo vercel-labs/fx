@@ -3500,6 +3500,25 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(runner.api.log.slice(secondFrom).some((entry) => entry.route === "createSandbox")).toBe(true);
   }, TIMEOUT * 4);
 
+  test("the sweep reads past the first page with cursor= and deletes a leftover on page 2 (I1)", async () => {
+    const hour = 60 * 60 * 1000;
+    const prefix = hostPrefix();
+    const here = { teamId: fakeTeam.id, projectId: fakeTeam.projects[0]!.id };
+    // The fake's page holds 20, so these live sandboxes fill page 1 and the leftover sorts onto page 2.
+    for (let index = 0; index < 20; index++) {
+      runner.api.seedSandbox({ name: `${prefix}page1-${String(index).padStart(2, "0")}`, createdAt: Date.now() - 2 * hour, status: "running", ...here });
+    }
+    runner.api.seedSandbox({ name: `${prefix}page2-old`, createdAt: Date.now() - 2 * hour, status: "stopped", ...here });
+    const before = runner.api.log.length;
+    const result = await spawnRemote(makeRepo("sweep-pages"), "true", [], [], ["--profile", "media"], "isolated").result;
+    expect(result.code).toBe(0);
+    const later = runner.api.log.slice(before);
+    const cursors = later.filter((entry) => entry.route === "listSandboxes").map((entry) => entry.query.cursor);
+    expect(cursors.slice(0, 2)).toEqual([undefined, "20"]);
+    expect(new Set(cursors).size).toBe(cursors.length);
+    expect(later.filter((entry) => entry.route === "deleteSandbox").map((entry) => entry.path)).toContain(`/v2/sandboxes/${prefix}page2-old`);
+  }, TIMEOUT * 2);
+
   test("a stop during an isolated run still deletes its sandbox (I4)", async () => {
     const repo = makeRepo("isolated-stop");
     const before = runner.api.log.length;
