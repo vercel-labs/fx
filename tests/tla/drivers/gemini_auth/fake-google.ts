@@ -243,17 +243,6 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
     }
   }
 
-  let watcher: FSWatcher | null = null;
-  try {
-    watcher = watch(join(home, ".fx"), (_eventType, filename) => {
-      if (!filename || filename === "google-auth.json") {
-        syncDiskState();
-      }
-    });
-  } catch {
-    watcher = null;
-  }
-
   const apiAttempts = new Map<string, number>();
 
   async function handleToken(request: Request, label: string): Promise<Response> {
@@ -444,6 +433,19 @@ export function startFakeGoogleWorld(opts: WorldOptions) {
       return new Response("not found", { status: 404 });
     })(), "fake Google stopped"),
   });
+
+  // Opened after the server starts, so a server that fails to start leaves
+  // no watcher behind.
+  let watcher: FSWatcher | null = null;
+  try {
+    watcher = watch(join(home, ".fx"), (_eventType, filename) => {
+      if (!filename || filename === "google-auth.json") {
+        syncDiskState();
+      }
+    });
+  } catch {
+    watcher = null;
+  }
 
   const baseUrl = `http://127.0.0.1:${server.port}`;
 
