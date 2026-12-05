@@ -9915,6 +9915,107 @@ test "three clients of a session get the same bytes for a shell call with a noti
     ++ "\n", owner);
 }
 
+// Pins what a subagent call's result says, which fx's terminal words the
+// call's row from (`subagentStatusLine`): only the client that lists
+// `sh.fx/toolPresentation` gets it in `outcome.subagent`, with the subagent's
+// status when its turn ended; the others keep their bytes (R-S14c2-draw, row
+// text A).
+test "three clients of a session get the same bytes for subagent calls, and only the client that lists sh.fx/toolPresentation gets what their results say" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const ends = [_]struct { id: []const u8, arguments: []const u8, kind: types.ToolOutcomeKind, subagent: types.SubagentOutcomeFacts }{
+        .{ .id = "call_1", .arguments = "{\"action\":\"wait\"}", .kind = .completed, .subagent = .{
+            .ok = true,
+            .roster = &roster,
+            .status = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+        } },
+        .{ .id = "call_2", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}", .kind = .failed, .subagent = .{ .ok = false, .delivery = .not_applied } },
+        .{ .id = "call_3", .arguments = "{\"action\":\"message\",\"agent\":\"builder\",\"message\":\"Build it\"}", .kind = .completed, .subagent = .{
+            .ok = true,
+            .pending = true,
+            .status = .{ .model = "openai/gpt-5.5", .effort = .auto, .input_tokens = 0, .context_window = null },
+        } },
+    };
+    for (ends) |end| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "subagent",
+            .activity_kind = .subagent,
+            .arguments_json = end.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .outcome = .{ .kind = end.kind, .summary = "subagent" },
+            .facts = .{ .subagent = end.subagent },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","subagent":{"ok":true,"roster":["reviewer","builder"],"status":{"title":"reviewer","model":"openai/gpt-5.5","effort":"high","inputTokens":12000,"contextWindow":100000}}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","subagent":{"ok":false,"delivery":"notApplied"}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}}
+    ++ "\n", owner);
+}
+
 /// What a client that joins a card's result text in order reads in `wire` for `call_id`: the
 /// parts' frames, the text they hold (owned), and whether the last part ended the text. No
 /// frame passes the 8 MiB of fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig).

@@ -6029,6 +6029,42 @@ test "a copied terminal event keeps the notice of its shell result, and a failed
     }.run, .{event});
 }
 
+test "a copied terminal event owns what a subagent call's result says, and a failed copy frees it" {
+    const alloc = std.testing.allocator;
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const event: types.ToolLifecycleEvent = .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "wait-1" },
+        .outcome = .{ .kind = .completed, .summary = "waited for reviewer, builder" },
+        .facts = .{ .subagent = .{
+            .ok = true,
+            .roster = &roster,
+            .delivery = .queued,
+            .pending = true,
+            .status = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+        } },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    const subagent = copy.terminal.facts.subagent.?;
+    try std.testing.expectEqual(@as(?bool, true), subagent.ok);
+    try std.testing.expectEqual(@as(?types.SteeringDelivery, .queued), subagent.delivery);
+    try std.testing.expect(subagent.pending);
+    try std.testing.expectEqual(@as(usize, 2), subagent.roster.?.len);
+    try std.testing.expectEqualStrings("builder", subagent.roster.?[1]);
+    try std.testing.expectEqualStrings("reviewer", subagent.status.?.session_title.?);
+    try std.testing.expectEqualStrings("openai/gpt-5.5", subagent.status.?.model);
+    try std.testing.expectEqualStrings("high", subagent.status.?.effort.label());
+    // A copy, so the push may free the event's own bytes.
+    try std.testing.expect(subagent.roster.?.ptr != &roster);
+    try std.testing.expect(subagent.roster.?[0].ptr != roster[0].ptr);
+    try std.testing.expect(subagent.status.?.model.ptr != event.terminal.facts.subagent.?.status.?.model.ptr);
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
+}
+
 test "a copied start event keeps the MCP tool core named for the call" {
     const alloc = std.testing.allocator;
     var server = "my_srv".*;

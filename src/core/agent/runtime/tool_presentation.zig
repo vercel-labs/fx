@@ -3948,6 +3948,62 @@ test "a subagent row reads its result without keeping a parse of it in the turn"
     }
 }
 
+// A front end words a subagent call's row from facts, as core words it from
+// the call's result (`subagentStatusLine`): what the result says, read with
+// the same rules, and the subagent's status when its turn ended.
+test "a subagent call's end carries what its result says and the subagent's status" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const wait = ToolCall{ .id = "wait", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
+    const message = ToolCall{ .id = "message", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}" };
+    const status: types.SubagentStatus = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 };
+
+    const listed = "{\"ok\":true,\"subagents\":[\"reviewer\",\"builder\"]}";
+    try finishExecutedToolStatus(&hooks, arena, 3, wait, true, null, .{ .model_output = listed, .subagent_completion = status }, listed, .{}, null, &.{});
+    const waited = capture.events.items[0].terminal.facts.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqual(@as(?bool, true), waited.ok);
+    try std.testing.expectEqual(@as(usize, 2), waited.roster.?.len);
+    try std.testing.expectEqualStrings("reviewer", waited.roster.?[0]);
+    try std.testing.expectEqualStrings("builder", waited.roster.?[1]);
+    try std.testing.expect(waited.delivery == null and !waited.pending);
+    try std.testing.expectEqualStrings("reviewer", waited.status.?.session_title.?);
+    try std.testing.expectEqualStrings("openai/gpt-5.5", waited.status.?.model);
+    try std.testing.expectEqualStrings("high", waited.status.?.effort.label());
+    try std.testing.expectEqual(@as(u64, 12_000), waited.status.?.input_tokens);
+    try std.testing.expectEqual(@as(?u32, 100_000), waited.status.?.context_window);
+
+    const refused = "{\"ok\":false,\"delivery\":\"not_applied\"}";
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .status = .failure, .model_output = refused }, refused, .{}, null, &.{});
+    const not_sent = capture.events.items[1].terminal.facts.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqual(@as(?bool, false), not_sent.ok);
+    try std.testing.expectEqual(@as(?types.SteeringDelivery, .not_applied), not_sent.delivery);
+    try std.testing.expect(not_sent.roster == null and not_sent.status == null and !not_sent.pending);
+
+    // A delivery fx does not know makes core word no row from the result,
+    // so the facts say no pending either.
+    const unknown = "{\"ok\":true,\"pending\":true,\"delivery\":\"sideways\",\"subagents\":[\"reviewer\",7]}";
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .model_output = unknown }, unknown, .{}, null, &.{});
+    const odd = capture.events.items[2].terminal.facts.subagent orelse return error.TestExpectedSubagentFacts;
+    try std.testing.expectEqual(@as(?bool, true), odd.ok);
+    try std.testing.expect(odd.delivery == null and !odd.pending and odd.roster == null);
+
+    const pending = "{\"ok\":true,\"pending\":true}";
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .model_output = pending }, pending, .{}, null, &.{});
+    try std.testing.expect(capture.events.items[3].terminal.facts.subagent.?.pending);
+
+    // Neither a result that is no JSON object with no status, nor another tool's call, says anything.
+    try finishExecutedToolStatus(&hooks, arena, 3, message, true, null, .{ .model_output = "done" }, "done", .{}, null, &.{});
+    try std.testing.expect(capture.events.items[4].terminal.facts.subagent == null);
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    try finishExecutedToolStatus(&hooks, arena, 3, read, true, null, .{ .model_output = listed }, listed, .{}, null, &.{});
+    try std.testing.expect(capture.events.items[5].terminal.facts.subagent == null);
+}
+
 test "subagent terminal summary preserves request row before child status" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

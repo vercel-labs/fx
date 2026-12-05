@@ -316,7 +316,8 @@ pub const ToolOutcomeReason = enum {
 
 /// What core knows about how a call ended, as facts, on the terminal event
 /// beside the summary it words for fx's terminal. Each field is null when
-/// it does not apply. Borrowed for this push only; copies own `message`.
+/// it does not apply. Borrowed for this push only; copies own `message` and
+/// the strings of `subagent`.
 pub const ToolOutcomeFacts = struct {
     reason: ?ToolOutcomeReason = null,
     /// Why a `shell` action failed, in place of `reason`.
@@ -330,6 +331,28 @@ pub const ToolOutcomeFacts = struct {
     invalid_fields: ?usize = null,
     web_fetch: ?WebFetchCompletion = null,
     web_search: ?WebSearchCompletion = null,
+    /// What a `subagent` call's result says, for its row.
+    subagent: ?SubagentOutcomeFacts = null,
+};
+
+/// What a `subagent` call's result says, as facts, for a front end that
+/// words the call's row itself, as core does (`subagentStatusLine`), with
+/// the same rules. Each field is null or false when the result does not
+/// say it.
+pub const SubagentOutcomeFacts = struct {
+    /// `ok`, when it is a bool.
+    ok: ?bool = null,
+    /// The subagents a result with `ok` true lists in `subagents`, in
+    /// order, when it lists at least one and each is a string.
+    roster: ?[]const []const u8 = null,
+    /// `delivery`, when it names a delivery fx knows.
+    delivery: ?SteeringDelivery = null,
+    /// `pending` is true. False too when `delivery` names one that fx does
+    /// not know, since core words no row from such a result.
+    pending: bool = false,
+    /// The subagent's session title, model, effort and context use when
+    /// its turn ended (the call's `subagent_completion`).
+    status: ?SubagentStatus = null,
 };
 
 /// The MCP server a call's tool is on, by its configured name, and the tool's
