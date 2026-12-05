@@ -5223,9 +5223,7 @@ const coordinator_test_slash_specs = [_]command_specs.SlashSpec{.{
     .completion_description = "show available slash commands",
     .presentation_category = .general,
 }};
-const coordinator_test_slash_registry = command_specs.SlashRegistry{
-    .commands = coordinator_test_slash_specs[0..],
-};
+const coordinator_test_slash_registry = command_specs.SlashRegistry.fromSpecs(coordinator_test_slash_specs[0..]);
 
 const CoordinatorTestTerminalClient = struct {
     snapshot_alloc: std.mem.Allocator = std.testing.allocator,
@@ -6284,7 +6282,7 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
         &steering,
     );
 
-    try std.testing.expectEqualStrings("/help", ctx.slash_registry.commands[0].command);
+    try std.testing.expectEqualStrings("/help", ctx.slash_registry.commandText(ctx.slash_registry.commands[0]));
     try std.testing.expectEqualStrings("lp", ctx.inline_completion_suffix);
     try std.testing.expectEqualStrings("explain /he", ctx.input.edit_state.input.items);
 }
