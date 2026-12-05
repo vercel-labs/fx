@@ -128,7 +128,7 @@ pub fn saveAndStop() usize {
     // that `closeActive` sets.
     const saved = request_recovery.RequestRecovery.closeActive();
     // Before the first mark, so no session takes an unfinished end from here
-    // on, also one the marks skip (`Session.writeHeld`).
+    // on, also one the marks skip (`Session.admit`).
     close_latch.beginMarks();
     const marked = session_adapter.closeOpenTurns();
     debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
