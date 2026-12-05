@@ -675,10 +675,14 @@ describe("parts of a split E2E file", () => {
   // Runs a copy of ci-run-files.sh in a new folder, with probe.test.ts beside
   // it. Each run of the probe records the FX_E2E_PART it got. A run fails when
   // its FX_E2E_PART is FAIL_ALWAYS, or is FAIL_ONCE on its first run.
-  function runFiles(args: string[], env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string }) {
+  function runFiles(
+    args: string[],
+    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string },
+  ) {
     const root = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
     try {
       const seenPath = join(root, "seen.jsonl");
+      const tmuxSeenPath = join(root, "tmux-seen.jsonl");
       const failedOnce = join(root, "failed-once");
       copyFileSync(join(import.meta.dir, "ci-run-files.sh"), join(root, "ci-run-files.sh"));
       // ci-run-files.sh reads which tests failed with this helper beside it.
@@ -690,6 +694,7 @@ describe("parts of a split E2E file", () => {
           `import { test } from "bun:test";`,
           `const part = process.env.FX_E2E_PART ?? null;`,
           `appendFileSync(${JSON.stringify(seenPath)}, JSON.stringify(part) + "\\n");`,
+          `appendFileSync(${JSON.stringify(tmuxSeenPath)}, JSON.stringify(process.env.TMUX ?? null) + "\\n");`,
           `test("probe", () => {`,
           `  if (part !== null && part === process.env.FAIL_ALWAYS) throw new Error("fails every run");`,
           `  if (part !== null && part === process.env.FAIL_ONCE && !existsSync(${JSON.stringify(failedOnce)})) {`,
@@ -707,6 +712,8 @@ describe("parts of a split E2E file", () => {
         FX_E2E_PART: env.FX_E2E_PART,
         FAIL_ONCE: env.FAIL_ONCE,
         FAIL_ALWAYS: env.FAIL_ALWAYS,
+        TMUX: env.TMUX,
+        TMUX_PANE: env.TMUX_PANE,
       };
       for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
       const result = Bun.spawnSync({
@@ -719,11 +726,15 @@ describe("parts of a split E2E file", () => {
       const seen = existsSync(seenPath)
         ? readFileSync(seenPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string | null)
         : [];
+      const tmuxSeen = existsSync(tmuxSeenPath)
+        ? readFileSync(tmuxSeenPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string | null)
+        : [];
       return {
         exitCode: result.exitCode,
         stdout: result.stdout.toString("utf8"),
         stderr: result.stderr.toString("utf8"),
         seen,
+        tmuxSeen,
       };
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -746,6 +757,39 @@ describe("parts of a split E2E file", () => {
     const broken = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2", "probe.test.ts"], { FAIL_ALWAYS: "2/2" });
     expect(broken.exitCode).toBe(1);
     expect(broken.seen).toEqual(["1/2", "2/2", "2/2", null]);
+  }, 60_000);
+
+  // Run from a developer's tmux pane, ci-run-files.sh inherits TMUX, which
+  // makes tmux find the developer's server in place of the script's own: its
+  // kill-server stopped it (FXC-3256). A private server stands in for the
+  // developer's here, reached only by its socket.
+  test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never reaches the tmux server that TMUX names", () => {
+    const outer = mkdtempSync(join(tmpdir(), "fx-outer-tmux-"));
+    const socket = join(outer, "s");
+    const tmuxEnv: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined && key !== "TMUX" && key !== "TMUX_PANE") tmuxEnv[key] = value;
+    }
+    const tmux = (...args: string[]) =>
+      Bun.spawnSync({ cmd: ["tmux", "-S", socket, "-f", "/dev/null", ...args], env: tmuxEnv, stdout: "pipe", stderr: "pipe" });
+    try {
+      expect(tmux("new-session", "-d", "-s", "outer").exitCode).toBe(0);
+      const pid = tmux("display-message", "-p", "#{pid}").stdout.toString("utf8").trim();
+      // A failing first run makes the script reset its server, then reset it
+      // again at the end.
+      const run = runFiles(["probe.test.ts#1/2", "probe.test.ts"], {
+        FAIL_ONCE: "1/2",
+        TMUX: `${socket},${pid},0`,
+        TMUX_PANE: "%0",
+      });
+      expect(tmux("has-session", "-t", "outer").exitCode).toBe(0);
+      expect(run.exitCode).toBe(0);
+      expect(run.seen).toEqual(["1/2", "1/2", null]);
+      expect(run.tmuxSeen).toEqual([null, null, null]);
+    } finally {
+      tmux("kill-server");
+      rmSync(outer, { recursive: true, force: true });
+    }
   }, 60_000);
 
   // ci-run-files.sh refuses a part before any file runs exactly when

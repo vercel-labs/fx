@@ -53,6 +53,8 @@ NAMED_FILES = (
     "src/core/session/session_adapter.zig",
     # The session log's owner, a folder the session-log-writer rule allows.
     "src/core/session_manager/api.zig",
+    # The tmux door.
+    "src/ui/tmux_command.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
@@ -129,7 +131,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "tmux-door"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -845,6 +847,66 @@ class StartDoorTests(unittest.TestCase):
         # A ForTest helper, a call on std.testing, a top-level test, the door,
         # and the function the rule names are not production starts.
         for line in (b"run.zig:12:", b"run.zig:15:", b"run.zig:18:", b"process_group.zig:", b"app_entry_runtime.zig:3:"):
+            self.assertNotIn(line, result.stderr)
+
+
+class TmuxDoorTests(unittest.TestCase):
+    """Only src/ui/tmux_command.zig runs tmux (FXC-3256): a unit test that ran
+    tmux itself cleared a live pane's history on the developer's server."""
+
+    def test_a_tmux_call_past_the_door_is_found_in_code_and_tests(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/pane.zig": (
+                    'const std = @import("std");\n'
+                    "fn check(gpa: std.mem.Allocator, io: std.Io) !void {\n"
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" } });\n'
+                    "    const argv = [_][]const u8{\n"
+                    '        "tmux",\n'
+                    '        "clear-history",\n'
+                    "    };\n"
+                    "    _ = argv;\n"
+                    '    const exe = "tmux";\n'
+                    "    _ = exe;\n"
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "tmux kill-server" } });\n'
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/tmux", "ls" } });\n'
+                    "}\n"
+                    'test "the pane clears" {\n'
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });\n'
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });\n'
+                    "}\n"
+                ),
+                # Names that are not a tmux command: a TERM value, a message,
+                # and a test's name.
+                "src/ui/term.zig": (
+                    'const std = @import("std");\n'
+                    'fn inTmux(term: []const u8) bool {\n'
+                    '    return std.mem.startsWith(u8, term, "tmux");\n'
+                    "}\n"
+                    'const note = "tmux can\'t pass clipboard images to fx";\n'
+                    'test "tmux history clear keeps pane modes" {\n'
+                    '    try std.testing.expect(inTmux("tmux"));\n'
+                    "}\n"
+                ),
+                # The door itself.
+                "src/ui/tmux_command.zig": 'const argv = .{ "tmux", "-S", "s" };\n',
+            }
+        )
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (
+            b'src/ui/pane.zig:3:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" } });',
+            b'src/ui/pane.zig:5:         "tmux",',
+            b'src/ui/pane.zig:9:     const exe = "tmux";',
+            b'src/ui/pane.zig:11:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "tmux kill-server" } });',
+            b'src/ui/pane.zig:12:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/tmux", "ls" } });',
+            # In a test too.
+            b'src/ui/pane.zig:15:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });',
+            b'src/ui/pane.zig:16:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });',
+        ):
+            self.assertIn(line, result.stderr)
+        for line in (b"src/ui/term.zig:", b"src/ui/tmux_command.zig:", b"pane.zig:6:"):
             self.assertNotIn(line, result.stderr)
 
 

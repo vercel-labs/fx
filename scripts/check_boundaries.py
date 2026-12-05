@@ -347,6 +347,30 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
         ),
     ),
+    "tmux-door": (
+        Scan(
+            "src",
+            (
+                # tmux as a command's name, the first word of an argv or a
+                # constant that holds it: `.{ "tmux", ...`, `= "tmux";`.
+                r'(?:^|[{,=])\s*"tmux"\s*[,};]',
+                # tmux in a shell command's text, with a flag or a command:
+                # "tmux -L x ls", "tmux kill-server". A message that names
+                # tmux, such as "tmux can't pass images", is not one.
+                r'(?:^|[({,=])\s*"tmux\s+(?:-[A-Za-z]\b|[a-z]+-[a-z]+\b)',
+                # tmux by its path: "/usr/bin/tmux".
+                r'/tmux"',
+            ),
+            "Every tmux command goes through src/ui/tmux_command.zig, which in a test build reaches only a server of "
+            "the test's own, by a socket in the test's tmp folder, and never the default server or the one TMUX names, "
+            "so a test never touches the developer's tmux. Run tmux there:",
+            # Tests too: the test that cleared a live pane's history was one.
+            until_test=False,
+            # The command's name is a string.
+            code_only=False,
+            allowed=("src/ui/tmux_command.zig",),
+        ),
+    ),
     "toolbox": (
         NameFrontDoor(
             "src/core/tooling/toolbox.zig",

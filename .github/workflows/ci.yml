@@ -183,6 +183,9 @@ jobs:
       - name: Check process door boundary
         run: ./scripts/check-process-door-boundary.sh
 
+      - name: Check tmux door boundary
+        run: ./scripts/check-tmux-door-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 
@@ -1766,6 +1769,7 @@ jobs:
             scripts/check-request-door-boundary.sh
             scripts/check-session-log-writer-boundary.sh
             scripts/check-team-readiness-boundary.sh
+            scripts/check-tmux-door-boundary.sh
             scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
