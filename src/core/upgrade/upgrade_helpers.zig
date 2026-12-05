@@ -2,6 +2,8 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
@@ -747,7 +749,7 @@ fn extractChecksumHex(raw: []const u8) ?[]const u8 {
 }
 
 pub fn extractTarGz(alloc: Allocator, archive_path: []const u8, dest_dir: []const u8) !void {
-    const result = std.process.run(alloc, io_mod.getIo(), .{
+    const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "tar", "-xzf", archive_path, "-C", dest_dir },
     }) catch return error.ExtractionFailed;
     defer alloc.free(result.stdout);
@@ -2297,4 +2299,14 @@ test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
     // The roots load is the fetch's first wait, so the cancel always lands in it.
     var fetching = try io.concurrent(fetchTextBounded, .{ &client, alloc, "https://127.0.0.1:1/latest.txt", 64, TransferControl{} });
     try std.testing.expectError(error.Cancelled, fetching.cancel(io));
+}
+
+test "the archive extract holds at the process door once a close saved" {
+    const Extract = struct {
+        fn run() void {
+            // Only whether the start held counts; the archive is missing.
+            extractTarGz(std.testing.allocator, "/nonexistent/fx-test.tar.gz", "/nonexistent/fx-test") catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Extract.run, .{}));
 }
