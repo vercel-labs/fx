@@ -1102,8 +1102,8 @@ test "a continued paste's trace counts the bytes its owner holds" {
     debug_trace.shutdown();
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.indexOf(u8, trace, "paste continued owner=decision_prompt bytes=2 ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, trace, "paste continued owner=composer bytes=3 ") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "paste continued owner=decision_prompt bytes=2 ") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "paste continued owner=composer bytes=3 ") != null);
 }
 
 test "traced reset reports dropped captures and clears only paste state" {
