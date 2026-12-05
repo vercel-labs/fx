@@ -93,11 +93,6 @@ pub const Token = struct {
     end: usize,
 };
 
-/// Returns true when a command grant should preserve the full command text.
-fn command_requires_literal_pattern(token: []const u8) bool {
-    return command_hides_base_token(token);
-}
-
 fn command_hides_base_token(token: []const u8) bool {
     return is_shell_command(token) or
         is_delegating_command(token) or
@@ -563,7 +558,7 @@ fn ansiCQuoteEnd(input: []const u8, start: usize) ?usize {
     return null;
 }
 
-pub fn is_env_assignment(token: []const u8) bool {
+fn is_env_assignment(token: []const u8) bool {
     const eq = std.mem.findScalar(u8, token, '=') orelse return false;
     if (eq == 0) return false;
     return is_env_name(token[0..eq]);
@@ -938,15 +933,15 @@ fn is_ascii_digit(ch: u8) bool {
     return ch >= '0' and ch <= '9';
 }
 
-test "literal pattern predicate covers delegated and privileged commands" {
-    try std.testing.expect(command_requires_literal_pattern("bash"));
-    try std.testing.expect(command_requires_literal_pattern("cmd"));
-    try std.testing.expect(command_requires_literal_pattern("env"));
-    try std.testing.expect(command_requires_literal_pattern("nice"));
-    try std.testing.expect(command_requires_literal_pattern("sudo"));
-    try std.testing.expect(command_requires_literal_pattern("doas"));
-    try std.testing.expect(command_requires_literal_pattern("su"));
-    try std.testing.expect(!command_requires_literal_pattern("grep"));
+test "shell, delegating, and privilege commands hide the base command" {
+    try std.testing.expect(command_hides_base_token("bash"));
+    try std.testing.expect(command_hides_base_token("cmd"));
+    try std.testing.expect(command_hides_base_token("env"));
+    try std.testing.expect(command_hides_base_token("nice"));
+    try std.testing.expect(command_hides_base_token("sudo"));
+    try std.testing.expect(command_hides_base_token("doas"));
+    try std.testing.expect(command_hides_base_token("su"));
+    try std.testing.expect(!command_hides_base_token("grep"));
 }
 
 test "analysis command tail leaves bare command unchanged" {

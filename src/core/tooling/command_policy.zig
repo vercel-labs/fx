@@ -2,14 +2,14 @@ const std = @import("std");
 const command_classification = @import("../shell_command/command_classification.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
-pub const DestructiveEffect = enum {
+const DestructiveEffect = enum {
     discard_version_control_state,
     remove_files,
 };
 
 /// Returns a destructive effect only when it appears at an executed command
 /// position. Unknown wrappers and quoted or argument text remain unresolved.
-pub fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
+fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
     var buffer: [max_joined_command_bytes]u8 = undefined;
     for (analysisTails(joinLineContinuations(command, &buffer))) |analysis| {
         if (destructive_effect_in_analysis(analysis)) |effect| return effect;
@@ -74,7 +74,7 @@ fn safer_alternative_for_risk(risk: DestructiveEffect) []const u8 {
 }
 
 /// Returns an informational annotation for non-error non-zero exit codes.
-pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
+fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
     if (exit_code == 0) return null;
 
     var buffer: [max_joined_command_bytes]u8 = undefined;
