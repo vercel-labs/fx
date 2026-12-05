@@ -109,7 +109,9 @@ pub fn buildRequest(
     if (out.written().len == items_start) out.shrinkRetainingCapacity(developer_end);
     try writer.writeByte(']');
 
-    _ = try responses_protocol.writeTools(writer, alloc, request.tools);
+    // The projected selection has already applied the session's tool policy.
+    const web_search = request.tool_choice != .none and hasHostedWebSearch(request.tools);
+    _ = try responses_protocol.writeToolsWithWebSearch(writer, alloc, request.tools, web_search);
     try writer.writeAll(",\"tool_choice\":");
     try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
     try writer.writeAll(",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
@@ -140,6 +142,16 @@ pub fn buildRequest(
     // the public Responses API max_output_tokens parameter.
     try writer.writeByte('}');
     return out.toOwnedSlice();
+}
+
+fn hasHostedWebSearch(tools: stream_provider.ToolSelection) bool {
+    const name = "web_search";
+    const registered = tools.registry.lookup(name) orelse return false;
+    if (!registered.provider_executed or tools.advertisedFunction(name) != null) return false;
+    for (tools.advertised_names) |advertised| {
+        if (std.mem.eql(u8, advertised, name)) return true;
+    }
+    return false;
 }
 
 fn buildRequestForProvider(
@@ -425,6 +437,7 @@ fn consumeSse(
     conversation: tool_call_ids.Conversation,
 ) !types.ModelCompletion {
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
+    reducer.codex_web_search = true;
     defer reducer.deinit(alloc);
     var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
     defer sse.deinit(alloc);
@@ -1148,4 +1161,77 @@ test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
     });
     defer alloc.free(body_with);
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+test "OpenAI Codex web search serializes only when projected and enabled" {
+    const builtins = @import("../builtins/tools.zig");
+    const cases = [_]struct { projected: bool, choice: types.ToolChoice, function: bool, expected: bool }{
+        .{ .projected = true, .choice = .auto, .function = false, .expected = true },
+        .{ .projected = true, .choice = .auto, .function = true, .expected = true },
+        .{ .projected = false, .choice = .auto, .function = true, .expected = false },
+        .{ .projected = true, .choice = .none, .function = false, .expected = false },
+    };
+    for (cases) |case| {
+        const body = try buildRequest(std.testing.allocator, .{
+            .model = "gpt-5.4",
+            .messages = &.{.{ .role = .user, .content = "Search the web." }},
+            .tools = .{
+                .registry = builtins.advertisement_set.registry,
+                .advertised_names = if (case.projected) &.{"web_search"} else &.{},
+                .additional_functions = if (case.function) &.{.{ .name = "read_file", .description = "Read", .input_schema = .{} }} else &.{},
+            },
+            .tool_choice = case.choice,
+            .provider_options = .{},
+        });
+        defer std.testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+        defer parsed.deinit();
+        const tools = if (parsed.value.object.get("tools")) |value| value.array.items else &.{};
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.expected)) + @as(usize, @intFromBool(case.function)), tools.len);
+        if (case.expected) try std.testing.expectEqualStrings("web_search", tools[0].object.get("type").?.string);
+        if (case.function) try std.testing.expectEqualStrings("function", tools[tools.len - 1].object.get("type").?.string);
+    }
+}
+
+test "OpenAI Codex web search shows safe citations and records a provider tool call" {
+    const sse_text =
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","status":"completed","id":"ws_1","action":{"type":"search","query":"example"}}}
+        \\
+        \\data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Search answer."}
+        \\
+        \\data: {"type":"response.output_text.annotation.added","output_index":1,"content_index":0,"annotation":{"type":"url_citation","url":"https://example.com/first"}}
+        \\
+        \\data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","status":"completed","id":"ws_1"},{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Search answer.","annotations":[{"type":"url_citation","url":"https://example.com/first"},{"type":"url_citation","url":"https://example.org/second"},{"type":"url_citation","url":"javascript:bad()"},{"type":"url_citation","url":"https://example.net/>"}]}]}]}}
+        \\
+        \\
+    ;
+    const completion = try consumeOpenAICodexTestSse(sse_text, .{});
+    defer freeOpenAICodexTestCompletion(completion);
+    try std.testing.expectEqualStrings("Search answer.\n\nSources:\n- [Source 1](<https://example.com/first>)\n- [Source 2](<https://example.org/second>)", completion.content.?);
+    try std.testing.expectEqual(@as(usize, 1), completion.tool_calls.len);
+    const search = completion.tool_calls[0];
+    try std.testing.expectEqual(types.ToolExecutionProvenance.provider_executed, search.provenance);
+    try std.testing.expectEqualStrings("web_search", search.name);
+    try std.testing.expectEqualStrings("ws_1", search.id);
+    try std.testing.expectEqualStrings("{\"query\":\"example\"}", search.arguments_json);
+    try std.testing.expect(search.provider_result != null);
+    try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
+    const replay = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, completion.provider_state_json.?, .{});
+    defer replay.deinit();
+    try std.testing.expectEqual(completion.content.?.len, @as(usize, @intCast(replay.value.array.items[0].object.get("length").?.integer)));
+
+    const history = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-6-luna",
+        .messages = &.{
+            .{ .role = .assistant, .tool_calls = completion.tool_calls },
+            .{ .role = .tool, .tool_call_id = search.id, .tool_name = search.name, .content = search.provider_result },
+            .{ .role = .assistant, .content = completion.content },
+            .{ .role = .user, .content = "Follow up." },
+        },
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(history);
+    try std.testing.expect(std.mem.find(u8, history, "function_call") == null);
+    try std.testing.expect(std.mem.find(u8, history, "Search answer.") != null);
 }

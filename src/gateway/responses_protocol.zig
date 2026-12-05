@@ -8,6 +8,8 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const collections = @import("../core/shared/collections.zig");
+const hosted_web_search_name = "web_search";
 const served_model = @import("../core/config/served_model.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
@@ -66,6 +68,16 @@ pub fn writeInput(
     }
     for (messages) |message| {
         if (message.role == .assistant) try validateReplayMessage(scratch_alloc, message, limits);
+    }
+    var hosted_search_ids: collections.StringArrayMap(void) = .empty;
+    defer hosted_search_ids.deinit(scratch_alloc);
+    for (messages) |message| {
+        if (message.role != .assistant) continue;
+        for (message.tool_calls) |call| {
+            if (call.provenance == .provider_executed and std.mem.eql(u8, call.name, hosted_web_search_name)) {
+                try hosted_search_ids.put(scratch_alloc, call.id, {});
+            }
+        }
     }
     var ids = try tool_call_ids.Projection.init(scratch_alloc, messages);
     defer ids.deinit(scratch_alloc);
@@ -147,6 +159,8 @@ pub fn writeInput(
                     if (tail.len > 2 or !std.mem.startsWith(u8, "\n\n", tail)) return error.InvalidProviderState;
                 } else if (content.len > 0) try write_assistant_text(writer, &first, content, legacy_phase);
                 for (message.tool_calls) |call| {
+                    // A hosted search is transcript evidence, not a local function call.
+                    if (call.provenance == .provider_executed and hosted_search_ids.contains(call.id)) continue;
                     try writeComma(writer, &first);
                     try writer.writeAll("{\"type\":\"function_call\",\"call_id\":");
                     try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
@@ -158,6 +172,7 @@ pub fn writeInput(
                 }
             },
             .tool => {
+                if (hosted_search_ids.contains(message.tool_call_id orelse "")) continue;
                 try writeComma(writer, &first);
                 try writer.writeAll("{\"type\":\"function_call_output\",\"call_id\":");
                 try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
@@ -635,10 +650,23 @@ pub fn writeTools(
     alloc: std.mem.Allocator,
     tools: stream_provider.ToolSelection,
 ) !usize {
+    return writeToolsWithWebSearch(writer, alloc, tools, false);
+}
+
+pub fn writeToolsWithWebSearch(
+    writer: *std.Io.Writer,
+    alloc: std.mem.Allocator,
+    tools: stream_provider.ToolSelection,
+    web_search: bool,
+) !usize {
     var count: usize = 0;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll(",\"tools\":[");
+    if (web_search) {
+        try out.writer.writeAll("{\"type\":\"web_search\"}");
+        count += 1;
+    }
 
     for (tools.advertised_names) |name| {
         const tool = tools.advertisedFunction(name) orelse continue;
@@ -709,6 +737,7 @@ const ToolAccumulator = struct {
     item_id: ?[]u8 = null,
     arguments: std.ArrayList(u8) = .empty,
     arguments_finalized: bool = false,
+    web_search: ?enum { completed, failed } = null,
 
     fn deinit(self: *ToolAccumulator, alloc: std.mem.Allocator) void {
         alloc.free(self.id);
@@ -864,6 +893,11 @@ pub const Reducer = struct {
         json: ?[]u8,
     };
 
+    const max_web_citations = 16;
+    const max_citation_url_bytes = 2048;
+
+    codex_web_search: bool = false,
+    web_citations: std.ArrayList([]const u8) = .empty,
     content: std.ArrayList(u8) = .empty,
     message_items: std.ArrayList(MessageItem) = .empty,
     reasoning_items: std.ArrayList(ReasoningItem) = .empty,
@@ -896,6 +930,8 @@ pub const Reducer = struct {
 
     pub fn deinit(self: *Reducer, alloc: std.mem.Allocator) void {
         self.call_ids.deinit();
+        for (self.web_citations.items) |url| alloc.free(url);
+        self.web_citations.deinit(alloc);
         self.content.deinit(alloc);
         self.message_items.deinit(alloc);
         self.text_parts.deinit(alloc);
@@ -1003,6 +1039,8 @@ pub const Reducer = struct {
                 .text = stringField(parsed.value.object, if (refusal) "refusal" else "text") orelse return error.InvalidEvent,
                 .mode = .final,
             }, callbacks, content_capture_limit, limits);
+        } else if (std.mem.eql(u8, event_type, "response.output_text.annotation.added")) {
+            if (self.codex_web_search) try self.collect_web_citation(alloc, parsed.value.object.get("annotation") orelse .null);
         } else if (std.mem.eql(u8, event_type, "response.content_part.done")) {
             const part = parsed.value.object.get("part") orelse return error.InvalidEvent;
             if (part != .object) return error.InvalidEvent;
@@ -1043,6 +1081,8 @@ pub const Reducer = struct {
                 try self.reconcile_reasoning(alloc, output_index, item.object, .completed, limits);
             } else if (std.mem.eql(u8, item_type, "message")) {
                 try self.finalize_text_message(alloc, output_index, item.object, callbacks, cancel_flag, content_capture_limit, limits);
+            } else if (self.codex_web_search and std.mem.eql(u8, item_type, "web_search_call")) {
+                try self.reconcile_web_search(alloc, output_index, item.object, callbacks, limits);
             } else {
                 try self.check_output_kind(output_index, .unknown);
             }
@@ -1071,17 +1111,22 @@ pub const Reducer = struct {
                         try self.reconcile_reasoning(alloc, index, item.object, .completed, limits);
                     } else if (std.mem.eql(u8, item_type, "message")) {
                         try self.finalize_text_message(alloc, index, item.object, callbacks, cancel_flag, content_capture_limit, limits);
+                    } else if (self.codex_web_search and std.mem.eql(u8, item_type, "web_search_call")) {
+                        try self.reconcile_web_search(alloc, index, item.object, callbacks, limits);
                     } else {
                         try self.check_output_kind(index, .unknown);
                     }
                 }
             }
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            if (status == .completed) try self.append_web_citations(alloc, callbacks, content_capture_limit, limits);
             self.terminal_seen = true;
             self.finish_reason = finishReason(
                 status,
                 response_value.object,
-                self.tools.items.len > 0,
+                for (self.tools.items) |tool| {
+                    if (tool.web_search == null) break true;
+                } else self.content.items.len == 0 and self.tools.items.len > 0,
             );
             // An incomplete response with no known reason, or a cancelled
             // one, failed without saying why, and fx resends it.
@@ -1107,8 +1152,11 @@ pub const Reducer = struct {
         return false;
     }
 
-    fn check_output_kind(self: *const Reducer, output_index: i64, kind: enum { function_call, reasoning, message, unknown }) error{ResponsesOutputItemConflict}!void {
-        if (kind != .function_call and findTool(self.tools.items, output_index) != null) return error.ResponsesOutputItemConflict;
+    fn check_output_kind(self: *const Reducer, output_index: i64, kind: enum { function_call, web_search, reasoning, message, unknown }) error{ResponsesOutputItemConflict}!void {
+        if (findTool(self.tools.items, output_index)) |index| {
+            const expected: @TypeOf(kind) = if (self.tools.items[index].web_search == null) .function_call else .web_search;
+            if (kind != expected) return error.ResponsesOutputItemConflict;
+        }
         if (kind != .reasoning) for (self.reasoning_items.items) |item| {
             if (item.output_index == output_index) return error.ResponsesOutputItemConflict;
         };
@@ -1253,6 +1301,46 @@ pub const Reducer = struct {
         if (suffix.len != 0) callbacks.on_content(callbacks.context, suffix);
     }
 
+    fn collect_web_citation(self: *Reducer, alloc: std.mem.Allocator, annotation: std.json.Value) !void {
+        if (self.web_citations.items.len == max_web_citations or annotation != .object) return;
+        const kind = stringField(annotation.object, "type") orelse return;
+        if (!std.mem.eql(u8, kind, "url_citation")) return;
+        const url = stringField(annotation.object, "url") orelse return;
+        if (url.len > max_citation_url_bytes) return;
+        // Angle-bracket Markdown destinations cannot contain whitespace or these delimiters.
+        for (url) |byte| if (byte <= ' ' or byte >= 0x7f or byte == '<' or byte == '>' or byte == '\\') return;
+        if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return;
+        const uri = std.Uri.parse(url) catch return;
+        if (uri.host == null or uri.user != null or uri.password != null) return;
+        for (self.web_citations.items) |prior| if (std.mem.eql(u8, prior, url)) return;
+        const owned = try alloc.dupe(u8, url);
+        errdefer alloc.free(owned);
+        try self.web_citations.append(alloc, owned);
+    }
+
+    fn append_web_citations(self: *Reducer, alloc: std.mem.Allocator, callbacks: StreamCallbacks, capture_limit: ?usize, limits: StreamLimits) !void {
+        if (self.web_citations.items.len == 0) return;
+        const last = self.last_text_key orelse return;
+        for (self.message_items.items) |*message| {
+            if (message.output_index != last.output_index) continue;
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try out.writer.writeAll("\n\nSources:");
+            for (self.web_citations.items, 1..) |url, index| {
+                try out.writer.print("\n- [Source {d}](<{s}>)", .{ index, url });
+            }
+            const links = out.written();
+            if (links.len > limits.aggregate_bytes -| self.text_bytes) return;
+            const before = self.content.items.len;
+            if (capture_limit == null or links.len <= capture_limit.? -| before) {
+                try self.content.appendSlice(alloc, links);
+                message.length += links.len;
+            }
+            callbacks.on_content(callbacks.context, links);
+            return;
+        }
+    }
+
     fn finalize_text_part(
         self: *Reducer,
         alloc: std.mem.Allocator,
@@ -1266,6 +1354,13 @@ pub const Reducer = struct {
         const kind = stringField(fields, "type") orelse return error.InvalidEvent;
         const refusal = std.mem.eql(u8, kind, "refusal");
         if (!refusal and !std.mem.eql(u8, kind, "output_text")) return;
+        if (self.codex_web_search and !refusal) {
+            const annotations = fields.get("annotations") orelse .null;
+            if (annotations == .array) for (annotations.array.items) |annotation| {
+                if (self.web_citations.items.len == max_web_citations) break;
+                try self.collect_web_citation(alloc, annotation);
+            };
+        }
         try self.accept_text(alloc, .{
             .key = key,
             .kind = if (refusal) .refusal else .text,
@@ -1296,6 +1391,36 @@ pub const Reducer = struct {
                 .output_index = output_index,
                 .content_index = std.math.cast(i64, content_index) orelse return error.ResourceLimitExceeded,
             }, identity, part.object, callbacks, capture_limit, limits);
+        }
+    }
+
+    fn reconcile_web_search(self: *Reducer, alloc: std.mem.Allocator, output_index: i64, fields: std.json.ObjectMap, callbacks: StreamCallbacks, limits: StreamLimits) !void {
+        try self.check_output_kind(output_index, .web_search);
+        const status = stringField(fields, "status") orelse return;
+        const failed = std.mem.eql(u8, status, "failed");
+        if (!failed and !std.mem.eql(u8, status, "completed")) return;
+        const item_id = stringField(fields, "id") orelse return;
+        if (item_id.len == 0 or item_id.len > limits.tool_identity_bytes) return;
+        if (findTool(self.tools.items, output_index)) |index| {
+            const tool = &self.tools.items[index];
+            if (!std.mem.eql(u8, tool.item_id.?, item_id) or (tool.web_search.? == .failed) != failed) return error.ResponsesToolCallConflict;
+            return;
+        }
+        const id = try self.call_ids.assign(item_id);
+        try appendTool(alloc, &self.tools, output_index, null, id, hosted_web_search_name, limits);
+        const tool = &self.tools.items[self.tools.items.len - 1];
+        tool.web_search = if (failed) .failed else .completed;
+        tool.item_id = try alloc.dupe(u8, item_id);
+        const action = fields.get("action") orelse .null;
+        const label = if (action == .object) stringField(action.object, "query") orelse stringField(action.object, "url") else null;
+        const bounded_label = if (label) |value| if (value.len <= 2048) value else null else null;
+        if (bounded_label) |value| {
+            const arguments = try std.json.Stringify.valueAlloc(alloc, .{ .query = value }, .{});
+            defer alloc.free(arguments);
+            if (arguments.len <= limits.tool_arguments_bytes) try tool.arguments.appendSlice(alloc, arguments);
+        }
+        if (callbacks.on_tool_start) |start| {
+            start(callbacks.context, tool.id, tool.name, bounded_label, if (tool.arguments.items.len > 0) tool.arguments.items else "{}");
         }
     }
 
@@ -1383,12 +1508,18 @@ pub const Reducer = struct {
                 try alloc.dupe(u8, "{}");
             tool.arguments = .empty;
             errdefer alloc.free(arguments);
-            const provisional_id = try self.restore_sent_again(tool, arguments);
+            const provisional_id = if (tool.web_search == null) try self.restore_sent_again(tool, arguments) else null;
+            const provider_result = if (tool.web_search) |status| try alloc.dupe(u8, switch (status) {
+                .completed => "Web search completed by OpenAI.",
+                .failed => "Tool web_search failed: OpenAI reported a search failure.",
+            }) else null;
             owned_tools[index] = .{
                 .id = tool.id,
                 .name = tool.name,
                 .arguments_json = arguments,
                 .provisional_id = provisional_id,
+                .provenance = if (tool.web_search != null) .provider_executed else .fx_local,
+                .provider_result = provider_result,
             };
             tool.id = &.{};
             tool.name = &.{};

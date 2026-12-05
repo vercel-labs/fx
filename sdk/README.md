@@ -281,7 +281,7 @@ Validate the input and authorize the action inside `execute`. libfx orders the c
 
 On the native backend, calls to idempotent tools from one model response run at the same time, up to 16 at once. A tool that isn't idempotent runs alone, and so does one marked `writes: true`. Mark a tool `writes: false` to let it overlap with others anyway. On WebAssembly, calls run one after another.
 
-`tools` can also be an object keyed by tool name. Add `{ name: "web_search", providerExecuted: true }` for AI Gateway's web search, which runs at the provider instead of in your code.
+`tools` can also be an object keyed by tool name. Add `{ name: "web_search", providerExecuted: true }` to let a supported model search the web through AI Gateway or a ChatGPT plan (`provider: "codex"`). The provider runs the search instead of your code.
 
 ### MCP and skills
 
