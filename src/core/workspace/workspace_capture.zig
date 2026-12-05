@@ -1,5 +1,6 @@
 //! Pure workspace capture policy. No filesystem, process or session I/O.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const repo_path = @import("../shared/repo_path.zig");
 
@@ -78,7 +79,7 @@ pub fn select(alloc: Allocator, candidates: []const Candidate, previous: []const
     defer keep.deinit(alloc);
     var remove: std.ArrayList([]const u8) = .empty;
     defer remove.deinit(alloc);
-    var excluded: std.ArrayList(Exclusion) = .empty;
+    var excluded: collections.List(Exclusion) = .empty;
     defer excluded.deinit(alloc);
     // When the limit binds, untracked files outside dependency and build
     // folders take the places first, in path order, and files inside such
