@@ -8389,11 +8389,14 @@ fn processQueuedPromptInner(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     lifecycle: LifecycleContext,
-    config: Config,
+    config_in: Config,
     borrowed_job: QueuedPrompt,
     finalization: *TurnFinalizationGuard,
     agent: *runtime_agent.Agent,
 ) !void {
+    // The turn's own copy: a launch effort that the model does not list
+    // changes its effort when it starts.
+    var config = config_in;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
@@ -8523,6 +8526,37 @@ fn processQueuedPromptInner(
 
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
+
+    // The one point where a turn starts: a launch effort meets the model's
+    // levels here, before the turn's first request, whatever started the
+    // turn. Text typed into a running turn joins it and never comes here.
+    if (config.effort_if_unlisted) |if_unlisted| launch_effort: {
+        const read_fn = deps.read_capabilities_for_launch_effort orelse break :launch_effort;
+        const read = read: while (true) {
+            break :read read_fn(deps.ctx, job.model) catch |err| {
+                if (err != error.Cancelled) return err;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :read;
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
+                return;
+            };
+        };
+        const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, config.effort, job.model);
+        debug_trace.logf("effort", "launch effort checked effort={s} verdict={t} turn_effort={s}", .{
+            config.effort.label(),
+            std.meta.activeTag(verdict),
+            if (verdict == .unlisted) if_unlisted.label() else config.effort.label(),
+        });
+        if (verdict == .unlisted) {
+            config.effort = if_unlisted;
+            if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
+                .topic = "effort",
+                .tone = .warning,
+                .body = try model_capabilities.unlistedEffortNotice(arena, verdict.unlisted, if_unlisted),
+            });
+        }
+        config.effort_if_unlisted = null;
+        if (deps.settle_launch_effort) |settle| settle(deps.ctx, config.effort);
+    }
 
     const vision_fallback_available = config.provider_capabilities.vision_fallback and
         deps.tool_registry.lookup("vision") != null;

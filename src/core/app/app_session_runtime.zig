@@ -670,7 +670,6 @@ pub fn Runtime(comptime App: type) type {
                     try app.alloc.dupe(u8, selected_model);
             }
             agent.session_persistence.process_effort_override = effort_process_override;
-            agent.session_persistence.process_effort_checked = false;
             agent.session_persistence.process_fast_override = fast_process_override;
             agent.session_persistence.process_ultrafast_override = ultrafast_process_override;
             agent.session_persistence.process_provider_override = provider_process_override;
@@ -7274,7 +7273,12 @@ pub fn Runtime(comptime App: type) type {
                 effective_fast_mode
             else
                 fast_mode_model_bound;
-            agent.worker.syncQueuedPromptEffort(effective_effort);
+            // The first turn checks a launch effort against this session's
+            // model, and runs at the session's own when the model does not
+            // list it.
+            if (agent.session_persistence.process_effort_override) |launch| {
+                agent.worker.syncQueuedPromptLaunchEffort(launch, preferences.effort);
+            } else agent.worker.syncQueuedPromptEffort(effective_effort);
             agent.worker.syncQueuedPromptFastMode(effective_fast_mode);
             agent.worker.syncQueuedPromptUltrafastMode(effective_ultrafast_mode);
         }
@@ -7608,6 +7612,10 @@ const FakeWorker = struct {
     ) !void {
         self.model.clearRetainingCapacity();
         try self.model.appendSlice(alloc, model);
+    }
+
+    fn syncQueuedPromptLaunchEffort(self: *FakeWorker, effort: types.ReasoningEffort, _: types.ReasoningEffort) void {
+        self.effort = effort;
     }
 
     fn syncQueuedPromptEffort(

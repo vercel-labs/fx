@@ -82,6 +82,11 @@ async function launch(options: {
   args?: string;
   /// The profile's settings.json before fx starts, such as a saved effort.
   settings?: Record<string, unknown>;
+  /// Answers the catalog request in place of `catalog`, such as one held.
+  models?: () => typeof catalog | Response | Promise<typeof catalog | Response>;
+  /// Waits for the catalog before the first prompt; true unless set.
+  awaitCatalog?: boolean;
+  traceScopes?: string;
 } = {}): Promise<Shell> {
   const root = mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
   roots.push(root);
@@ -96,9 +101,10 @@ async function launch(options: {
   }
   let catalogServed = 0;
   const gateway = startDynamicFakeGateway(options.respond ?? (() => fakeGatewayFinalText("ANSWER")), {
-    models: () => {
+    models: async () => {
+      const answer = options.models ? await options.models() : options.catalog ?? catalog;
       catalogServed += 1;
-      return options.catalog ?? catalog;
+      return answer;
     },
   });
   const tape = join(root, "session.fxtape");
@@ -126,11 +132,12 @@ async function launch(options: {
       FX_RECORD: tape,
       FX_RECORD_INPUT: "1",
       FX_TRACE_LOG: trace,
-      FX_TRACE_SCOPES: "input",
+      FX_TRACE_SCOPES: options.traceScopes ?? "input",
     },
   });
   shell = { session, gateway, root, home, tape, trace, stderrPath };
   await session.waitForComposer(10_000);
+  if (options.awaitCatalog === false) return shell;
   await session.waitForPane(() => catalogServed > 0, 10_000);
   // The shell adopts the served catalog on its next loop turn.
   await Bun.sleep(300);
@@ -360,23 +367,80 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
-// The catalog loads after the first frame, so the launch `--effort` meets the
-// model's levels at the first prompt rather than at launch.
-test.skipIf(!tmuxAvailable())("a launch --effort the model does not list keeps the first prompt in the composer, says so, and sends nothing", async () => {
-  const threeLevels = [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
-  const current = await launch({ args: "--effort xhigh", catalog: threeLevels, width: 220 });
-  const { session, gateway } = current;
-  await session.sendText("first question");
-  await session.waitForText(`Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). The next prompt uses the model's default effort.`, 5_000);
-  expect(gateway.requests).toHaveLength(0);
+const threeLevels = () => [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
+const unlistedNotice = `Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). fx uses the model's default effort instead.`;
+const requestEffort = (current: Shell, prompt: string) =>
+  current.gateway.requests
+    .filter((request) => request.body.includes(prompt))
+    .map((request) => (JSON.parse(request.body) as { reasoning?: string }).reasoning ?? "default");
 
-  // The prompt stayed in the composer; Enter sends it at the session's effort.
-  await session.sendKeys("Enter");
+// A launch `--effort` meets the model's levels where the turn starts, before
+// its first request: an unlisted one never holds the prompt.
+test.skipIf(!tmuxAvailable())("a launch --effort the model does not list sends the first prompt at once at the session's effort, and says so once", async () => {
+  const current = await launch({ args: "--effort xhigh", catalog: threeLevels(), width: 220, traceScopes: "input,effort" });
+  const { session } = current;
+  await session.sendText("first question");
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForText(unlistedNotice, 5_000);
+  await session.waitForComposer(10_000);
+  expect(requestEffort(current, "first question")).toEqual(["default"]);
+
+  // The next turns run at the session's effort with no second notice.
+  await session.sendText("second question");
+  await session.waitForPane(() => current.gateway.requests.some((request) => request.body.includes("second question")), 10_000);
+  await session.waitForComposer(10_000);
+  expect(requestEffort(current, "second question")).toEqual(["default"]);
+  expect(count(await session.captureFullScrollback(), "is not available for model")).toBe(1);
+  expect(readFileSync(current.trace, "utf8")).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is still loading, so the first prompt meets the check", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let asked = false;
+  const current = await launch({
+    args: "--effort xhigh",
+    width: 220,
+    awaitCatalog: false,
+    traceScopes: "input,effort,catalog",
+    models: async () => {
+      asked = true;
+      await held;
+      return threeLevels();
+    },
+  });
+  const { session } = current;
+  await session.waitForPane(() => asked, 10_000);
+  await session.sendText("first question");
+  // The turn waits for the catalog, so no request has gone out.
+  await session.waitForPane(() => existsSync(current.trace) && readFileSync(current.trace, "utf8").includes("launch effort catalog wait begin"), 10_000);
+  expect(requestEffort(current, "first question")).toEqual([]);
+  release();
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  await session.waitForText(unlistedNotice, 5_000);
+  expect(requestEffort(current, "first question")).toEqual(["default"]);
+  expect(readFileSync(current.trace, "utf8")).toMatch(/launch effort catalog wait outcome=ready waited_ms=\d+/);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a launch --effort stands when the catalog cannot be read", async () => {
+  const current = await launch({
+    args: "--effort xhigh",
+    width: 220,
+    traceScopes: "input,effort,catalog",
+    models: () => new Response("down", { status: 500 }),
+  });
+  const { session } = current;
+  await session.sendText("first question");
   await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
   await session.waitForComposer(10_000);
-  expect(gateway.requests).toHaveLength(1);
-  expect(gateway.requests[0]!.body).toContain("first question");
-  expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("reasoning");
+  expect(await session.captureFullScrollback()).not.toContain("is not available for model");
+  const trace = readFileSync(current.trace, "utf8");
+  expect(trace).toContain("launch effort catalog wait outcome=failed");
+  expect(trace).toContain("launch effort checked effort=xhigh verdict=catalog_unread turn_effort=xhigh");
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -384,8 +448,7 @@ test.skipIf(!tmuxAvailable())("a launch --effort the model does not list keeps t
 // The person's latest choice wins: an /effort before the first prompt
 // replaces a launch --effort, so the launch's is not checked or used.
 test.skipIf(!tmuxAvailable())("an /effort before the first prompt replaces an unlisted launch --effort, and the prompt goes out with it", async () => {
-  const threeLevels = [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
-  const current = await launch({ args: "--effort xhigh", catalog: threeLevels, width: 220 });
+  const current = await launch({ args: "--effort xhigh", catalog: threeLevels(), width: 220 });
   const { session, gateway } = current;
   await session.sendText("/effort low");
   await session.waitForText("Reasoning effort set to low", 10_000);

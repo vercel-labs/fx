@@ -364,9 +364,9 @@ pub fn effectiveEffortIn(listed: []const types.ReasoningEffort, wish: types.Reas
 /// Why an effort the person chose for this run cannot be sent to `model` as
 /// chosen, or null when the model lists it. A saved effort that the model
 /// does not list runs at the nearest listed level (`effectiveEffort`); one
-/// the person just named would change without a word, so fx acp and fx ask
-/// refuse such an `--effort` with this text. Caller owns the returned text.
-pub fn chosenEffortRejection(
+/// the person just named would change without a word, so every host says
+/// so with this text (`effortVerdict`). Caller owns the returned text.
+fn chosenEffortRejection(
     alloc: std.mem.Allocator,
     capabilities: Capabilities,
     effort: types.ReasoningEffort,
@@ -390,6 +390,67 @@ pub fn chosenEffortRejection(
         "Reasoning effort \"{s}\" is not available for model \"{f}\" (available: {s})",
         .{ effort.label(), text_utils.terminalSafe(model), set.items },
     );
+}
+
+/// What a model's levels say about an effort the person chose for a run.
+/// Every host decides with `effortVerdict` and applies its own rule to the
+/// answer: fx ask refuses the run, fx acp refuses the request that set the
+/// effort, and the terminal runs the turn at the session's own effort.
+pub const EffortVerdict = union(enum) {
+    /// The model lists it, or it is the default.
+    listed,
+    /// The model's catalog could not be read, so nothing names its levels,
+    /// and the effort stands; the request fits it as it fits a saved effort.
+    catalog_unread,
+    /// The model does not list it: why, safe for a terminal. Owned.
+    unlisted: []u8,
+
+    pub fn deinit(self: EffortVerdict, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .unlisted => |reason| alloc.free(reason),
+            .listed, .catalog_unread => {},
+        }
+    }
+};
+
+/// A model's capabilities, and whether they came from its catalog.
+pub const CatalogRead = struct {
+    capabilities: Capabilities,
+    catalog_read: bool,
+};
+
+/// The one decision on an effort the person chose: `catalog_read` says
+/// whether `capabilities` came from the model's catalog, or only from what
+/// fx knows without it.
+pub fn effortVerdict(
+    alloc: std.mem.Allocator,
+    capabilities: Capabilities,
+    catalog_read: bool,
+    effort: types.ReasoningEffort,
+    model: []const u8,
+) std.mem.Allocator.Error!EffortVerdict {
+    if (reasoningEffortSupported(capabilities, effort)) return .listed;
+    if (!catalog_read) return .catalog_unread;
+    return .{ .unlisted = (try chosenEffortRejection(alloc, capabilities, effort, model)).? };
+}
+
+test "effortVerdict lists, refuses with a terminal-safe reason, or lets the effort stand when the catalog was not read" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{ .reasoning_efforts = .fromSlice(&.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") }) };
+    try std.testing.expectEqual(EffortVerdict.listed, try effortVerdict(alloc, capabilities, true, .literal("high"), "m"));
+    try std.testing.expectEqual(EffortVerdict.listed, try effortVerdict(alloc, capabilities, false, .auto, "m"));
+    try std.testing.expectEqual(EffortVerdict.catalog_unread, try effortVerdict(alloc, capabilities, false, .literal("xhigh"), "m"));
+    const refused = try effortVerdict(alloc, capabilities, true, .literal("xhigh"), "openai/\x1b[31mred");
+    defer refused.deinit(alloc);
+    try std.testing.expect(std.mem.findScalar(u8, refused.unlisted, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, refused.unlisted, "(available: low, high)") != null);
+}
+
+/// The notice for a launch effort that the model does not list: why, from
+/// `effortVerdict`, and the effort fx uses instead. Caller owns it.
+pub fn unlistedEffortNotice(alloc: std.mem.Allocator, reason: []const u8, used: types.ReasoningEffort) std.mem.Allocator.Error![]u8 {
+    if (used.isDefault()) return alloc.print("{s}. fx uses the model's default effort instead.", .{reason});
+    return alloc.print("{s}. fx uses {s} instead.", .{ reason, used.displayLabel() });
 }
 
 pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) types.ReasoningEffort {

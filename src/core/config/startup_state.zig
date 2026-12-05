@@ -93,6 +93,10 @@ pub const StartupState = struct {
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     effort: types.ReasoningEffort = .auto,
+    /// The effort a turn uses instead of a launch `--effort` that the model
+    /// does not list: the one the settings chose. Null without a launch
+    /// effort (`AgentTurnSettings.effort_if_unlisted`).
+    effort_if_unlisted: ?types.ReasoningEffort = null,
     /// Owned gateway provider slugs in preference order; empty leaves routing
     /// to the gateway.
     provider_order: [][]const u8 = &.{},
@@ -255,7 +259,11 @@ pub const StartupState = struct {
     /// Applies per-launch turn overrides after session preferences are
     /// configured, so they shape runtime state without rewriting persistence.
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
+        if (effort) |value| {
+            // The first turn checks it against the model's levels.
+            if (!value.eql(self.effort)) self.effort_if_unlisted = self.effort;
+            self.effort = value;
+        }
         if (fast) |value| {
             self.fast_mode = value;
             // An explicit --fast is bound to the launch model selection so the

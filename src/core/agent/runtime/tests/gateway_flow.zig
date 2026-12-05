@@ -7209,6 +7209,92 @@ test "processQueuedPrompt prints no effort notice for an unlisted effort, whatev
     try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
 }
 
+/// One turn that starts with the launch effort `launch` and the mark to run
+/// at `low` when the model, which lists low, medium and high, does not list it.
+fn runLaunchEffortTurn(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, launch: types.ReasoningEffort, catalog_read: bool) !void {
+    const effort = types.ReasoningEffort.literal;
+    const levels = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "provider/three-levels",
+        .capabilities = .{ .context_window = 1_048_576, .catalog_listed = catalog_read, .reasoning_efforts = .fromSlice(&levels) },
+    }};
+    hooks.capability_overrides = &overrides;
+    hooks.launch_effort_catalog_read = catalog_read;
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = launch;
+    config.effort_if_unlisted = effort("low");
+    var job = fixture.job();
+    job.model = @constCast("provider/three-levels");
+    try runFakePrompt(gateway, hooks, config, job);
+}
+
+test "a turn that starts with a launch effort the model does not list runs at the session's effort, says so, and settles it" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), true);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try std.testing.expectEqual(@as(usize, 1), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "Reasoning effort \"xhigh\" is not available for model \"provider/three-levels\" (available: low, medium, high). fx uses low instead.",
+        hooks.interactive_notices.items[0].body,
+    );
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("low")}, hooks.settled_launch_efforts.items);
+}
+
+test "a turn that starts with a launch effort the model lists runs at it and settles it, without a notice" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("high"), true);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("high")}, hooks.settled_launch_efforts.items);
+}
+
+test "a turn that starts with a launch effort keeps it when the catalog could not be read" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runLaunchEffortTurn(&gateway, &hooks, .literal("xhigh"), false);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.interactive_notices.items.len);
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.literal("xhigh")}, hooks.settled_launch_efforts.items);
+}
+
+test "a turn with no launch effort to check settles nothing" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.launch_effort_catalog_read = true;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .literal("xhigh");
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.settled_launch_efforts.items.len);
+}
+
 test "processQueuedPrompt sends the level a saved effort fits to, without a notice" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{ .{ .content = "One" }, .{ .content = "Two" } };
