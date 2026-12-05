@@ -8,6 +8,7 @@
 //! handles count up from 1 and stay far below 2^31 in one process, so the two
 //! never meet in the runtime's `calls` map.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp = @import("../../mcp/mcp.zig");
@@ -493,7 +494,7 @@ pub const Shared = struct {
                     slot.tools_store.discard();
                     // The wire carries the raw tool objects; a page is a
                     // `tools/list` result, so wrap them as one.
-                    const result = a.print("{{\"tools\":{s}}}", .{page.tools}) catch null;
+                    const result = fmt_rt.allocPrint(a, "{{\"tools\":{s}}}", .{page.tools}) catch null;
                     const parsed = if (result) |text| tools.parsePage(text) catch null else null;
                     if (parsed) |parsed_page| {
                         if (slot.tools_store.addPage(s.gpa, parsed_page)) |_| {
@@ -737,7 +738,7 @@ fn removeTestDir(path: []const u8) void {
 }
 
 fn shortHome(alloc: Allocator, tag: []const u8) ![]u8 {
-    const path = try alloc.print("/tmp/fx-shared-{s}-{d}", .{ tag, std.c.getpid() });
+    const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-shared-{s}-{d}", .{ tag, std.c.getpid() });
     removeTestDir(path);
     try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
     return path;

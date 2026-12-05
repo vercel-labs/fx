@@ -9,6 +9,7 @@
 //! `tests/tla/mcp_host/ElicitationRouting.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
@@ -1801,7 +1802,7 @@ pub const Runtime = struct {
                 defer arena.deinit();
                 const words = (login_words.refusal(arena.allocator(), name, reason, .new) catch null) orelse "the server refused the new login";
                 var buffer: [login_words.max_failure_bytes]u8 = undefined;
-                const text = std.mem.print(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
+                const text = fmt_rt.bufPrint(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
                 r.engine.discardLogin(name) catch |err| debug_trace.logf("mcp", "MCP new login not forgotten server={s} err={s}", .{ name, @errorName(err) });
                 // Nothing was saved, so there is nothing to say beyond the sign-in's failure.
                 r.flags[i] = .{ .needs_login = true, .refused_new_ms = r.nowMs() };
@@ -2188,7 +2189,7 @@ pub const Runtime = struct {
                         debug_trace.logf("mcp", "MCP elicitation answered cancel server={s} reason=no call can ask", .{name});
                         return r.answerOn(name, x.id, cancel);
                     };
-                    const json = try r.gpa.print("{{\"elicitation\":{{\"method\":\"elicitation/create\",\"params\":{s}}}}}", .{x.params});
+                    const json = try fmt_rt.allocPrint(r.gpa, "{{\"elicitation\":{{\"method\":\"elicitation/create\",\"params\":{s}}}}}", .{x.params});
                     var pending: Pending = .{ .name = r.resolved.servers[i].name, .server = r.ids[i], .json = json, .version = r.versionCopy(i), .reply = .{ .elicit = x.id } };
                     if (!r.offer(req, pending)) {
                         pending.deinit(r.gpa);
@@ -2653,7 +2654,7 @@ pub const Runtime = struct {
         if (r.loginFor(i) != null) {
             var buf: [320]u8 = undefined;
             const reason = if (successor != null and successor.?.held == null)
-                std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
+                fmt_rt.bufPrint(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
             else
                 "the MCP config changed before the browser came back";
             r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
@@ -2760,7 +2761,7 @@ pub const Runtime = struct {
             const server = r.logins.items[0].server;
             const name = r.resolved.servers[server].name;
             var buf: [320]u8 = undefined;
-            const reason = std.mem.print(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch
+            const reason = fmt_rt.bufPrint(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch
                 "the MCP config changed before the browser came back; sign in again";
             r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(server);
@@ -3174,8 +3175,8 @@ pub const Runtime = struct {
                 "HTTP+SSE servers are not supported"
             else
                 "servers of \"type\": \"acp\" are not supported: ACP v1 defines stdio, HTTP, and SSE"),
-            .missing_env => alloc.print("{s} is not set", .{s.missing orelse "a variable"}),
-            .invalid_env => alloc.print("{s} holds a line break or another character a header can't carry", .{s.missing orelse "a variable"}),
+            .missing_env => fmt_rt.allocPrint(alloc, "{s} is not set", .{s.missing orelse "a variable"}),
+            .invalid_env => fmt_rt.allocPrint(alloc, "{s} holds a line break or another character a header can't carry", .{s.missing orelse "a variable"}),
         };
     }
 
@@ -3504,7 +3505,7 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         said = std.mem.trimEnd(u8, said[0..end], ends);
     }
     if (said.len == 0) return what;
-    return std.mem.print(buffer, "{s} ({s})", .{ what, said }) catch what;
+    return fmt_rt.bufPrint(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
 test "a saved login taken back counts as the one from before a refusal only for a moment after it" {
