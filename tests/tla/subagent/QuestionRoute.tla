@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Where a subagent's question goes (`ask_user_question` in                *)
 (* src/tools/agent/ask_user_question.zig, posted as the child's own        *)
-(* message through `messageParent` in src/core/subagent/tool_host.zig).    *)
+(* message through `messageParent` in src/host/subagent/tool_host.zig).    *)
 (*                                                                         *)
 (* main has two children, c and d, and c has a child of its own, g. A      *)
 (* child never opens a question box: its question goes to its parent as    *)
@@ -93,7 +93,7 @@ Finish(a) ==
 \* A running turn takes its waiting mail at the step boundary before its
 \* next model request, so a new tool call, main's box included, starts only
 \* with no mail waiting (`takeSteeringBoundaryIntoInner` in
-\* src/core/agent/worker_runtime.zig).
+\* src/libfx/agent/worker_runtime.zig).
 BeginTool(a) ==
     /\ turn[a] = "running"
     /\ mail[a] = <<>>

@@ -1,25 +1,25 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 
 pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
 
 const api_key_validator_contract = @import("../core/auth/api_key_validator.zig");
-const agent_stream_provider_contract = @import("../core/agent/stream_provider.zig");
+const agent_stream_provider_contract = @import("../libfx/agent/agent.zig").stream_provider;
 const credentials = @import("../core/auth/credentials.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const secret = @import("../core/auth/secret.zig");
-const collections = @import("../core/shared/collections.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
-const http_pool = @import("../core/shared/http_pool.zig");
+const collections = @import("shared").collections;
+const debug_trace = @import("shared").debug_trace;
+const gateway_error_format = @import("shared").gateway_error_format;
+const http_pool = @import("shared").http_pool;
 const gateway_client = @import("../gateway/client.zig");
 const catalog_fetch_failure = @import("../gateway/catalog_fetch_failure.zig");
 const raw_answer_testing = @import("../gateway/raw_answer_testing.zig");
 const chat_completions_protocol = @import("../gateway/chat_completions_protocol.zig");
 const vercel_failure_diagnostics = @import("../gateway/vercel_failure_diagnostics.zig");
 const vercel_protocol = @import("../gateway/vercel_protocol.zig");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
@@ -28,13 +28,13 @@ const model_provider = @import("../core/config/model_provider.zig");
 const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
-const shared_types = @import("../core/shared/types.zig");
+const shared_types = @import("shared").types;
 const web_search_contract = @import("../host/tools/web_search_contract.zig");
 const web_search_policy = @import("../host/tools/web_search_policy.zig");
 const web_search_provider = @import("../host/tools/web_search_provider.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const sort_utils = @import("../core/shared/sort_utils.zig");
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 const FetchGatewayGetResultFn = *const fn (Allocator, ?[]const u8, []const u8, *std.atomic.Value(bool)) anyerror!gateway_client.GetResult;
@@ -3879,7 +3879,7 @@ test "an OAuth request stops at once when cancelled during a lookup that hangs" 
 
 test "OAuthHttpOperation sends DPoP header and reads DPoP-Nonce and Date headers only when present" {
     const alloc = std.testing.allocator;
-    const testing_listener = @import("../core/shared/testing_listener.zig");
+    const testing_listener = @import("shared").testing_listener;
 
     const Probe = struct {
         io_backend: std.Io.Threaded = .init_single_threaded,

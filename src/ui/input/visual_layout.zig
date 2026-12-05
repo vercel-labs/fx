@@ -1,11 +1,11 @@
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const entity_spans = @import("../../core/shared/entity_spans.zig");
-const types = @import("../../core/shared/types.zig");
+const entity_spans = @import("shared").entity_spans;
+const types = @import("shared").types;
 const paste_blocks = @import("../../core/input/pasted_blocks.zig");
 const registered_entities = @import("../../core/input/registered_entities.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 pub const Direction = enum { up, down };
 pub const BreakKind = enum { hard_newline, soft_wrap, input_end };

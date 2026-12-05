@@ -8,16 +8,16 @@ const client = @import("../../gateway/client.zig");
 const js_host_stream_provider = @import("../../gateway/js_host_stream_provider.zig");
 const catalog_fetch_failure = @import("../../gateway/catalog_fetch_failure.zig");
 const stream_provider = @import("../../libfx/lib.zig").stream_provider;
-const host_target = @import("../hosts/target.zig");
+const host_target = @import("shared").target;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const oauth_session = @import("../auth/oauth_session.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
 const raw_answer_testing = @import("../../gateway/raw_answer_testing.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

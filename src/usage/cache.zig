@@ -10,7 +10,7 @@ const std = @import("std");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;

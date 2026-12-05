@@ -10,6 +10,11 @@ file under src/libfx/ may import, by path:
   the host keeps inside those folders;
 - a host file named by a line of scripts/libfx-folder-baseline.txt.
 
+fx's tool pack, src/builtins/, is host content: product code under src/libfx/
+never imports it, and no baseline line can allow it. Test code may: a file
+under a tests/ folder or named *_test.zig or *_tests.zig, a test block, and
+the branch of `if (builtin.is_test) @import(...)` that runs in test builds.
+
 Imports that are not paths, such as std or build_options, are named modules
 and do not count. The check reads imports as scripts/check_libfx_boundary.py
 does. It fails on a host import with no baseline line, on a baseline line
@@ -25,14 +30,18 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import sys
 from dataclasses import dataclass
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts.check_libfx_boundary import imports_of  # noqa: E402
+from scripts.check_libfx_boundary import IMPORT, code_of, string_value  # noqa: E402
 
 LIBFX = "src/libfx/"
+PACK = "src/builtins/"
+TEST_START = re.compile(r"^\s*test\b\s*(\"(?:[^\"\\\\]|\\\\.)*\"|[A-Za-z_][A-Za-z0-9_]*)?\s*\{")
+IS_TEST_BRANCH = re.compile(r"\bif\s*\(\s*(?:@import\(\s*\"builtin\"\s*\)|[A-Za-z_][A-Za-z0-9_]*)\.is_test\s*\)\s*$")
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
@@ -52,6 +61,15 @@ class HostImport:
 
 
 @dataclass(frozen=True)
+class FileImport:
+    """One import by path that a file makes, and whether it sits in test code."""
+
+    line: int
+    target: str
+    in_test: bool
+
+
+@dataclass(frozen=True)
 class Pending:
     """The allow-list: engine folders not moved yet, and the files the host keeps inside them."""
 
@@ -64,6 +82,7 @@ class Pending:
 
 @dataclass(frozen=True)
 class Report:
+    pack: list[HostImport]
     new: list[HostImport]
     stale_baseline: list[str]
     stale_pending: list[str]
@@ -95,16 +114,101 @@ def src_files(repo: pathlib.Path) -> list[str]:
     return sorted(path.relative_to(repo).as_posix() for path in base.rglob("*") if path.is_file())
 
 
-def host_imports(repo: pathlib.Path, pending: Pending) -> list[HostImport]:
-    """Each import from a file under src/libfx/ of a file outside it that the allow-list does not cover."""
+def is_test_file(path: str) -> bool:
+    return "/tests/" in path or path.endswith(("_test.zig", "_tests.zig"))
+
+
+def braces_of(code: str) -> int:
+    """How much a line of code opens blocks: its `{` less its `}`, outside string and character literals."""
+    depth = 0
+    quote = None
+    index = 0
+    while index < len(code):
+        char = code[index]
+        if quote is not None:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        index += 1
+    return depth
+
+
+def test_block_lines(lines: list[str]) -> set[int]:
+    """The 1-based numbers of the lines that sit inside a test block."""
+    inside = set()
+    depth = 0
+    test_depth = None
+    for number, line in enumerate(lines, 1):
+        if test_depth is None and TEST_START.match(line):
+            test_depth = depth
+        if test_depth is not None:
+            inside.add(number)
+        depth += braces_of(line)
+        if test_depth is not None and depth <= test_depth:
+            test_depth = None
+    return inside
+
+
+def file_imports(repo: pathlib.Path, source: str) -> list[FileImport]:
+    """Each import by path of a .zig file that exists, read as scripts/check_libfx_boundary.py reads them."""
+    lines = [code_of(line) for line in (repo / source).read_text(encoding="utf-8").splitlines()]
+    code = "\n".join(lines)
+    in_test_file = is_test_file(source)
+    in_block = test_block_lines(lines)
     found = []
-    for source in src_files(repo):
-        if not source.startswith(LIBFX) or not source.endswith(".zig"):
+    for match in IMPORT.finditer(code):
+        name = string_value(match.group(1))
+        if not name.endswith(".zig"):
             continue
-        for line, target in imports_of(repo, source):
-            if not target.startswith(LIBFX) and not pending.allows(target):
-                found.append(HostImport(source, line, target))
+        target = (repo / source).parent / name
+        if not target.is_file():
+            continue
+        line = code.count("\n", 0, match.start()) + 1
+        in_branch = IS_TEST_BRANCH.search(code, 0, match.start()) is not None
+        found.append(
+            FileImport(
+                line,
+                target.resolve().relative_to(repo.resolve()).as_posix(),
+                in_test_file or line in in_block or in_branch,
+            )
+        )
     return found
+
+
+def libfx_imports(repo: pathlib.Path) -> list[tuple[str, FileImport]]:
+    """Each import by path from a file under src/libfx/."""
+    return [
+        (source, found)
+        for source in src_files(repo)
+        if source.startswith(LIBFX) and source.endswith(".zig")
+        for found in file_imports(repo, source)
+    ]
+
+
+def pack_imports(repo: pathlib.Path) -> list[HostImport]:
+    """Each import of fx's tool pack from product code under src/libfx/."""
+    return [
+        HostImport(source, found.line, found.target)
+        for source, found in libfx_imports(repo)
+        if found.target.startswith(PACK) and not found.in_test
+    ]
+
+
+def host_imports(repo: pathlib.Path, pending: Pending) -> list[HostImport]:
+    """Each import from a file under src/libfx/ of a file outside it that the allow-list does not cover, less fx's tool pack."""
+    return [
+        HostImport(source, found.line, found.target)
+        for source, found in libfx_imports(repo)
+        if not found.target.startswith((LIBFX, PACK)) and not pending.allows(found.target)
+    ]
 
 
 def stale_pending(repo: pathlib.Path, pending: Pending) -> list[str]:
@@ -123,7 +227,7 @@ def report(repo: pathlib.Path) -> Report:
     allowed = set(read_lines(repo, BASELINE))
     pairs = {f"{found.source} -> {found.target}" for found in imports}
     new = [found for found in imports if f"{found.source} -> {found.target}" not in allowed]
-    return Report(new, sorted(allowed - pairs), stale_pending(repo, pending))
+    return Report(pack_imports(repo), new, sorted(allowed - pairs), stale_pending(repo, pending))
 
 
 def write_baseline(repo: pathlib.Path) -> int:
@@ -143,8 +247,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {count} lines to {BASELINE}", file=sys.stderr)
         return 0
     found = report(args.repo)
-    if not found.new and not found.stale_baseline and not found.stale_pending:
+    if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending:
         return 0
+    if found.pack:
+        print(
+            f"Product code under {LIBFX} never imports fx's tool pack, {PACK}; only test code may, and no baseline line allows it:",
+            file=sys.stderr,
+        )
+        for item in found.pack:
+            print(f"  {item.source}:{item.line} imports {item.target}", file=sys.stderr)
     if found.new:
         print(
             f"Files under {LIBFX} import only {LIBFX}, named modules, the engine folders in {PENDING},"

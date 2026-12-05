@@ -98,10 +98,10 @@
 //! `Admission.refusal` says why a capture was refused; nothing is deleted
 //! beyond whole inactive sessions.
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const safe_git = @import("../shell_command/safe_git.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 const capture_store = @import("capture_store.zig");
 
 const Allocator = std.mem.Allocator;

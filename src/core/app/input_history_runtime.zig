@@ -1,5 +1,5 @@
 const std = @import("std");
-const prompt_history_store = @import("../session/prompt_history_store.zig");
+const prompt_history_store = @import("../../host/session/prompt_history_store.zig");
 
 pub fn HistoryRuntime(comptime App: type) type {
     return struct {

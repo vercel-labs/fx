@@ -1,6 +1,6 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 const Allocator = std.mem.Allocator;
 
 pub const max_encoded_image_bytes: usize = 5 * 1024 * 1024;

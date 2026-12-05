@@ -1,9 +1,9 @@
 ---------------------------- MODULE StopMessage ----------------------------
 (***************************************************************************)
 (* Main's stop and its next messages to a subagent: Runtime.stopChild and  *)
-(* the message path in src/core/subagent/tool_host.zig, Owner.stop and     *)
-(* Owner.steer in src/core/subagent/managed_owner.zig, and the subagent    *)
-(* group in src/core/agent/runtime/parallel_execution.zig.                 *)
+(* the message path in src/host/subagent/tool_host.zig, Owner.stop and     *)
+(* Owner.steer in src/libfx/subagent/managed_owner.zig, and the subagent   *)
+(* group in src/libfx/agent/runtime/parallel_execution.zig.                 *)
 (*                                                                         *)
 (* A stop answers at once and the stopped turn ends a little later: the    *)
 (* subagent is "ending" in between. A new turn is "starting" until its     *)

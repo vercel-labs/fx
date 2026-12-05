@@ -3,7 +3,7 @@
 //! fails only once the test lets it go, or after `max_stall_ms`. Requests
 //! run through std's own connect, so a test sees what a user would.
 const std = @import("std");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 
 /// The longest a lookup hangs, so a test of code that waits lookups out
 /// fails on its time bound instead of hanging.

@@ -1,7 +1,7 @@
 const std = @import("std");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const fuzzy_match = @import("shared").fuzzy_match;
 const model_capabilities = @import("model_capabilities.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 pub const Category = enum {
     all,

@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../core/shared/io.zig");
-const local_time = @import("../core/shared/local_time.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const agent_frame = @import("../core/shared/agent_frame.zig");
-const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+const io_mod = @import("shared").io;
+const local_time = @import("shared").local_time;
+const debug_trace = @import("shared").debug_trace;
+const agent_frame = @import("shared").agent_frame;
+const recovery_prompt = @import("shared").recovery_prompt;
 const turn_continuation = @import("../libfx/continuation/continuation.zig");
-const mem_utils = @import("../core/shared/mem_utils.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const mem_utils = @import("shared").mem_utils;
+const text_utils = @import("shared").text_utils;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
@@ -40,19 +40,19 @@ const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
-const session_codec = @import("../core/session/session_codec.zig");
-const session_display_metadata = @import("../core/session/session_display_metadata.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
-const session_store_paths = @import("../core/session/session_store_paths.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
-const js_host_session_store = @import("../core/session/js_host_session_store.zig");
-const session_runtime = @import("../core/session/session.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_display_metadata = @import("../libfx/session/session.zig").session_display_metadata;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+const session_store_paths = @import("../libfx/session/session.zig").session_store_paths;
+const session_child_store = @import("../libfx/session/session.zig").session_child_store;
+const js_host_session_store = @import("../libfx/session/session.zig").js_host_session_store;
+const session_runtime = @import("../libfx/session/session.zig");
+const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+const runtime_tool_presentation = @import("../libfx/agent/agent.zig").runtime_tool_presentation;
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const project_config = @import("../libfx/mcp/mcp.zig").project_config;
@@ -63,14 +63,14 @@ const permissions = @import("../libfx/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const host = @import("../core/hosts/host.zig");
-const host_target = @import("../core/hosts/target.zig");
+const host = @import("../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
-const types = @import("../core/shared/types.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
+const types = @import("shared").types;
+const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const builtin_tools = @import("../builtins/tools.zig");
@@ -520,6 +520,72 @@ const V2Start = struct {
     client_system_prompt: *?[]u8,
 };
 
+/// What a new session starts on: its model, effort and speeds. A session in
+/// another folder takes the model that folder saves for the connection's
+/// provider, with the fast and Ultrafast settings that go with it, and that
+/// folder's effort. The connection's own values stay where a process override
+/// (`--model`, `FX_MODEL`, `--effort`, `--fast`, the Ultrafast override) chose
+/// them, for a session in the launch folder, which `initialize` read, and when
+/// the folder saves no model for the provider. Where nothing chose the model,
+/// the session starts on the model the connection's Token Pass answer gives new
+/// sessions, as `initialize` does. When the launch folder chose the
+/// connection's model and nothing chose the folder's, it starts on the Token
+/// Pass default when `has_pass`, as the TUI starts there. The strings are
+/// borrowed from `state` and `workspace`.
+const NewSessionChoice = struct {
+    configured_model: []u8,
+    model: []const u8,
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+    configured_ultrafast_mode: bool,
+};
+
+fn newSessionChoice(state: *const server.ServerState, workspace: ?*const workspace_binding.Binding, has_pass: bool) NewSessionChoice {
+    var choice = NewSessionChoice{
+        .configured_model = state.configured_model,
+        .model = state.selected_model,
+        .effort = state.effort,
+        .fast_mode = state.fast_mode,
+        .ultrafast_mode = state.ultrafast_mode,
+        .configured_ultrafast_mode = state.configured_ultrafast_mode,
+    };
+    const binding = workspace orelse return choice;
+    if (std.mem.eql(u8, binding.root, state.launch.root)) return choice;
+    if (state.host.cfg.effort_override == null) choice.effort = binding.folder.effort;
+    if (state.process_model_override) return choice;
+    const folder = binding.model orelse return choice;
+    var fast_mode = folder.fast_mode;
+    var ultrafast_mode = folder.configured_ultrafast_mode;
+    choice.configured_model = folder.model;
+    choice.configured_ultrafast_mode = folder.configured_ultrafast_mode;
+    choice.model = folder.model;
+    if (folder.source == .compiled_default) {
+        const pass = if (state.token_pass_start) |start| start.has_pass else has_pass;
+        choice.model = if (state.token_pass_start != null) state.selected_model else server.tokenPassStartModel(folder.model, pass);
+        // Token Pass credit pays only for standard speed (`applyTokenPassStartModel`).
+        if (pass) {
+            fast_mode = false;
+            ultrafast_mode = false;
+        }
+    }
+    if (state.host.cfg.fast_override == null) choice.fast_mode = fast_mode;
+    if (state.process_ultrafast_override == null) choice.ultrafast_mode = ultrafast_mode;
+    return choice;
+}
+
+/// Whether a new session's start model follows the team's Token Pass answer
+/// though the connection's does not: a Gateway session in another folder
+/// where nothing chose the model, on a connection whose launch folder chose
+/// one, so `initialize` recorded no Token Pass start.
+fn folderStartFollowsTokenPass(state: *const server.ServerState, workspace: ?*const workspace_binding.Binding) bool {
+    if (state.provider != .gateway or state.token_pass_start != null or state.process_model_override) return false;
+    const binding = workspace orelse return false;
+    if (std.mem.eql(u8, binding.root, state.launch.root)) return false;
+    const folder = binding.model orelse return false;
+    return folder.source == .compiled_default;
+}
+
 /// `session/new` on v2. The session stays in memory until its first prompt,
 /// so one that never gets a prompt leaves no session behind (D24). A client
 /// prompt goes to the side folder at once, as v1 saves it (D27).
@@ -536,14 +602,16 @@ fn startV2Session(
     const workspace_root = if (start.workspace) |binding| binding.root else state.launch.root;
     // The new session copies the selected model below, so it starts on the
     // Token Pass default when the team has one.
-    try server.awaitTokenPassForNewSession(state);
+    const folder_follows_pass = folderStartFollowsTokenPass(state, start.workspace);
+    try server.awaitTokenPassForSessionStart(state, state.token_pass_start != null or folder_follows_pass);
+    const choice = newSessionChoice(state, start.workspace, folder_follows_pass and server.teamHasTokenPass(state));
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
-            .model = state.configured_model,
-            .effort = state.effort,
-            .fast_mode = state.fast_mode,
-            .ultrafast_mode = state.configured_ultrafast_mode,
+            .model = choice.configured_model,
+            .effort = choice.effort,
+            .fast_mode = choice.fast_mode,
+            .ultrafast_mode = choice.configured_ultrafast_mode,
         },
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
@@ -563,7 +631,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, v2.id());
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, state.selected_model);
+    const model_copy = try alloc.dupe(u8, choice.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
@@ -577,9 +645,9 @@ fn startV2Session(
         .v2 = v2,
         .model = model_copy,
         .provider = state.provider,
-        .fast_mode = state.fast_mode,
-        .ultrafast_mode = state.ultrafast_mode,
-        .effort = state.effort,
+        .fast_mode = choice.fast_mode,
+        .ultrafast_mode = choice.ultrafast_mode,
+        .effort = choice.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
         .client_system_prompt = start.client_system_prompt.*,
@@ -1356,7 +1424,7 @@ fn setObserverHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_
     const main_record = server.holdMain(session);
     defer main_record.drop();
     server.lockLine(session);
-    defer session.waiting_prompts.unlock();
+    defer session.turn.waiting_prompts.unlock();
     // The session's subagents read them under the authority lock.
     const state = main_record;
     state.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -2082,8 +2150,8 @@ fn replayHistoryIfIdle(session: *server.ActiveSessionState, alloc: Allocator, so
         return true;
     }
     server.lockLine(session);
-    defer session.waiting_prompts.unlock();
-    if (session.prompt != null) return false;
+    defer session.turn.waiting_prompts.unlock();
+    if (session.turn.prompt != null) return false;
     try sendActiveHistoryUpdates(main, session, alloc, sources);
     return true;
 }
@@ -3209,7 +3277,7 @@ test "execution replay plan interleaves assistant text and orphan results" {
 fn testReplaySession(state: *server.ServerState, session: *server.ActiveSessionState, session_id: []const u8) void {
     session.* = undefined;
     session.client_writer = frame_writer.Writer.initCallback(session, server.forwardToMain);
-    session.waiting_prompts = .{};
+    session.turn.waiting_prompts = .{};
     server.attachOpenerForTest(session, state) catch unreachable;
     session.session_id = @constCast(session_id);
     session.workspace = &state.launch;
@@ -4252,7 +4320,7 @@ fn listOnePage(
 test "a paged session/list reads v1's sessions once for the whole listing" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
-    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const profile_paths = @import("shared").profile_paths;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -4938,8 +5006,8 @@ test "a joiner of a running turn whose copy dropped part of its output gets the 
         try audience.deliver(alloc, "session/update", .none, oversized, null);
     }
     try deliverOwnerThought(alloc, session, "after the drop");
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
-    try std.testing.expect(session.running_copy.dropped > 0);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(session.turn.running_copy.dropped > 0);
 
     var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
     joiner.connection_id = 2;
@@ -5097,7 +5165,7 @@ test "a follower's set_mode and set_config_option get -32600, and the owner's se
     try std.testing.expect(std.mem.find(u8, refused, "\"id\":12,\"result\":null") != null);
     try std.testing.expectEqual(owner_bytes_before, owner_frames.bytes.items.len);
     try std.testing.expectEqualStrings(mode_before, session.mode);
-    try std.testing.expect(session.prompt == null);
+    try std.testing.expect(session.turn.prompt == null);
     try std.testing.expectEqual(@as(usize, 1), server.followerCountForTest(session));
 }
 

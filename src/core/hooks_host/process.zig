@@ -4,9 +4,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const test_signal = @import("test_signal.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const live_groups = @import("live_groups.zig");
 
 /// Why the read loop stopped before both streams ended.

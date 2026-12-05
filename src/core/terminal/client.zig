@@ -8,16 +8,16 @@
 //! stdin watchdog. Nothing here outlives the process.
 
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
-const host_target = @import("../hosts/target.zig");
+const host_target = @import("shared").target;
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
 const native_session = @import("native_session.zig");
 const terminal_store = @import("store.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const json_decode = @import("shared").json_decode;
 const process_provider_mod = @import(
     "../execution/process_provider.zig",
 );
@@ -1211,7 +1211,7 @@ const LiveTerminalFixture = struct {
     persistence: ?operation.PreparedAuthority = null,
 
     fn init(fixture: *LiveTerminalFixture) !void {
-        const host_capabilities = @import("../hosts/host.zig");
+        const host_capabilities = @import("../../libfx/lib.zig").host;
         if (comptime !host_capabilities.terminalSupportForOs(builtin.target.os.tag).isSupported()) {
             return error.SkipZigTest;
         }

@@ -2,9 +2,9 @@
 //! instead of polling a file. Test-only: no product code reaches it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const signal_storm = @import("../shared/testing_signal_storm.zig");
+const io_mod = @import("shared").io;
+const poll_once = @import("shared").poll_once;
+const signal_storm = @import("shared").testing_signal_storm;
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 

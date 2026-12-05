@@ -1,7 +1,7 @@
 ----------------------------- MODULE SteerQueue -----------------------------
 (***************************************************************************)
 (* Main's messages into its subagents' running turns, for Owner.steer in   *)
-(* src/core/subagent/managed_owner.zig.                                    *)
+(* src/libfx/subagent/managed_owner.zig.                                   *)
 (*                                                                         *)
 (* A message to a working subagent joins its running turn and waits there  *)
 (* unread until the subagent's next step reads it (worker_runtime.zig      *)

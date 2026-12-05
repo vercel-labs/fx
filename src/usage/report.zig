@@ -2,7 +2,7 @@
 //! parses response bodies; the caller owns all I/O.
 
 const std = @import("std");
-const sort_utils = @import("../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

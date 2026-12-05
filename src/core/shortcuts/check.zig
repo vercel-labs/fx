@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const model_capabilities = @import("../config/model_capabilities.zig");
 
 /// Why a personal shortcut preset cannot be applied to the agent on screen.

@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Main's `wait` against subagent works that end with nothing to post.     *)
 (*                                                                         *)
-(* `wait` (`Runtime.waitForMail` in src/core/subagent/tool_host.zig) first *)
+(* `wait` (`Runtime.waitForMail` in src/host/subagent/tool_host.zig) first *)
 (* registers its worker as the waiter (`setWaiter`), then reads whether    *)
 (* any child works (`anyWorking`: the host's busy flags), and if one does  *)
 (* it blocks in `WorkerRuntime.waitForPostOrNudge`. A work that ends with  *)

@@ -8,9 +8,9 @@
 //! and removing files are the edges.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 

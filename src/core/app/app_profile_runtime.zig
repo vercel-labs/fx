@@ -5,14 +5,14 @@ const std = @import("std");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../../libfx/lib.zig").tool_set;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const agents = @import("../agents/agents.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const mod_registry = @import("../mods/registry.zig");
 const ui_render = @import("../../ui/render.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const row_text = @import("../../ui/footer/row_text.zig");
 
 /// Decides tool membership for `tool_set.narrow` from a profile.

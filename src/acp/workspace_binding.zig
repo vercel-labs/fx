@@ -5,9 +5,10 @@
 //! `session/resume` name it in `cwd`, or take the directory `fx acp` was
 //! launched in; the session then uses it for file access, shell commands,
 //! project instructions, project skills, project MCP servers, and its session
-//! record, and it reads its step and tool-result limits and its `context`
-//! setting from that folder's settings, as the TUI and `fx ask` do. Connection settings such as model,
-//! provider, credentials, and permission policy stay as resolved at
+//! record, and it reads every setting the TUI and `fx ask` read from the folder
+//! they run in from that folder's settings (`startup_state.FolderSettings`, its
+//! permission rules, and the model the folder saves for the connection's
+//! provider). The provider and the credentials stay as resolved at
 //! `initialize`. The libfx kernel's one session uses the launch workspace.
 
 const std = @import("std");
@@ -15,10 +16,11 @@ const server = @import("server.zig");
 const skill_loading = @import("../libfx/skills/skills.zig").skill_loading;
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const startup_state = @import("../core/config/startup_state.zig");
+const types = @import("shared").types;
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
@@ -39,11 +41,26 @@ pub const Binding = struct {
     skills: skill_loading.LoadedSkills,
     /// From the folder's settings, read when the session opens.
     folder: startup_state.FolderSettings,
+    /// The folder's permission rules; `install` gives them to the session.
+    permission_rules: types.PermissionRuleSet,
+    /// The model the folder saves for the connection's provider, owned, or null
+    /// when it saves none and that provider has no default.
+    model: ?FolderModel,
+
+    pub const FolderModel = struct {
+        model: []u8,
+        source: @import("../core/config/config_runtime.zig").ModelSource,
+        fast_mode: bool,
+        fast_mode_source: @import("../core/config/config_runtime.zig").ConfigSource,
+        configured_ultrafast_mode: bool,
+    };
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
         self.access.deinit(alloc);
         self.skills.deinit(alloc);
+        self.permission_rules.deinit(alloc);
+        if (self.model) |model| alloc.free(model.model);
         self.* = undefined;
     }
 };
@@ -75,12 +92,34 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     var access = try loadAccess(state, alloc, root, &detailed);
     errdefer access.deinit(alloc);
     const folder = startup_state.resolveFolderSettings(state.host.cfg.default_agent_step_limit, &detailed.settings);
+    var permission_rules = try types.dupePermissionRuleSet(alloc, detailed.settings.permission_rules);
+    errdefer permission_rules.deinit(alloc);
+    const model = try folderModel(state, alloc, &detailed);
+    errdefer if (model) |chosen| alloc.free(chosen.model);
     var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
     errdefer skills.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
 
     root_owned = false;
-    return .{ .root = root, .access = access, .skills = skills, .folder = folder };
+    return .{ .root = root, .access = access, .skills = skills, .folder = folder, .permission_rules = permission_rules, .model = model };
+}
+
+/// The model `detailed` saves for the connection's provider, as startup chooses
+/// it, owned by the caller; null when it saves none and the provider has no
+/// default, which leaves the session on the connection's model.
+fn folderModel(state: *const server.ServerState, alloc: Allocator, detailed: *const config_runtime.DetailedSettings) Allocator.Error!?Binding.FolderModel {
+    const run_model = state.host.cfg.model_override orelse config_runtime.modelEnvOverride();
+    const chosen = startup_state.resolveFolderModel(state.host.cfg.default_model, detailed, state.provider, run_model) catch |err| {
+        debug_trace.logf("acp", "session folder saves no model for the provider err={s}", .{@errorName(err)});
+        return null;
+    };
+    return .{
+        .model = try alloc.dupe(u8, chosen.model),
+        .source = chosen.source,
+        .fast_mode = chosen.fast_mode,
+        .fast_mode_source = chosen.fast_mode_source,
+        .configured_ultrafast_mode = chosen.configured_ultrafast_mode,
+    };
 }
 
 /// The workspace root a session request names, as `prepare` stages it,
@@ -171,4 +210,6 @@ pub fn install(alloc: Allocator, workspace: *server.Workspace, binding: *Binding
     binding.root = &.{};
     workspace.access = binding.access;
     binding.access = .{};
+    workspace.permission_rules = binding.permission_rules;
+    binding.permission_rules = .{};
 }
