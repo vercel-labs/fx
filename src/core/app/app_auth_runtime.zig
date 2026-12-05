@@ -5249,6 +5249,22 @@ test "a session whose custom connection changed says what to do instead of offer
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "retry") == null);
 }
 
+test "a resumed session whose custom connection changed or was removed names that, not a refresh failure" {
+    const alloc = std.testing.allocator;
+    const failures = [_]anyerror{ error.ConfiguredProviderChanged, error.ConfiguredProviderRemoved };
+    for (failures) |err| {
+        const text = try Runtime(TestApp).credentialFailureText(alloc, .{ .source = .configured, .err = err });
+        defer alloc.free(text);
+        const want = switch (err) {
+            error.ConfiguredProviderChanged => "configured provider: This session's custom connection changed",
+            error.ConfiguredProviderRemoved => "configured provider: This session's custom connection is no longer",
+            else => unreachable,
+        };
+        try std.testing.expectEqualStrings(want, text[0..@min(want.len, text.len)]);
+        try std.testing.expect(std.mem.find(u8, text, "temporarily unavailable") == null);
+    }
+}
+
 test "manual compaction credential failure leaves feedback to its lifecycle owner" {
     var app: TestApp = .{};
     defer app.deinit();
