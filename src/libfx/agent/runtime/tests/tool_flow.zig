@@ -44,7 +44,7 @@ const permission_auto_classifier = @import("../../../../host/permissions/auto_cl
 const permission_prompter = @import("../../../permissions/permissions.zig").permission_prompter;
 const permission_request = @import("../../../permissions/permissions.zig").permission_request;
 const permissions = @import("../../../permissions/permissions.zig");
-const auto_classifier_context = @import("../../../../host/permissions/auto_classifier_context.zig");
+const auto_classifier_context = @import("../auto_classifier_context.zig");
 
 const test_support = @import("support.zig");
 const text_utils = @import("shared").text_utils;

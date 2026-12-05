@@ -24,6 +24,7 @@ pub const runtime_model_call_record = @import("runtime/model_call_record.zig");
 pub const runtime_observation = @import("runtime/observation.zig");
 pub const runtime_observation_testing = @import("runtime/observation_testing.zig");
 pub const runtime_review_contract = @import("runtime/review_contract.zig");
+pub const runtime_auto_classifier_context = @import("runtime/auto_classifier_context.zig");
 pub const runtime_orchestrator = @import("runtime/orchestrator.zig");
 pub const runtime_output_limit = @import("runtime/output_limit.zig");
 pub const runtime_parallel_execution = @import("runtime/parallel_execution.zig");

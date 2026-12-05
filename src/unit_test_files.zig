@@ -429,7 +429,6 @@ test {
     _ = @import("host/agent/wait_card.zig");
     _ = @import("host/permissions/approval_prompt.zig");
     _ = @import("host/permissions/auto_classifier.zig");
-    _ = @import("host/permissions/auto_classifier_context.zig");
     _ = @import("host/permissions/permission_targets.zig");
     _ = @import("host/permissions/permission_targets_twins.zig");
     _ = @import("host/session/prompt_history_store.zig");
@@ -454,6 +453,7 @@ test {
     _ = @import("libfx/agent/route_recovery_status.zig");
     _ = @import("libfx/agent/runtime/agent.zig");
     _ = @import("libfx/agent/runtime/assistant_stream.zig");
+    _ = @import("libfx/agent/runtime/auto_classifier_context.zig");
     _ = @import("libfx/agent/runtime/cache_warmer.zig");
     _ = @import("libfx/agent/runtime/cache_warming.zig");
     _ = @import("libfx/agent/runtime/checkpoint.zig");

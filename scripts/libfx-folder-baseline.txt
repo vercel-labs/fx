@@ -41,7 +41,6 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_attachments.zi
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/output/compaction_activity.zig
-src/libfx/agent/runtime/orchestrator.zig -> src/host/permissions/auto_classifier_context.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/runtime/parallel_execution.zig -> src/host/tools/host_tool_runtime.zig
@@ -76,7 +75,6 @@ src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/images/image_attachments
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/core/workspace/diagnostics.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/permissions/auto_classifier.zig
-src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/permissions/auto_classifier_context.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/tests/tool_flow.zig -> src/host/tools/tool_admission.zig
@@ -113,7 +111,6 @@ src/libfx/agent/worker_runtime.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/worker_runtime.zig -> src/core/notifications/notification_contract.zig
 src/libfx/agent/worker_runtime.zig -> src/core/output/compaction_activity.zig
 src/libfx/agent/worker_runtime.zig -> src/host/agent/assistant_presentation.zig
-src/libfx/agent/worker_runtime.zig -> src/host/permissions/auto_classifier_context.zig
 src/libfx/agent/worker_runtime.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/compactor/compactor.zig -> src/core/config/model_capabilities.zig
 src/libfx/compactor/compactor.zig -> src/core/config/model_provider.zig

@@ -51,7 +51,7 @@ const context_contract = @import("../../workspace/workspace.zig").context_contra
 const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
 const review_contract = @import("review_contract.zig");
-const auto_classifier_context = @import("../../../host/permissions/auto_classifier_context.zig");
+const auto_classifier_context = @import("auto_classifier_context.zig");
 const subagent_model_contract = @import("../../subagent/subagent.zig").model_contract;
 const subagent_reports = @import("../../subagent/subagent.zig").reports;
 

@@ -177,6 +177,9 @@ pub const request_recovery = @import("agent/agent.zig").runtime_request_recovery
 pub const closeActiveRequests = request_recovery.RequestRecovery.closeActive;
 pub const runtime_context = @import("agent/agent.zig").runtime_runtime_context;
 pub const tool_preparation = @import("agent/agent.zig").tool_preparation;
+/// Which text counts as the root user's request when the host's reviewer
+/// judges an action (`trusted_root_context`).
+pub const auto_classifier_context = @import("agent/agent.zig").runtime_auto_classifier_context;
 pub const user_hooks = @import("agent/agent.zig").runtime_user_hooks;
 /// Test helpers for turns; only test code uses it.
 pub const agent_test_support = @import("agent/agent.zig").runtime_tests_support;
