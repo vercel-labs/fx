@@ -383,6 +383,7 @@ class Llvm:
         self.GetNamedAlias = f("LLVMGetNamedGlobalAlias", P, P, C.c_char_p, C.c_size_t)
         self.AliasTarget = f("LLVMAliasGetAliasee", P, P)
         self.IsAGlobalAlias = f("LLVMIsAGlobalAlias", P, P)
+        self.PointerAddressSpace = f("LLVMGetPointerAddressSpace", C.c_uint, P)
         self.IsAFunction = f("LLVMIsAFunction", P, P)
         self.IsAInlineAsm = f("LLVMIsAInlineAsm", P, P)
         self.IsATerminator = f("LLVMIsATerminatorInst", P, P)
@@ -2234,17 +2235,58 @@ def _has_alias_user(llvm: Llvm, value, depth: int = 0) -> bool:
     return False
 
 
+def _string_address_used(llvm: Llvm, value) -> bool:
+    """True when `value` (or a GEP, select, PHI, or constant-expr pointer
+    derived from it) reaches an `icmp` or `ptrtoint` instruction."""
+    stack = [(value, 0)]
+    seen: set[int] = set()
+    while stack:
+        current, depth = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        use = llvm.FirstUse(current)
+        while use:
+            user = llvm.GetUser(use)
+            if llvm.IsAInstruction(user):
+                opcode = llvm.InstOpcode(user)
+                if llvm.IsAICmpInst(user) or opcode == PTR_TO_INT:
+                    return True
+                if (
+                    llvm.IsAGEPInst(user)
+                    or llvm.IsASelectInst(user)
+                    or llvm.IsAPHINode(user)
+                    or opcode in CASTS
+                ):
+                    if depth >= 8:
+                        return True
+                    stack.append((user, depth + 1))
+            elif llvm.IsAConstantExpr(user):
+                if llvm.ConstOpcode(user) == PTR_TO_INT:
+                    return True
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            elif not llvm.IsAGlobalValue(user):
+                if depth >= 8:
+                    return True
+                stack.append((user, depth + 1))
+            use = llvm.NextUse(use)
+    return False
+
+
 def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     """Folds internal/private `unnamed_addr` byte-string constants that are
     exact suffixes of longer constants into constant GEPs into the superstring.
 
-    NUL-terminated C-strings (no interior NUL, `align 1`) merge only into
-    longer NUL-terminated C-strings so every trailing NUL terminator stays
-    intact and Mach-O `__TEXT,__cstring` atoms stay valid. Non-NUL `align 1`
-    byte arrays may merge into longer byte arrays or into the non-NUL body of
-    a surviving C-string. Globals with significant addresses, address
-    comparisons or `ptrtoint` casts, alias users, explicit sections, alignment
-    greater than 1, or `llvm.used` entries are left untouched."""
+    NUL-terminated C-strings (no interior NUL, explicit `align 1`) merge only
+    into longer NUL-terminated C-strings so every trailing NUL terminator stays
+    intact and Mach-O `__TEXT,__cstring` atoms stay valid. Non-NUL explicit
+    `align 1` byte arrays may merge into longer byte arrays or into the non-NUL
+    body of a surviving C-string. Globals in non-zero address spaces, without
+    `unnamed_addr`, with address comparisons, `ptrtoint`, or `GlobalAlias`
+    users, explicit sections, omitted or >1 alignment, or `llvm.used` entries
+    are left untouched."""
     ctx, mod = llvm.load(source)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     listed = _listed_as_used(llvm, mod)
@@ -2259,13 +2301,14 @@ def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -
             and llvm.GetLinkage(glob) in (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
             and llvm.IsGlobalConstant(glob)
             and llvm.GetUnnamedAddress(glob) == GLOBAL_UNNAMED_ADDR
+            and llvm.PointerAddressSpace(llvm.TypeOf(glob)) == 0
             and not llvm.GetSection(glob)
             and not llvm.IsThreadLocal(glob)
             and not llvm.GetComdat(glob)
             and not llvm.IsExternallyInitialized(glob)
-            and max(llvm.GetAlignment(glob), 1) == 1
+            and llvm.GetAlignment(glob) == 1
             and llvm.FirstUse(glob)
-            and not _address_used(llvm, glob)
+            and not _string_address_used(llvm, glob)
             and not _has_alias_user(llvm, glob)
         ):
             init = llvm.GetInitializer(glob)

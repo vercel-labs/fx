@@ -2653,3 +2653,56 @@ class TailMergeStringsTests(LlvmCase):
         self.assertNotIn("@s_bytes_short =", cleaned)
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
+    def test_skips_nonzero_addrspace_omitted_align_and_transitive_address_uses(self) -> None:
+        ir = (
+            '@s_super = private unnamed_addr constant [12 x i8] c"hello_world\\00", align 1\n'
+            '@s_as1 = private unnamed_addr addrspace(1) constant [6 x i8] c"world\\00", align 1\n'
+            '@s_noalign = private unnamed_addr constant [6 x i8] c"world\\00"\n'
+            '@s_gep_cmp = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_gep_p2i = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_sel_cmp = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_phi_cmp = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            "declare void @use_as1(ptr addrspace(1))\n"
+            "define i32 @check(i1 %cond) {\n"
+            "entry:\n"
+            "  call void @use_as1(ptr addrspace(1) @s_as1)\n"
+            "  %a = load i8, ptr @s_super, align 1\n"
+            "  %b = load i8, ptr @s_noalign, align 1\n"
+            "  %g1 = getelementptr inbounds i8, ptr @s_gep_cmp, i64 1\n"
+            "  %c1 = icmp eq ptr %g1, @s_super\n"
+            "  %g2 = getelementptr inbounds i8, ptr @s_gep_p2i, i64 2\n"
+            "  %i2 = ptrtoint ptr %g2 to i64\n"
+            "  %sel = select i1 %cond, ptr @s_sel_cmp, ptr @s_super\n"
+            "  %c2 = icmp eq ptr %sel, @s_super\n"
+            "  br i1 %cond, label %left, label %right\n"
+            "left:\n"
+            "  br label %merge\n"
+            "right:\n"
+            "  br label %merge\n"
+            "merge:\n"
+            "  %p = phi ptr [ @s_phi_cmp, %left ], [ @s_super, %right ]\n"
+            "  %c3 = icmp eq ptr %p, @s_super\n"
+            "  %z0 = zext i8 %a to i32\n"
+            "  %z1 = zext i8 %b to i32\n"
+            "  %z2 = zext i1 %c1 to i32\n"
+            "  %z3 = trunc i64 %i2 to i32\n"
+            "  %z4 = zext i1 %c2 to i32\n"
+            "  %z5 = zext i1 %c3 to i32\n"
+            "  %t1 = add i32 %z0, %z1\n"
+            "  %t2 = add i32 %t1, %z2\n"
+            "  %t3 = add i32 %t2, %z3\n"
+            "  %t4 = add i32 %t3, %z4\n"
+            "  %t5 = add i32 %t4, %z5\n"
+            "  ret i32 %t5\n"
+            "}\n"
+        )
+        source = self.assemble("tail_extra_guards", ir)
+        result, output = self.run_pass("tail-merge-strings", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["merged_cstrings"], summary)
+        self.assertEqual(0, summary["merged_byte_arrays"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in ("@s_as1 =", "@s_noalign =", "@s_gep_cmp =", "@s_gep_p2i =", "@s_sel_cmp =", "@s_phi_cmp ="):
+            self.assertIn(kept, cleaned)
+
