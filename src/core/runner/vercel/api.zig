@@ -9,7 +9,7 @@ const std = @import("std");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
-const json_decode = @import("../../shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 

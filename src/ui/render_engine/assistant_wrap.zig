@@ -1,7 +1,7 @@
 const std = @import("std");
 const build_checkpoint = @import("build_checkpoint.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
+const display_width = @import("shared").display_width;
+const shared_theme = @import("shared").theme;
 const assistant_pacer = @import("../assistant/pacer.zig");
 
 const Allocator = std.mem.Allocator;

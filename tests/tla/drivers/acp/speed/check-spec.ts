@@ -27,17 +27,17 @@ const MUTANTS: Mutant[] = [
   },
   {
     id: "switch-keeps-ultra",
-    note: "an earlier fx: Ultrafast stays on, hidden, after switching to a model without it",
-    from: "    /\\ ultra' = (ultra /\\ m \\in SupUltra)",
+    note: "an earlier fx: Ultrafast stays on, hidden, after a real switch to a model without it",
+    from: "    /\\ ultra' = (ultra /\\ m = model)",
     to: "    /\\ ultra' = ultra",
     expect: "UltraValid",
   },
   {
     id: "switch-keeps-fast",
-    note: "an earlier fx: Fast stays on, hidden, after switching to a model without it",
-    from: "    /\\ fast' = (fast /\\ m \\in SupFast)",
+    note: "an earlier fx: Fast stays on after a real model change",
+    from: "    /\\ fast' = (fast /\\ m = model)",
     to: "    /\\ fast' = fast",
-    expect: "SwitchClearsFast",
+    expect: "ModelChangeClearsLanes",
   },
   {
     id: "fast-not-exclusive",
@@ -74,6 +74,13 @@ const MUTANTS: Mutant[] = [
     to: "ELSE IF fast THEN \"fast\"",
     expect: "PromptLaneSupported",
   },
+  {
+    id: "model-keeps-lanes",
+    note: "an earlier fx: Fast and Ultrafast stay on after a real model change to a model that offers them",
+    from: "    /\\ fast' = (fast /\\ m = model)\n    /\\ ultra' = (ultra /\\ m = model)",
+    to: "    /\\ fast' = (fast /\\ m \\in SupFast)\n    /\\ ultra' = (ultra /\\ m \\in SupUltra)",
+    expect: "ModelChangeClearsLanes",
+  },
 ];
 
 async function main() {
@@ -95,7 +102,8 @@ async function main() {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "AcpSpeed.tla"), source.replace(mutant.from, mutant.to));
     const mutated = await runTlc(dir, "MCAcpSpeed.tla", "MCAcpSpeed.cfg", ["MCAcpSpeed.tla", "MCAcpSpeed.cfg"]);
-    const killed = mutated.exitCode === 12 && mutated.violated === mutant.expect;
+    // TLC exits 12 for a violated invariant and 13 for a violated action property; the named violation must match either way.
+    const killed = (mutated.exitCode === 12 || mutated.exitCode === 13) && mutated.violated === mutant.expect;
     console.log(`mutant ${mutant.id}: ${killed ? "KILLED" : "SURVIVED"} (exit ${mutated.exitCode}, violated ${mutated.violated ?? "none"}, expected ${mutant.expect})`);
     mutants.push({ ...mutant, exitCode: mutated.exitCode, violated: mutated.violated, killed });
   }

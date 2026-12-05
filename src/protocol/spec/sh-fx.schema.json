@@ -47,6 +47,8 @@
         "sh.fx/permissionMode": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelResponseRecovery": { "$ref": "#/$defs/Capability" },
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
+        "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
+        "sh.fx/rawText": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -82,6 +84,8 @@
         "sh.fx/permissionMode": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelResponseRecovery": { "$ref": "#/$defs/Capability" },
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
+        "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
+        "sh.fx/rawText": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -380,6 +384,23 @@
         "stderrFile": { "description": "The name under which fx saved the whole standard error, in the session's own store.", "type": "string" }
       },
       "required": ["command", "cwd", "timedOut", "stdoutBytes", "stderrBytes", "truncated"]
+    },
+    "FxText": {
+      "description": "The value of sh.fx/fxText in the _meta of an agent_message_chunk or a notice that carries text fx wrote, not the model. A chunk without the key is the model's reply; on a notice, kind is its topic. Peers ignore fields they don't know, and read a kind they don't know as fx's text of no special kind.",
+      "type": "object",
+      "properties": {
+        "kind": { "description": "Which of fx's texts the chunk or notice carries: turnFailure, savedReply, diffPreview, httpFailure, or restart. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+        "replacesMessageId": { "description": "For a restart: the messageId of the message whose text the restart drops. Absent when no text of the reply came before it.", "type": "string", "minLength": 1 }
+      },
+      "required": ["kind"]
+    },
+    "RawText": {
+      "description": "The value of sh.fx/rawText in the _meta of an agent_message_chunk of the model's reply whose content.text lost escape sequences. The text can hold terminal control sequences, which a client must escape or strip before it shows them. Peers ignore fields they don't know.",
+      "type": "object",
+      "properties": {
+        "text": { "description": "The chunk's text as the model sent it. JSON escapes its control bytes, such as \\u001b.", "type": "string" }
+      },
+      "required": ["text"]
     }
   }
 }

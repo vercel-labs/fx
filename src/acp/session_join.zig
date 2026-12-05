@@ -11,15 +11,15 @@ const frame_writer = @import("../protocol/libfx/writer.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const turn_sink = @import("../protocol/libfx/sink.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const session_info = @import("../protocol/libfx/session_info.zig");
-const host_target = @import("../core/hosts/target.zig");
-const types = @import("../core/shared/types.zig");
+const host_target = @import("shared").target;
+const types = @import("shared").types;
 const model_provider = @import("../core/config/model_provider.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 
 const Allocator = std.mem.Allocator;
 const ConnectionId = connection.ConnectionId;
@@ -316,6 +316,7 @@ pub fn memberTakes(joiner: Joiner, need: Need) bool {
         .steer_chunk => |chunk| joiner.extensions.contains(.session_clients) == chunk.listed and
             joiner.sendsSteerInput() == chunk.steer_input,
         .context_text => |text| !joiner.client_notices and joiner.extensions.contains(.context_notice) == text.listed,
+        .fx_text_notice => |text| joiner.client_notices == text.notices and joiner.extensions.contains(.fx_text) == text.listed,
         .except_sender => |sender| !connection.sameConnection(joiner.connection_id, sender),
     };
 }

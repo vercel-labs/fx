@@ -61,7 +61,7 @@ import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
- * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
+ * mode (`catalogDownNotice` in `src/libfx/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so fast mode is off until it loads. Check your network connection or firewall.";
 
@@ -10673,7 +10673,7 @@ test.skipIf(!tmuxAvailable())("long command rows show their steps while running 
   }
 }, 60_000);
 
-// Claude cache warming (src/core/agent/runtime/cache_warmer.zig): while the
+// Claude cache warming (src/libfx/agent/runtime/cache_warmer.zig): while the
 // session waits, fx resends its last request with a one-token reply before
 // Anthropic's cache entry expires. FX_TEST_CACHE_WARMING_TTL_MS shortens the
 // five-minute lifetime to two seconds, so a ping goes out every 1.8 seconds

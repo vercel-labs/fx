@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const manifest = @import("manifest.zig");
 const pins = @import("pins.zig");
 const store = @import("store.zig");

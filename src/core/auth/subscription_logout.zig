@@ -2,7 +2,7 @@
 //! keeps its refresh token for a retry, then revokes it. Also retries kept sign-outs.
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");

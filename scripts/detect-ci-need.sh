@@ -55,15 +55,17 @@
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
 # and accepted-input models in tests/tla/session/, and drives a built fx along
-# them, which takes a few minutes. It also checks the storage socket model,
+# them, which takes a few minutes. The TLA+ storage socket model and driver
+# job reads the same output: it checks the storage socket model,
 # tests/tla/session_manager/StorageSocket.tla with its planted bugs, and runs
 # the real session format over each planted storage defect
 # (tests/tla/drivers/session_manager/storage-socket.test.ts). A pull request
-# runs it only when it touches src/libfx/session_manager/,
+# runs them only when it touches src/libfx/session_manager/,
 # src/core/session_storage/, that model and its check.sh, that driver and its
 # lab,
-# src/core/subagent/, src/core/session/, src/core/agent/worker_runtime.zig,
-# src/core/agent/runtime/parallel_execution.zig,
+# src/libfx/subagent/, its host files in src/host/subagent/, src/libfx/session/,
+# src/libfx/agent/worker_runtime.zig,
+# src/libfx/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
 # tests/tla/drivers/session/live.test.ts, and
@@ -75,7 +77,7 @@
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
 # and a built fx along the model. A pull request runs it only when it touches
-# src/core/execution/quiet_notice.zig,
+# src/core/shared/quiet_notice.zig,
 # src/core/execution/managed_execution.zig, src/tools/shell/, that model, its
 # drivers in tests/tla/drivers/managed_execution/, the shared code in
 # tests/tla/lib/, tests/tla/drivers/lib/, and tests/tla/drivers/graph.mjs, or
@@ -86,9 +88,11 @@
 # drives the built fx acp along those models. A pull request runs it only when
 # it touches src/acp/, src/protocol/, those models, their drivers in
 # tests/tla/drivers/acp/, the code they share: tests/tla/drivers/lib/ and
-# tests/tla/lib/, or the helpers the drivers load: the fake Gateway in
-# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts. It also runs when
-# it touches the TUI's leader socket (src/core/app/tui_leader_connection.zig,
+# tests/tla/lib/, the helpers the drivers load: the fake Gateway in
+# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts, or the TUI's
+# message shadow that the TUI-client driver runs:
+# src/core/app/app_callbacks.zig and src/core/app/tui_messages.zig. It also runs
+# when it touches the TUI's leader socket (src/core/app/tui_leader_connection.zig,
 # tui_served_session.zig, app_session_leader_runtime.zig), which the TUI leader
 # drivers run.
 #
@@ -97,7 +101,7 @@
 # the Node addon and fx-core.wasm, which the Model drivers job then builds,
 # only when the change touches the turn's code or its check: sdk/, the
 # Node-API and WebAssembly core entry points, src/libfx/, src/acp/,
-# src/core/agent/, the turn event models in tests/tla/agent_runtime/
+# src/libfx/agent/, the turn event models in tests/tla/agent_runtime/
 # (TurnEvents*, TurnRules.tla, MCTurnEvents.tla, and turn-events*), the
 # driver and its runners (tests/tla/drivers/agent_runtime/turn_events*), the
 # ACP client it loads (tests/tla/drivers/acp/turn_events/), or the shared
@@ -287,17 +291,19 @@ while IFS= read -r -d '' path; do
       require_mcp "$path: the host's leases, swaps and sign-in sink changed" ;;
     src/builtins/mcp.zig)
       require_mcp "$path: the host's loading and config reading changed" ;;
+    src/core/app/app_callbacks.zig | src/core/app/tui_messages.zig)
+      require_acp "$path: the TUI's message shadow, which the TUI-client driver runs, changed" ;;
     tests/tla/mcp/* | tests/tla/mcp_host/*)
       require_mcp "$path: MCP model changed" ;;
     src/ui/transcript/transcript_window*)
       require_transcript_window "$path: transcript window code changed" ;;
     tests/tla/transcript_window/*)
       require_transcript_window "$path: transcript window model changed" ;;
-    src/core/execution/quiet_notice.zig | src/core/execution/managed_execution.zig | src/tools/shell/*)
+    src/core/shared/quiet_notice.zig | src/core/execution/managed_execution.zig | src/tools/shell/*)
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
+    src/libfx/subagent/* | src/host/subagent/* | src/libfx/session/* | src/libfx/agent/worker_runtime.zig | src/libfx/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
     tests/tla/subagent/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
@@ -338,7 +344,7 @@ while IFS= read -r -d '' path; do
   # The turn event driver's libfx surfaces. Many of these paths start other
   # checks in the arms above, so they are checked here on their own.
   case "$path" in
-    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/* | src/core/agent/*)
+    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/*)
       require_turns "$path: code a turn runs through on libfx changed" ;;
     tests/tla/agent_runtime/TurnEvents* | tests/tla/agent_runtime/TurnRules.tla | tests/tla/agent_runtime/MCTurnEvents.tla | tests/tla/agent_runtime/turn-events*)
       require_turns "$path: turn event model changed" ;;

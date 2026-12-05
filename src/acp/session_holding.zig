@@ -4,9 +4,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const server = @import("server.zig");
 

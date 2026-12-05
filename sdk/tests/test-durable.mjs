@@ -10,6 +10,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { handoffEntries } from "../durable.js";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory } from "../node.js";
 import { createFxEngine as createWasmEngine } from "../fx-sdk.js";
@@ -615,6 +616,53 @@ test("two servers prompting one session run its turns one at a time, in one hist
   await two.close();
 });
 
+// A queue with leases: a prompt runs in its request, and the queue keeps a
+// backstop the request's read is handed over with (`handoffEntries`).
+const { queueWorldAt, closeQueueWorlds } = await import("./queue-world.mjs");
+const queuedDurability = async () => {
+  const dir = await mkdtemp(join(tmpdir(), "libfx-queue-leases-"));
+  dirs.push(dir);
+  return (await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000 })).durability;
+};
+
+test("handoffEntries hands the worker the sender's read and its own appended entries, or nothing", () => {
+  const read = [{ cursor: 1, entry: { k: "prompt" } }, { cursor: 2, entry: { k: "claim" } }];
+  const appended = [
+    { cursor: 3, entry: { k: "input", text: "a" } },
+    { cursor: 4, entry: { k: "input", text: "b" } },
+  ];
+  assert.deepEqual(handoffEntries(read, 2, appended), [
+    ...read,
+    { cursor: 3, entry: { k: "input", text: "a" } },
+    { cursor: 4, entry: { k: "input", text: "b" } },
+  ]);
+  assert.notEqual(handoffEntries(read, 2, appended)[2].entry, appended[0].entry, "an appended entry is handed over as its stored JSON");
+  assert.equal(handoffEntries(read, 2, []), null, "nothing appended, nothing to hand off");
+  assert.equal(handoffEntries(read, 3, appended), null, "an entry landed after the read, so the view is missing it");
+  assert.equal(handoffEntries(read, 2, [appended[1]]), null, "the first appended entry must take the slot after the read");
+  assert.equal(handoffEntries(read, Number.NaN, appended), null, "a read position that is not an integer");
+});
+
+test("a queued prompt's worker takes the sender's read of the log, and each turn sees its own prompt once", async () => {
+  const agent = createFxAgent(agentOptions(await queuedDurability()));
+  const session = agent.session();
+  const before = requests.length;
+  const first = await collect(session.prompt("first"));
+  assert.equal(first.text, "echo: first");
+  const second = await collect(session.prompt("second"));
+  assert.equal(second.text, "echo: second");
+  assert.equal(requests.length - before, 2, "each prompt sent one model request");
+  const userTexts = chats.at(-1).prompt
+    .filter((message) => message.role === "user")
+    .map((message) => (typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("")));
+  assert.deepEqual(userTexts.filter((text) => text === "first" || text === "second"), ["first", "second"]);
+  // The log holds each prompt once: one turn starts for each, with its input.
+  const lines = await readLines(agent.session(session.id).stream(0), 200);
+  assert.deepEqual(lines.filter((line) => line.type === "turn_start").map((line) => line.input), ["first", "second"]);
+  await agent.close();
+  await closeQueueWorlds();
+});
+
 test("a prompt's model request goes out before its claim lands, and nothing shows until it does", async () => {
   const [durability, writes] = holdWrites(await durabilityFor(), (entry) => entry.k === "lease");
   const agent = createFxAgent(agentOptions(durability));
@@ -1152,7 +1200,11 @@ test("a cancel keeps the steer its turn never took, and it runs next", async () 
   gates.delete("lookup");
   assert.equal((await turn.result).stopReason, "cancelled");
   await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-after-stop", "the steer's own turn");
+  const carrying = requests.filter((prompt) => userTexts(prompt).some((text) => text.includes("after the stop")));
+  assert.equal(carrying.length, 1, `the steer reached the model in ${carrying.length} requests, not once`);
   assert.ok(userTexts(requests.at(-1)).some((text) => text.includes("after the stop")), "the steer ran as the next turn");
+  const all = await readLines(session.stream(0), 64);
+  assert.equal(all.filter((line) => line.type === "turn_start" && line.messageId === "m-after-stop").length, 1, "the steer ran one turn");
   await agent.close();
 });
 
@@ -1892,6 +1944,67 @@ test("an image read that fails while the engine opens runs the turn again instea
     .filter((part) => part.type === "file");
   assert.deepEqual(files.map((part) => part.data?.data), [png]);
   await second.close();
+});
+
+// memory() hands out its backend by create(), so its session logs' image
+// reads go through this wrapper. local() builds its backend from its World,
+// which reads its images from the World's own streams, so these tests run on
+// memory() only; both backends run them.
+function faultyImageStore(base, fault) {
+  return Object.assign(Object.create(base), {
+    create: () => Object.assign(Object.create(base.create()), {
+      async session(id) {
+        const log = await base.create().session(id);
+        return {
+          ...log,
+          images: {
+            put: (name, bytes) => log.images.put(name, bytes),
+            get: async (name) => {
+              if (fault.lose) return undefined;
+              if (fault.corrupt) return fault.corrupt;
+              return log.images.get(name);
+            },
+          },
+        };
+      },
+    }),
+  });
+}
+
+const pngName = createHash("sha256").update(Buffer.from(pngBase64, "base64")).digest("hex");
+
+if (durabilityKind === "memory") test("an image the session's store no longer holds fails its turn, naming it", async () => {
+  const base = await durabilityFor();
+  const fault = { lose: false, corrupt: null };
+  const agent = createFxAgent(agentOptions(faultyImageStore(base, fault), { model: "durable/vision-model" }));
+  const session = agent.session();
+  fault.lose = true;
+  const requestsBefore = chats.length;
+  const { result } = await collect(session.prompt([{ type: "text", text: "look" }, { type: "image", data: pngBase64, mimeType: "image/png" }]));
+  assert.equal(result.stopReason, "error");
+  assert.match(result.error.message, new RegExp(`does not hold image ${pngName}`));
+  assert.equal(chats.length, requestsBefore, "the model never heard the failed prompt");
+  fault.lose = false;
+  assert.equal((await collect(session.prompt("after"))).result.stopReason, "end_turn");
+  await agent.close();
+});
+
+if (durabilityKind === "memory") test("an image whose stored bytes changed fails its turn, naming it", async () => {
+  const base = await durabilityFor();
+  const fault = { lose: false, corrupt: null };
+  const agent = createFxAgent(agentOptions(faultyImageStore(base, fault), { model: "durable/vision-model" }));
+  const session = agent.session();
+  const changed = Buffer.from(pngBase64, "base64");
+  changed[changed.length - 1] ^= 1;
+  fault.corrupt = new Uint8Array(changed);
+  const requestsBefore = chats.length;
+  const { result } = await collect(session.prompt([{ type: "text", text: "look" }, { type: "image", data: pngBase64, mimeType: "image/png" }]));
+  assert.equal(result.stopReason, "error");
+  assert.match(result.error.message, new RegExp(`holds other bytes under image ${pngName}`));
+  assert.equal(chats.length, requestsBefore, "the model never heard the failed prompt");
+  fault.corrupt = null;
+  assert.equal((await collect(session.prompt("after"))).result.stopReason, "end_turn");
+  await agent.close();
 });
 
 test("an engine given an image the log names refuses it, so a worker that can't read names fails the turn", async () => {

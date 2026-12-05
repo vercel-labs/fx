@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const agent_prompts = @import("agent_prompts.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const builtin = @import("builtin");
@@ -9,16 +10,16 @@ const input_restore_test_controls = @import("input_restore_test_controls.zig");
 const question_answer = @import("../../libfx/lib.zig").question_answer;
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
-const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const tool_admission = @import("../../libfx/lib.zig").agent_tool_admission;
 const tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
 const runtime_execution_memory = @import("../../libfx/lib.zig").agent_execution_memory;
-const debug_trace = @import("../shared/debug_trace.zig");
-const mem_utils = @import("../shared/mem_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const mem_utils = @import("shared").mem_utils;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
-const host_capability = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const diff = @import("../output/diff.zig");
+const host_capability = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const diff = @import("shared").diff;
 const diagnostics = @import("../workspace/diagnostics.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -27,11 +28,11 @@ const token_pass_team = @import("../gateway/token_pass_team.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const self_exe = @import("../shared/self_exe.zig");
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const self_exe = @import("shared").self_exe;
 const app_worker_runtime = @import("app_worker_runtime.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const session_runtime = @import("../../libfx/lib.zig").session;
 const session_catalog = @import("../../libfx/lib.zig").session_catalog;
 const session_codec = @import("../../libfx/lib.zig").session_codec;
@@ -58,15 +59,16 @@ const session_summary_codec = @import("../../libfx/lib.zig").session_summary_cod
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
 const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
-const agent_frame = @import("../shared/agent_frame.zig");
-const recovery_prompt = @import("../shared/recovery_prompt.zig");
+const agent_frame = @import("shared").agent_frame;
+const recovery_prompt = @import("shared").recovery_prompt;
 const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
 const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
 const builtin_tools = @import("../../builtins/tools.zig");
-const types = @import("../shared/types.zig");
-const entity_spans = @import("../shared/entity_spans.zig");
+const types = @import("shared").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
+const entity_spans = @import("shared").entity_spans;
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
-const history_range = @import("../shared/history_range.zig");
+const history_range = @import("shared").history_range;
 const permissions = @import("../../libfx/lib.zig").permissions;
 const session_permission_state = @import("../../libfx/lib.zig").session_permission_state;
 const mcp_access = @import("../../libfx/lib.zig").mcp_access_policy;
@@ -1447,12 +1449,12 @@ pub fn Runtime(comptime App: type) type {
             diagnostics.resetSession();
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
-            agent.approval_prompt.clear(app.alloc);
+            agent_prompts.of(app, agent).approval.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
             }
             if (comptime @hasDecl(App, "returnLentQuestion")) app.returnLentQuestion();
-            agent.question_prompt.discard(app.alloc, "session_reset");
+            agent_prompts.of(app, agent).question.discard(app.alloc, "session_reset");
             cancelSessionPicker(app, agent);
             agent.session_persistence.fork_menu.close(app.alloc);
             invalidateSessionPickerCaches(agent);
@@ -2747,7 +2749,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves a model request's recovery status in the open turn as a
         /// `model_recovery` item. A session that is not saved keeps nothing.
-        pub fn saveModelRecovery(agent: *AppAgent, status: types.RouteRecoveryStatus) !void {
+        pub fn saveModelRecovery(agent: *AppAgent, status: route_recovery_status.RouteRecoveryStatus) !void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
@@ -14609,6 +14611,7 @@ const Eb03SwitchApp = struct {
     alloc: Allocator,
     workspace_root: []u8,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
@@ -14656,8 +14659,8 @@ const Eb03SwitchApp = struct {
         self.agent().managed_executions.deinit();
         self.agent().change_tracker.deinit(std.heap.c_allocator);
         self.agent().context_snapshot.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;
     }
@@ -16192,6 +16195,7 @@ const SwitchSaveNoticeApp = struct {
     alloc: Allocator,
     workspace_root: []u8,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
@@ -16239,8 +16243,8 @@ const SwitchSaveNoticeApp = struct {
         self.agent().managed_executions.deinit();
         self.agent().change_tracker.deinit(std.heap.c_allocator);
         self.agent().context_snapshot.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;
     }

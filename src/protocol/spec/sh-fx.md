@@ -71,7 +71,7 @@ After `initialize`, these rules apply to the connection:
 - Each side ignores the names it doesn't know in the other side's list.
 - A request that would make fx send a client an extension's messages, such as `_sh.fx/journal/open` or a session's hook settings, fails with `-32602` when that client doesn't list the extension.
 
-Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, `sh.fx/modelResponseRecovery`, and `sh.fx/contextNotice`.
+Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, `sh.fx/modelResponseRecovery`, `sh.fx/contextNotice`, `sh.fx/fxText`, and `sh.fx/rawText`.
 
 ## Extensions
 
@@ -174,7 +174,7 @@ A host that keeps the session's journal itself, such as fx's SDK, steers through
 
 | Method | Params | What it does | Result |
 | --- | --- | --- | --- |
-| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply | `null` |
+| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply. A steer that arrives when no turn takes input, such as after a cancel, is kept for the session's next turn, as a steer that no turn took is | `null` |
 | `_sh.fx/session/withdraw_steer` | `sessionId` and the input `id` | Takes back a steer that no turn has taken | `{ "result": "withdrawn" }`, or `{ "result": "already_placed" }` when a turn has taken it |
 | `_sh.fx/session/end_turn_for_steer` | `sessionId` | Ends the running turn at its next safe point, so that a steer that can't join it, such as one with images, runs next | `null` |
 | `_sh.fx/session/follow_up` | `sessionId`, the input `id`, and 1 byte to 64 KiB of `text` | Records in the journal a prompt that the host queued behind the running turn. The host runs the prompt itself | `null` |
@@ -698,6 +698,8 @@ A host that keeps a session's journal itself, such as fx's SDK, uses these metho
 
 `_sh.fx/journal/open` fails with `-32602` when the host doesn't list `sh.fx/journal`, because an open journal sends `_sh.fx/journal/append` and `_sh.fx/journal/flush`.
 
+Its `hostRunsWithdrawnInputs` boolean, default `false`, says that the host runs the inputs a turn ends with unplaced itself, as a durable host does. With `true`, the turn's end records each such input as withdrawn, so the host can run it next. With `false`, the turn keeps it and runs it in its next turn, as a steer that no journal holds does. A value that isn't a boolean fails with `-32602`.
+
 A journaled turn's `session/prompt` carries its host's bookkeeping in `_meta`: `sh.fx/inputId` and `sh.fx/inputAccepted` for the follow-up it runs, `sh.fx/turnId`, `sh.fx/yieldAt`, and for a resumed turn `sh.fx/continueRecovery`, `sh.fx/freshOutput`, and `sh.fx/rerun`. An image block carries `sh.fx/attachment` in place of `data`, and `sh.fx/storedImage` when the host already stored it. "Keys fx used before sh.fx" describes each key.
 
 ### Hooks
@@ -710,7 +712,7 @@ A client that runs tools for fx lists them in the value of its `sh.fx/hostTools`
 
 ### Details on standard messages
 
-Five keys add fx's details to standard ACP messages. Each has a capability of the same name, which fx always lists and a client lists to receive the key:
+Seven keys add fx's details to standard ACP messages. Each has a capability of the same name, which fx always lists and a client lists to receive the key:
 
 | Key | Where | What it carries |
 | --- | --- | --- |
@@ -719,6 +721,8 @@ Five keys add fx's details to standard ACP messages. Each has a capability of th
 | `sh.fx/modelResponseRecovery` | `session_info_update` | A model request that an earlier fx process was running when it stopped. fx sends this update only to a client that lists the key |
 | `sh.fx/contextNotice` | `agent_message_chunk` | A context notice that a client without ACP notices receives as text. The key marks that text as a notice, so a client that lists it can hide the text and keep the model's own text. fx sends the key only to a client that lists it |
 | `sh.fx/commandResult` | the `tool_call_update` that ends a shell call | The command, its folder, how it ended, how long it ran, the size of its output, and where fx saved the whole output |
+| `sh.fx/fxText` | `agent_message_chunk`, `notice` | Text that fx wrote, not the model, with its `kind`: `turnFailure` (why the turn failed), `savedReply` (the reply fx saved, such as "Done."), `diffPreview` (a file change's diff preview), `httpFailure` (the HTTP failure that ended a model request), or `restart` (the reply starts again). A chunk without the key is the model's reply. On an ACP `notice`, `kind` is the notice's topic. A `restart` comes on the notice, or on the agent text that a client that shows no notices gets in its place, and its `replacesMessageId` is the `messageId` of the message whose text the restart drops, when there is one. A client treats a `kind` it doesn't know as fx's text of no special kind. fx sends the key only to a client that lists it |
+| `sh.fx/rawText` | `agent_message_chunk` of the model's reply | The chunk's `text` as the model sent it, on a chunk whose `content.text` lost escape sequences when fx took them out, each chunk on its own. The raw text can hold terminal control sequences, so a client must escape or strip them before it shows them. A client reads `content.text` when the key is absent. fx sends the key only to a client that lists it |
 
 `sh.fx/commandResult` lets a client show a shell call's result without reading the call's text. Values fx doesn't know, such as the exit code of a command that a signal stopped, are left out, and so are `terminationIndeterminate` and `outputIncomplete` when they are false:
 
@@ -743,6 +747,17 @@ Five keys add fx's details to standard ACP messages. Each has a capability of th
 }
 ```
 
+`sh.fx/fxText` lets a client tell fx's own text from the model's reply, for example the reply fx saves for a turn whose model wrote none:
+
+```json
+{
+  "sessionUpdate": "agent_message_chunk",
+  "messageId": "6f1c2a9e0b7d4c3f8a5e1d2c3b4a5f6e",
+  "content": { "type": "text", "text": "Done." },
+  "_meta": { "sh.fx/fxText": { "kind": "savedReply" } }
+}
+```
+
 | Field | What it means |
 | --- | --- |
 | `command` | The command as fx ran it |
@@ -759,9 +774,14 @@ Five keys add fx's details to standard ACP messages. Each has a capability of th
 
 #### A resumed request that crashed fx twice
 
-A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. While it asks, `sh.fx/modelResponseRecovery` reports `need_user` with `need` `crash_loop` and the `message` `This request crashed fx twice`, without the keys that fx's terminal app names. Retry sends the request. Cancel, any other answer, and a `session/cancel` end the prompt with `cancelled` and end the request for good, as Esc does in fx's terminal app, so a later `continueRecovery` fails with "No interrupted turn to resume". A `session/cancel` also withdraws the open `elicitation/create` with `$/cancel_request`, as for an MCP server's question.
+A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. While it asks, `sh.fx/modelResponseRecovery` reports `need_user` with `need` `crash_loop` and the `message` `This request crashed fx twice`, without the keys that fx's terminal app names. Retry sends the request. A `session/cancel` also withdraws the open `elicitation/create` with `$/cancel_request`, as for an MCP server's question. What every other reply does:
 
-fx asks only a client that lists `elicitation.form`. With no such client, the prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. When the asked client leaves before it answers, with or without `sh.fx/keepTurnOnDisconnect`, fx keeps the request with its question, and the next `continueRecovery` asks again.
+| The client's reply | What fx does |
+| --- | --- |
+| Cancel, any other answer, such as a decline or a choice that the form does not offer, or a `session/cancel` | The prompt ends with `cancelled`, and the request ends for good, as Esc does in fx's terminal app, so a later `continueRecovery` fails with `-32602`, "No interrupted turn to resume". |
+| A JSON-RPC error to the `elicitation/create` | It is no answer, so nobody chose: the prompt fails with `-32602`, "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.". fx ends the turn as a closed window ends it, as when the asked client leaves, so the turn stays interrupted with its request and its question. The next `continueRecovery`, in the same fx acp process or a new one, asks the same question again, since a failed question is no crash, as fx's question before a remote copy asks again after it fails. |
+| None, because no client of the session lists `elicitation.form` | fx doesn't ask. The prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. |
+| None, because the asked client leaves before it answers, with or without `sh.fx/keepTurnOnDisconnect` | fx keeps the request with its question, and the next `continueRecovery` asks again. |
 
 ### Keys a client sends
 
@@ -773,7 +793,7 @@ Before sh.fx, fx's ACP server named its additions with a `libfx/` prefix, which 
 
 | Before | Direction | New name | What it does |
 | --- | --- | --- | --- |
-| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text to the running turn |
+| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text to the running turn, or keeps it for the next turn when the turn stopped taking input |
 | `libfx/withdraw` | client to fx, request | `_sh.fx/session/withdraw_steer` | Takes back a steer that the running turn hasn't given to the model yet |
 | `libfx/handoff` | client to fx, request | `_sh.fx/session/end_turn_for_steer` | Ends the running turn at its next safe point, so that a steer that can't join the turn, such as one with images, runs next |
 | `libfx/yield` | client to fx, request | `_sh.fx/session/yield` | Stops the running turn at its next safe point, the save before a model request after the turn's first, so that a later process can continue it from the session's journal. A session without a journal can't yield |
@@ -869,3 +889,5 @@ The keys and capabilities moved with the method names: fx reads and sends only t
 | `ModelCallParams` | The params of `_sh.fx/session/model_call` |
 | `TurnUsage` | The value of `sh.fx/usage`: how long the turn ran, and whether its token counts are exact |
 | `CommandResult` | The value of `sh.fx/commandResult`: how a shell call ended, the size of its output, and where fx saved it |
+| `FxText` | The value of `sh.fx/fxText`: the kind of text fx wrote, not the model, on an `agent_message_chunk` or a `notice`, and the message a restart drops |
+| `RawText` | The value of `sh.fx/rawText`: a reply chunk's raw text, on an `agent_message_chunk` whose text lost escape sequences |

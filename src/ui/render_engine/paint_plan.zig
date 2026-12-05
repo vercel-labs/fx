@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const activity_overlay = @import("activity_overlay.zig");
 const footer_layout = @import("footer_layout.zig");
 const viewport_selection = @import("viewport_selection.zig");

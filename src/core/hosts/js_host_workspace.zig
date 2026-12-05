@@ -1,9 +1,9 @@
 const std = @import("std");
 const command_contract = @import("../execution/command_contract.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 

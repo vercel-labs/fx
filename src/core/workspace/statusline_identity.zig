@@ -1,7 +1,7 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const testing_fifo = @import("../shared/testing_fifo.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const testing_fifo = @import("shared").testing_fifo;
+const text_utils = @import("shared").text_utils;
 const repo_root = @import("repo_root.zig");
 
 const max_git_metadata_bytes = repo_root.max_metadata_bytes;

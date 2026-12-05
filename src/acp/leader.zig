@@ -11,8 +11,8 @@ const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const session_join = @import("session_join.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 const testing = std.testing;

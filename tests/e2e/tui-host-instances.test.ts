@@ -911,6 +911,64 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     TIMEOUT,
   );
 
+  // The first instance draws its reply from its turn's messages and the
+  // second from its engine (`src/core/app/tui_reply_reader.zig`): two turns
+  // at once each show their reply once, in their own instance only.
+  test(
+    "two instances' turns at once each show their own reply once",
+    async () => {
+      let releaseFirst = () => {};
+      const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+      let firstStarted = false;
+      const encoder = new TextEncoder();
+      const respond = (body: string): Response => {
+        const letter = letterOf(body);
+        if (letter !== "A") return text(`answer_${letter}`, `Second part. HOST_ANSWER_${letter}`);
+        firstStarted = true;
+        const event = (value: object) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+        return new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(event({ type: "text-delta", id: "answer_A", delta: "First part, " }));
+            await firstHeld;
+            controller.enqueue(event({ type: "text-delta", id: "answer_A", delta: "then the end. HOST_ANSWER_A" }));
+            controller.enqueue(event({ type: "finish", finishReason: { unified: "stop", raw: "stop" } }));
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      };
+      const count = (pane: string, needle: string) => pane.split(needle).length - 1;
+      await withHost(respond, { instances: 2 }, async ({ session }) => {
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_A hello");
+        await session.waitForText("First part,", 30_000);
+        expect(firstStarted).toBe(true);
+
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B hello");
+        const second = await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B"), 30_000);
+        expect(count(second, "HOST_ANSWER_B")).toBe(1);
+        expect(count(second, "First part,")).toBe(0);
+
+        releaseFirst();
+        await switchAgent(session, 1);
+        const first = await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("HOST_ANSWER_A"), 30_000);
+        expect(count(first, "HOST_ANSWER_A")).toBe(1);
+        expect(count(first, "First part,")).toBe(1);
+        expect(count(first, "HOST_ANSWER_B")).toBe(0);
+
+        await switchAgent(session, 2);
+        const again = await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        expect(count(again, "HOST_ANSWER_B")).toBe(1);
+        expect(count(again, "HOST_ANSWER_A")).toBe(0);
+      });
+    },
+    TIMEOUT,
+  );
+
   test(
     "--instances starts several, /launch adds one and shows it, /close closes it",
     async () => {

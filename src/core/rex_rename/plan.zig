@@ -3,8 +3,8 @@
 //! decision.
 
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("shared").display_width;
+const text_utils = @import("shared").text_utils;
 
 /// Rex refuses a longer label: `rex session rename` fails with exit 2.
 pub const max_label_chars = 128;

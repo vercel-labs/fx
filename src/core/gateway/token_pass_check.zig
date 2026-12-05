@@ -13,11 +13,11 @@ const builtin = @import("builtin");
 const credentials = @import("../auth/credentials.zig");
 const jwt_claims = @import("../auth/jwt_claims.zig");
 const secret = @import("../auth/secret.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const gateway_provider = @import("gateway_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
-const token_pass = @import("token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_memory = @import("token_pass_memory.zig");
 const token_pass_team = @import("token_pass_team.zig");
 const model_catalog = @import("model_catalog.zig");
@@ -422,7 +422,7 @@ test "token pass check: an OIDC token is saved under the team and project it nam
 }
 
 test "token pass check: naming an OIDC token gives back no block that still holds its claims" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     var named_buf: [512]u8 = undefined;
     var partial_buf: [512]u8 = undefined;
     const named = testOidcToken(&named_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"project_id\":\"prj_example\",\"exp\":1}");

@@ -8,8 +8,9 @@ const leader_mod = @import("../../acp/leader.zig");
 const leader_start = @import("../../acp/leader_start.zig");
 const process_host = @import("../../acp/process_host/process_host.zig");
 const libfx = @import("../../libfx/lib.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const agent_prompts = @import("agent_prompts.zig");
 const tui_served_session = @import("tui_served_session.zig");
 const tui_leader_connection = @import("tui_leader_connection.zig");
 const model_cache_runtime = @import("model_cache_runtime.zig");
@@ -154,7 +155,7 @@ pub fn SettingsSync(comptime App: type) type {
                     agent.worker.agent_turn_settings.ultrafast_mode
                 else
                     null,
-                .state = if (agent.approval_prompt.isActive() or agent.question_prompt.isActive())
+                .state = if (agent_prompts.of(app, agent).approval.isActive() or agent_prompts.of(app, agent).question.isActive())
                     .requires_action
                 else if (agent.stream.active) .running else .idle,
             };
