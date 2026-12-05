@@ -34,6 +34,7 @@
 #   engine-walks-change    the engine walks a file change itself       WorkspaceThroughSocket
 #   engine-reviews         the engine makes a review record itself     ReviewThroughSocket
 #   engine-reads-profile   the engine reads a profile's files itself   ProfilesThroughSocket
+#   core-owns-trace        the MCP core traces to a sink of its own    TraceThroughSocket
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
@@ -46,7 +47,8 @@
 # sockets-mutation-engine-grant-stat-others.cfg and
 # sockets-mutation-engine-walks-change-others.cfg for WorkspaceThroughSocket,
 # sockets-mutation-engine-reviews-others.cfg for ReviewThroughSocket, and
-# sockets-mutation-engine-reads-profile-others.cfg for ProfilesThroughSocket.
+# sockets-mutation-engine-reads-profile-others.cfg for ProfilesThroughSocket,
+# and sockets-mutation-core-owns-trace-others.cfg for TraceThroughSocket.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -84,6 +86,10 @@
 # profile and a saved child's prompt. sockets-profiles-today.cfg is the code
 # before L18e (history): the engine read the profile files itself, so
 # ProfilesThroughSocket must fail there.
+#
+# sockets-mcp-trace.cfg and the core-owns-trace configs run the MCP trace part
+# (MCSocketsMcpTrace.tla): each MCP core trace step goes to the writer its
+# owner handed in. It has no history config: the code before L18f already did.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -169,6 +175,9 @@ MCSocketsProfiles sockets-profiles -
 MCSocketsProfiles sockets-profiles-today ProfilesThroughSocket
 MCSocketsProfiles sockets-mutation-engine-reads-profile ProfilesThroughSocket
 MCSocketsProfiles sockets-mutation-engine-reads-profile-others -
+MCSocketsMcpTrace sockets-mcp-trace -
+MCSocketsMcpTrace sockets-mutation-core-owns-trace TraceThroughSocket
+MCSocketsMcpTrace sockets-mutation-core-owns-trace-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins

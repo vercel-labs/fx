@@ -158,6 +158,14 @@
       "breaks": "The engine reads a child's agent profile files itself instead of asking the host's profile loader through the socket.",
       "change": "LoadChildProfile and RestoreChildProfile record the read as \"engine\" instead of \"host\" (only when Bug is engine_reads_profile)",
       "expect": "ProfilesThroughSocket"
+    },
+    {
+      "id": "core_owns_trace",
+      "config": "sockets-mutation-core-owns-trace.cfg",
+      "others": "sockets-mutation-core-owns-trace-others.cfg",
+      "breaks": "The MCP core writes a trace step to a sink of its own instead of the writer its owner handed in.",
+      "change": "CoreTraceStep records the sink as \"core\" instead of \"host\" (only when Bug is core_owns_trace)",
+      "expect": "TraceThroughSocket"
     }
   ]
 }
