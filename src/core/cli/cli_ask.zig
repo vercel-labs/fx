@@ -353,6 +353,22 @@ fn runAskChild(
     }, turn, message, admission, cancel);
 }
 
+/// `subagent_tool_host.DetachedCommandStop.stop_fn`: stops what a closed
+/// child's ended turn `turn_id` left in the background, as a parent's stop
+/// of a running turn does (`tool_runtime.stop_steering_detached_commands`),
+/// with the tool context the child's turn started from (`runAskChild`).
+fn stopAskClosedChildCommands(raw: ?*anyopaque, turn_id: u64) void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
+    const tool_context = blk: {
+        ctx.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.credential_mutex.unlock(io_mod.getIo());
+        break :blk ctx.toolContext();
+    };
+    tool_runtime.stop_steering_detached_commands(tool_context, turn_id) catch |err| {
+        debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+    };
+}
+
 /// One notice a run showed on stderr, kept for `fx ask --json`. `topic` and
 /// `tone` are static strings; `text` is owned.
 const JsonNotice = struct {
@@ -1225,6 +1241,8 @@ const AskContext = struct {
         self.subagent_host.?.authority_resolver.toolbox_behind = &self.toolbox_behind;
         self.v2_children = children;
         self.subagent_host.?.report_sink = .{ .context = self, .post_fn = postAskReport };
+        // A close stops what its child's ended turns left in the background, as the TUI's close does.
+        self.subagent_host.?.detached_command_stop = .{ .context = self, .stop_fn = stopAskClosedChildCommands };
         // The result lists what each subagent that works in this run uses.
         self.subagent_host.?.trackUsage();
         // What a restart left owed runs as this run's next turns.
@@ -3907,6 +3925,8 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
+        // fx ask on a terminal previews the held text itself.
+        .staged_source, .staged_dropped => {},
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),

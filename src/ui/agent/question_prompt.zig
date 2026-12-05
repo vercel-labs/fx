@@ -1,4 +1,5 @@
-//! Screen state that `Agent` holds today (`src/core/agents/agent.zig:40`), which `src/host/tools/tool_runtime.zig` also reads; it moves to `src/ui/agent/` when that field leaves `Agent` (X131).
+//! The question prompt's screen state. The app holds one for each agent in
+//! `AgentPrompts` (`src/core/app/agent_prompts.zig`).
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const debug_trace = @import("shared").debug_trace;
@@ -6,6 +7,7 @@ const edit_contract = @import("../../core/input/editor_state.zig");
 const io_mod = @import("shared").io;
 const text_boundaries = @import("../../core/input/text_boundaries.zig");
 const types = @import("shared").types;
+const question_answer = @import("../../libfx/lib.zig").question_answer;
 
 const Allocator = std.mem.Allocator;
 
@@ -52,11 +54,6 @@ pub const QuestionInputEvent = union(enum) {
 };
 
 pub const FreeformInsertResult = edit_contract.InsertResult;
-
-/// Always-on synthetic option appended to every entry by the prompt so the
-/// user has a freeform escape hatch when none of the model's options fit.
-/// The model never sees or chooses this slot.
-pub const freeform_option_label = "Other";
 
 pub const OwnedQuestionOption = struct {
     label: []const u8,
@@ -261,7 +258,7 @@ pub const QuestionPrompt = struct {
             }
 
             if (has_freeform) {
-                const freeform_label_copy = try alloc.dupe(u8, if (incoming.submission == .input) "Submit value" else freeform_option_label);
+                const freeform_label_copy = try alloc.dupe(u8, if (incoming.submission == .input) "Submit value" else question_answer.freeform_option_label);
                 opts.appendAssumeCapacity(.{
                     .label = freeform_label_copy,
                     .description = null,
@@ -817,7 +814,7 @@ test "question prompt projects only borrowed immutable live state" {
     prompt.moveChoice(-1);
     const freeform = prompt.projection().?;
     try std.testing.expect(freeform.isFreeformSelected());
-    try std.testing.expectEqualStrings(freeform_option_label, freeform.current_entry.?.options[2].label);
+    try std.testing.expectEqualStrings(question_answer.freeform_option_label, freeform.current_entry.?.options[2].label);
 
     prompt.discard(std.testing.allocator, "test_cleanup");
     try std.testing.expectEqual(@as(?Projection, null), prompt.projection());
@@ -1239,7 +1236,7 @@ test "syncFrom appends freeform slot to every entry" {
     for (prompt.entries.items) |entry| {
         const slot = entry.options.items[entry.options.items.len - 1];
         try std.testing.expect(slot.is_freeform_slot);
-        try std.testing.expectEqualStrings(freeform_option_label, slot.label);
+        try std.testing.expectEqualStrings(question_answer.freeform_option_label, slot.label);
         try std.testing.expect(slot.description == null);
     }
 }
@@ -1823,7 +1820,6 @@ test "compact submission allocation failure preserves the unanswered input" {
 }
 
 test "question prompt keeps a full ask batch consistent under seeded random input" {
-    const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
     const batch_len = question_answer.max_questions;
     // Pages are indexed with this type, and the prompt parks at the batch
     // length once every page is answered.
@@ -1932,5 +1928,45 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
         }
         prompt.resetAfterSubmission(alloc);
         try std.testing.expect(!prompt.isActive());
+    }
+}
+
+test "question prompt answers a full ask batch page by page with the options picked" {
+    const batch_len = question_answer.max_questions;
+    const alloc = std.testing.allocator;
+    var keep_bufs: [batch_len][16]u8 = undefined;
+    var change_bufs: [batch_len][16]u8 = undefined;
+    var question_bufs: [batch_len][32]u8 = undefined;
+    var options: [batch_len][2]types.QuestionOption = undefined;
+    var entries: [batch_len]types.QuestionBatchEntry = undefined;
+    for (&entries, &options, &keep_bufs, &change_bufs, &question_bufs, 0..) |*entry, *entry_options, *keep_buf, *change_buf, *question_buf, question| {
+        entry_options.* = .{
+            .{ .label = try std.mem.print(keep_buf, "Keep {d}", .{question + 1}) },
+            .{ .label = try std.mem.print(change_buf, "Change {d}", .{question + 1}), .description = "Apply the change." },
+        };
+        entry.* = .{
+            .question = try std.mem.print(question_buf, "Batch question {d}?", .{question + 1}),
+            .options = entry_options,
+        };
+    }
+
+    var prompt: QuestionPrompt = .{};
+    defer prompt.deinit(alloc);
+    try prompt.syncFrom(alloc, &entries);
+
+    // Even pages keep their first option and odd pages take the second.
+    for (0..batch_len) |page| {
+        const projection = prompt.projection().?;
+        try std.testing.expectEqual(page, projection.current_index);
+        try std.testing.expectEqualStrings(entries[page].question, projection.current_entry.?.question);
+        const event = try prompt.apply(alloc, .{ .select_ordinal = @intCast(page % 2) });
+        if (page + 1 < batch_len) {
+            try std.testing.expectEqual(QuestionInputEvent{ .decision = @intCast(page) }, event);
+        } else {
+            try std.testing.expectEqual(QuestionInputEvent.all_decided, event);
+        }
+    }
+    for (prompt.entries.items, 0..) |entry, page| {
+        try std.testing.expectEqualStrings(options[page][page % 2].label, entry.answer.?);
     }
 }

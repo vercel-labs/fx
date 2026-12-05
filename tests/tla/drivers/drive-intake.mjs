@@ -3,7 +3,7 @@
 // and checks after every step that the code is in a state the model allows.
 //
 //   bun tests/tla/drivers/drive-intake.mjs [--walks N] [--seed S] [--durability memory|world]
-//     [--harness fx|scripted] [--backend native|wasm]
+//     [--harness fx|scripted] [--backend native|wasm] [--model rules|today]
 //
 // Each walk opens one agent and one session object, which makes the prompts
 // the walk chooses: text, or a prompt with an image to prepare: base64 data
@@ -18,14 +18,17 @@
 // already in the image store with the caller's bytes; and every model
 // request must carry its prompt's image unchanged.
 //
-// `tests/tla/sdk/check.sh` writes graphs/intake.dot from PromptIntake-drive.cfg.
+// `tests/tla/sdk/check.sh` writes graphs/intake.dot from PromptIntake-drive.cfg,
+// which --model rules (the default) walks, and graphs/intake-today.dot from
+// PromptIntake-drive-today.cfg, the code before close cut its open prompts
+// off, which --model today walks.
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createFxAgent, memory } from "../../../sdk/node.js";
-import { createDurableAgentFactory } from "../../../sdk/durable.js";
+import * as durableModule from "../../../sdk/durable.js";
 import { loadGraph, walkGraph } from "./graph.mjs";
 
 const args = process.argv.slice(2);
@@ -38,8 +41,14 @@ let seed = Number(option("seed", 1));
 const durabilityKind = option("durability", "memory");
 const harnessKind = option("harness", "fx");
 const backend = option("backend", "native");
+const model = option("model", "rules");
 if (!["memory", "world"].includes(durabilityKind)) throw new Error("--durability is memory or world");
 if (!["fx", "scripted"].includes(harnessKind)) throw new Error("--harness is fx or scripted");
+if (!["rules", "today"].includes(model)) throw new Error("--model is rules or today");
+const { createDurableAgentFactory } = durableModule;
+// How long close() waits for the open turns before it cuts them off; 0 for
+// code from before that budget.
+const closeBudgetMs = durableModule.defaultHandOffMs ?? 0;
 const verbose = args.includes("--verbose");
 const here = fileURLToPath(new URL(".", import.meta.url));
 const addon = resolve(here, "../../../zig-out/lib/libfx.node");
@@ -354,6 +363,9 @@ async function harness(walk, n) {
         } catch (error) {
           if (!/is closed/.test(error.message)) problems.push(`prompt() after close threw ${error.message}`);
         }
+        // The close cuts off what is still open once its budget passes; the
+        // step has settled only after that.
+        if (closeBudgetMs > 0) await Promise.race([closing.catch(() => {}), sleep(closeBudgetMs + 250)]);
         return;
       }
       case "End": {
@@ -440,7 +452,7 @@ const random = () => {
   return seed / 2147483648;
 };
 
-const graph = await loadGraph(resolve(here, "../sdk/graphs", "intake.dot"));
+const graph = await loadGraph(resolve(here, "../sdk/graphs", model === "today" ? "intake-today.dot" : "intake.dot"));
 const n = graph.states.get(graph.init).ph.length;
 const autoActs = new Set(["Released", "Start", "Skip", "CancelRun"]);
 const view = (state) => JSON.stringify({
@@ -460,7 +472,7 @@ const { steps, covered, totalEdges } = await walkGraph({
   choose: (pool) => (pool.length > 1 && random() < 0.75 ? pool.filter((item) => item.act.name !== "Close") : pool),
   open: (walk) => harness(walk, n),
 });
-if (!process.exitCode) console.log(`ok intake: ${walks} walks, ${steps} steps matched the model; ${covered} of ${totalEdges} edges covered (${harnessKind}, ${durabilityKind}${harnessKind === "fx" ? `, ${backend}` : ""})`);
+if (!process.exitCode) console.log(`ok intake: ${walks} walks, ${steps} steps matched the model; ${covered} of ${totalEdges} edges covered (${harnessKind}, ${durabilityKind}${harnessKind === "fx" ? `, ${backend}` : ""}, model ${model})`);
 // A walk that ended with prompts stored after close leaves the memory
 // queue retrying with nobody listening; nothing more runs.
 process.exit(process.exitCode ?? 0);

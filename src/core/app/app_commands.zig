@@ -1,6 +1,7 @@
 const std = @import("std");
 const profile_paths = @import("shared").profile_paths;
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -761,7 +762,7 @@ pub fn Handlers(comptime App: type) type {
         }
 
         fn handlePermissionRuleManagement(app: *App, agent: *AppAgent, rest: []const u8) !bool {
-            if (comptime !agents.hasAgentField(App, "approval_prompt") or
+            if (comptime !agent_prompts.has(App, "approval") or
                 !agents.hasAgentField(App, "session_persistence") or
                 !@hasDecl(App, "preparePermissionStateAction"))
             {
@@ -782,7 +783,7 @@ pub fn Handlers(comptime App: type) type {
                     return true;
                 }
                 debug_trace.logf("permission", "event=rule_management_session_ready", .{});
-                if (agent.approval_prompt.isActive()) {
+                if (agent_prompts.of(app, agent).approval.isActive()) {
                     try writePermissionManagementNotice(
                         app,
                         .warning,
@@ -841,7 +842,7 @@ pub fn Handlers(comptime App: type) type {
                         snapshot,
                         prepared.key,
                     );
-                    try agent.approval_prompt.syncRuleManagement(
+                    try agent_prompts.of(app, agent).approval.syncRuleManagement(
                         app.alloc,
                         .{
                             .id = debug_trace.nextStepId(),
@@ -895,7 +896,7 @@ pub fn Handlers(comptime App: type) type {
                     );
                     return true;
                 };
-                try agent.approval_prompt.syncRuleManagement(
+                try agent_prompts.of(app, agent).approval.syncRuleManagement(
                     app.alloc,
                     .{
                         .id = debug_trace.nextStepId(),

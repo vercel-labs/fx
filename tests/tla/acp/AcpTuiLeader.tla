@@ -45,8 +45,8 @@
 (* Planted bugs (Planted, the knob in the config): tui-lock-before-listen    *)
 (* (ListenFirst), tui-exit-holding (NormalExitClears), takeover-skipped      *)
 (* (DeadFolderTakenOver), takeover-own-folder (LiveFolderKept), and          *)
-(* joiner-dup (LoadSeesAll). Witness-* configs use the witness invariants,   *)
-(* which must be violated, so the model is not vacuous.                      *)
+(* joiner-dup and copy-outside-lock (LoadSeesAll). Witness-* configs use the *)
+(* witness invariants, which must be violated, so the model is not vacuous.  *)
 (*                                                                         *)
 (* Tui = {} is fx acp alone (AcpTuiLeader-acp-only.cfg). Records = FALSE is  *)
 (* a TUI that writes no record today (AcpTuiLeaderToday.cfg).                *)
@@ -60,7 +60,8 @@ CONSTANTS
     Planted,    \* the planted bug, or "none"
     MaxTurns,   \* the TUI's turns, one after another
     MaxSends,   \* the updates a turn sends before it ends
-    Limit       \* the running copy's capacity, in updates
+    Limit,      \* the running copy's capacity, in updates
+    TuiJoin     \* TRUE: the TUI takes a second connection's load; FALSE: it refuses it as busy
 
 None == "no process"
 Reader == "reader"
@@ -87,7 +88,7 @@ VARIABLES
 \* The joiner rules are AcpJoin's, for the one reader connection. Its turns,
 \* joiner, and running copy are the TUI holder's.
 J == INSTANCE AcpJoin WITH Joiners <- {Reader}, MaxTurns <- MaxTurns,
-                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TRUE, JoinPlanted <- "none"
+                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TuiJoin, JoinPlanted <- "none"
 
 leaderVars == <<started, alive, listening, failed, locked, holder, record, leads, killed, folder>>
 readerVars == <<fstep, ftarget, fconn, foundOk, staleOk>>
@@ -331,8 +332,32 @@ MutJoinLoad ==
 HolderOpen == holder \in Tui /\ alive[holder] /\ listening[holder]
 
 TurnStart == HolderOpen /\ J!Start /\ UNCHANGED <<leaderVars, readerVars>>
-TurnSend == HolderOpen /\ J!Send /\ UNCHANGED <<leaderVars, readerVars>>
-TurnSave == HolderOpen /\ J!Save /\ UNCHANGED <<leaderVars, readerVars>>
+\* The planted copy-outside-lock splits an update in two. The running copy takes it
+\* first (CopyFirst), and the owner and the joined connections get it under the
+\* audience lock later (Deliver). A load between the two replays the update from the
+\* copy before the owner has it, and the update then arrives live a second time.
+\* Without the planted bug, Send does both at once.
+TurnSend == HolderOpen /\ Planted /= "copy-outside-lock" /\ J!Send /\ UNCHANGED <<leaderVars, readerVars>>
+TurnSave == HolderOpen /\ Len(runItems) = sent /\ J!Save /\ UNCHANGED <<leaderVars, readerVars>>
+
+CopyFirst ==
+    /\ HolderOpen /\ Planted = "copy-outside-lock"
+    /\ phase = "running" /\ sent < MaxSends /\ Len(runItems) = sent
+    /\ runItems' = Append(runItems, J!SendItem)
+    /\ copy' = IF J!Keeps THEN Append(copy, J!SendItem) ELSE copy
+    /\ dropped' = (dropped \/ ~J!Keeps)
+    /\ UNCHANGED <<turn, phase, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars>>
+
+Deliver ==
+    /\ HolderOpen /\ Planted = "copy-outside-lock"
+    /\ phase = "running" /\ Len(runItems) = sent + 1 /\ ~J!Blocked
+    /\ sent' = sent + 1
+    /\ owner' = Append(owner, J!SendItem)
+    /\ got' = [j \in {Reader} |-> IF J!Hears(j) THEN Append(got[j], J!SendItem) ELSE got[j]]
+    /\ early' = [j \in {Reader} |-> early[j] \/ (joiner[j] \in {"listed", "resuming"} /\ J!Hears(j))]
+    /\ UNCHANGED <<turn, phase, runItems, copy, dropped, log, joiner, mark, skip, closedLen, changed>>
+    /\ UNCHANGED <<leaderVars, readerVars>>
 TurnSendTail == HolderOpen /\ J!SendTail /\ UNCHANGED <<leaderVars, readerVars>>
 TurnRelease == HolderOpen /\ J!Release /\ UNCHANGED <<leaderVars, readerVars>>
 
@@ -343,6 +368,7 @@ Next ==
     \/ Read \/ Connect \/ Ask \/ Again
     \/ JoinListLoad \/ JoinListResume \/ JoinAnswer \/ JoinClose \/ MutJoinLoad
     \/ TurnStart \/ TurnSend \/ TurnSave \/ TurnSendTail \/ TurnRelease
+    \/ CopyFirst \/ Deliver
 
 \* Weak fairness: a holder that can record its socket does so, and a holder that
 \* can remove a dead folder does so.
@@ -415,6 +441,11 @@ AnswerFirst == J!AnswerFirst
 ClosedGetsNothing == J!ClosedGetsNothing
 CopyBounded == J!CopyBounded
 DropIsNoted == J!DropIsNoted
+
+\* A TUI that refuses the join, as fx does today, never lists, loads or resumes a
+\* joiner (AcpTuiLeaderJoinToday). A holder's crash closes the reader's connection
+\* even when it never joined (DropTurn), so "closed" is allowed here.
+NoJoinListed == joiner[Reader] \in {"out", "closed"}
 
 \* Witnesses: each must be violated, so the model is not vacuous.
 WitnessJoined == joiner[Reader] \notin {"loaded", "resumed"}

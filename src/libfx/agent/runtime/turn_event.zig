@@ -31,6 +31,14 @@ pub const TextEmission = union(enum) {
     /// ACP keeps it an agent message so the turn matches what session/load
     /// replays (`tests/tla/acp/AcpNotices.tla` ConversationStaysMessages).
     saved_reply: []const u8,
+    /// Local to the host, never a protocol message, and never sent to a
+    /// joiner (`tests/tla/acp/AcpTuiClient.tla` LocalStaysLocal): a chunk of
+    /// the reply that the response-language check holds back, which a host
+    /// that draws the reply itself may preview.
+    staged_source: []const u8,
+    /// Local to the host, like `staged_source`: the held text was dropped,
+    /// so its preview goes.
+    staged_dropped,
 };
 
 /// A notice, with the plain text a front end that doesn't show semantic

@@ -4519,7 +4519,6 @@ const FullQuestionBatchExecution = struct {
 
 test "ask_user_question carries a full batch from model arguments through the worker prompt to the model result" {
     const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
-    const question_prompt = @import("../agent/question_prompt.zig");
     const alloc = std.testing.allocator;
     const batch_len = question_answer.max_questions;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -4557,32 +4556,22 @@ test "ask_user_question carries a full batch from model arguments through the wo
         thread.join();
     };
 
-    // The interactive side receives the whole batch as one prompt.
+    // The interactive side receives the whole batch as one prompt. Even
+    // questions keep their first option and odd ones take the second; the
+    // question prompt's own tests pin how a person picks them.
     var snapshot = try waitForQuestionBridgeSnapshot(&rt.worker);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, batch_len), snapshot.entries.len);
-    var prompt: question_prompt.QuestionPrompt = .{};
-    defer prompt.deinit(alloc);
-    try prompt.syncFrom(alloc, snapshot.entries);
-
-    // Even pages keep their first option and odd pages take the second.
-    for (0..batch_len) |page| {
-        const projection = prompt.projection().?;
-        try std.testing.expectEqual(page, projection.current_index);
+    var labels: [batch_len][]const u8 = undefined;
+    for (&labels, snapshot.entries, 0..) |*label, entry, page| {
         var question_buf: [32]u8 = undefined;
         try std.testing.expectEqualStrings(
             try std.mem.print(&question_buf, "Batch question {d}?", .{page + 1}),
-            projection.current_entry.?.question,
+            entry.question,
         );
-        const event = try prompt.apply(alloc, .{ .select_ordinal = @intCast(page % 2) });
-        if (page + 1 < batch_len) {
-            try std.testing.expectEqual(question_prompt.QuestionInputEvent{ .decision = @intCast(page) }, event);
-        } else {
-            try std.testing.expectEqual(question_prompt.QuestionInputEvent.all_decided, event);
-        }
+        try std.testing.expectEqual(@as(usize, 2), entry.options.len);
+        label.* = entry.options[page % 2].label;
     }
-    var labels: [batch_len][]const u8 = undefined;
-    for (&labels, prompt.entries.items) |*label, entry| label.* = entry.answer.?;
     try rt.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &labels, null);
     thread.join();
     thread_joined = true;

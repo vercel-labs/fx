@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent_prompts = @import("agent_prompts.zig");
 const debug_trace = @import("shared").debug_trace;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const shell_runtime = @import("../../ui/shell_runtime.zig");
@@ -158,8 +159,8 @@ pub fn InterruptRuntime(comptime App: type) type {
         }
 
         pub fn traceInterruptRequested(app: *App, agent: *AppAgent, source: []const u8) void {
-            const approval_active = agent.approval_prompt.isActive();
-            const question_active = agent.question_prompt.isActive();
+            const approval_active = agent_prompts.of(app, agent).approval.isActive();
+            const question_active = agent_prompts.of(app, agent).question.isActive();
             const tool_status_count = activeToolStatusCount(app);
             const pending_tool_call = approval_active or tool_status_count > 0;
             const running_tool = tool_status_count > 0 and !approval_active and !question_active;
@@ -276,8 +277,10 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
         main_agent: struct {
             worker: worker_runtime.WorkerRuntime = .{},
             stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
-            approval_prompt: Prompt = .{},
-            question_prompt: Prompt = .{},
+        } = .{},
+        main_prompts: struct {
+            question: Prompt = .{},
+            approval: Prompt = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {

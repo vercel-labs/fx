@@ -23,6 +23,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
 const response_language = @import("response_language.zig");
+const reply_renderer = @import("reply_renderer.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -39,10 +40,8 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
 const response_language_probe_limit_bytes: usize = 4096;
-const staged_tail_preview_cap_bytes: usize = 4096;
-const staged_tail_preview_stride_words: usize = 16;
-const max_word_steps_per_chunk: usize = 32;
-const max_paced_tail_bytes: usize = 8 * 1024;
+const max_word_steps_per_chunk = reply_renderer.max_word_steps_per_chunk;
+const max_paced_tail_bytes = reply_renderer.max_paced_tail_bytes;
 
 const test_tools = [_]tool_dispatch.Tool{
     test_builtin_tools.read_file,
@@ -53,20 +52,7 @@ const test_tools = [_]tool_dispatch.Tool{
 };
 const test_tool_registry = tool_dispatch.Registry{ .tools = test_tools[0..] };
 
-pub const SemanticPresentationSink = struct {
-    ctx: *anyopaque,
-    /// Takes ownership of `table` only when it returns successfully.
-    table: *const fn (ctx: *anyopaque, table: TablePayload) anyerror!void,
-    /// Takes ownership of `block` only when it returns successfully.
-    code_block: *const fn (ctx: *anyopaque, block: CodeBlockPayload) anyerror!void,
-    thematic_rule: *const fn (ctx: *anyopaque) anyerror!void,
-    /// Takes ownership of `events` only when it returns successfully. `alloc`
-    /// is the allocator that made them. Null when the sink shows no tail, so
-    /// the stream builds no preview for it.
-    assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) anyerror!void,
-    /// True when the sink's consumer paces revealed text word by word.
-    paced_steps: bool = false,
-};
+pub const SemanticPresentationSink = reply_renderer.SemanticPresentationSink;
 
 /// The tool calls a reply started, every tool alike, kept without allocation
 /// so a reply cut off at its output limit can tell which calls it never
@@ -181,9 +167,9 @@ pub const StreamChunkContext = struct {
     saw_unrepeatable_provider_tool_start: bool = false,
     saw_visible_text_after_tool_start: bool = false,
     last_byte_was_newline: bool = false,
-    trailing_newline_count: u8 = 0,
     first_model_output_at_ms: ?i64 = null,
-    markdown: assistant_presentation.MarkdownProcessor = .{},
+    /// Renders the reply when the host draws it (`render_assistant_text`).
+    renderer: reply_renderer.ReplyRenderer = .{},
     raw_text: std.ArrayList(u8) = .empty,
     /// Every streamed byte counts as progress for the stall detector: text,
     /// reasoning, and tool-input chunks alike. A turn composing one large
@@ -192,86 +178,63 @@ pub const StreamChunkContext = struct {
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
-    initial_line_prefix: std.ArrayList(u8) = .empty,
     provisional_statuses: runtime_tool_presentation.ProvisionalToolStatuses = .{},
     response_language_expected: ?response_language.Script = null,
     response_language_accepted: bool = false,
     response_language_hold_until_completion: bool = false,
     response_language_next_probe_bytes: usize = 5,
-    staged_markdown: assistant_presentation.MarkdownProcessor = .{},
-    staged_link_id: u32 = 1,
-    staged_out: std.ArrayList(u8) = .empty,
-    staged_saw_visible_text: bool = false,
-    staged_initial_line_prefix: std.ArrayList(u8) = .empty,
-    staged_shown_bytes: usize = 0,
-    staged_words_since_preview: usize = 0,
-    staged_preview_cap_traced: bool = false,
-    paced_tail_fallback_traced: bool = false,
-    /// The tail last sent to the sink, to skip a send when nothing changed.
-    sent_tail: std.ArrayList(assistant_presentation.Event) = .empty,
-    /// Set when committed text or a block went out after the last tail. The
-    /// consumer clears its tail on a commit, so an open tail equal to
-    /// `sent_tail` must be sent again.
-    committed_since_tail: bool = false,
-    /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
-    tail_previews_built: usize = 0,
+    staged: reply_renderer.StagedPreview = .{},
 
     fn markModelOutput(self: *StreamChunkContext) void {
         if (self.first_model_output_at_ms == null) self.first_model_output_at_ms = io_mod.milliTimestamp();
     }
 
     fn recordTextOutput(self: *StreamChunkContext, text: []const u8) void {
-        if (text.len > 0) self.committed_since_tail = true;
         if (text.len > 0 and self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
-        var trailing: usize = 0;
-        while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
-        if (trailing == 0) {
-            self.last_byte_was_newline = false;
-            self.trailing_newline_count = 0;
-            return;
-        }
-
-        self.last_byte_was_newline = true;
-        const bounded: u8 = @intCast(@min(trailing, @as(usize, 2)));
-        self.trailing_newline_count = if (trailing == text.len)
-            @min(2, self.trailing_newline_count + bounded)
-        else
-            bounded;
+        self.last_byte_was_newline = text.len > 0 and text[text.len - 1] == '\n';
     }
 
     fn recordSemanticBoundary(self: *StreamChunkContext) void {
-        self.committed_since_tail = true;
         if (self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
         self.last_byte_was_newline = true;
-        self.trailing_newline_count = 1;
+    }
+
+    /// Where the renderer's pieces go: rendered text to the host, and the
+    /// blocks and tail to the semantic sink.
+    fn rendererOutput(self: *StreamChunkContext) reply_renderer.Output {
+        return .{
+            .ctx = self,
+            .text = emitRenderedText,
+            .block = recordRenderedBlock,
+            .semantic = self.semantic_presentation,
+        };
+    }
+
+    fn emitRenderedText(raw: *anyopaque, text: []const u8) !void {
+        const self: *StreamChunkContext = @ptrCast(@alignCast(raw));
+        try self.hooks.emit(.{ .text = .{ .assistant_rendered = text } });
+        self.recordTextOutput(text);
+    }
+
+    fn recordRenderedBlock(raw: *anyopaque) void {
+        const self: *StreamChunkContext = @ptrCast(@alignCast(raw));
+        self.recordSemanticBoundary();
     }
 
     pub fn deinit(self: *StreamChunkContext) void {
-        self.markdown.deinit(self.alloc);
         self.raw_text.deinit(self.alloc);
         self.interrupted_source.deinit(self.alloc);
-        self.initial_line_prefix.deinit(self.alloc);
         self.provisional_statuses.deinit(self.alloc);
         self.resetStagedPresentation();
-        deinitEventList(self.alloc, &self.sent_tail);
+        self.renderer.deinit(self.alloc);
     }
 
     fn resetStagedPresentation(self: *StreamChunkContext) void {
-        self.staged_markdown.deinit(self.alloc);
-        self.staged_markdown = .{};
-        self.staged_link_id = self.markdown.link_ids.*;
-        self.staged_out.deinit(self.alloc);
-        self.staged_out = .empty;
-        self.staged_initial_line_prefix.deinit(self.alloc);
-        self.staged_initial_line_prefix = .empty;
-        self.staged_saw_visible_text = false;
-        self.staged_shown_bytes = 0;
-        self.staged_words_since_preview = 0;
-        self.staged_preview_cap_traced = false;
+        self.staged.reset(self.alloc, &self.renderer);
     }
 
     pub fn start_response(self: *StreamChunkContext) !void {
@@ -296,14 +259,11 @@ pub const StreamChunkContext = struct {
             std.mem.swap(std.ArrayList(u8), &self.raw_text, &self.interrupted_source);
             self.raw_text.clearRetainingCapacity();
         }
-        self.markdown.deinit(self.alloc);
-        self.markdown = .{};
-        self.initial_line_prefix.clearRetainingCapacity();
+        self.renderer.restart(self.alloc);
         self.resetStagedPresentation();
         self.saw_visible_text = false;
         self.response_started = false;
         self.last_byte_was_newline = false;
-        self.trailing_newline_count = 0;
         self.response_language_accepted = false;
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
@@ -314,7 +274,6 @@ pub const StreamChunkContext = struct {
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
         self.published_phase = null;
-        self.paced_tail_fallback_traced = false;
         try sendAssistantTail(self);
     }
 
@@ -341,7 +300,7 @@ pub const StreamChunkContext = struct {
     pub fn accept_staged_response_language(self: *StreamChunkContext) !void {
         if (!self.response_language_staging()) return;
         self.response_language_accepted = true;
-        const shown_len = @min(self.staged_shown_bytes, self.raw_text.items.len);
+        const shown_len = @min(self.staged.shown_bytes, self.raw_text.items.len);
         defer self.resetStagedPresentation();
         if (shown_len > 0) {
             try publishAssistantChunkResolvedWithMode(self, self.raw_text.items[0..shown_len], .one_shot);
@@ -360,11 +319,17 @@ pub const StreamChunkContext = struct {
                 .{self.raw_text.items.len},
             );
         }
+        self.hooks.emit(.{ .text = .staged_dropped }) catch |err| {
+            debug_trace.logf(
+                "agent",
+                "staged assistant tail dropped kind=staged_dropped size=1 reason=emit_failed err={s}",
+                .{@errorName(err)},
+            );
+        };
         self.raw_text.clearRetainingCapacity();
-        self.initial_line_prefix.clearRetainingCapacity();
+        self.renderer.forgetLines();
         self.saw_visible_text = false;
         self.last_byte_was_newline = false;
-        self.trailing_newline_count = 0;
         self.response_language_next_probe_bytes = 5;
         self.resetStagedPresentation();
         finishAssistantTail(self) catch |err| {
@@ -494,6 +459,7 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
     if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) {
         stream_ctx.hooks.emit(.{ .text = .{ .assistant_rendered = "\n" } }) catch {};
         stream_ctx.recordTextOutput("\n");
+        stream_ctx.renderer.recordText("\n");
     }
     if (first_tool_in_step and
         stream_ctx.saw_visible_text and
@@ -565,16 +531,14 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
                 );
             }
         }
+        try stream_ctx.hooks.emit(.{ .text = .{ .staged_source = chunk } });
         try pushStagedAssistantTail(stream_ctx, chunk);
         return;
     }
     try publishAssistantChunkResolved(stream_ctx, chunk);
 }
 
-const ChunkSplitMode = enum {
-    split_words,
-    one_shot,
-};
+const ChunkSplitMode = reply_renderer.SplitMode;
 
 fn publishAssistantChunkResolved(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
     try publishAssistantChunkResolvedWithMode(stream_ctx, chunk, .split_words);
@@ -595,181 +559,10 @@ fn publishAssistantChunkResolvedWithMode(
         return;
     }
 
-    var start: usize = 0;
-    var initial_prefix_to_emit: ?[]const u8 = null;
-    var clear_initial_line_prefix = false;
-    defer if (clear_initial_line_prefix) stream_ctx.initial_line_prefix.clearRetainingCapacity();
-    if (!stream_ctx.saw_visible_text) {
-        while (start < chunk.len and isTrimmedAssistantPrefixByte(chunk[start])) : (start += 1) {
-            switch (chunk[start]) {
-                ' ', '\t' => try stream_ctx.initial_line_prefix.append(alloc, chunk[start]),
-                '\n' => stream_ctx.initial_line_prefix.clearRetainingCapacity(),
-                else => {},
-            }
-        }
-        if (start == chunk.len) return;
-        if (hasResponseLeadingIndentedCodePrefix(stream_ctx.initial_line_prefix.items)) {
-            initial_prefix_to_emit = stream_ctx.initial_line_prefix.items;
-        }
+    defer if (stream_ctx.renderer.saw_visible_text) {
         stream_ctx.saw_visible_text = true;
-        clear_initial_line_prefix = true;
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-
-    var completion = assistant_presentation.TableCompletion{
-        .ctx = stream_ctx,
-        .deliver = deliverSemanticTable,
     };
-    var code_completion = assistant_presentation.CodeBlockCompletion{
-        .ctx = stream_ctx,
-        .deliver = deliverSemanticCodeBlock,
-    };
-    var thematic_rule_completion = assistant_presentation.ThematicRuleCompletion{
-        .ctx = stream_ctx,
-        .deliver = deliverSemanticThematicRule,
-    };
-    const table_completion: ?*const assistant_presentation.TableCompletion = if (stream_ctx.semantic_presentation != null)
-        &completion
-    else
-        null;
-    const semantic_code_completion: ?*const assistant_presentation.CodeBlockCompletion = if (stream_ctx.semantic_presentation != null)
-        &code_completion
-    else
-        null;
-    const semantic_thematic_rule_completion: ?*const assistant_presentation.ThematicRuleCompletion = if (stream_ctx.semantic_presentation != null)
-        &thematic_rule_completion
-    else
-        null;
-    const paces_steps = if (stream_ctx.semantic_presentation) |sink|
-        sink.assistant_tail != null and sink.paced_steps
-    else
-        false;
-    const EmitState = struct {
-        stream_ctx: *StreamChunkContext,
-        out: *std.ArrayList(u8),
-        initial_prefix_to_emit: ?[]const u8,
-        table_completion: ?*const assistant_presentation.TableCompletion,
-        semantic_code_completion: ?*const assistant_presentation.CodeBlockCompletion,
-        semantic_thematic_rule_completion: ?*const assistant_presentation.ThematicRuleCompletion,
-
-        fn emitSlice(self: *@This(), alloc_arg: Allocator, slice: []const u8, _: usize, _: bool) !void {
-            if (self.initial_prefix_to_emit) |prefix| {
-                self.initial_prefix_to_emit = null;
-                try self.stream_ctx.markdown.pushWithCompletions(alloc_arg, prefix, self.out, .{
-                    .table = self.table_completion,
-                    .code = self.semantic_code_completion,
-                    .thematic_rule = self.semantic_thematic_rule_completion,
-                });
-            }
-            try self.stream_ctx.markdown.pushWithCompletions(alloc_arg, slice, self.out, .{
-                .table = self.table_completion,
-                .code = self.semantic_code_completion,
-                .thematic_rule = self.semantic_thematic_rule_completion,
-            });
-            if (self.out.items.len > 0) {
-                try self.stream_ctx.hooks.emit(.{ .text = .{ .assistant_rendered = self.out.items } });
-                self.stream_ctx.recordTextOutput(self.out.items);
-                self.out.clearRetainingCapacity();
-            }
-            try sendAssistantTail(self.stream_ctx);
-        }
-    };
-    var emit_state = EmitState{
-        .stream_ctx = stream_ctx,
-        .out = &out,
-        .initial_prefix_to_emit = initial_prefix_to_emit,
-        .table_completion = table_completion,
-        .semantic_code_completion = semantic_code_completion,
-        .semantic_thematic_rule_completion = semantic_thematic_rule_completion,
-    };
-    try pushPacedMarkdownSteps(
-        stream_ctx,
-        alloc,
-        &stream_ctx.markdown,
-        chunk,
-        start,
-        paces_steps,
-        !paces_steps or split_mode == .one_shot,
-        &emit_state,
-        EmitState.emitSlice,
-    );
-}
-
-fn pushPacedMarkdownSteps(
-    stream_ctx: *StreamChunkContext,
-    alloc: Allocator,
-    md: anytype,
-    chunk: []const u8,
-    start: usize,
-    paces_steps: bool,
-    force_one_shot: bool,
-    emit_ctx: anytype,
-    comptime emit_fn: anytype,
-) !void {
-    const open_tail_bytes = md.openTailByteCount();
-    if (paces_steps and !force_one_shot and open_tail_bytes >= max_paced_tail_bytes) {
-        traceLargeOpenTailFallback(stream_ctx, open_tail_bytes);
-    }
-    if (force_one_shot or open_tail_bytes >= max_paced_tail_bytes) {
-        try emit_fn(emit_ctx, alloc, chunk[start..], chunk.len, true);
-        return;
-    }
-
-    const total_pieces = countWordPieces(chunk, start);
-    var step_index: usize = 0;
-    var pos = start;
-    while (pos < chunk.len) : (step_index += 1) {
-        const current_open_bytes = md.openTailByteCount();
-        if (step_index > 0 and current_open_bytes >= max_paced_tail_bytes) {
-            traceLargeOpenTailFallback(stream_ctx, current_open_bytes);
-            try emit_fn(emit_ctx, alloc, chunk[pos..], chunk.len, true);
-            break;
-        }
-        const piece_end = nextGroupedPieceEnd(chunk, pos, step_index, total_pieces, max_word_steps_per_chunk);
-        try emit_fn(emit_ctx, alloc, chunk[pos..piece_end], piece_end, false);
-        pos = piece_end;
-    }
-}
-
-fn traceLargeOpenTailFallback(stream_ctx: *StreamChunkContext, open_bytes: usize) void {
-    if (stream_ctx.paced_tail_fallback_traced) return;
-    stream_ctx.paced_tail_fallback_traced = true;
-    debug_trace.logf(
-        "agent",
-        "paced tail split skipped kind=open_tail size={d} cap_bytes={d} reason=tail_bytes_limit",
-        .{ open_bytes, max_paced_tail_bytes },
-    );
-}
-
-fn countWordPieces(text: []const u8, start: usize) usize {
-    var count: usize = 0;
-    var pos = start;
-    while (pos < text.len) {
-        pos = display_width.nextWordPieceEnd(text, pos, false);
-        count += 1;
-    }
-    return count;
-}
-
-fn nextGroupedPieceEnd(
-    text: []const u8,
-    pos: usize,
-    step_index: usize,
-    total_pieces: usize,
-    max_steps: usize,
-) usize {
-    if (total_pieces <= max_steps) return display_width.nextWordPieceEnd(text, pos, false);
-    const base = total_pieces / max_steps;
-    const rem = total_pieces % max_steps;
-    const group_count = base + @intFromBool(step_index < rem);
-    var end = pos;
-    var taken: usize = 0;
-    while (taken < group_count and end < text.len) : (taken += 1) {
-        end = display_width.nextWordPieceEnd(text, end, false);
-    }
-    return end;
+    try stream_ctx.renderer.push(alloc, stream_ctx.rendererOutput(), chunk, split_mode);
 }
 
 fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
@@ -778,317 +571,24 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
     const sink = stream_ctx.semantic_presentation orelse return;
     if (sink.assistant_tail == null) return;
 
-    const alloc = stream_ctx.alloc;
-    if (!stream_ctx.staged_saw_visible_text) {
-        stream_ctx.staged_link_id = stream_ctx.markdown.link_ids.*;
-    }
-    stream_ctx.staged_markdown.link_ids = &stream_ctx.staged_link_id;
-    var start: usize = 0;
-    var clear_staged_initial_prefix = false;
-    defer if (clear_staged_initial_prefix) stream_ctx.staged_initial_line_prefix.clearRetainingCapacity();
-    if (!stream_ctx.staged_saw_visible_text) {
-        while (start < chunk.len and isTrimmedAssistantPrefixByte(chunk[start])) : (start += 1) {
-            switch (chunk[start]) {
-                ' ', '\t' => try stream_ctx.staged_initial_line_prefix.append(alloc, chunk[start]),
-                '\n' => stream_ctx.staged_initial_line_prefix.clearRetainingCapacity(),
-                else => {},
-            }
-        }
-        if (start == chunk.len) return;
-        if (hasResponseLeadingIndentedCodePrefix(stream_ctx.staged_initial_line_prefix.items)) {
-            try stream_ctx.staged_markdown.pushWithCompletions(
-                alloc,
-                stream_ctx.staged_initial_line_prefix.items,
-                &stream_ctx.staged_out,
-                .{},
-            );
-        }
-        stream_ctx.staged_saw_visible_text = true;
-        clear_staged_initial_prefix = true;
-    }
-
-    const chunk_raw_start = stream_ctx.raw_text.items.len - chunk.len;
-    const StagedEmitState = struct {
-        stream_ctx: *StreamChunkContext,
-        sink: SemanticPresentationSink,
-        chunk_raw_start: usize,
-
-        fn emitSlice(self: *@This(), alloc_arg: Allocator, slice: []const u8, piece_end: usize, force_deliver: bool) !void {
-            try self.stream_ctx.staged_markdown.pushWithCompletions(
-                alloc_arg,
-                slice,
-                &self.stream_ctx.staged_out,
-                .{},
-            );
-            if (force_deliver or self.stream_ctx.staged_out.items.len < staged_tail_preview_cap_bytes) {
-                try deliverStagedTailSnapshot(self.sink, self.stream_ctx);
-                self.stream_ctx.staged_shown_bytes = if (force_deliver)
-                    self.stream_ctx.raw_text.items.len
-                else
-                    self.chunk_raw_start + piece_end;
-                self.stream_ctx.staged_words_since_preview = 0;
-                return;
-            }
-            if (!self.stream_ctx.staged_preview_cap_traced) {
-                self.stream_ctx.staged_preview_cap_traced = true;
-                debug_trace.logf(
-                    "agent",
-                    "staged tail preview throttled staged_bytes={d} cap_bytes={d} stride_words={d}",
-                    .{
-                        self.stream_ctx.staged_out.items.len,
-                        staged_tail_preview_cap_bytes,
-                        staged_tail_preview_stride_words,
-                    },
-                );
-            }
-            self.stream_ctx.staged_words_since_preview += 1;
-            if (self.stream_ctx.staged_words_since_preview >= staged_tail_preview_stride_words) {
-                self.stream_ctx.staged_words_since_preview = 0;
-                try deliverStagedTailSnapshot(self.sink, self.stream_ctx);
-                self.stream_ctx.staged_shown_bytes = self.chunk_raw_start + piece_end;
-            }
-        }
-    };
-    var staged_state = StagedEmitState{
-        .stream_ctx = stream_ctx,
-        .sink = sink,
-        .chunk_raw_start = chunk_raw_start,
-    };
-    try pushPacedMarkdownSteps(
-        stream_ctx,
-        alloc,
-        &stream_ctx.staged_markdown,
-        chunk,
-        start,
-        sink.paced_steps,
-        !sink.paced_steps,
-        &staged_state,
-        StagedEmitState.emitSlice,
-    );
-}
-
-fn deliverStagedTailSnapshot(
-    sink: SemanticPresentationSink,
-    stream_ctx: *StreamChunkContext,
-) !void {
-    const alloc = stream_ctx.alloc;
-    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer deinitEventList(alloc, &tail);
-
-    if (stream_ctx.staged_out.items.len > 0) {
-        const text = try alloc.dupe(u8, stream_ctx.staged_out.items);
-        errdefer alloc.free(text);
-        try tail.append(alloc, .{ .text = text });
-    }
-    stream_ctx.tail_previews_built += 1;
-    _ = try stream_ctx.staged_markdown.renderProvisional(alloc, &tail);
-    if (tailAlreadyShown(stream_ctx, tail.items)) return;
-    try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
-}
-
-/// Whether the consumer already shows `tail`. A commit since the last send
-/// cleared the consumer's tail, so a non-empty tail is not shown then.
-fn tailAlreadyShown(stream_ctx: *const StreamChunkContext, tail: []const assistant_presentation.Event) bool {
-    if (stream_ctx.committed_since_tail and tail.len > 0) return false;
-    return eventSlicesEqual(tail, stream_ctx.sent_tail.items);
-}
-
-fn eventSlicesEqual(a: []const assistant_presentation.Event, b: []const assistant_presentation.Event) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |lhs, rhs| {
-        if (!eventsEqual(lhs, rhs)) return false;
-    }
-    return true;
-}
-
-fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event) bool {
-    const Tag = std.meta.Tag(assistant_presentation.Event);
-    if (@as(Tag, a) != @as(Tag, b)) return false;
-    return switch (a) {
-        .text => |t| std.mem.eql(u8, t, b.text),
-        .attempt_restart => |t| std.mem.eql(u8, t, b.attempt_restart),
-        .thematic_rule, .attempt_start, .operational_text_shown => true,
-        .code_block => |cb| std.mem.eql(u8, cb.language, b.code_block.language) and
-            std.mem.eql(u8, cb.code, b.code_block.code),
-        .table => |t| blk: {
-            if (t.column_count != b.table.column_count) break :blk false;
-            if (!std.mem.eql(assistant_presentation.TableColumnAlign, t.alignments, b.table.alignments)) break :blk false;
-            if (t.rows.len != b.table.rows.len) break :blk false;
-            for (t.rows, b.table.rows) |r1, r2| {
-                if (r1.cells.len != r2.cells.len) break :blk false;
-                for (r1.cells, r2.cells) |c1, c2| {
-                    if (!std.mem.eql(u8, c1, c2)) break :blk false;
-                }
-            }
-            break :blk true;
-        },
-        .assistant_tail => |events| eventSlicesEqual(events, b.assistant_tail),
-    };
+    try stream_ctx.staged.push(&stream_ctx.renderer, stream_ctx.alloc, sink, chunk, stream_ctx.raw_text.items.len);
 }
 
 pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
     if (stream_ctx.response_language_staging()) return;
     if (!stream_ctx.hooks.render_assistant_text) return;
-    const alloc = stream_ctx.alloc;
-    stream_ctx.initial_line_prefix.clearRetainingCapacity();
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
-
-    var completion = assistant_presentation.TableCompletion{
-        .ctx = stream_ctx,
-        .deliver = deliverSemanticTable,
-    };
-    var code_completion = assistant_presentation.CodeBlockCompletion{
-        .ctx = stream_ctx,
-        .deliver = deliverSemanticCodeBlock,
-    };
-    var thematic_rule_completion = assistant_presentation.ThematicRuleCompletion{
-        .ctx = stream_ctx,
-        .deliver = deliverSemanticThematicRule,
-    };
-    const table_completion: ?*const assistant_presentation.TableCompletion = if (stream_ctx.semantic_presentation != null)
-        &completion
-    else
-        null;
-    const semantic_code_completion: ?*const assistant_presentation.CodeBlockCompletion = if (stream_ctx.semantic_presentation != null)
-        &code_completion
-    else
-        null;
-    const semantic_thematic_rule_completion: ?*const assistant_presentation.ThematicRuleCompletion = if (stream_ctx.semantic_presentation != null)
-        &thematic_rule_completion
-    else
-        null;
-    try stream_ctx.markdown.flushWithCompletions(alloc, &out, .{
-        .table = table_completion,
-        .code = semantic_code_completion,
-        .thematic_rule = semantic_thematic_rule_completion,
-    });
-    if (out.items.len > 0) {
-        const text = if (stream_ctx.trailing_newline_count >= 2 and beginsFootnoteProjection(out.items))
-            out.items[1..]
-        else
-            out.items;
-        try stream_ctx.hooks.emit(.{ .text = .{ .assistant_rendered = text } });
-        stream_ctx.recordTextOutput(text);
-    }
-    try sendAssistantTail(stream_ctx);
+    try stream_ctx.renderer.flush(stream_ctx.alloc, stream_ctx.rendererOutput());
 }
 
 /// Ends the tail of this stream. The empty tail replaces the last one sent.
 pub fn finishAssistantTail(stream_ctx: *StreamChunkContext) !void {
-    if (comptime !assistant_presentation.builds_previews) return;
-    const sink = stream_ctx.semantic_presentation orelse return;
-    if (sink.assistant_tail == null) return;
-    const empty = try stream_ctx.alloc.alloc(assistant_presentation.Event, 0);
-    try deliverAssistantTail(sink, stream_ctx, empty);
+    try stream_ctx.renderer.finishTail(stream_ctx.alloc, stream_ctx.rendererOutput());
 }
 
 /// Sends the rendered tail when it differs from the one sent last. A sink
 /// with no tail consumer gets no preview built.
 fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
-    if (comptime !assistant_presentation.builds_previews) return;
-    const sink = stream_ctx.semantic_presentation orelse return;
-    if (sink.assistant_tail == null) return;
-    const alloc = stream_ctx.alloc;
-    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
-    defer deinitEventList(alloc, &tail);
-    stream_ctx.tail_previews_built += 1;
-    _ = try stream_ctx.markdown.renderProvisional(alloc, &tail);
-    if (tailAlreadyShown(stream_ctx, tail.items)) return;
-    try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
-}
-
-/// Hands `events` to the sink and keeps a copy to compare the next tail with.
-/// A failed send keeps the last tail sent, and the sink never gets the events.
-fn deliverAssistantTail(
-    sink: SemanticPresentationSink,
-    stream_ctx: *StreamChunkContext,
-    events: []assistant_presentation.Event,
-) !void {
-    const alloc = stream_ctx.alloc;
-    errdefer assistant_presentation.freeEventSlice(alloc, events);
-    var sent: std.ArrayList(assistant_presentation.Event) = .empty;
-    errdefer deinitEventList(alloc, &sent);
-    try appendClonedEvents(alloc, &sent, events);
-    try sink.assistant_tail.?(sink.ctx, alloc, events);
-    deinitEventList(alloc, &stream_ctx.sent_tail);
-    stream_ctx.sent_tail = sent;
-    stream_ctx.committed_since_tail = false;
-}
-
-fn appendClonedEvents(
-    alloc: Allocator,
-    list: *std.ArrayList(assistant_presentation.Event),
-    source: []const assistant_presentation.Event,
-) !void {
-    for (source) |event| {
-        var cloned = try event.clone(alloc);
-        errdefer cloned.deinit(alloc);
-        try list.append(alloc, cloned);
-    }
-}
-
-fn deinitEventList(alloc: Allocator, list: *std.ArrayList(assistant_presentation.Event)) void {
-    for (list.items) |*event| event.deinit(alloc);
-    list.deinit(alloc);
-}
-
-fn beginsFootnoteProjection(text: []const u8) bool {
-    return std.mem.startsWith(u8, text, "\n\x1b[2m[");
-}
-
-fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayList(u8)) !void {
-    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
-
-    if (out.items.len > 0) {
-        try stream_ctx.hooks.emit(.{ .text = .{ .assistant_rendered = out.items } });
-        stream_ctx.recordTextOutput(out.items);
-        out.clearRetainingCapacity();
-    }
-
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.renderTablePayload(alloc, table, &compatibility);
-    const sink = stream_ctx.semantic_presentation orelse return error.MissingTableSink;
-    try sink.table(sink.ctx, table);
-    stream_ctx.recordSemanticBoundary();
-}
-
-fn deliverSemanticCodeBlock(raw: *anyopaque, block: CodeBlockPayload, out: *std.ArrayList(u8)) !void {
-    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
-
-    if (out.items.len > 0) {
-        try stream_ctx.hooks.emit(.{ .text = .{ .assistant_rendered = out.items } });
-        stream_ctx.recordTextOutput(out.items);
-        out.clearRetainingCapacity();
-    }
-
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.renderCodeBlockPayload(alloc, block, &compatibility);
-    const sink = stream_ctx.semantic_presentation orelse return error.MissingCodeBlockSink;
-    try sink.code_block(sink.ctx, block);
-    stream_ctx.recordSemanticBoundary();
-}
-
-fn deliverSemanticThematicRule(raw: *anyopaque, out: *std.ArrayList(u8)) !void {
-    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(raw));
-    const alloc = stream_ctx.alloc;
-
-    if (out.items.len > 0) {
-        try stream_ctx.hooks.emit(.{ .text = .{ .assistant_rendered = out.items } });
-        stream_ctx.recordTextOutput(out.items);
-        out.clearRetainingCapacity();
-    }
-
-    var compatibility: std.ArrayList(u8) = .empty;
-    defer compatibility.deinit(alloc);
-    try assistant_presentation.writeHorizontalRule(alloc, &compatibility);
-    const sink = stream_ctx.semantic_presentation orelse return error.MissingThematicRuleSink;
-    try sink.thematic_rule(sink.ctx);
-    stream_ctx.recordSemanticBoundary();
+    try stream_ctx.renderer.sendTail(stream_ctx.alloc, stream_ctx.rendererOutput());
 }
 
 pub fn emitProviderLengthNotice(hooks: *const AgentRuntimeDeps, disposition: types.ProviderCompletionDisposition) !void {
@@ -1133,6 +633,45 @@ pub fn finishLengthLimitedToolCallCompletion(
         try hooks.emit(.{ .text = .{ .saved_reply = "\n" } });
     }
     return rendered;
+}
+
+// Pins what the engine sends for a reply cut at its output limit when none
+// of its text streamed: the source keeps the markdown, while the rendered
+// text, which fx ask shows, is the normalized one. The TUI draws no rendered
+// text: it renders the source as markdown, as for every other reply and as
+// ACP clients get it (Pranit's choice, `src/core/app/tui_reply_reader.zig`
+// "the reader renders a cut reply that streamed no text as markdown"). A
+// streamed reply sends nothing more than the blocker here.
+test "a cut reply that streamed no text shows its normalized text, and its source keeps the markdown" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "  Use **bold** and `code`.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n  ";
+    const blocker = "The reply reached the output limit.";
+
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    const text = try finishLengthLimitedToolCallCompletion(&hook_set, arena, .{ .content = source }, 0, "", blocker);
+    try std.testing.expectEqualStrings(
+        "Use bold and code.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThe reply reached the output limit.",
+        text,
+    );
+    try std.testing.expectEqual(@as(usize, 1), capture.source_spans.items.len);
+    try std.testing.expectEqualStrings(source, capture.source_spans.items[0]);
+    const shown = [_][]const u8{ "Use bold and code.\n\n| a | b |\n|---|---|\n| 1 | 2 |", "\n\n", blocker, "\n" };
+    try std.testing.expectEqual(shown.len, capture.text_spans.items.len);
+    for (shown, capture.text_spans.items) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    var streamed = StreamCapture{};
+    defer streamed.deinit(alloc);
+    var streamed_hooks = streamed.hooks();
+    _ = try finishLengthLimitedToolCallCompletion(&streamed_hooks, arena, .{ .content = source }, source.len, "", blocker);
+    try std.testing.expectEqual(@as(usize, 0), streamed.source_spans.items.len);
+    const streamed_shown = [_][]const u8{ "\n", blocker, "\n" };
+    try std.testing.expectEqual(streamed_shown.len, streamed.text_spans.items.len);
+    for (streamed_shown, streamed.text_spans.items) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
 pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) Allocator.Error![]u8 {
@@ -1200,13 +739,7 @@ test "completed presentation preserves fenced code while ordinary text stays nor
     );
 }
 
-fn isTrimmedAssistantPrefixByte(byte: u8) bool {
-    return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
-}
-
-fn hasResponseLeadingIndentedCodePrefix(prefix: []const u8) bool {
-    return prefix.len > 0 and (prefix[0] == '\t' or (prefix.len >= 4 and std.mem.eql(u8, prefix[0..4], "    ")));
-}
+const isTrimmedAssistantPrefixByte = reply_renderer.isTrimmedPrefixByte;
 
 const NoticeCapture = struct {
     notices: std.ArrayList([]u8) = .empty,
@@ -1438,6 +971,7 @@ const StreamCapture = struct {
                 self.source_spans.appendAssumeCapacity(owned);
                 return;
             },
+            .staged_source, .staged_dropped => return,
             .assistant_rendered, .assistant_restarted, .operational, .turn_failure, .saved_reply => {},
         }
 
@@ -1447,6 +981,7 @@ const StreamCapture = struct {
         const text = switch (emission) {
             .assistant_started => unreachable,
             .assistant_source => unreachable,
+            .staged_source, .staged_dropped => unreachable,
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
             .operational, .turn_failure, .saved_reply => |text| text,
@@ -1530,7 +1065,7 @@ fn assert_frozen_ansi_span_fixture() !void {
         .semantic_presentation = null,
         .turn_id = 1,
         .alloc = alloc,
-        .markdown = .{ .link_ids = &local_link_ids },
+        .renderer = .{ .markdown = .{ .link_ids = &local_link_ids } },
     };
     defer stream_ctx.deinit();
 
@@ -1687,7 +1222,7 @@ test "source-only consumers preserve bytes without Markdown work across restart"
     try std.testing.expectEqualStrings(source, capture.source_spans.items[0]);
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 0), capture.code_blocks.items.len);
-    try std.testing.expectEqual(@as(usize, 0), stream_ctx.markdown.line_buf.capacity);
+    try std.testing.expectEqual(@as(usize, 0), stream_ctx.renderer.markdown.line_buf.capacity);
     try stream_ctx.beginRecoveryAttempt();
     try streamAssistantChunk(&stream_ctx, "Replacement.");
     try flushAssistantStream(&stream_ctx);
@@ -3146,12 +2681,12 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
         try all_input.appendSlice(alloc, line);
     }
     try std.testing.expectEqual(@as(usize, 810), tail_cap.calls);
-    try std.testing.expect(!stream_ctx.staged_preview_cap_traced);
+    try std.testing.expect(!stream_ctx.staged.cap_traced);
 
     // Line 82's 10th word pushes staged_out to 4100 >= 4096 and starts throttling.
     try streamAssistantChunk(&stream_ctx, line);
     try all_input.appendSlice(alloc, line);
-    try std.testing.expect(stream_ctx.staged_preview_cap_traced);
+    try std.testing.expect(stream_ctx.staged.cap_traced);
     try std.testing.expectEqual(@as(usize, 819), tail_cap.calls);
 
     // 31 more words complete 32 words past cap (2 * staged_tail_preview_stride_words).
@@ -3317,7 +2852,7 @@ test "paced sink skips word split when open tail exceeds max_paced_tail_bytes an
     @memset(long_open_line, 'a');
 
     try streamAssistantChunk(&stream_ctx, long_open_line);
-    try std.testing.expect(stream_ctx.markdown.openTailByteCount() >= max_paced_tail_bytes);
+    try std.testing.expect(stream_ctx.renderer.markdown.openTailByteCount() >= max_paced_tail_bytes);
 
     const calls_before_small = tail_cap.calls;
     try streamAssistantChunk(&stream_ctx, " alpha beta gamma delta");
@@ -3355,7 +2890,7 @@ test "staged language preview does not advance link_id_counter before accept" {
             .assistant_tail = StagedTailCapture.push,
             .paced_steps = true,
         },
-        .markdown = .{ .link_ids = &link_ids },
+        .renderer = .{ .markdown = .{ .link_ids = &link_ids } },
         .turn_id = 1,
         .alloc = alloc,
         .response_language_expected = .latin,
@@ -3403,7 +2938,7 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
 
     try streamAssistantChunk(&stream_ctx, "**hello");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
-    try std.testing.expect(stream_ctx.sent_tail.items.len > 0);
+    try std.testing.expect(stream_ctx.renderer.sent_tail.items.len > 0);
 
     try sendAssistantTail(&stream_ctx);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);

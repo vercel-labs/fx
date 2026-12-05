@@ -1,12 +1,15 @@
 //! The connection an ACP server reads frames from: its standard input, or a
-//! host's callback. It writes them with `src/protocol/libfx/writer.zig`, and the
-//! frames themselves are `src/protocol/jsonrpc.zig`'s.
+//! host's callback, through `src/protocol/libfx/reader.zig`. It writes them
+//! with `src/protocol/libfx/writer.zig`, and the frames themselves are
+//! `src/protocol/jsonrpc.zig`'s.
 const std = @import("std");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const testing_allocator = @import("shared").testing_allocator;
 const io_mod = @import("shared").io;
 const host_target = @import("shared").target;
 const Writer = @import("../protocol/libfx/writer.zig").Writer;
+const frame_reader = @import("../protocol/libfx/reader.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
@@ -21,182 +24,25 @@ const parseMessage = jsonrpc.parseMessage;
 const freeMessage = jsonrpc.freeMessage;
 const freeTooDeep = jsonrpc.freeTooDeep;
 
-pub const Reader = struct {
-    pub const ReadFn = *const fn (?*anyopaque, []u8) usize;
+pub const Reader = frame_reader.Reader;
+const ChunkedTestSource = frame_reader.ChunkedTestSource;
 
-    pub const frame_resource_byte_limit: usize = 8 * 1024 * 1024;
-    pub const LineRead = union(enum) {
-        line: []u8,
-        overflow,
-    };
-
-    read_context: ?*anyopaque = null,
-    read_fn: ReadFn,
-    buf: [64 * 1024]u8 = undefined,
-    pos: usize = 0,
-    len: usize = 0,
-
-    pub fn init() Reader {
-        return .{ .read_fn = readStdin };
-    }
-
-    pub fn initCallback(context: ?*anyopaque, read_fn: ReadFn) Reader {
-        return .{
-            .read_context = context,
-            .read_fn = read_fn,
-        };
-    }
-
-    fn initForTesting(context: *anyopaque, read_fn: ReadFn) Reader {
-        return initCallback(context, read_fn);
-    }
-
-    // Native ACP uses raw read(2) because Linux may pass socket-based stdin to
-    // child processes. WASI has no std.posix surface, so use the injected std.Io
-    // backend and let the host's fd_read import suspend through JSPI.
-    fn readStdin(_: ?*anyopaque, destination: []u8) usize {
-        if (comptime host_target.is_wasm) {
-            return std.Io.File.stdin().readStreaming(
-                io_mod.getIo(),
-                &.{destination},
-            ) catch return 0;
-        }
-        return std.posix.read(std.posix.STDIN_FILENO, destination) catch return 0;
-    }
-
-    fn readFromSource(self: *Reader) usize {
-        return self.read_fn(self.read_context, &self.buf);
-    }
-
-    pub fn readLine(self: *Reader, alloc: Allocator) !?LineRead {
-        return self.readLineWithLimit(alloc, frame_resource_byte_limit);
-    }
-
-    fn readLineWithLimit(
-        self: *Reader,
-        alloc: Allocator,
-        resource_byte_limit: usize,
-    ) !?LineRead {
-        var line_buf: std.ArrayList(u8) = .empty;
-        defer line_buf.deinit(alloc);
-        var overflow = false;
-
-        while (true) {
-            if (self.findNewline()) |nl_pos| {
-                if (!overflow and !try appendFrameChunk(
-                    alloc,
-                    &line_buf,
-                    self.buf[self.pos .. self.pos + nl_pos],
-                    resource_byte_limit,
-                )) {
-                    overflow = true;
-                    line_buf.clearAndFree(alloc);
-                }
-                self.pos += nl_pos + 1;
-                if (overflow) return .overflow;
-                if (line_buf.items.len == 0) continue;
-                return .{ .line = try line_buf.toOwnedSlice(alloc) };
-            }
-
-            if (!overflow and self.pos < self.len and !try appendFrameChunk(
-                alloc,
-                &line_buf,
-                self.buf[self.pos..self.len],
-                resource_byte_limit,
-            )) {
-                overflow = true;
-                line_buf.clearAndFree(alloc);
-            }
-            self.pos = 0;
-            self.len = self.readFromSource();
-            if (self.len == 0) return if (overflow) .overflow else null;
-        }
-    }
-
-    fn appendFrameChunk(
-        alloc: Allocator,
-        line_buf: *std.ArrayList(u8),
-        chunk: []const u8,
-        resource_byte_limit: usize,
-    ) !bool {
-        const next_len = std.math.add(usize, line_buf.items.len, chunk.len) catch
-            return false;
-        if (next_len > resource_byte_limit) return false;
-        try line_buf.appendSlice(alloc, chunk);
-        return true;
-    }
-
-    fn findNewline(self: *Reader) ?usize {
-        for (self.buf[self.pos..self.len], 0..) |c, i| {
-            if (c == '\n') return i;
-        }
-        return null;
-    }
-};
-
-const ChunkedTestSource = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-    max_chunk: usize,
-
-    fn read(raw: ?*anyopaque, destination: []u8) usize {
-        const self: *ChunkedTestSource = @ptrCast(@alignCast(raw.?));
-        if (self.offset == self.bytes.len) return 0;
-        const remaining = self.bytes.len - self.offset;
-        const count = @min(@min(remaining, destination.len), self.max_chunk);
-        @memcpy(destination[0..count], self.bytes[self.offset .. self.offset + count]);
-        self.offset += count;
-        return count;
-    }
-};
-
-test "Reader accepts an exact fragmented frame" {
-    const alloc = std.testing.allocator;
-    var source = ChunkedTestSource{
-        .bytes = "12345678\n",
-        .max_chunk = 2,
-    };
-    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
-    const result = (try reader.readLineWithLimit(alloc, 8)).?;
-    switch (result) {
-        .line => |line| {
-            defer alloc.free(line);
-            try std.testing.expectEqualStrings("12345678", line);
-        },
-        .overflow => return error.TestUnexpectedResult,
-    }
+/// A reader of this process's standard input.
+pub fn stdinReader() Reader {
+    return Reader.initCallback(null, readStdin);
 }
 
-test "Reader drains one oversized fragmented frame and resumes at the next frame" {
-    const alloc = std.testing.allocator;
-    var source = ChunkedTestSource{
-        .bytes = "123456789\n{\"id\":2}\n",
-        .max_chunk = 3,
-    };
-    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
-
-    const overflow = (try reader.readLineWithLimit(alloc, 8)).?;
-    try std.testing.expect(overflow == .overflow);
-
-    const next = (try reader.readLineWithLimit(alloc, 8)).?;
-    switch (next) {
-        .line => |line| {
-            defer alloc.free(line);
-            try std.testing.expectEqualStrings("{\"id\":2}", line);
-        },
-        .overflow => return error.TestUnexpectedResult,
+// Native ACP uses raw read(2) because Linux may pass socket-based stdin to
+// child processes. WASI has no std.posix surface, so use the injected std.Io
+// backend and let the host's fd_read import suspend through JSPI.
+fn readStdin(_: ?*anyopaque, destination: []u8) usize {
+    if (comptime host_target.is_wasm) {
+        return std.Io.File.stdin().readStreaming(
+            io_mod.getIo(),
+            &.{destination},
+        ) catch return 0;
     }
-}
-
-test "Reader reports one overflow when an oversized frame ends at EOF" {
-    const alloc = std.testing.allocator;
-    var source = ChunkedTestSource{
-        .bytes = "123456789",
-        .max_chunk = 2,
-    };
-    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
-    try std.testing.expect((try reader.readLineWithLimit(alloc, 8)).? == .overflow);
-    try std.testing.expect((try reader.readLineWithLimit(alloc, 8)) == null);
+    return std.posix.read(std.posix.STDIN_FILENO, destination) catch return 0;
 }
 
 test "Reader propagates allocation failure without publishing a partial frame" {
@@ -204,7 +50,7 @@ test "Reader propagates allocation failure without publishing a partial frame" {
         .bytes = "12345678\n",
         .max_chunk = 2,
     };
-    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    var reader = Reader.initCallback(&source, ChunkedTestSource.read);
     var failing = std.testing.FailingAllocator.init(
         testing_allocator.no_resize,
         .{ .fail_index = 0 },
@@ -219,6 +65,32 @@ test "ACP frames stay one parseable line and read the same however they are spli
     try std.testing.fuzz({}, fuzzAcpFrames, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").acp_jsonrpc.*),
     });
+}
+
+// `jsonrpc.writeJsonStr` and `text_utils.writeByteEscape` each keep a copy of
+// the `\xNN` rule, since `src/protocol/` imports only std. A frame and the
+// terminal must show a bad byte the same way.
+test "a frame string shows each byte that is not UTF-8 as the terminal does" {
+    const alloc = std.testing.allocator;
+    var cases: std.ArrayList([]const u8) = .empty;
+    defer cases.deinit(alloc);
+    var lone: [0x80][1]u8 = undefined;
+    for (&lone, 0x80..) |*byte, value| {
+        byte.* = .{@intCast(value)};
+        try cases.append(alloc, byte);
+    }
+    // A 2-byte and a 3-byte sequence cut short, at the end and before more text.
+    try cases.appendSlice(alloc, &.{ "\xc3", "\xc3a", "\xe2\x82", "\xe2\x82a", "d\xffr" });
+    for (cases.items) |bytes| {
+        var frame: std.Io.Writer.Allocating = .init(alloc);
+        defer frame.deinit();
+        try jsonrpc.writeJsonStr(bytes, &frame.writer);
+        const text = try std.json.parseFromSlice([]const u8, alloc, frame.written(), .{});
+        defer text.deinit();
+        const shown = try alloc.print("{f}", .{text_utils.terminalSafe(bytes)});
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(shown, text.value);
+    }
 }
 
 const fuzz_text_pieces = [_][]const u8{
@@ -454,7 +326,7 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
 
     for ([_]usize{ stream.items.len + 1, smith.valueRangeAtMost(u16, 1, 64) }) |max_chunk| {
         var source = ChunkedTestSource{ .bytes = stream.items, .max_chunk = max_chunk };
-        var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+        var reader = Reader.initCallback(&source, ChunkedTestSource.read);
         for (expected.items) |want| {
             const got = (try reader.readLineWithLimit(alloc, limit)) orelse return error.TestExpectedLine;
             switch (got) {
