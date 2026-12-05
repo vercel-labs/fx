@@ -58,16 +58,27 @@ pub const FileChangeView = struct {
 /// The preview of `change` that the TUI's diff block shows, as the host's own
 /// preview has it. Its strings are `change`'s or live in `arena`.
 pub fn fileChangePreview(arena: Allocator, change: FileChangeView) !diff.FileChangePreview {
-    const path = change.display_path orelse change.path;
-    // A change with no added or removed line shows one notice row, as the host's preview does.
+    const shown = change.display_path orelse change.path;
+    // A change with no added or removed line shows one notice row, as the host's preview does:
+    // a new file with no line is empty.
     const lines = if (change.additions == 0 and change.deletions == 0) blk: {
         const notice = try arena.alloc(diff.PreviewLine, 1);
-        notice[0] = .{ .op = .notice, .text = "no content changes" };
+        notice[0] = .{ .op = .notice, .text = if (change.created) "empty file" else "no content changes" };
         break :blk notice;
     } else change.preview;
+    // The host refuses a change whose path it cannot encode, so only a message from another
+    // fx can name one; it keeps the path as sent.
+    const path = text_utils.encodeTerminalSafePathTail(arena, shown, diff.max_encoded_path_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathBasenameTooLong => blk: {
+            debug_trace.logf("tui_cards", "event=diff_path_unencoded bytes={d}", .{shown.len});
+            break :blk text_utils.EncodedPathTail{ .bytes = @constCast(shown), .basename_start = if (std.mem.findScalarLast(u8, shown, '/')) |slash| slash + 1 else 0, .source_truncated = false };
+        },
+    };
     return .{
-        .path = path,
-        .path_basename_start = if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0,
+        .path = path.bytes,
+        .path_basename_start = path.basename_start,
+        .path_source_truncated = path.source_truncated,
         .lines = lines,
         .additions = change.additions,
         .deletions = change.deletions,
@@ -395,8 +406,9 @@ pub const Reader = struct {
         const deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
         card.diff_stats = .{ .additions = additions, .deletions = deletions };
         try draw.diff_block(draw.ctx, note.id, .{
-            .path = stringOf(first.get("path")) orelse return error.InvalidMessage,
-            .display_path = stringOf(first.get("displayPath")),
+            .path = try systemTextOf(arena, first, "path") orelse return error.InvalidMessage,
+            .display_path = try systemTextOf(arena, first, "displayPath"),
+            .created = boolOf(first.get("created")),
             .additions = additions,
             .deletions = deletions,
             .truncated = boolOf(first.get("truncated")),
@@ -473,11 +485,21 @@ pub const Reader = struct {
             .result_memory = memory,
             .command_artifact_handle = stringOf(value.get("artifactFile")),
             .check_found_command_ended = boolOf(value.get("commandEnded")),
-            .resolved_path = stringOf(facts.get("path")),
+            .resolved_path = try systemTextOf(arena, facts, "path"),
             .facts = outcome_facts,
         } });
     }
 };
+
+/// A path as fx resolved it: the bytes of `<name>Base64` when the message has them, because
+/// the bytes are not UTF-8, else the text of `name` (R-S14c2-draw X180).
+fn systemTextOf(arena: Allocator, object: ObjectMap, comptime name: []const u8) !?[]const u8 {
+    const encoded = stringOf(object.get(name ++ "Base64")) orelse return stringOf(object.get(name));
+    const decoder = std.base64.standard.Decoder;
+    const bytes = try arena.alloc(u8, decoder.calcSizeForSlice(encoded) catch return error.InvalidMessage);
+    decoder.decode(bytes, encoded) catch return error.InvalidMessage;
+    return bytes;
+}
 
 /// A web fetch's or search's progress, from its facts.
 fn webProgress(draw: Draw, note: Note, progress: ObjectMap) !void {
