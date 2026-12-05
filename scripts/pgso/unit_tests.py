@@ -51,7 +51,7 @@ OPTIMIZE_FLAGS = (
 )
 
 # These passes must run on the unit tests and must not skip the module.
-REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "cold-memops")
+REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "tail-merge-strings", "cold-memops")
 
 # This bounds only the run of the prebuilt test binary, which takes about
 # six minutes in CI, so it stays well under CI's limit for compile and run.
@@ -353,13 +353,8 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     src = repo_root / "src"
     names = unit_test_shards.test_names(src)
     files = {namespace: len(found) for namespace, found in names.items()}
+    # The same answer `unit_test_shards check` gives CI on every pull request.
     issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
-    imports_path = src / unit_test_shards.IMPORTS_FILE
-    if not issues and imports_path.read_text(encoding="utf-8", errors="surrogateescape") != unit_test_shards.imports_text(files):
-        issues.append(
-            f"src/{unit_test_shards.IMPORTS_FILE} is out of date; "
-            f"run python3 -m scripts.unit_test_shards imports > src/{unit_test_shards.IMPORTS_FILE}"
-        )
     if issues:
         detail = "; ".join(issues[:5])
         raise PgsoError(f"unit test sharding check failed: {detail}")

@@ -9,25 +9,27 @@ const shell_description =
 
 const shell = buildShellSpec();
 
+const browser_shell_input_schema = @import("../core/tooling/model_tool_schema.zig").ObjectSchema.pack(.{
+    .properties = &.{
+        .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{"run"} } },
+        .{
+            .name = "command",
+            .json_type = .string,
+            .bounds = &.{ .max_length = 64 * 1024 },
+            .description = "Foreground command to run in the browser workspace.",
+        },
+    },
+    .required = &.{ "action", "command" },
+    .additional_properties = false,
+});
+
 fn buildShellSpec() tool_dispatch.Tool {
     var spec = builtin_tools.shell;
     spec.description = shell_description;
     spec.model_schema = .{
         .name = "shell",
         .description = shell_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{"run"} } },
-                .{
-                    .name = "command",
-                    .json_type = .string,
-                    .bounds = &.{ .max_length = 64 * 1024 },
-                    .description = "Foreground command to run in the browser workspace.",
-                },
-            },
-            .required = &.{ "action", "command" },
-            .additional_properties = false,
-        },
+        .input_schema = browser_shell_input_schema,
     };
     spec.decode = browser_shell.decode;
     spec.validate = null;
@@ -65,11 +67,11 @@ test "browser workspace projects exactly one completion-only shell" {
     try std.testing.expectEqual(@as(usize, 0), advertisement_set.read_only_tool_names.len);
 
     const schema = registry.tools[0].model_schema;
-    try std.testing.expectEqual(@as(usize, 2), schema.input_schema.properties.len);
-    try std.testing.expectEqualStrings("action", schema.input_schema.properties[0].name);
-    try std.testing.expectEqualStrings("command", schema.input_schema.properties[1].name);
-    try std.testing.expectEqual(@as(?usize, 64 * 1024), schema.input_schema.properties[1].bounds.?.max_length);
-    try std.testing.expectEqual(false, schema.input_schema.additional_properties.?);
+    try std.testing.expectEqual(@as(usize, 2), schema.input_schema.propertyCount());
+    try std.testing.expectEqualStrings("action", schema.input_schema.propertyName(0));
+    try std.testing.expectEqualStrings("command", schema.input_schema.propertyName(1));
+    try std.testing.expectEqual(@as(?u32, 64 * 1024), schema.input_schema.propertyBounds(1).?.max_length);
+    try std.testing.expectEqual(false, schema.input_schema.additionalProperties().?);
     try std.testing.expect(std.mem.find(u8, schema.description, "shell is the workspace interface") != null);
     try std.testing.expect(std.mem.find(u8, schema.description, "clean root-fixed") != null);
 }

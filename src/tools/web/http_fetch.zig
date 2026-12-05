@@ -3,8 +3,10 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const close_latch = @import("../../core/shared/close_latch.zig");
 const open_job = @import("../../core/shared/open_job.zig");
 const tls_roots = @import("../../core/shared/tls_roots.zig");
+const http_decompress = @import("../../core/shared/http_decompress.zig");
 const test_markers = @import("../../core/shared/test_markers.zig");
 const url_policy = @import("url_policy.zig");
 
@@ -263,15 +265,15 @@ fn decodeContentEncoding(
 ) ![]u8 {
     const scratch_len: usize = switch (content_encoding) {
         .gzip, .deflate => std.compress.flate.max_window_len,
-        .zstd => std.compress.zstd.default_window_len + std.compress.zstd.block_size_max,
+        .zstd => http_decompress.zstd_decompress_buffer_bytes,
         .identity, .compress => unreachable,
     };
     const scratch = try alloc.alloc(u8, scratch_len);
     defer alloc.free(scratch);
 
     var encoded_reader: std.Io.Reader = .fixed(encoded);
-    var decompressor: std.http.Decompress = undefined;
-    const decoded_reader = std.http.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
+    var decompressor: http_decompress.Decompress = undefined;
+    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
     var decoded: std.ArrayList(u8) = .empty;
     errdefer decoded.deinit(alloc);
     const overflow_limit = std.math.add(usize, cap, 1) catch return error.BodyTooLarge;
@@ -550,6 +552,12 @@ fn dnsTestHold() void {
 fn collectLookup(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, options: FetchOptions) anyerror![]IpAddress {
     try checkControl(options);
     dnsTestHold();
+    // web_fetch resolves and connects on its own, past `net_proxy.open`, so
+    // that it can pin the addresses it checked. Its lookup and its connect
+    // hold the same way once a close saved the turns: no query or
+    // connection leaves fx after the save
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    close_latch.holdWhileClosing("web_fetch_lookup");
     const zio = io_mod.getIo();
     var lookup_buffer: [64]std.Io.net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
@@ -1385,6 +1393,8 @@ fn readChunkedTrailers(reader: *BodyReader, alloc: Allocator) !void {
 
 fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     try checkControl(options);
+    // As the lookup does (`collectLookup`).
+    close_latch.holdWhileClosing("web_fetch_connect");
     const family: posix.sa_family_t = switch (address) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,
@@ -1896,6 +1906,49 @@ fn checkControl(options: FetchOptions) !void {
 fn monotonicMillis() i64 {
     const ts = std.Io.Clock.awake.now(io_mod.getIo());
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
+}
+
+test "once a close saved, web_fetch's own connect holds before it connects, and connects only when the hold ends" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const PinnedDial = struct {
+        address: IpAddress,
+        fd: ?posix.fd_t = null,
+        failure: ?anyerror = null,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.fd = connectPinned(self.address, .{}) catch |err| blk: {
+                self.failure = err;
+                break :blk null;
+            };
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var dialer = PinnedDial{ .address = server.socket.address };
+    close_latch.close();
+    const thread = try std.Thread.spawn(.{}, PinnedDial.run, .{&dialer});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    // No connection waits at the server while the connect holds.
+    var fds = [_]posix.pollfd{.{ .fd = server.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+    const pending_while_held = posix.system.poll(&fds, fds.len, 100);
+    const returned_while_held = dialer.returned.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    defer if (dialer.fd) |fd| closeFd(fd);
+    try std.testing.expectEqual(@as(@TypeOf(pending_while_held), 0), pending_while_held);
+    try std.testing.expect(!returned_while_held);
+    try std.testing.expectEqual(@as(?anyerror, null), dialer.failure);
+    const stream = try server.accept(io);
+    stream.close(io);
 }
 
 test "web_fetch response parser decodes chunked transfer encoding" {

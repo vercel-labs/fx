@@ -1533,3 +1533,56 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
   );
   expect(records.every((record) => record.lifecycle === "lost")).toBe(true);
 }, 150_000);
+
+test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
+  const fixture = createFixture("fx-session-id-tty-");
+  const ttyGateway = startFakeGateway([
+    ttyRun("shell_tty_sid", "printf 'TTY_SID=%s TTY_PARENT=%s\\n' \"$FX_SESSION_ID\" \"${FX_PARENT_SESSION_ID-unset}\""),
+    fakeGatewayFinalText("TTY_SID_DONE"),
+  ]);
+  gateways.push(ttyGateway);
+
+  const saved = await runFx(["ask", "--json", "Check TTY session id."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, ttyGateway), FX_SESSION_ID: "outer-inherited-session" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(saved.code).toBe(0);
+  const [savedSessionId] = rootSessionIds(fixture.home);
+  expect(savedSessionId).toBeDefined();
+  const ttyOutput = toolResultEnvelope(ttyGateway.requests[1]!.body, "shell_tty_sid");
+  expect(ttyOutput).toContain(`TTY_SID=${savedSessionId} TTY_PARENT=outer-inherited-session`);
+  expect(ttyOutput).not.toContain("TTY_SID=outer-inherited-session");
+
+  const unsavedGateway = startFakeGateway([
+    fakeGatewayToolCall("shell_unsaved_clean", "shell", {
+      request: {
+        action: "run",
+        command: "printf 'UNSAVED_CLEAN=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        profile: "clean",
+      },
+    }),
+    fakeGatewayToolCall("shell_unsaved_user", "shell", {
+      request: {
+        action: "run",
+        command: "printf 'UNSAVED_USER=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        profile: "user",
+      },
+    }),
+    fakeGatewayFinalText("UNSAVED_SID_DONE"),
+  ]);
+  gateways.push(unsavedGateway);
+
+  const unsaved = await runFx(["ask", "--no-save", "--json", "Check unsaved session id."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, unsavedGateway), FX_SESSION_ID: "outer-inherited-session" },
+    timeoutMs: TIMEOUT,
+  });
+  expect(unsaved.code).toBe(0);
+  expect(toolResultEnvelope(unsavedGateway.requests[1]!.body, "shell_unsaved_clean")).toContain(
+    "UNSAVED_CLEAN=unset/outer-inherited-session",
+  );
+  expect(toolResultEnvelope(unsavedGateway.requests[2]!.body, "shell_unsaved_user")).toContain(
+    "UNSAVED_USER=unset/outer-inherited-session",
+  );
+}, TIMEOUT);

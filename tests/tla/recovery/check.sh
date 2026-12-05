@@ -111,10 +111,14 @@
 #
 # HeadlessClose.tla models how `fx ask` and `fx acp` end on a signal, or
 # on the end of the client's input, in the middle of a turn, with the
-# closer's three steps: the handler's take, the save, then the exit, and
-# the host's claim on its own exit.
+# closer's steps: the handler's take, the save, the mark of each open
+# session under its lock, the stop of every process fx started, then the
+# exit, and the host's claim on its own exit.
 # headless-close-ask.cfg and headless-close-acp.cfg are the design and must
-# pass. headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
+# pass. headless-close-acp-early-end.cfg is a witness: under the design a
+# turn end can come between the close's save and its mark, and it stands
+# (EarlyEndStands), so it must break NoEarlyEnd.
+# headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
 # SIGTERM (CloseResumes) and dies on SIGHUP with its send's record
 # (NoFalseCrash); `fx acp` cancels on the end of its input (CloseResumes)
 # and saves no record, so the crash guard never counts its deaths
@@ -133,11 +137,51 @@
 #                       but is still sent                                  NoStepAfterClose
 #   replay-skips-hold   the request a refreshed sign-in sends again skips
 #                       the hold                                           NoStepAfterClose
+#   review-skips-hold   the safety review's request skips the hold         NoStepAfterClose
+#   hook-skips-hold     the hooks before a send and before the tools run
+#                       after the save                                     NoStepAfterClose
+#   tool-send-skips-hold  a running tool's own lookup and connect skip the
+#                       hold                                               NoStepAfterClose
+#   late-end-skips-hold  a cancel after the save ends the turn the close
+#                       left open                                          CloseResumes
+#   check-then-lock     a turn end reads the closer's flag before it takes
+#                       the session's lock, so it lands after the mark     NoStepAfterClose
+#   failed-end-skips-check  the drop of a failed resumed continuation
+#                       ignores the closer's flag                          CloseResumes
 #   exit-checks-latch-only  the host's exit looks only at the save's
 #                       latch, so a run that ends between the handler and
 #                       the save ends fx itself                            OneEnd
 #   eof-skips-claim     fx acp's end of input closes without the claim,
 #                       so during a signal's close it ends fx with status 0 OneEnd
+#   close-skips-stop    the close's stop reaches only the listed helper
+#                       groups, so a running shell command outlives it     ToolsStopped
+#   stopped-tool-saves  a command the close stopped returns, and its
+#                       cancelled result is saved                          StoppedToolUnsaved
+#   chain-skips-hold    only a step's first hook holds, so the next hook
+#                       of a chain starts after the save                   NoStepAfterClose
+#   close-ignores-cancel  a close saves a cancelled turn as closed      CloseKeepsCancel
+#   ack-before-durable  fx says "cancelled" before the mark is synced     CancelKept
+#   mark-not-synced     the mark is a plain line that is never synced     CancelKept
+#   late-cancel-marks   the marker marks a turn whose cancel came after
+#                       the close's save                                   LateCancelLoses
+# headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
+# after a cancel saves the turn as closed (CloseKeepsCancel).
+#
+# SessionHold.tla splits two of those steps into the steps the session's
+# code takes, with the closer's begin and its scan of the open sessions
+# between them: Session.close, which marks its turn, leaves the closer's
+# list, and only then reads whether the marks began, and a turn end that
+# needs a blob, which Session.admit decides once before any line or blob
+# lands. session-hold-close.cfg and session-hold-write.cfg are the design
+# and must pass. session-hold-*-current.cfg are fx before it: the close read
+# the marks before it left the list (NoEndAfterMark), and the write put the
+# turn's start and its blob before it decided (RefusedWritesNothing). Each
+# session-hold-mutation-*.cfg plants one defect:
+#
+#   leave-before-mark   the close leaves the list before its own mark, so a
+#                       close that holds leaves no close mark      HeldIsMarked
+#   admit-each-batch    the write decides again before its last batch
+#                                                                  RefusedWritesNothing
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -188,7 +232,7 @@ Resume resume-mutation-send-before-save CrashLoopStops
 Resume resume-mutation-reset-on-resume CrashLoopStops
 Resume resume-mutation-resume-answered DoneNeverResent
 Resume resume-mutation-resume-cancelled CancelNeverResumes
-Resume resume-mutation-no-lock OneWorker
+Resume resume-mutation-no-lock OneWorker -workers 1
 Resume resume-mutation-yield-unclean NoFalseCrash
 Resume resume-mutation-yield-first YieldContinues
 Resume resume-mutation-yield-unsaved NoFalseCrash
@@ -202,6 +246,8 @@ Resume resume-mutation-guard-late CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1
+Resume resume-cancel-today CloseKeepsCancel
+Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -235,6 +281,7 @@ ChildResume childresume-mutation-start-in-open BindReachesLoop
 ChildResume childresume-simulate simulate -simulate num=20000 -depth 40 -seed 1
 HeadlessClose headless-close-ask -
 HeadlessClose headless-close-acp -
+HeadlessClose headless-close-acp-early-end NoEarlyEnd
 HeadlessClose headless-close-ask-current-term CloseResumes
 HeadlessClose headless-close-ask-current-hup NoFalseCrash
 HeadlessClose headless-close-acp-current-eof CloseResumes
@@ -249,6 +296,26 @@ HeadlessClose headless-close-mutation-no-latch NoStepAfterClose
 HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
 HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
 HeadlessClose headless-close-mutation-replay-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-review-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-hook-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-tool-send-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-late-end-skips-hold CloseResumes
+HeadlessClose headless-close-mutation-check-then-lock NoStepAfterClose
+HeadlessClose headless-close-mutation-failed-end-skips-check CloseResumes
 HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
 HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
+HeadlessClose headless-close-mutation-close-skips-stop ToolsStopped
+HeadlessClose headless-close-mutation-stopped-tool-saves StoppedToolUnsaved
+HeadlessClose headless-close-mutation-chain-skips-hold NoStepAfterClose
+HeadlessClose headless-close-cancel-today CloseKeepsCancel
+HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
+HeadlessClose headless-close-mutation-ack-before-durable CancelKept
+HeadlessClose headless-close-mutation-mark-not-synced CancelKept
+HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
+SessionHold session-hold-close -
+SessionHold session-hold-write -
+SessionHold session-hold-close-current NoEndAfterMark
+SessionHold session-hold-write-current RefusedWritesNothing
+SessionHold session-hold-mutation-leave-before-mark HeldIsMarked
+SessionHold session-hold-mutation-admit-each-batch RefusedWritesNothing
 EOF

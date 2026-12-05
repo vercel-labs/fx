@@ -347,8 +347,8 @@ fn cacheable(projection: session_store_types.ProjectionState, fenced: bool, mana
 }
 
 /// The rows the entries carry, in the order they were read.
-fn rowsOf(alloc: Allocator, entries: []const Entry) ?std.ArrayList(Row) {
-    var rows: std.ArrayList(Row) = .empty;
+fn rowsOf(alloc: Allocator, entries: []const Entry) ?collections.List(Row) {
+    var rows: collections.List(Row) = .empty;
     errdefer rows.deinit(alloc);
     rows.ensureTotalCapacity(alloc, entries.len) catch return null;
     for (entries) |*entry| {
@@ -365,7 +365,7 @@ fn saveCancelled(
     cached: *const Loaded,
     workers: []const CatalogWorker,
 ) void {
-    var rows: std.ArrayList(Row) = .empty;
+    var rows: collections.List(Row) = .empty;
     defer rows.deinit(alloc);
     var visited: collections.StringArrayMap(void) = .empty;
     defer visited.deinit(alloc);
@@ -561,7 +561,7 @@ pub const ActionableSessionCatalog = struct {
     skipped_invalid: usize = 0,
     /// Owned ids of the sessions counted in `skipped_invalid`, which v2's
     /// listing still shows until they are converted or refused (D59).
-    invalid_ids: std.ArrayList([]u8) = .empty,
+    invalid_ids: collections.List([]u8) = .empty,
 
     pub fn deinit(self: *ActionableSessionCatalog, alloc: Allocator) void {
         for (self.summaries.items) |*summary| summary.deinit(alloc);
@@ -613,9 +613,9 @@ const CatalogRead = struct {
 const CatalogWorker = struct {
     read: *CatalogRead,
     alloc: Allocator,
-    entries: std.ArrayList(Entry) = .empty,
+    entries: collections.List(Entry) = .empty,
     /// Owned ids this worker counted in `skipped_invalid`.
-    invalid: std.ArrayList([]u8) = .empty,
+    invalid: collections.List([]u8) = .empty,
     failure: ?anyerror = null,
 
     fn run(self: *CatalogWorker) void {
@@ -805,7 +805,7 @@ pub fn listActionableCatalog(
         debug_trace.logf("core", "session catalog cache cancelled read={d}", .{examined});
         return error.Cancelled;
     }
-    var entries: std.ArrayList(Entry) = .empty;
+    var entries: collections.List(Entry) = .empty;
     defer {
         for (entries.items) |*entry| entry.deinit(worker_alloc);
         entries.deinit(worker_alloc);

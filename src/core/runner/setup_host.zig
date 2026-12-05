@@ -6,6 +6,7 @@
 //! The slot's mutex is never held across a REST call, a prompt, or a write.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const vercel = @import("vercel/vercel.zig");
 const setup = @import("setup.zig");
 const consent = @import("consent.zig");
@@ -814,7 +815,7 @@ fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure
     const bin = try fxCommandWord(arena, fx_bin);
     var buffer: [256]u8 = undefined;
     const detail: []const u8 = switch (failure.reason) {
-        .status => |code| std.mem.print(&buffer, "HTTP {d}", .{code}) catch "HTTP error",
+        .status => |code| fmt_rt.bufPrint(&buffer, "HTTP {d}", .{code}) catch "HTTP error",
         else => vercel.describe(&buffer, failure),
     };
     return model_context_encoding.formatModelAndDisplay(
@@ -852,10 +853,10 @@ fn failureText(arena: std.mem.Allocator, failure: setup.StepFailure) std.mem.All
     var buffer: [256]u8 = undefined;
     const detail: []const u8 = switch (failure.reason) {
         .api => |reason| vercel.describe(&buffer, .{ .step = failure.step, .reason = reason }),
-        .bad_answer => try arena.print("{s}: the answer did not fit the question", .{failure.step}),
-        .write_failed => try arena.print("{s}: the config could not be written", .{failure.step}),
-        .write_lock_busy => try arena.print("{s}: config lock busy", .{failure.step}),
-        .prompt_failed => try arena.print("{s}: the question could not be shown or answered", .{failure.step}),
+        .bad_answer => try fmt_rt.allocPrint(arena, "{s}: the answer did not fit the question", .{failure.step}),
+        .write_failed => try fmt_rt.allocPrint(arena, "{s}: the config could not be written", .{failure.step}),
+        .write_lock_busy => try fmt_rt.allocPrint(arena, "{s}: config lock busy", .{failure.step}),
+        .prompt_failed => try fmt_rt.allocPrint(arena, "{s}: the question could not be shown or answered", .{failure.step}),
     };
     return model_context_encoding.formatModelAndDisplay(arena, "{s}{f}", .{ e9_prefix, model_context_encoding.scalar(detail) });
 }
@@ -999,7 +1000,7 @@ const Scripted = struct {
 fn keyedFor(alloc: std.mem.Allocator, input_json: []const u8, bare: []const u8) ![]const u8 {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, alloc, input_json, .{});
     const key = root.object.keys()[0];
-    return alloc.print("{{\"{s}\":{s}}}", .{ key, bare });
+    return fmt_rt.allocPrint(alloc, "{{\"{s}\":{s}}}", .{ key, bare });
 }
 
 fn addRule(self: *Scripted) anyerror!void {
@@ -1044,7 +1045,7 @@ const TestEnv = struct {
         self.server = .{ .replies = replies };
         try self.server.listen();
         try self.server.start();
-        self.origin = try alloc.print("http://127.0.0.1:{d}", .{self.server.port()});
+        self.origin = try fmt_rt.allocPrint(alloc, "http://127.0.0.1:{d}", .{self.server.port()});
         errdefer alloc.free(self.origin);
         self.capture = .{};
         self.cancel = .init(false);
@@ -1092,7 +1093,7 @@ const TestEnv = struct {
         if (current_team) |team| {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
-            const body = try arena.allocator().print("{{\"currentTeam\":\"{s}\"}}", .{team});
+            const body = try fmt_rt.allocPrint(arena.allocator(), "{{\"currentTeam\":\"{s}\"}}", .{team});
             try self.tmp.dir.writeFile(testing.io, .{
                 .sub_path = ".local/share/com.vercel.cli/config.json",
                 .data = body,
@@ -1183,6 +1184,38 @@ test "team from user defaultTeamId resolves when CLI config is absent" {
     defer arena.deinit();
     try expectReady(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
     try testing.expectEqualStrings("GET /v2/teams/team_def HTTP/1.1", env.server.line(1));
+}
+
+const status_503: test_server.Reply = .{ .status = "503 Service Unavailable", .body = "{}" };
+
+test "a user check answered 503 once is sent again, and setup goes on and gets ready" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const env = try TestEnv.create(alloc, &.{ status_503, user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try expectReady(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    try testing.expectEqualStrings("GET /v2/user HTTP/1.1", env.server.line(0));
+    try testing.expectEqualStrings("GET /v2/user HTTP/1.1", env.server.line(1));
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+}
+
+test "a user check answered 503 twice refuses with the step and the status after two sends" {
+    const alloc = testing.allocator;
+    const env = try TestEnv.create(alloc, &.{status_503}, &.{});
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    switch (try env.run(arena.allocator(), env.repo_a, "session-a", 5)) {
+        .refused => |texts| try testing.expect(std.mem.find(u8, texts.model, e9_prefix ++ "user: HTTP 503") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    env.server.close();
+    try testing.expectEqual(@as(usize, 2), env.server.servedCount());
+    try testing.expectEqual(@as(usize, 0), env.scripted.prompts);
 }
 
 test "team from explicit slug overrides CLI config and defaultTeamId" {

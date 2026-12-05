@@ -13,6 +13,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   findFooterBlocks,
   isDividerRow,
@@ -613,9 +614,11 @@ function startFakeGateway(
 ) {
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
+    fetch: (req) => untilStopped(pending, (async () => {
       const url = new URL(req.url);
       if (url.pathname === "/coding-agent/v1/models") {
         return Response.json({
@@ -638,7 +641,7 @@ function startFakeGateway(
       const next = responses.shift();
       if (!next) return new Response("unexpected request", { status: 500 });
       return typeof next === "function" ? await next() : next;
-    },
+    })(), "fake gateway stopped"),
   });
 
   return {
@@ -648,6 +651,7 @@ function startFakeGateway(
     classifierRequests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -4939,11 +4943,12 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "stable WezTerm, kitty < 0.38, and kitty started from Ghostty emit OSC 0 title status without OSC 9;4 sequences",
+    "PTY terminals emit OSC 0 title status, and OSC 9;4 only where the terminal shows it as progress",
     async () => {
       const cases = [
         {
           name: "stable WezTerm",
+          progress: false,
           env: {
             TERM: "xterm-256color",
             TERM_PROGRAM: "WezTerm",
@@ -4952,6 +4957,7 @@ describe("terminal status signals on a direct PTY", () => {
         },
         {
           name: "kitty 0.37.0",
+          progress: false,
           env: {
             TERM: "xterm-kitty",
             TERM_PROGRAM: "kitty",
@@ -4962,11 +4968,44 @@ describe("terminal status signals on a direct PTY", () => {
         {
           // kitty passes on the TERM_PROGRAM of the terminal that started it.
           name: "kitty started from Ghostty",
+          progress: false,
           env: {
             TERM: "xterm-kitty",
             TERM_PROGRAM: "ghostty",
             TERM_PROGRAM_VERSION: "1.2.3",
             KITTY_WINDOW_ID: "1",
+          },
+        },
+        {
+          // Terminals started from iTerm2 keep its LC_TERMINAL variables.
+          name: "VS Code started from iTerm2",
+          progress: true,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "vscode",
+            TERM_PROGRAM_VERSION: "1.106.0",
+            LC_TERMINAL: "iTerm2",
+            LC_TERMINAL_VERSION: "3.6.6",
+          },
+        },
+        {
+          name: "Apple Terminal started from iTerm2",
+          progress: false,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "Apple_Terminal",
+            TERM_PROGRAM_VERSION: "453.1",
+            LC_TERMINAL: "iTerm2",
+            LC_TERMINAL_VERSION: "3.6.6",
+          },
+        },
+        {
+          name: "Warp with an inherited VTE_VERSION",
+          progress: false,
+          env: {
+            TERM: "xterm-256color",
+            TERM_PROGRAM: "WarpTerminal",
+            VTE_VERSION: "7900",
           },
         },
       ];
@@ -5008,8 +5047,14 @@ describe("terminal status signals on a direct PTY", () => {
           const titles = [...out.matchAll(/\x1b\]0;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
           expect(titles.some((title) => /^[\u2800-\u28FF] /.test(title))).toBe(true);
           expect(titles.at(-1)).toBe("");
-          expect(out).not.toContain("\x1b]9;4;");
           expect(out).not.toContain("\x07");
+          const progress = [...out.matchAll(/\x1b\]9;4;([^\x1b]*)\x1b\\/g)].map((match) => match[1]!);
+          if (tc.progress) {
+            const transitions = progress.filter((value, index) => index === 0 || progress[index - 1] !== value);
+            expect({ name: tc.name, transitions }).toEqual({ name: tc.name, transitions: ["3;0", "0;0"] });
+          } else {
+            expect({ name: tc.name, progress }).toEqual({ name: tc.name, progress: [] });
+          }
         } finally {
           await pty.dispose();
         }

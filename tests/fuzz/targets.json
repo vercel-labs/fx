@@ -31,6 +31,8 @@
     {"name": "queue_placement", "module": "fx", "test": "queue placement delivers each message once and in order on fuzzed sequences", "iterations": 200000},
     {"name": "pending_reports", "module": "fx", "test": "pending reports keep their laws on fuzzed report lines", "iterations": 500000},
     {"name": "subagent_purpose", "module": "fx", "test": "a purpose stays one short line of whole characters for fuzzed text", "iterations": 2000000},
+    {"name": "subagent_child_data", "module": "fx", "test": "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same", "iterations": 500000},
+    {"name": "subagent_folded_child", "module": "fx", "test": "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it", "iterations": 400000},
     {"name": "profile_parse", "module": "fx", "test": "profile parsing stays bounded on fuzzed settings and prompts", "iterations": 1000000},
     {"name": "subagent_started_with", "module": "fx", "test": "a saved profile block stays canonical for fuzzed spawn data", "iterations": 1000000},
     {"name": "image_dimensions", "module": "fx", "test": "image dimension parsing stays bounded on arbitrary bytes", "iterations": 5000000},
@@ -175,9 +177,8 @@
     {"name": "hook_file_parse", "module": "fx", "test": "a hook file parses into owned hooks and diagnostics for fuzzed bytes", "iterations": 500000},
     {"name": "hook_matcher_compile", "module": "fx", "test": "a hook matcher compiles or is refused, and a compiled matcher answers any name for fuzzed bytes", "iterations": 140000},
     {"name": "hook_output_read", "module": "fx", "test": "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes", "iterations": 1000000},
-    {"name": "hook_trust_load", "module": "fx", "test": "a trust file loads into digests and disabled hooks, or is refused, for fuzzed bytes", "iterations": 60000},
+    {"name": "hook_trust_load", "module": "fx", "test": "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes", "iterations": 60000},
     {"name": "hook_log_line", "module": "fx", "test": "a run-log line is read as one run, or skipped, for fuzzed bytes", "iterations": 900000},
-    {"name": "hook_named_files", "module": "fx", "test": "a hook command's named files stay absolute, sorted, unique, and bounded for fuzzed commands", "iterations": 20000},
     {"name": "file_index_snapshot", "module": "fx", "test": "a saved file-index snapshot loads or is refused on fuzzed bytes", "iterations": 3000},
     {"name": "shortcut_map", "module": "fx", "test": "shortcut map parses or is refused on fuzzed bytes", "iterations": 400000},
     {"name": "rex_rule_line", "module": "fx", "test": "rex_rule line edits round-trip", "iterations": 300000},
@@ -196,6 +197,7 @@
     {"name": "gateway_base_url", "module": "fx", "test": "decide and warningText keep their rules on fuzzed bytes", "iterations": 500000},
     {"name": "proxy_no_proxy", "module": "fx", "test": "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes", "iterations": 1000000},
     {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 1000000},
-    {"name": "base64_decode", "module": "fx", "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes", "iterations": 2000000}
+    {"name": "base64_decode", "module": "fx", "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes", "iterations": 2000000},
+    {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000}
   ]
 }

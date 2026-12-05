@@ -32,7 +32,7 @@ pub const ParsedCommand = union(enum) {
     undo,
     mcp: []const u8,
     hook: []const u8,
-    trust,
+    trust: []const u8,
     mods: []const u8,
     skills: []const u8,
     copy: []const u8,
@@ -143,7 +143,7 @@ pub const CommandHandlers = struct {
     undo_last: *const fn (ctx: *anyopaque) anyerror!void,
     handle_mcp: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_hook: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    trust: *const fn (ctx: *anyopaque) anyerror!void,
+    trust: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_mods: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_skills: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     copy_last: *const fn (ctx: *anyopaque, target: []const u8) anyerror!void,
@@ -206,7 +206,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .undo => .undo,
         .mcp => .{ .mcp = payload },
         .hook => .{ .hook = payload },
-        .trust => .trust,
+        .trust => .{ .trust = payload },
         .mods => .{ .mods = payload },
         .skills => .{ .skills = payload },
         .copy => .{ .copy = payload },
@@ -277,7 +277,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .undo => try handlers.undo_last(handlers.ctx),
         .mcp => |rest| try handlers.handle_mcp(handlers.ctx, rest),
         .hook => |rest| try handlers.handle_hook(handlers.ctx, rest),
-        .trust => try handlers.trust(handlers.ctx),
+        .trust => |rest| try handlers.trust(handlers.ctx, rest),
         .mods => |rest| try handlers.handle_mods(handlers.ctx, rest),
         .skills => |rest| try handlers.handle_skills(handlers.ctx, rest),
         .copy => |target| try handlers.copy_last(handlers.ctx, target),
@@ -539,19 +539,22 @@ fn parsedIsUnknown(parsed: ParsedCommand) bool {
 }
 
 test "parse covers every registered slash command token and alias" {
-    for (testSlashRegistry().commands) |spec| {
-        try std.testing.expect(!parsedIsUnknown(parse(testSlashRegistry(), spec.command)));
-        for (spec.aliases) |alias| {
-            try std.testing.expect(!parsedIsUnknown(parse(testSlashRegistry(), alias)));
+    const registry = testSlashRegistry();
+    for (registry.commands) |spec| {
+        try std.testing.expect(!parsedIsUnknown(parse(registry, registry.commandText(spec))));
+        var aliases: command_specs.PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+        while (aliases.next()) |alias| {
+            try std.testing.expect(!parsedIsUnknown(parse(registry, alias)));
         }
     }
 }
 
 test "parse payload acceptance follows slash spec metadata" {
+    const registry = testSlashRegistry();
     var buf: [128]u8 = undefined;
-    for (testSlashRegistry().commands) |spec| {
-        const command_with_payload = try std.mem.print(&buf, "{s} sample", .{spec.command});
-        const parsed = parse(testSlashRegistry(), command_with_payload);
+    for (registry.commands) |spec| {
+        const command_with_payload = try std.mem.print(&buf, "{s} sample", .{registry.commandText(spec)});
+        const parsed = parse(registry, command_with_payload);
         if (spec.accepts_payload) {
             try std.testing.expect(!parsedIsUnknown(parsed));
         } else {
@@ -667,7 +670,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .undo_last = unexpectedNoPayload,
         .handle_mcp = unexpectedPayload,
         .handle_hook = unexpectedPayload,
-        .trust = unexpectedNoPayload,
+        .trust = unexpectedPayload,
         .handle_mods = unexpectedPayload,
         .handle_skills = unexpectedPayload,
         .copy_last = unexpectedPayload,
@@ -870,19 +873,24 @@ test "route propagates callback errors" {
     try std.testing.expectError(error.TestRouteFailure, route(testSlashRegistry(), &handlers, "/status"));
 }
 
-test "parse recognizes /trust without arguments and routes to trust handler" {
-    try std.testing.expectEqual(ParsedCommand.trust, parse(testSlashRegistry(), "/trust"));
-    try std.testing.expectEqual(ParsedCommand.trust, parse(testSlashRegistry(), "/trust "));
-    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/trust extra"));
+test "parse gives /trust its trimmed words, and route hands them to the trust handler" {
+    for ([_][2][]const u8{ .{ "/trust", "" }, .{ "/trust ", "" }, .{ "/trust  yes ", "yes" } }) |case| {
+        switch (parse(testSlashRegistry(), case[0])) {
+            .trust => |rest| try std.testing.expectEqualStrings(case[1], rest),
+            else => return error.TestUnexpectedResult,
+        }
+    }
 
     var ctx: TestContext = .{};
     var handlers = testHandlers(&ctx);
     handlers.trust = struct {
-        fn record(raw: *anyopaque) anyerror!void {
+        fn record(raw: *anyopaque, rest: []const u8) anyerror!void {
             testContext(raw).called = "trust";
+            testContext(raw).payload = rest;
         }
     }.record;
 
-    try route(testSlashRegistry(), &handlers, "/trust");
+    try route(testSlashRegistry(), &handlers, "/trust yes");
     try std.testing.expectEqualStrings("trust", ctx.called);
+    try std.testing.expectEqualStrings("yes", ctx.payload);
 }

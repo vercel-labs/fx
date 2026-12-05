@@ -1180,29 +1180,33 @@ test "resume menu caps long URL titles at 60 columns with trailing ellipsis on w
         .now_ms = 1_000 + 3 * std.time.ms_per_day,
     };
 
-    const short_text = try menuRowText(alloc, projection, 2, 200);
-    defer alloc.free(short_text);
-    const url_text = try menuRowText(alloc, projection, 3, 200);
-    defer alloc.free(url_text);
-    const sixty_text = try menuRowText(alloc, projection, 4, 200);
-    defer alloc.free(sixty_text);
+    // The column is the same at every width a person may use: a wide
+    // terminal must not let a pasted URL carry the metadata to the edge.
+    for ([_]u16{ 120, 200, 320 }) |width| {
+        const short_text = try menuRowText(alloc, projection, 2, width);
+        defer alloc.free(short_text);
+        const url_text = try menuRowText(alloc, projection, 3, width);
+        defer alloc.free(url_text);
+        const sixty_text = try menuRowText(alloc, projection, 4, width);
+        defer alloc.free(sixty_text);
 
-    // 2-cell indent + 60-cell capped title column + 4-cell gap = column 66.
-    const expected_metadata_col: usize = 2 + 60 + picker_presentation.inline_picker_column_gap_width;
-    const short_meta = std.mem.find(u8, short_text, "research · 3d · 8 turns") orelse return error.MissingShortMetadata;
-    const url_meta = std.mem.find(u8, url_text, "research · 3d · 1 turn") orelse return error.MissingUrlMetadata;
-    const sixty_meta = std.mem.find(u8, sixty_text, "research · 3d · 2 turns") orelse return error.MissingSixtyMetadata;
-    try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(short_text[0..short_meta]));
-    try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(url_text[0..url_meta]));
-    try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(sixty_text[0..sixty_meta]));
+        // 2-cell indent + 60-cell capped title column + 4-cell gap = column 66.
+        const expected_metadata_col: usize = 2 + 60 + picker_presentation.inline_picker_column_gap_width;
+        const short_meta = std.mem.find(u8, short_text, "research · 3d · 8 turns") orelse return error.MissingShortMetadata;
+        const url_meta = std.mem.find(u8, url_text, "research · 3d · 1 turn") orelse return error.MissingUrlMetadata;
+        const sixty_meta = std.mem.find(u8, sixty_text, "research · 3d · 2 turns") orelse return error.MissingSixtyMetadata;
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(short_text[0..short_meta]));
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(url_text[0..url_meta]));
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(sixty_text[0..sixty_meta]));
 
-    // Trailing ellipsis keeps the readable URL prefix and drops the query tail.
-    try std.testing.expect(std.mem.find(u8, url_text, long_url[0..59] ++ "…") != null);
-    try std.testing.expect(std.mem.find(u8, url_text, "response_type") == null);
+        // Trailing ellipsis keeps the readable URL prefix and drops the query tail.
+        try std.testing.expect(std.mem.find(u8, url_text, long_url[0..59] ++ "…") != null);
+        try std.testing.expect(std.mem.find(u8, url_text, "response_type") == null);
 
-    // A 60-cell title fits whole without an ellipsis.
-    try std.testing.expect(std.mem.find(u8, sixty_text, exact_sixty) != null);
-    try std.testing.expect(std.mem.find(u8, sixty_text, "…") == null);
+        // A 60-cell title fits whole without an ellipsis.
+        try std.testing.expect(std.mem.find(u8, sixty_text, exact_sixty) != null);
+        try std.testing.expect(std.mem.find(u8, sixty_text, "…") == null);
+    }
 }
 
 test "resume menu escapes terminal control sequences in saved titles" {

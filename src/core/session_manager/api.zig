@@ -607,6 +607,12 @@ pub const Session = struct {
         return result.last_seq;
     }
 
+    /// The fault every later write reports once a write or sync failed this
+    /// session (D40); null while it can still be written.
+    pub fn failedCause(s: Session) ?IoFault {
+        return s.inner.failedCause();
+    }
+
     /// Stores a large body and returns its hash, once it is durable (D6).
     pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
         return s.inner.putBlob(bytes);
@@ -753,12 +759,26 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 /// (D18); any bytes, so every v1 value converts.
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
-    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+    var scanner = std.json.Scanner.initCompleteInput(gpa, raw);
+    defer scanner.deinit();
+    const token = scanner.nextAlloc(gpa, .alloc_if_needed) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidArgument,
     };
-    defer parsed.deinit();
-    if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+    defer switch (token) {
+        .allocated_string => |s| gpa.free(s),
+        else => {},
+    };
+    const text = switch (token) {
+        .string, .allocated_string => |s| s,
+        else => return error.InvalidArgument,
+    };
+    const trailing = scanner.next() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
+    if (trailing != .end_of_document) return error.InvalidArgument;
+    if (text.len == 0 or text.len > max_language_bytes) return error.InvalidArgument;
 }
 
 test "checkLanguage reports running out of memory, never a bad language" {
@@ -773,7 +793,7 @@ const max_language_bytes = 24;
 fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) AppendError!void {
     if (events.len == 0) return error.InvalidArgument;
     for (events) |event| switch (event) {
-        .turn_started, .turn_committed => {},
+        .turn_started, .turn_committed, .turn_cancelling => {},
         .item => |piece| {
             if (!schema.validItemType(piece.type)) return error.InvalidArgument;
             try checkJson(gpa, piece.data);
@@ -2639,7 +2659,10 @@ const api_tests = struct {
         // The fixture's manager waits 50 ms; each open's own wait wins.
         try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
         try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, null) < 400);
+        // No wait of its own still waits out the manager's.
+        const default_ms = try Timed.busyAfterMs(m, id, null);
+        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
+        try testing.expect(default_ms < 400);
 
         held.release();
         released = true;

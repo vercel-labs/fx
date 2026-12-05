@@ -290,6 +290,17 @@ fn buildPendingCardProjection(
     };
 }
 
+/// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+fn hookStatusText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime @hasField(App, "hook_job")) {
+        const text = app.hook_job.statusText();
+        if (text.len > 0) return text;
+    }
+    if (comptime @hasField(App, "folder_trust")) return app.folder_trust.statusText();
+    return "";
+}
+
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
@@ -1104,7 +1115,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
-                .hook_status = if (comptime @hasField(App, "hook_job")) app.hook_job.statusText() else "",
+                .hook_status = hookStatusText(app),
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1192,6 +1203,12 @@ pub fn Runtime(comptime App: type) type {
                 @hasField(@TypeOf(app.shell), "pending_resize_observation");
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
+            }
+            // A busy terminal that took only part of the last write gets no
+            // new frame until it can take bytes again; the requests stay, and
+            // the loop keeps reading keys.
+            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
+                if (!app.shell.terminalTakesBytes()) return;
             }
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
@@ -5212,9 +5229,7 @@ const coordinator_test_slash_specs = [_]command_specs.SlashSpec{.{
     .completion_description = "show available slash commands",
     .presentation_category = .general,
 }};
-const coordinator_test_slash_registry = command_specs.SlashRegistry{
-    .commands = coordinator_test_slash_specs[0..],
-};
+const coordinator_test_slash_registry = command_specs.SlashRegistry.fromSpecs(coordinator_test_slash_specs[0..]);
 
 const CoordinatorTestTerminalClient = struct {
     snapshot_alloc: std.mem.Allocator = std.testing.allocator,
@@ -6273,7 +6288,7 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
         &steering,
     );
 
-    try std.testing.expectEqualStrings("/help", ctx.slash_registry.commands[0].command);
+    try std.testing.expectEqualStrings("/help", ctx.slash_registry.commandText(ctx.slash_registry.commands[0]));
     try std.testing.expectEqualStrings("lp", ctx.inline_completion_suffix);
     try std.testing.expectEqualStrings("explain /he", ctx.input.edit_state.input.items);
 }
@@ -6959,7 +6974,7 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PublicationFaultSink.write };
         app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent()) catch |err| {
-            if (err != error.WriteFailed and err != error.DocumentAppendInterrupted) return err;
+            if (err != error.WriteFailed) return err;
         };
         app.shell.test_frame_sink = null;
         try std.testing.expect(sink.calls > 0 and sink.failed);

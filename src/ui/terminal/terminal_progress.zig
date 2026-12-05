@@ -85,30 +85,24 @@ pub fn supportedFor(env: Environment) bool {
     if (isKitty(env)) return kittyShowsProgress(env);
     if (isWezTerm(env)) return weztermShowsProgress(env);
 
+    // A terminal that sets TERM_PROGRAM names itself, so decide by it alone:
+    // LC_TERMINAL, WT_SESSION, ConEmu, VTE_VERSION, and TERM can be left over
+    // from the terminal that started it.
+    if (nonEmptySlice(env.term_program)) |term_program| {
+        if (std.ascii.eqlIgnoreCase(term_program, "ghostty")) return ghosttyShowsProgress(env.term_program_version);
+        if (std.ascii.eqlIgnoreCase(term_program, "iTerm.app")) {
+            const lc_version = if (eqlIgnoreCase(env.lc_terminal, "iTerm2")) env.lc_terminal_version else null;
+            return itermShowsProgress(nonEmptySlice(env.term_program_version) orelse lc_version);
+        }
+        return std.ascii.eqlIgnoreCase(term_program, "vscode");
+    }
+
     if (nonEmpty(env.wt_session)) return true;
     if (eqlIgnoreCase(env.conemu_ansi, "on") or nonEmpty(env.conemu_pid) or nonEmpty(env.conemu_task)) return true;
-
-    if (eqlIgnoreCase(env.term_program, "ghostty") or eqlIgnoreCase(env.term, "xterm-ghostty")) {
-        // Ghostty 1.2.0 added OSC 9;4 progress bars; dev builds without a
-        // leading numeric version string also support it safely.
-        if (env.term_program_version) |version| {
-            if (version.len > 0 and std.ascii.isDigit(version[0])) {
-                return versionAtLeast(version, 1, 2, 0);
-            }
-        }
-        return true;
-    }
-
-    if (eqlIgnoreCase(env.term_program, "iTerm.app") or eqlIgnoreCase(env.lc_terminal, "iTerm2")) {
-        // Older iTerm2 (< 3.6.6) interprets OSC 9;4 as a desktop notification,
-        // so fail closed when the version is missing or older.
-        const version = nonEmptySlice(env.term_program_version) orelse nonEmptySlice(env.lc_terminal_version) orelse return false;
-        return versionAtLeast(version, 3, 6, 6);
-    }
-
-    if (eqlIgnoreCase(env.term_program, "vscode")) {
-        return true;
-    }
+    // Ghostty over ssh forwards TERM but not TERM_PROGRAM.
+    if (eqlIgnoreCase(env.term, "xterm-ghostty")) return true;
+    // iTerm2 over ssh forwards only the LC_* variables.
+    if (eqlIgnoreCase(env.lc_terminal, "iTerm2")) return itermShowsProgress(env.lc_terminal_version);
 
     if (nonEmptySlice(env.vte_version)) |raw_vte| {
         const parsed = std.fmt.parseInt(u32, raw_vte, 10) catch return false;
@@ -116,6 +110,21 @@ pub fn supportedFor(env: Environment) bool {
     }
 
     return false;
+}
+
+/// Ghostty 1.2.0 added OSC 9;4 progress bars; dev builds without a leading
+/// numeric version string also support it safely.
+fn ghosttyShowsProgress(version: ?[]const u8) bool {
+    const raw = nonEmptySlice(version) orelse return true;
+    if (!std.ascii.isDigit(raw[0])) return true;
+    return versionAtLeast(raw, 1, 2, 0);
+}
+
+/// iTerm2 before 3.6.6 shows OSC 9;4 as a desktop notification, so fail
+/// closed when the version is missing or older.
+fn itermShowsProgress(version: ?[]const u8) bool {
+    const raw = nonEmptySlice(version) orelse return false;
+    return versionAtLeast(raw, 3, 6, 6);
 }
 
 /// kitty sets TERM=xterm-kitty for its children and never sets TERM_PROGRAM.
@@ -336,6 +345,39 @@ test "supportedFor ignores variables that kitty and WezTerm inherit from the ter
     try std.testing.expect(supportedFor(.{ .term = "xterm-ghostty", .term_program = "ghostty", .term_program_version = "1.3.1", .kitty_window_id = "1" }));
     try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .term_program = "vscode", .kitty_window_id = "1" }));
     try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .wt_session = "guid-123" }));
+}
+
+test "supportedFor decides by an explicit TERM_PROGRAM before variables a parent terminal passed on" {
+    // VS Code started from iTerm2 keeps iTerm2's LC_TERMINAL variables.
+    try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .term_program = "vscode", .term_program_version = "1.106.0", .lc_terminal = "iTerm2", .lc_terminal_version = "3.6.6" }));
+    try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .term_program = "vscode", .term_program_version = "1.106.0", .lc_terminal = "iTerm2", .lc_terminal_version = "3.5.0" }));
+
+    // Apple Terminal, Warp, and Rex do not show OSC 9;4 as progress, whatever
+    // they inherited.
+    try std.testing.expect(!supportedFor(.{ .term_program = "Apple_Terminal", .term_program_version = "453.1", .lc_terminal = "iTerm2", .lc_terminal_version = "3.5.0" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "Apple_Terminal", .term_program_version = "453.1", .lc_terminal = "iTerm2", .lc_terminal_version = "3.6.6" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WarpTerminal", .lc_terminal = "iTerm2", .lc_terminal_version = "3.6.6" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WarpTerminal", .vte_version = "7900" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WarpTerminal", .wt_session = "guid-123" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WarpTerminal", .conemu_ansi = "ON" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "rex", .term_program_version = "0.1.0-preview.25", .wt_session = "guid-123" }));
+
+    // Old Ghostty and iTerm2 keep their version floor when another terminal's
+    // variable is also set.
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-ghostty", .term_program = "iTerm.app", .term_program_version = "3.5.0" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-ghostty", .term_program = "ghostty", .term_program_version = "1.1.3", .wt_session = "guid-123" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "ghostty", .term_program_version = "1.1.3", .vte_version = "8000" }));
+
+    // iTerm2 reads LC_TERMINAL_VERSION only when it names iTerm2.
+    try std.testing.expect(supportedFor(.{ .term_program = "iTerm.app", .lc_terminal = "iTerm2", .lc_terminal_version = "3.6.6" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "iTerm.app", .lc_terminal_version = "3.6.6" }));
+
+    // With no TERM_PROGRAM, the other variables still decide.
+    try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .wt_session = "guid-123" }));
+    try std.testing.expect(supportedFor(.{ .term = "xterm-ghostty" }));
+    try std.testing.expect(supportedFor(.{ .lc_terminal = "iTerm2", .lc_terminal_version = "3.6.6" }));
+    try std.testing.expect(!supportedFor(.{ .lc_terminal = "iTerm2", .lc_terminal_version = "3.5.0" }));
+    try std.testing.expect(supportedFor(.{ .vte_version = "7900" }));
 }
 
 test "supportedFor rejects dumb, unknown, Apple Terminal, Warp, and multiplexed terminals" {

@@ -61,7 +61,6 @@ const BrowserLoginContext = struct {
     redirect_uri: []u8,
     code_verifier: []u8,
     state: []u8,
-    transport: oauth_transport.Provider,
     manual_code_mutex: std.Io.Mutex = .init,
     manual_code: ?[]u8 = null,
     pending_callback: ?browser_callback.Accepted(BrowserCallback) = null,
@@ -123,7 +122,7 @@ pub fn startSignIn(
     transport: oauth_transport.Provider,
 ) !bool {
     try credentials.requireSignInStorage(.grok_subscription);
-    const browser = try prepareBrowserSignIn(alloc, transport);
+    const browser = try prepareBrowserSignIn(alloc);
     return runtime.startPrepared(
         alloc,
         browser.prepared,
@@ -148,7 +147,7 @@ fn submitBrowserManualCode(raw: ?*anyopaque, alloc: Allocator, code: []const u8)
     try context.submitManualCode(alloc, code);
 }
 
-fn prepareBrowserSignIn(alloc: Allocator, transport: oauth_transport.Provider) !PreparedBrowserLogin {
+fn prepareBrowserSignIn(alloc: Allocator) !PreparedBrowserLogin {
     const configured_issuer = try configuredEndpoint(alloc, e2e_issuer_url_env, issuer_url);
     defer alloc.free(configured_issuer);
     const configured_token_endpoint = try configuredEndpoint(alloc, e2e_token_url_env, token_url);
@@ -199,7 +198,6 @@ fn prepareBrowserSignIn(alloc: Allocator, transport: oauth_transport.Provider) !
         .redirect_uri = redirect_uri,
         .code_verifier = code_verifier,
         .state = state,
-        .transport = transport,
     };
     listener_owned = false;
 
@@ -310,16 +308,16 @@ fn classifyBrowserCallback(
 }
 
 fn completeSignIn(
-    raw: ?*anyopaque,
+    _: ?*anyopaque,
     alloc: Allocator,
-    _: oauth_transport.Provider,
+    transport: oauth_transport.Provider,
     _: []const u8,
     _: []const u8,
     token: *oauth.TokenSet,
 ) !login_flow.SignInCompletion {
-    const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
     const refresh_token = token.refresh_token orelse return error.GrokRefreshTokenMissing;
-    const account_id = try fetchAccountId(alloc, context.transport, token.access_token, false);
+    // The sign-in's own transport, which a cancel stops, so Esc returns at once.
+    const account_id = try fetchAccountId(alloc, transport, token.access_token, false);
     errdefer alloc.free(account_id);
     const duration_ms = std.math.mul(i64, token.expires_in, std.time.ms_per_s) catch
         return error.InvalidGrokOAuthResponse;
@@ -357,7 +355,13 @@ pub fn runLogin(
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
-    defer runtime.deinit(alloc);
+    defer {
+        // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
+        // `fx login`, `fx logout`, or TUI start, which revokes them.
+        _ = runtime.cancel(alloc);
+        runtime.keepDiscarded(alloc, .grok);
+        runtime.deinit(alloc);
+    }
     if (!try startSignIn(&runtime, alloc, transport)) return error.GrokLoginBusy;
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
@@ -922,6 +926,32 @@ fn writeStdout(text: []const u8) !void {
         if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
+}
+
+test "a Grok sign-in asks for its account through the sign-in's own transport, which a cancel stops" {
+    const alloc = std.testing.allocator;
+    const Userinfo = struct {
+        calls: usize = 0,
+        fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return .{ .disposition = .accepted, .body = try a.dupe(u8, "{\"sub\":\"acct_123\"}") };
+        }
+    };
+    var userinfo: Userinfo = .{};
+    var token: oauth.TokenSet = .{
+        .access_token = try alloc.dupe(u8, "access"),
+        .refresh_token = try alloc.dupe(u8, "refresh"),
+        .expires_in = 3600,
+        .scope = try alloc.dupe(u8, "openid"),
+        .token_type = try alloc.dupe(u8, "Bearer"),
+    };
+    defer token.deinit(alloc);
+    // No sign-in context: the request must go out on the transport given.
+    var completion = try completeSignIn(null, alloc, .{ .context = &userinfo, .execute_fn = Userinfo.execute }, "", "", &token);
+    defer completion.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), userinfo.calls);
+    try std.testing.expectEqualStrings("acct_123", completion.grok.account_id);
 }
 
 test "Grok E2E OAuth endpoint overrides accept only loopback HTTP" {

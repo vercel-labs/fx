@@ -2,9 +2,11 @@ const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
 const builtin = @import("builtin");
 const child_wait = @import("../shared/child_wait.zig");
+const child_env = @import("../child_env/child_env.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_contract = @import("../execution/command_contract.zig");
+const process_group = @import("../shared/process_group.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -263,13 +265,15 @@ fn runDirectReadOnly(
     const scratch = scratch_state.allocator();
 
     var children = try scratch.alloc(std.process.Child, plan.stages.len);
+    // Each stage's entry in the process door, released just before its reap.
+    var slots = try scratch.alloc(process_group.Slot, plan.stages.len);
     var child_count: usize = 0;
     var group_id: ?std.posix.pid_t = null;
     var process_notified = false;
     defer notifyProcessExited(&process_notified, execution_cfg);
     var pre_worker_cleanup_pending = true;
     errdefer if (pre_worker_cleanup_pending) {
-        cleanupChildren(children[0..child_count], group_id);
+        cleanupChildren(children[0..child_count], slots[0..child_count], group_id);
     };
     const started_ms = io_mod.milliTimestamp();
 
@@ -278,9 +282,11 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try command_runner.applyAgentEnvironment(&environment);
+        try child_env.apply(&environment, execution_cfg.identity);
 
-        const child = std.process.spawn(io_mod.getIo(), .{
+        // The first stage leads the pipeline's group; the door stops a later
+        // stage, which joins that group, by its pid alone.
+        const spawned = process_group.spawn(io_mod.getIo(), .{
             .argv = stage.argv,
             .cwd = .{ .path = plan.cwd },
             .environ_map = &environment,
@@ -291,13 +297,15 @@ fn runDirectReadOnly(
                 (if (child_count == 0) 0 else group_id)
             else
                 null,
-        }) catch |err| {
+        }, .{}) catch |err| {
             return switch (err) {
                 error.FileNotFound => error.DirectExecutableUnavailable,
                 else => err,
             };
         };
+        const child = spawned.child;
         children[child_count] = child;
+        slots[child_count] = spawned.slot;
         if (child_count == 0 and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
             group_id = child.id;
             if (child.id) |pid| {
@@ -367,7 +375,7 @@ fn runDirectReadOnly(
             signalGroup(group_id, true);
             for (workers[started_workers..]) |*worker| worker.closeUnstarted();
             for (workers[0..started_workers]) |*worker| worker.thread.?.join();
-            waitChildren(children[0..child_count]);
+            waitChildren(children[0..child_count], slots[0..child_count]);
             notifyProcessExited(&process_notified, execution_cfg);
             const failure = shared.failure() orelse err;
             debug_trace.logf(
@@ -413,7 +421,8 @@ fn runDirectReadOnly(
     for (workers) |*worker| worker.thread.?.join();
 
     var final_term: std.process.Child.Term = .{ .unknown = 0 };
-    for (children[0..child_count], 0..) |*child, index| {
+    for (children[0..child_count], slots[0..child_count], 0..) |*child, slot, index| {
+        process_group.release(slot);
         const term = child.wait(io_mod.getIo()) catch |err| {
             shared.commit(.output_failure, err);
             continue;
@@ -493,16 +502,39 @@ test "direct commands receive fx agent environment" {
         .argv = &.{"/usr/bin/env"},
         .environment_profile = .basic_read_only,
     }};
-    const result = try executeDirectReadOnly(.{
+    const extra = [_]command_runner.EnvironmentVariable{
+        .{ .name = "DIRECT_EXTRA_SECRET", .value = "must-not-leak" },
+    };
+    const without_session = try executeDirectReadOnly(.{
         .max_command_output_bytes = 4096,
+        .extra_environment = &extra,
     }, std.testing.allocator, .{
         .command = "env",
         .cwd = "/tmp",
         .stages = &stages,
     });
-    defer std.testing.allocator.free(result.output);
+    defer std.testing.allocator.free(without_session.output);
 
-    try std.testing.expect(std.mem.find(u8, result.output, "AI_AGENT=fx") != null);
+    try std.testing.expect(std.mem.find(u8, without_session.output, "AI_AGENT=fx") != null);
+    try std.testing.expect(std.mem.find(u8, without_session.output, "FX_SESSION_ID=") == null);
+    try std.testing.expect(std.mem.find(u8, without_session.output, "FX_AGENT=") == null);
+    try std.testing.expect(std.mem.find(u8, without_session.output, "DIRECT_EXTRA_SECRET=") == null);
+
+    const with_session = try executeDirectReadOnly(.{
+        .max_command_output_bytes = 4096,
+        .identity = .{ .session_id = "direct-session-1", .agent = "reviewer" },
+        .extra_environment = &extra,
+    }, std.testing.allocator, .{
+        .command = "env",
+        .cwd = "/tmp",
+        .stages = &stages,
+    });
+    defer std.testing.allocator.free(with_session.output);
+
+    try std.testing.expect(std.mem.find(u8, with_session.output, "AI_AGENT=fx") != null);
+    try std.testing.expect(std.mem.find(u8, with_session.output, "FX_SESSION_ID=direct-session-1") != null);
+    try std.testing.expect(std.mem.find(u8, with_session.output, "FX_AGENT=reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, with_session.output, "DIRECT_EXTRA_SECRET=") == null);
 }
 
 const DirectTerminationCause = enum {
@@ -825,10 +857,10 @@ fn closeChildPipes(child: *std.process.Child) void {
     child.stderr = null;
 }
 
-fn cleanupChildren(children: []std.process.Child, group_id: ?std.posix.pid_t) void {
+fn cleanupChildren(children: []std.process.Child, slots: []const process_group.Slot, group_id: ?std.posix.pid_t) void {
     signalGroup(group_id, true);
     for (children) |*child| closeChildPipes(child);
-    waitChildren(children);
+    waitChildren(children, slots);
 }
 
 fn notifyProcessExited(process_notified: *bool, cfg: command_runner.Config) void {
@@ -837,8 +869,11 @@ fn notifyProcessExited(process_notified: *bool, cfg: command_runner.Config) void
     if (cfg.on_process_exited) |cb| cb(cfg.process_observer_ctx);
 }
 
-fn waitChildren(children: []std.process.Child) void {
-    for (children) |*child| {
+/// Reaps each stage, after it leaves the process door's list, so no stop
+/// reaches its id once it is free.
+fn waitChildren(children: []std.process.Child, slots: []const process_group.Slot) void {
+    for (children, slots) |*child, slot| {
+        process_group.release(slot);
         _ = child.wait(io_mod.getIo()) catch |err| {
             debug_trace.logf("core", "direct command cleanup wait failed err={s}", .{@errorName(err)});
         };

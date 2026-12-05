@@ -21,6 +21,8 @@
 //
 // Fault knobs (`api.faults`, each used once unless noted):
 //   createStatus        POST /v3/sandboxes answers this status
+//   setupStatus         the next request of each named setup route answers
+//                       its status, before the route runs
 //   takenNameAs400      every create of a taken name answers 400 with the real
 //                       API's body, not 409 (not once)
 //   dropAfterExecBody   the next exec: the body is read, then the connection
@@ -148,6 +150,8 @@ function endTracked(answer: Response, onEnd: () => void): Response {
 
 export type FakeVercelFaults = {
   createStatus?: number;
+  // The next request of each named setup route answers this status with an error body, once per route.
+  setupStatus?: Partial<Record<"user" | "teams" | "teamBySlug" | "projects" | "project" | "createProject", number>>;
   // Every create of a taken name answers 400 `bad_request` with the real API's body, not 409.
   takenNameAs400?: boolean;
   // The next create answers 200 with this raw body, once: a body fx cannot read.
@@ -343,12 +347,27 @@ function inside(child: string, parent: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-function pageOf<T>(items: T[], url: URL): { page: T[]; next: number | null } {
+/// `cursorField` names the query field that carries the `pagination.next` of the page before. The
+/// teams list reads `until`; the sandbox list reads only `cursor` and answers page 1 for `until`, as
+/// the real API does.
+function pageOf<T>(items: T[], url: URL, cursorField: "until" | "cursor" = "until"): { page: T[]; next: number | null } {
   const limit = Math.min(MAX_PAGE, Math.max(1, Number(url.searchParams.get("limit") ?? DEFAULT_PAGE) || DEFAULT_PAGE));
-  // `until` is the cursor a previous page returned as `pagination.next`.
-  const from = Math.max(0, Number(url.searchParams.get("until") ?? 0) || 0);
+  const from = Math.max(0, Number(url.searchParams.get(cursorField) ?? 0) || 0);
   const page = items.slice(from, from + limit);
   return { page, next: from + limit < items.length ? from + limit : null };
+}
+
+/// A page of a list in name order. As the real sandbox list does, the cursor is an opaque key that
+/// holds the last name of the page before, read only from `cursor`, so a delete between two pages
+/// moves no entry onto a page that was already read.
+function namePageOf<T extends { name: string }>(items: T[], url: URL): { page: T[]; next: string | null } {
+  const limit = Math.min(MAX_PAGE, Math.max(1, Number(url.searchParams.get("limit") ?? DEFAULT_PAGE) || DEFAULT_PAGE));
+  const cursor = url.searchParams.get("cursor");
+  const after = cursor === null ? null : Buffer.from(cursor, "base64url").toString("utf8");
+  const rest = after === null ? items : items.filter((item) => item.name > after);
+  const page = rest.slice(0, limit);
+  const last = page[page.length - 1];
+  return { page, next: rest.length > limit && last ? Buffer.from(last.name, "utf8").toString("base64url") : null };
 }
 
 function signalNumber(name: string | null | undefined): number {
@@ -836,9 +855,10 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         const list = [...byName.values()].filter((sandbox) =>
           sandbox.teamId === teamId && (!project || sandbox.projectId === project) && sandbox.name.startsWith(prefix ?? ""));
         if (byNameOrder) list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-        const { page, next } = pageOf(list, url);
+        const { page, next } = byNameOrder ? namePageOf(list, url) : pageOf(list, url, "cursor");
         return Response.json({
-          pagination: { count: page.length, next },
+          // The real cursor is an opaque string.
+          pagination: { count: page.length, next: next === null ? null : String(next) },
           sandboxes: page.map((sandbox) => sandboxView(sandbox, true)),
         });
       }
@@ -1062,6 +1082,12 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         if (!SESSION_ROUTES.has(route) && !TEAM_ROUTES.has(route) && route !== "user" && route !== "teams" && route !== "teamBySlug") {
           return errorAnswer(404, "not_found", "no such route");
         }
+        const setupStatus = faults.setupStatus?.[route as keyof NonNullable<FakeVercelFaults["setupStatus"]>];
+        if (setupStatus !== undefined) {
+          delete faults.setupStatus![route as keyof NonNullable<FakeVercelFaults["setupStatus"]>];
+          entry.notes.push(`fault: ${route} ${setupStatus}`);
+          return errorAnswer(setupStatus, "internal_error", "setup request failed");
+        }
         return handle(route, params, url, request, srv, entry, user, body);
       })();
       entry.status = answer.status;
@@ -1169,6 +1195,8 @@ async function selfTest(): Promise<number> {
     const meA = await (await call("/v2/user")).json() as any;
     const meB = await (await call("/v2/user", { token: tokB })).json() as any;
     check("each token signs in its own user", meA.user.id === "user_a" && meB.user.id === "user_b", [meA, meB]);
+    api.faults.setupStatus = { user: 503 };
+    check("a setup fault answers its status once", (await call("/v2/user")).status === 503 && (await call("/v2/user")).status === 200);
     const page1 = await (await call("/v2/teams?limit=1")).json() as any;
     const page2 = await (await call(`/v2/teams?limit=1&until=${page1.pagination.next}`)).json() as any;
     check("teams page with pagination.next", page1.teams[0].id === "team_1" && page2.teams[0].id === "team_2" && page2.pagination.next === null, [page1, page2]);
@@ -1423,6 +1451,18 @@ async function selfTest(): Promise<number> {
     const seeded = await (await call(seededList)).json() as any;
     check("a seeded sandbox lists with its older createdAt", seeded.sandboxes.length === 1 &&
       seeded.sandboxes[0].createdAt <= Date.now() - 7_000_000, seeded);
+    api.seedSandbox({ name: "fx-iso-seed-page2", createdAt: Date.now() });
+    const firstPage = await (await call(`${seededList}&limit=1`)).json() as any;
+    const cursorPage = await (await call(`${seededList}&limit=1&cursor=${firstPage.pagination.next}`)).json() as any;
+    const untilPage = await (await call(`${seededList}&limit=1&until=${firstPage.pagination.next}`)).json() as any;
+    check("the sandbox list pages on cursor=, with a string cursor, and answers page 1 for until=",
+      typeof firstPage.pagination.next === "string" && cursorPage.sandboxes[0]?.name === "fx-iso-seed-page2" &&
+      untilPage.sandboxes[0]?.name === firstPage.sandboxes[0]?.name, { firstPage, cursorPage, untilPage });
+    await call("/v2/sandboxes/fx-iso-seed-old?teamId=team_1", { method: "DELETE" });
+    const afterDelete = await (await call(`${seededList}&limit=1&cursor=${firstPage.pagination.next}`)).json() as any;
+    check("a delete on page 1 moves no entry past the cursor", afterDelete.sandboxes[0]?.name === "fx-iso-seed-page2", afterDelete);
+    api.seedSandbox({ name: "fx-iso-seed-old", createdAt: Date.now() - 7_200_000 });
+    await call("/v2/sandboxes/fx-iso-seed-page2?teamId=team_1", { method: "DELETE" });
     api.faults.listFails = true;
     const failedList = await call(seededList);
     const nextList = await call(seededList);

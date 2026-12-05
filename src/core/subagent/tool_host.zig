@@ -529,6 +529,9 @@ pub const Runtime = struct {
     pending: std.ArrayList(Pending) = .empty,
     /// The children whose slot is running their work, between works too.
     busy: std.ArrayList([]u8) = .empty,
+    /// Broadcast under `admission_mutex` when `busy` and `pending` become
+    /// empty (`wakeIfQuietLocked`), which wakes `waitQuiet`.
+    quiet_changed: std.Io.Condition = .init,
     /// The tool call that sent each work still running or waiting, so its
     /// report can point back at it. Guarded by `admission_mutex`.
     work_calls: std.ArrayList(WorkCall) = .empty,
@@ -1068,6 +1071,9 @@ pub const Runtime = struct {
                         // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
                         var turned_away = false;
                         if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
+                            // Read before `steer`, so a change of the start
+                            // after it ends the wait below.
+                            var seen = self.managed.startChanges();
                             var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
@@ -1080,17 +1086,27 @@ pub const Runtime = struct {
                                 try self.start_waits.append(self.alloc, &start_wait);
                                 defer self.removeStartWaitLocked(&start_wait);
                                 debug_trace.eventf("mailbox", "message_waits_start", .{}, "child={s} work_id={s}", .{ target.child_id, target.work_id });
+                                start_test_controls.startWaitBegins(target.child_id);
                                 const limit_ms = start_test_controls.waitLimitMs();
                                 const deadline = io_mod.milliTimestamp() +| @as(i64, @intCast(@min(limit_ms, std.math.maxInt(i64))));
+                                // Main's cancel and fx's wait to restart send no
+                                // signal, so while either can come the wait looks
+                                // at them again every `start_wait_recheck_ms`.
+                                // Every other change ends it at once
+                                // (`managed_owner.Owner.start_changes`).
+                                const rechecks = options.cancel_flag != null or self.child_runner.restart_waits_fn != null;
                                 while (result == .starting) {
-                                    if (io_mod.milliTimestamp() >= deadline) {
+                                    const now = io_mod.milliTimestamp();
+                                    if (now >= deadline) {
                                         debug_trace.eventf("mailbox", "message_start_wait_expired", .{}, "child={s} work_id={s} limit_ms={d}", .{ target.child_id, target.work_id, limit_ms });
                                         result = .waiting;
                                         break;
                                     }
+                                    const wait_ms = if (rechecks) @min(deadline - now, start_wait_recheck_ms) else deadline - now;
                                     self.admission_mutex.unlock(io_mod.getIo());
-                                    io_mod.sleep(start_wait_poll_ns);
+                                    self.managed.awaitStartChange(seen, .{ .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake } });
                                     self.admission_mutex.lockUncancelable(io_mod.getIo());
+                                    seen = self.managed.startChanges();
                                     // Main's turn was cancelled, or fx is quitting.
                                     if (options.cancel_flag) |cancel| if (cancel.load(.seq_cst)) return error.Cancelled;
                                     // The child may have been closed, or a message may
@@ -1292,6 +1308,8 @@ pub const Runtime = struct {
         const owned_agent = try self.alloc.dupe(u8, agent);
         errdefer self.alloc.free(owned_agent);
         try self.pending.append(self.alloc, .{ .child_id = owned_child, .agent = owned_agent, .work = work });
+        // A message waiting for this child's start now waits behind it.
+        self.managed.noteStartChange();
         debug_trace.eventf("mailbox", "message", .{}, "child={s} work_id={s} delivery=queued waiting={d}", .{ child_id, operation_id, waiting + 1 });
     }
 
@@ -1304,7 +1322,7 @@ pub const Runtime = struct {
                 index += 1;
                 continue;
             }
-            var item = self.pending.orderedRemove(index);
+            var item = self.takePendingLocked(index);
             debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ child_id, item.work.id, reason });
             self.forgetCallLocked(item.work.id);
             item.deinit(self.alloc);
@@ -1328,15 +1346,31 @@ pub const Runtime = struct {
     fn clearBusyLocked(self: *Runtime, child_id: []const u8) void {
         for (self.busy.items, 0..) |id, index| if (std.mem.eql(u8, id, child_id)) {
             self.alloc.free(self.busy.swapRemove(index));
+            self.wakeIfQuietLocked();
             return;
         };
+    }
+
+    /// Removes the message at `index` from `pending`; the caller owns it.
+    fn takePendingLocked(self: *Runtime, index: usize) Pending {
+        const item = self.pending.orderedRemove(index);
+        self.wakeIfQuietLocked();
+        return item;
+    }
+
+    fn quietLocked(self: *const Runtime) bool {
+        return self.busy.items.len == 0 and self.pending.items.len == 0;
+    }
+
+    fn wakeIfQuietLocked(self: *Runtime) void {
+        if (self.quietLocked()) self.quiet_changed.broadcast(io_mod.getIo());
     }
 
     /// Whether any child is working, or a message waits for one.
     fn anyWorking(self: *Runtime) bool {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
-        return self.busy.items.len > 0 or self.pending.items.len > 0;
+        return !self.quietLocked();
     }
 
     /// Whether nothing in this host's tree can still post to its owner:
@@ -1344,6 +1378,16 @@ pub const Runtime = struct {
     /// only then.
     pub fn quiet(self: *Runtime) bool {
         return !self.anyWorking();
+    }
+
+    /// Blocks until `quiet` holds, or until `timeout` passes. The host wakes
+    /// it when its last child stops working and no message waits.
+    pub fn waitQuiet(self: *Runtime, timeout: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        const io = io_mod.getIo();
+        const deadline = timeout.toDeadline(io);
+        self.admission_mutex.lockUncancelable(io);
+        defer self.admission_mutex.unlock(io);
+        while (!self.quietLocked()) try self.quiet_changed.waitTimeout(io, &self.admission_mutex, deadline);
     }
 
     /// Whether a work this host started has not begun its turn on its
@@ -1868,6 +1912,7 @@ pub const Runtime = struct {
         const owned_agent = try self.alloc.dupe(u8, agent);
         errdefer self.alloc.free(owned_agent);
         try self.pending.insert(self.alloc, at, .{ .child_id = owned_child, .agent = owned_agent, .work = copy });
+        self.managed.noteStartChange();
     }
 
     /// Messages the user's stop or close of `child_id` dropped, for its
@@ -2419,7 +2464,7 @@ pub const Runtime = struct {
         const index = for (self.pending.items, 0..) |item, i| {
             if (std.mem.eql(u8, item.child_id, child_id)) break i;
         } else return .none;
-        var item = self.pending.orderedRemove(index);
+        var item = self.takePendingLocked(index);
         defer item.deinit(self.alloc);
         const messages = 1 + self.absorbPendingLocked(&item, index);
         if (start_test_controls.nextWorkFails()) return self.dropStart(&item, error.OutOfMemory, messages);
@@ -2465,7 +2510,7 @@ pub const Runtime = struct {
             std.mem.swap([][]u8, &head.work.root_user_messages, &next.work.root_user_messages);
             std.mem.swap(bool, &head.work.root_user_evidence_complete, &next.work.root_user_evidence_complete);
             debug_trace.eventf("mailbox", "absorbed", .{}, "child={s} work_id={s} into={s}", .{ head.child_id, next.work.id, head.work.id });
-            var absorbed = self.pending.orderedRemove(index);
+            var absorbed = self.takePendingLocked(index);
             self.forgetCallLocked(absorbed.work.id);
             absorbed.deinit(self.alloc);
             joined_count += 1;
@@ -2571,6 +2616,7 @@ pub const Runtime = struct {
         work.work_id = try self.alloc.dupe(u8, work_id);
         errdefer self.alloc.free(work.work_id);
         try self.turn_works.append(self.alloc, work);
+        self.managed.noteStartChange();
         errdefer _ = self.turn_works.pop();
         const was_busy = self.isBusyLocked(child_id);
         try self.markBusyLocked(child_id);
@@ -3189,13 +3235,6 @@ pub const Runtime = struct {
             const child = registry.findPersistent(agent) orelse break :blk null;
             break :blk try a.dupe(u8, child.id);
         } orelse return self.refuseNotOpen(alloc, agent);
-        // Refuse the request the child waits on before the stop takes
-        // admission: the stopper holds admission and the owner's mutex while it
-        // waits for the child's worker, and `refuseChild` takes neither (it
-        // releases the registry mutex before it answers the worker), so the
-        // note path's worker -> registry order and this registry -> owner ->
-        // worker order cannot cycle (the E1 rule).
-        _ = self.approvals.refuseChild(child_id, stopped_approval_feedback);
         const dropped, const stopped = blk: {
             self.admission_mutex.lockUncancelable(io_mod.getIo());
             defer self.admission_mutex.unlock(io_mod.getIo());
@@ -3211,6 +3250,7 @@ pub const Runtime = struct {
             if (unread) |count| break :blk .{ waiting + count, true };
             break :blk .{ waiting + self.managed.takeDropped(child_id), self.stopTurnWorkLocked(child_id) };
         };
+        self.refuseAfterCancel(child_id, stopped_approval_feedback);
         debug_trace.eventf("mailbox", "stop", .{}, "target={s} by=parent running={} dropped={d}", .{ child_id, stopped, dropped });
         const dropped_text = switch (dropped) {
             0 => "",
@@ -3348,6 +3388,20 @@ pub const Runtime = struct {
         return self.encodeManaged(alloc, .{ .ok = true, .result = text });
     }
 
+    /// Refuses the request `child_id` waits on, with the reason it reads, once a
+    /// stop or close has cancelled its turn. The cancel must come first: the
+    /// refusal wakes the child, and a child that woke before its turn's cancel
+    /// would save the call as refused, not cancelled
+    /// (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled). A turn on
+    /// the child's own agent is already declined by its cancel, so this only
+    /// drops its request then. Call with no lock held: `refuseChild` takes only
+    /// the registry's mutex and releases it before it answers the worker, so
+    /// it cannot cycle with the note path (worker, then registry) or a stop
+    /// (admission, then owner, then worker).
+    fn refuseAfterCancel(self: *Runtime, child_id: []const u8, feedback: []const u8) void {
+        _ = self.approvals.refuseChild(child_id, feedback);
+    }
+
     /// Ends the turn of a work the parent didn't start, as its `stop`
     /// ends one it did: the work owes no report.
     fn stopTurnWorkLocked(self: *Runtime, child_id: []const u8) bool {
@@ -3385,10 +3439,6 @@ pub const Runtime = struct {
             @memcpy(name_buf[0..value.len], value);
             break :blk name_buf[0..value.len];
         };
-        // As a stop does, refuse the request this child waits on before the
-        // close takes admission, so the call is refused with the reason and
-        // nothing runs. `refuseChild` holds no lock across its wait (see it).
-        _ = self.approvals.refuseChild(child_id, if (by == .user) user_closed_approval_feedback else parent_closed_approval_feedback);
         const result: Closed, const settle_now = blk: {
             self.admission_mutex.lockUncancelable(io_mod.getIo());
             defer self.admission_mutex.unlock(io_mod.getIo());
@@ -3433,11 +3483,14 @@ pub const Runtime = struct {
                 if (name) |value| self.noteUserClosedLocked(value);
             }
             self.closing.appendAssumeCapacity(.{ .id = owned });
+            // A message waiting for the closed child's start is refused now.
+            self.managed.noteStartChange();
             self.closed_unseen.appendAssumeCapacity(unseen);
             self.closed_waiting.store(true, .release);
             debug_trace.eventf("mailbox", "close", .{}, "target={s} by={s} running={} dropped={d}", .{ child_id, @tagName(by), stopped, dropped + unread });
             break :blk .{ .{ .stopped = stopped, .dropped = dropped + unread }, !self.isBusyLocked(child_id) and !self.inTurnWorkLocked(child_id) };
         };
+        self.refuseAfterCancel(child_id, if (by == .user) user_closed_approval_feedback else parent_closed_approval_feedback);
         if (settle_now and !self.settleClose(child_id)) return error.CloseNotSaved;
         return result;
     }
@@ -4488,6 +4541,138 @@ test "creation defaults keep parent values unless the request overrides them" {
     try std.testing.expectEqualStrings("parent-model", no_override.model);
 }
 
+/// Why a held fixture run ended without its release or its cancel.
+const HoldError = error{
+    OutOfMemory,
+    /// Neither the release nor the cancel came within `FixtureRelease.hold_limit`.
+    Timeout,
+    /// The release was set, and the wait still ran out: `FixtureRelease.set`
+    /// did not wake the run.
+    ReleaseDidNotWake,
+    /// An earlier held run's release did not wake it, so this one fails at once.
+    ReleaseBroken,
+};
+
+/// A held fixture run that saw neither its release nor its cancel fails its
+/// turn, and says which state it was in.
+fn heldRunFailed(err: HoldError) error{ProviderFailed} {
+    const state = switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.Timeout => "neither the release nor the cancel came in time",
+        error.ReleaseDidNotWake => "the release was set but did not wake the run, so the fixture's release is broken; every later held run fails at once",
+        error.ReleaseBroken => "it failed at once, because an earlier held run's release did not wake it (see the first failure)",
+    };
+    std.debug.print("MailboxFixture: a held run ended without its release or its cancel: {s}\n", .{state});
+    return error.ProviderFailed;
+}
+
+/// Set once a held run's release was set and did not wake it. That is a bug
+/// in the fixture, not in one test, so it holds for every test in this
+/// binary: each later hold fails at once, and a broken release costs the run
+/// one wait, not one per held run.
+var release_wake_missed: std.atomic.Value(bool) = .init(false);
+
+/// Says that a release did not wake `held` held runs.
+fn reportReleaseBroken(held: usize) void {
+    std.debug.print("MailboxFixture: the release did not wake {d} held run(s), so the fixture's release is broken; every later held run fails at once\n", .{held});
+}
+
+/// Holds a slot thread at a test control until the test sets `go`, for at
+/// most `FixtureRelease.hold_limit`, and names `hold` when the test did not.
+/// Once a release is known broken it does not hold: each held run fails at
+/// once, so the slot can reach the control before the test sends what it
+/// meant to send into the gap, and the test would wait on the slot while the
+/// slot waits on the test.
+fn holdForTest(go: *std.Io.Event, hold: []const u8) void {
+    if (release_wake_missed.load(.seq_cst)) return;
+    go.waitTimeout(io_mod.getIo(), FixtureRelease.hold_limit) catch {
+        std.debug.print("{s}: the test did not let the held slot go in time\n", .{hold});
+    };
+}
+
+/// `MailboxFixture.release`: an event with `std.Io.Event`'s calls, which a
+/// held run waits on together with its cancel. The host's cancel reaches a
+/// run through its worker (`stopTurn`, then `WorkerRuntime.requestCancel`
+/// broadcasts `worker_cond`), so `set` wakes the workers of the runs that
+/// hold as well.
+const FixtureRelease = struct {
+    event: std.Io.Event = .unset,
+    mutex: std.Io.Mutex = .init,
+    /// The workers of the runs waiting in `awaitOrCancel`.
+    holding: std.ArrayList(*worker_runtime.WorkerRuntime) = .empty,
+    /// Signaled as each run leaves `holding`.
+    left: std.Io.Condition = .init,
+
+    /// How long a held run waits before it fails.
+    const hold_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+
+    fn deinit(self: *FixtureRelease) void {
+        self.holding.deinit(std.testing.allocator);
+    }
+
+    fn set(self: *FixtureRelease, io: std.Io) void {
+        self.event.set(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        // Under the worker's lock, so a run between its check and its wait
+        // still gets the wake.
+        for (self.holding.items) |worker| {
+            worker.worker_mutex.lockUncancelable(io);
+            defer worker.worker_mutex.unlock(io);
+            worker.worker_cond.broadcast(io);
+        }
+        // Each woken run leaves at once, so one that stays did not get the
+        // wake: the release is broken, and the test's next wait would only
+        // say that its host did not go quiet.
+        const deadline = test_wait_limit.toDeadline(io);
+        while (self.holding.items.len > 0) {
+            self.left.waitTimeout(io, &self.mutex, deadline) catch {
+                if (!release_wake_missed.swap(true, .seq_cst)) reportReleaseBroken(self.holding.items.len);
+                return;
+            };
+        }
+    }
+
+    fn reset(self: *FixtureRelease) void {
+        self.event.reset();
+    }
+
+    fn waitTimeout(self: *FixtureRelease, io: std.Io, timeout: std.Io.Timeout) !void {
+        return self.event.waitTimeout(io, timeout);
+    }
+
+    /// Blocks a run on `worker` until `set` or until `cancel` is set, for at
+    /// most `hold_limit`.
+    fn awaitOrCancel(self: *FixtureRelease, worker: *worker_runtime.WorkerRuntime, cancel: *const std.atomic.Value(bool)) HoldError!void {
+        if (release_wake_missed.load(.seq_cst)) return error.ReleaseBroken;
+        const io = io_mod.getIo();
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            try self.holding.append(std.testing.allocator, worker);
+        }
+        defer {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            for (self.holding.items, 0..) |held, index| if (held == worker) {
+                _ = self.holding.swapRemove(index);
+                break;
+            };
+            self.left.broadcast(io);
+        }
+        const deadline = hold_limit.toDeadline(io);
+        worker.worker_mutex.lockUncancelable(io);
+        defer worker.worker_mutex.unlock(io);
+        while (!self.event.isSet() and !cancel.load(.seq_cst)) {
+            worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {
+                if (!self.event.isSet()) return error.Timeout;
+                release_wake_missed.store(true, .seq_cst);
+                return error.ReleaseDidNotWake;
+            };
+        }
+    }
+};
+
 /// A host whose children run until released, and whose reports and
 /// messages are recorded, for the mailbox tests below.
 const MailboxFixture = struct {
@@ -4531,8 +4716,15 @@ const MailboxFixture = struct {
     refuse_reports: bool = false,
     /// What each run waits on the user for, through its worker, before it
     /// goes on: a permission request or a question, as a child's tool call
-    /// does in the app.
-    asks: enum { nothing, permission, question } = .nothing,
+    /// does in the app, or a request to its parent through the turn's own
+    /// prompter, as a child's tool call does in fx ask and ACP.
+    asks: enum { nothing, permission, question, parent_approval } = .nothing,
+    /// Set once a `parent_approval` request is answered.
+    approval_answered: std.Io.Event = .unset,
+    /// Whether the run's cancel was set when its `parent_approval` request was
+    /// answered: the agent loop saves a call answered after its turn's cancel
+    /// as cancelled (`src/core/agent/runtime/orchestrator.zig`).
+    approval_answered_cancelled: std.atomic.Value(bool) = .init(false),
     /// The worker of the child agent that runs each turn, as the app's does:
     /// set, the runs are hosted (`bind`), and a hosted run saves nothing.
     hosted: ?*worker_runtime.WorkerRuntime = null,
@@ -4551,8 +4743,11 @@ const MailboxFixture = struct {
     /// While set, a hosted run's bind returns `error.Cancelled` when its cancel
     /// is already set, as the app's does, before it looks at `bind_fails`.
     bind_honors_cancel: bool = false,
-    release: std.Io.Event = .unset,
+    release: FixtureRelease = .{},
+    /// How many runs started; `waitForRuns` waits on `runs_changed`.
     runs: std.atomic.Value(usize) = .init(0),
+    runs_mutex: std.Io.Mutex = .init,
+    runs_changed: std.Io.Condition = .init,
     /// How many runs began with their cancel flag already set: a work that
     /// was stopped before it started.
     cancelled_at_start: std.atomic.Value(usize) = .init(0),
@@ -4581,6 +4776,17 @@ const MailboxFixture = struct {
         self.reports.deinit(std.testing.allocator);
         self.ends.deinit(std.testing.allocator);
         self.idles.deinit(std.testing.allocator);
+        self.release.deinit();
+    }
+
+    /// Counts a started run and wakes `waitForRuns`; returns its number.
+    fn noteRun(self: *MailboxFixture) usize {
+        const io = io_mod.getIo();
+        self.runs_mutex.lockUncancelable(io);
+        defer self.runs_mutex.unlock(io);
+        const number = self.runs.fetchAdd(1, .seq_cst) + 1;
+        self.runs_changed.broadcast(io);
+        return number;
     }
 
     fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -4607,12 +4813,19 @@ const MailboxFixture = struct {
 
     /// Blocks on the user as `asks` says, until the answer, or until the
     /// turn is cancelled or the worker stops.
-    fn ask(self: *const MailboxFixture, worker: *worker_runtime.WorkerRuntime, content: []const u8) void {
+    fn ask(self: *MailboxFixture, turn: *execution.TurnContext, content: []const u8, cancel: *std.atomic.Value(bool)) void {
         const alloc = std.testing.allocator;
+        const worker = turn.workerRuntime();
         // Only a message that starts with "ask" does.
         if (!std.mem.startsWith(u8, content, "ask")) return;
         switch (self.asks) {
             .nothing => {},
+            .parent_approval => {
+                var response = turn.permissionPrompter().request(alloc, .{ .label = "Run it?" }, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }, null, null) catch return;
+                response.deinit();
+                self.approval_answered_cancelled.store(cancel.load(.seq_cst), .seq_cst);
+                self.approval_answered.set(io_mod.getIo());
+            },
             .permission => {
                 var response = worker.requestPermissionBlocking(alloc, .{ .label = "Run it?" }) catch return;
                 response.deinit();
@@ -4670,9 +4883,9 @@ const MailboxFixture = struct {
             defer boundary.deinit();
             _ = worker.takeSteeringBoundaryInto(std.testing.allocator, boundary.allocator(), turn_id, .finalizing) catch return error.ProviderFailed;
         }
-        const run_number = self.runs.fetchAdd(1, .seq_cst) + 1;
-        self.ask(worker, message.content);
-        while (self.hold and !self.release.isSet() and !cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+        const run_number = self.noteRun();
+        self.ask(turn, message.content, cancel);
+        if (self.hold) self.release.awaitOrCancel(worker, cancel) catch |err| return heldRunFailed(err);
         if (self.linger and cancel.load(.seq_cst)) {
             self.release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {
                 self.linger_timed_out.store(true, .seq_cst);
@@ -4708,8 +4921,12 @@ const MailboxFixture = struct {
 
     fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
+        // A `parent_approval` request's note to the parent is not a report.
+        const report = switch (delivery) {
+            .report => |value| value,
+            .message => return,
+        };
         if (self.refuse_reports) return error.AgentGone;
-        const report = delivery.report;
         const line = if (report.dropped > 0)
             try std.testing.allocator.print("{s} {s} {s} {s} {s} dropped={d}", .{ report.agent, report.call_id, report.work_id, @tagName(report.outcome), report.output, report.dropped })
         else
@@ -4801,12 +5018,44 @@ test "a wait that the upgrade's restart ends says the reports still arrive" {
 /// Release test builds turn error tracing off (`build.zig`), so without these
 /// prints a failed test says only "failed without output".
 fn waitForRuns(fixture: *MailboxFixture, count: usize) !void {
-    for (0..5000) |_| {
-        if (fixture.runs.load(.seq_cst) >= count) return;
-        io_mod.sleep(std.time.ns_per_ms);
+    const io = io_mod.getIo();
+    const deadline = test_wait_limit.toDeadline(io);
+    fixture.runs_mutex.lockUncancelable(io);
+    defer fixture.runs_mutex.unlock(io);
+    while (fixture.runs.load(.seq_cst) < count) {
+        fixture.runs_changed.waitTimeout(io, &fixture.runs_mutex, deadline) catch {
+            std.debug.print("waitForRuns: {d} runs did not start in time\n", .{count});
+            return error.Timeout;
+        };
     }
-    std.debug.print("waitForRuns: {d} runs did not start in time\n", .{count});
-    return error.Timeout;
+}
+
+/// How long a test waits for the host or a fixture to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
+test "waitQuiet waits while a child works and returns once its work ends" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    const short: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } };
+    try std.testing.expectError(error.Timeout, runtime.waitQuiet(short));
+    // Another thread ends the work while this one waits; the end wakes it.
+    const releaser = try std.Thread.spawn(.{}, FixtureRelease.set, .{ &fixture.release, io_mod.getIo() });
+    defer releaser.join();
+    try waitUntilQuiet(runtime);
+    try std.testing.expect(runtime.quiet());
+    try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
 }
 
 test "a message returns at once, and the subagent's report reaches its parent on its own" {
@@ -5283,6 +5532,147 @@ test "a message that Ctrl+G overtakes on its way into a running subagent's turn 
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
+}
+
+/// What ends a message's wait for its child's start in
+/// `expectStartWaitEndsAtOnce`.
+const StartWaitAct = enum {
+    /// The parent closes the child.
+    close,
+    /// The parent stops the child.
+    stop,
+    /// The user stops the child on its screen.
+    user_stop,
+    /// The start goes on, and its run ends before its turn begins.
+    start_ends,
+};
+
+/// What `expectStartWaitEndsAtOnce` saw, for its test to name when it fails.
+const StartWaitSeen = struct {
+    waited_ms: i64 = 0,
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn answer(self: *const StartWaitSeen) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// A message to a child whose work is held before its worker attaches waits
+/// for that start (`message_waits_start`). Once it waits, `act` happens, and
+/// the message must answer at once: the call passes no cancel and the host
+/// asks no restart, so the wait looks at nothing on a clock, and only the
+/// signal of what `act` changed ends it before its limit
+/// (`managed_owner.Owner.start_changes`). The answer must hold `expected`.
+/// `seen` gets how long the wait went on after `act` and the answer.
+fn expectStartWaitEndsAtOnce(act: StartWaitAct, expected: []const u8, seen: *StartWaitSeen) !void {
+    defer HeldStart.clear();
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    // A run that refuses ends its work before its turn begins.
+    var fixture = MailboxFixture{ .hold = true, .refuses_for_restart = act == .start_ends };
+    defer fixture.deinit();
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run });
+    runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
+    defer runtime.deinit();
+    // A wait whose signal is missed lasts this long.
+    const limit_ms = 5_000;
+    start_test_controls.test_wait_limit_ms = limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    HeldStart.arm();
+    defer HeldStart.release();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try HeldStart.waitHeld();
+    const child_id = try reviewerId(runtime, arena);
+
+    const Waits = struct {
+        var began: std.Io.Event = .unset;
+        fn at(_: []const u8) void {
+            began.set(io_mod.getIo());
+        }
+    };
+    Waits.began.reset();
+    start_test_controls.test_start_wait_begins = Waits.at;
+    defer start_test_controls.test_start_wait_begins = null;
+    const Call = struct {
+        answer: []const u8 = "",
+        answered_ms: i64 = 0,
+        arena: std.heap.ArenaAllocator,
+
+        fn run(self: *@This(), on: *Runtime, input: model_contract.RequestInput, id: []const u8) void {
+            self.answer = callTool(on, self.arena.allocator(), input, id, null) catch |err| @errorName(err);
+            self.answered_ms = io_mod.milliTimestamp();
+        }
+
+        /// A close or a stop can wait for the held start to end, so it
+        /// runs on its own thread.
+        fn perform(self: *@This(), on: *Runtime, how: StartWaitAct, child: []const u8) void {
+            switch (how) {
+                .close => self.run(on, .{ .close = .{ .agent = "reviewer" } }, "call-2"),
+                .stop => self.run(on, .{ .stop = .{ .agent = "reviewer" } }, "call-2"),
+                .user_stop => on.userStopped(child, 0),
+                .start_ends => {},
+            }
+        }
+    };
+    var message: Call = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    defer message.arena.deinit();
+    var action: Call = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    defer action.arena.deinit();
+    const message_thread = try std.Thread.spawn(.{}, Call.run, .{ &message, runtime, model_contract.RequestInput{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1" });
+    try Waits.began.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    const acted_ms = io_mod.milliTimestamp();
+    if (act == .start_ends) HeldStart.release();
+    const action_thread = try std.Thread.spawn(.{}, Call.perform, .{ &action, runtime, act, child_id });
+    message_thread.join();
+    HeldStart.release();
+    action_thread.join();
+    seen.waited_ms = message.answered_ms - acted_ms;
+    seen.len = @min(message.answer.len, seen.buf.len);
+    @memcpy(seen.buf[0..seen.len], message.answer[0..seen.len]);
+    fixture.release.set(io);
+    try waitUntilQuiet(runtime);
+    if (seen.waited_ms >= limit_ms / 2) return error.StartWaitNotSignalled;
+    if (std.mem.find(u8, message.answer, expected) == null) return error.UnexpectedAnswer;
+}
+
+test "a close of a starting child refuses the message that waits for its start at once" {
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.close, "\"error_code\":\"child_closing\"", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the close, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
+}
+
+test "a stop of a starting child sends the message that waits for its start to the next turn at once" {
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.stop, "\"ok\":true", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the stop, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
+}
+
+test "the user's stop of a starting child sends the message that waits for its start to the next turn at once" {
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.user_stop, "\"ok\":true", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the user_stop, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
+}
+
+test "a start that ends before its turn begins lets the message that waits for it go on at once" {
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.start_ends, "\"ok\":", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the start_ends, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
 }
 
 test "a message waiting for a starting child's turn is refused once Ctrl+G asks the turns to stop" {
@@ -6705,7 +7095,7 @@ const CloseHold = struct {
     fn hold(_: []const u8) void {
         if (settles.fetchAdd(1, .seq_cst) != 0) return;
         reached.set(io_mod.getIo());
-        while (!go.isSet()) io_mod.sleep(std.time.ns_per_ms);
+        go.waitUncancelable(io_mod.getIo());
     }
 };
 
@@ -8446,11 +8836,12 @@ const PublishHold = struct {
         publish_test_controls.test_hold = null;
     }
 
-    /// Holds the first end; a later one goes straight on.
+    /// Holds the first end, for at most `FixtureRelease.hold_limit`; a later
+    /// one goes straight on.
     fn hold(_: []const u8) void {
         if (holds.fetchAdd(1, .seq_cst) != 0) return;
         reached.set(io_mod.getIo());
-        while (!go.isSet()) io_mod.sleep(std.time.ns_per_ms);
+        holdForTest(&go, "PublishHold");
     }
 };
 
@@ -8895,10 +9286,13 @@ test "a wait that the restart's nudge ended says so even when the restart is put
 const HandOffSink = struct {
     worker: *worker_runtime.WorkerRuntime,
     held: std.atomic.Value(bool) = .init(false),
+    /// Set once a report is held, for the test to wait on.
+    posted: std.Io.Event = .unset,
 
     fn post(raw: ?*anyopaque, _: *Runtime, _: Delivery) PostReportError!void {
         const self: *HandOffSink = @ptrCast(@alignCast(raw.?));
         self.held.store(true, .seq_cst);
+        self.posted.set(io_mod.getIo());
     }
 
     fn waiting(raw: ?*anyopaque, _: *Runtime) bool {
@@ -8952,7 +9346,13 @@ test "wait waits for a report its runtime still holds after the subagent went id
         fixture.release.set(io_mod.getIo());
         // The subagent is idle and its report is in the hand-off, not yet
         // on the worker: the window a slow main loop leaves open.
-        while (!runtime.quiet() or !hand_off.held.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+        try waitUntilQuiet(runtime);
+        hand_off.posted.waitTimeout(io_mod.getIo(), test_wait_limit) catch |err| {
+            std.debug.print("the hand-off was not posted in time\n", .{});
+            return err;
+        };
+        try std.testing.expect(hand_off.held.load(.seq_cst));
+        hand_off.posted.reset();
         fixture.release.reset();
         const hand_over = try std.Thread.spawn(.{}, HandOffSink.handOver, .{ &hand_off, 100, drop });
         const result = try callTool(runtime, arena, .wait, if (drop) "wait-dropped" else "wait-delivered", &worker);
@@ -10148,18 +10548,21 @@ fn waitForActiveWork(runtime: *Runtime, arena: Allocator, child_id: []const u8, 
     return error.Timeout;
 }
 
+/// How long a test waits for a subagent host to go quiet.
+const quiet_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+
 /// Waits, in a test, until no child of `runtime` works and no message waits
-/// for one. A close of a working child is not written by then: its slot
-/// writes the close once the work has ended and stopped counting as working,
-/// so a test that reads the registry after such a close waits with
-/// `waitUntilClosed` too.
-fn waitUntilQuiet(runtime: *Runtime) !void {
-    for (0..5000) |_| {
-        if (runtime.quiet()) return;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    std.debug.print("runtime did not go quiet in time\n", .{});
-    return error.Timeout;
+/// for one, at most `quiet_wait_limit`, and says so when it ran out. Every
+/// test that waits for a host to go quiet uses it, here and in `src/main.zig`.
+/// A close of a working child is not written by then: its slot writes the
+/// close once the work has ended and stopped counting as working, so a test
+/// that reads the registry after such a close waits with `waitUntilClosed`
+/// too.
+pub fn waitUntilQuiet(runtime: *Runtime) !void {
+    runtime.waitQuiet(quiet_wait_limit) catch |err| {
+        std.debug.print("the subagent host did not go quiet in time\n", .{});
+        return err;
+    };
 }
 
 /// Waits, in a test, until the registry no longer holds `child_id`, which is
@@ -11125,7 +11528,9 @@ fn terminalResult(
 }
 
 /// How often a message that waits for a starting work's turn asks again.
-const start_wait_poll_ns = 5 * std.time.ns_per_ms;
+/// How often a message waiting for its child's start looks again at main's
+/// cancel and at fx's wait to restart, which send no signal.
+const start_wait_recheck_ms = 50;
 
 /// A continuation work saved at the open whose slot has not started
 /// (`Runtime.held_continues`). Owns its ids.
@@ -11954,7 +12359,7 @@ const TestHold = struct {
     fn once(self: *TestHold) void {
         if (self.calls.fetchAdd(1, .seq_cst) != 0) return;
         self.held.set(io_mod.getIo());
-        self.go.waitUncancelable(io_mod.getIo());
+        holdForTest(&self.go, "TestHold");
     }
 
     fn release(self: *TestHold) void {
@@ -12780,7 +13185,7 @@ fn endSecondWorkUnread(runtime: *Runtime, fixture: *MailboxFixture, arena: Alloc
     const later = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "later" } }, "call-4", null);
     try std.testing.expect(std.mem.find(u8, later, "waits") != null);
     // The second work waits for its release, as the first did.
-    fixture.release = .unset;
+    fixture.release.reset();
     HeldRecordedTwice.first.release();
     try waitForRuns(fixture, 2);
     const joined = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "again" } }, "call-5", null);
@@ -13698,7 +14103,7 @@ const AccountCell = struct {
                 // that one unread.
                 try self.answers.append(self.alloc, try callTool(self.runtime, self.arena(), .{ .stop = .{ .agent = "reviewer" } }, "call-3", null));
                 try self.sayWaiting("later", "call-4");
-                fixture.release = .unset;
+                fixture.release.reset();
                 RecordedHeld.first.release();
                 try waitForRuns(fixture, 2);
                 const again = try self.say("again", "call-5");
@@ -14445,6 +14850,79 @@ test "a stop or close with nothing waiting refuses nothing" {
     // The close's own result is not what this test reads.
     _ = try t.runtime.closeChild("child-1", .parent);
     try std.testing.expect(t.worker.decision == null);
+}
+
+/// Reads, inside a parent's stop or close once the owner cancelled the child's
+/// turn, whether the child's approval request still waits there.
+const CancelFirstProbe = struct {
+    var runtime: ?*Runtime = null;
+    var waiting_in_stop: ?bool = null;
+
+    fn inStop(child_id: []const u8) void {
+        const rt = runtime orelse return;
+        // A registry that cannot be read leaves `waiting_in_stop` null, which
+        // fails the test.
+        var pending = rt.approvals.firstPendingForChild(std.testing.allocator, child_id) catch return;
+        waiting_in_stop = pending != null;
+        if (pending) |*value| value.deinit(std.testing.allocator);
+    }
+
+    fn arm(rt: *Runtime) void {
+        runtime = rt;
+        waiting_in_stop = null;
+        end_test_controls.test_hold_stop = inStop;
+    }
+
+    fn clear() void {
+        end_test_controls.test_hold_stop = null;
+        runtime = null;
+    }
+};
+
+/// A plain child, as fx ask and ACP run one, waits on its parent's approval,
+/// and the parent's `end` ends it. The request must still wait once the turn
+/// is cancelled, and be answered only after, so the child wakes to a cancelled
+/// turn and its call is saved as cancelled, never as refused
+/// (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled).
+fn expectCancelBeforeRefusal(end: enum { stop, close }) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .asks = .parent_approval };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "ask" } }, "call-1", null);
+    const child_id = try reviewerId(runtime, arena);
+    for (0..5000) |_| {
+        if (try runtime.approvals.firstPendingForChild(arena, child_id) != null) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    } else return error.Timeout;
+
+    CancelFirstProbe.arm(runtime);
+    defer CancelFirstProbe.clear();
+    switch (end) {
+        .stop => try expectHas(try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null), "Stopped reviewer: its turn ended"),
+        .close => try expectHas(try callTool(runtime, arena, .{ .close = .{ .agent = "reviewer" } }, "call-2", null), "Closed reviewer"),
+    }
+    try std.testing.expectEqual(@as(?bool, true), CancelFirstProbe.waiting_in_stop);
+    try std.testing.expect(testing_event.setInTime(&fixture.approval_answered));
+    try std.testing.expect(fixture.approval_answered_cancelled.load(.seq_cst));
+    try std.testing.expect((try runtime.approvals.firstPendingForChild(arena, child_id)) == null);
+    try waitUntilQuiet(runtime);
+}
+
+test "a stop cancels the child's turn before it refuses the request the child waits on" {
+    try expectCancelBeforeRefusal(.stop);
+}
+
+test "a close cancels the child's turn before it refuses the request the child waits on" {
+    try expectCancelBeforeRefusal(.close);
 }
 
 test "askUnansweredApprovals resolves each noted approval through the check and logs it" {

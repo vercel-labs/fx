@@ -72,7 +72,7 @@ pub fn loadModServersForProfile(
     var pinned = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("mcp", "mod MCP pins unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "mod MCP pins unavailable err={t}", .{err});
             alloc.free(mods_dir);
             return .empty;
         },
@@ -1036,6 +1036,7 @@ test "fx mcp approve saves the approval of a project server" {
         .home = home,
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = Hosts.get, .release = Hosts.release, .changed = Hosts.changed },
+        .agent_is_fx = false,
     }, &.{ "approve", "fixture" });
     try std.testing.expectEqualStrings("", err.written());
     try std.testing.expectEqualStrings("Approved fixture, which runs: fixture-server\n", out.written());

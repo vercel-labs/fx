@@ -5,6 +5,8 @@
 //! imports only `vercel.zig`.
 
 const std = @import("std");
+const cold_blob = @import("../../shared/cold_blob.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const api = @import("api.zig");
 const config_write = @import("../config_write.zig");
 const display_width = @import("../../shared/display_width.zig");
@@ -85,206 +87,49 @@ const word_gone = "gone ";
 /// fit, and every file after it, is printed on stderr as `deferred <escaped path>`, where a backslash
 /// is written twice, a line feed as backslash n and a carriage return as backslash r. Other stderr
 /// notes are `root <stamp>`, `missing <stamp>` and `covered <stamp>` for each pending stamp,
-/// `skipped <size> <mtime>` for each file over the size limit, and `dropped <n>` for the ignored
-/// files that were not pushed, and `linked <n>` for the pending names whose folder in the sandbox is
+/// `skipped <size> <mtime>` for each file over the size limit that would otherwise come back, and
+/// `dropped <n>` for the ignored files that were not pushed, whatever their size, and `linked <n>` for the pending names whose folder in the sandbox is
 /// a link, which count as not regular files (N8).
-pub const script = fillLimits(script_source);
+var script_state: std.atomic.Value(u8) = .init(0);
+var script_mutex: std.Io.Mutex = .init;
+var script_buf: [8192]u8 = undefined;
+var script_len: usize = 0;
 
-fn fillLimits(comptime text: []const u8) []const u8 {
-    comptime {
-        var out = replaceAll(text, "@@MAX_FILES@@", std.fmt.comptimePrint("{d}", .{sandbox.max_back_files}));
-        out = replaceAll(out, "@@MAX_BYTES@@", std.fmt.comptimePrint("{d}", .{sandbox.max_back_bytes}));
-        out = replaceAll(out, "@@MAX_FILE_BYTES@@", std.fmt.comptimePrint("{d}", .{sandbox.max_back_file_bytes}));
-        return out;
-    }
+pub fn script() []const u8 {
+    if (script_state.load(.acquire) == 2) return script_buf[0..script_len];
+    return initScriptOnce();
 }
 
-fn replaceAll(comptime text: []const u8, comptime needle: []const u8, comptime with: []const u8) []const u8 {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        var out: []const u8 = "";
-        var rest: []const u8 = text;
-        while (std.mem.find(u8, rest, needle)) |at| {
-            out = out ++ rest[0..at] ++ with;
-            rest = rest[at + needle.len ..];
+noinline fn initScriptOnce() []const u8 {
+    script_mutex.lockUncancelable(io_mod.getIo());
+    defer script_mutex.unlock(io_mod.getIo());
+    if (script_state.load(.acquire) == 2) return script_buf[0..script_len];
+
+    const template = cold_blob.bring_back.get();
+    var out = std.Io.Writer.fixed(&script_buf);
+    var rest = template;
+    while (std.mem.find(u8, rest, "@@MAX_")) |at| {
+        out.writeAll(rest[0..at]) catch @panic("bring_back script overflow");
+        rest = rest[at..];
+        if (std.mem.startsWith(u8, rest, "@@MAX_FILES@@")) {
+            fmt_rt.print(&out, "{d}", .{sandbox.max_back_files}) catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_FILES@@".len..];
+        } else if (std.mem.startsWith(u8, rest, "@@MAX_BYTES@@")) {
+            fmt_rt.print(&out, "{d}", .{sandbox.max_back_bytes}) catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_BYTES@@".len..];
+        } else if (std.mem.startsWith(u8, rest, "@@MAX_FILE_BYTES@@")) {
+            fmt_rt.print(&out, "{d}", .{sandbox.max_back_file_bytes}) catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_FILE_BYTES@@".len..];
+        } else {
+            out.writeAll("@@MAX_") catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_".len..];
         }
-        return out ++ rest;
     }
+    out.writeAll(rest) catch @panic("bring_back script overflow");
+    script_len = out.buffered().len;
+    script_state.store(2, .release);
+    return script_buf[0..script_len];
 }
-
-const script_source =
-    \\set -u
-    \\own=$1
-    \\n=$2
-    \\m=$3
-    \\shift 3
-    \\for ((i = 0; i < m; i++)); do
-    \\  rm -f -- ".git/$1"
-    \\  shift
-    \\done
-    \\work=$(mktemp -d) || exit 1
-    \\trap 'rm -rf "$work"' EXIT
-    \\main=""
-    \\root=""
-    \\: > "$work/covered"
-    \\for ((i = 0; i < n; i++)); do
-    \\  arg=$1
-    \\  shift
-    \\  kind=${arg:0:1}
-    \\  name=${arg:1}
-    \\  if [ -e ".git/$name" ]; then
-    \\    [ -n "$main" ] || main=$name
-    \\    if [ "$kind" = b ] && [ -z "$root" ]; then root=$name; fi
-    \\    printf '%s\0' "$name" >> "$work/covered"
-    \\  else
-    \\    printf 'missing %s\n' "$name" >&2
-    \\  fi
-    \\done
-    \\[ -n "$main" ] || main=$own
-    \\[ -n "$root" ] || root=$own
-    \\printf 'root %s\n' "$root" >&2
-    \\roots=()
-    \\if [ -s .git/fx-bring-back ]; then mapfile -t -d '' roots < .git/fx-bring-back; fi
-    \\under_root() {
-    \\  local r
-    \\  for r in "${roots[@]}"; do
-    \\    case "$1" in "$r"|"$r"/*) return 0 ;; esac
-    \\  done
-    \\  return 1
-    \\}
-    \\declare -A ignored=() pushed=() seen=() sent=()
-    \\sent_file=".git/fx-sent-${own#fx-stamp-}"
-    \\if [ -s "$sent_file" ]; then
-    \\  mapfile -d '' -t sent_list < "$sent_file"
-    \\  for p in "${sent_list[@]}"; do sent[${p#./}]=1; done
-    \\fi
-    \\newer_own=( \( -newer ".git/$own" -o -cnewer ".git/$own" \) )
-    \\newer_main=( \( -newer ".git/$main" -o -cnewer ".git/$main" \) )
-    \\newer_root=( \( -newer ".git/$root" -o -cnewer ".git/$root" \) )
-    \\files=( \( -type f -o -type l \) )
-    \\find . "${newer_own[@]}" "${files[@]}" ! -path '*/.git/*' -printf '%s\t%T@\t%p\0' > "$work/own_main" 2> /dev/null
-    \\find . "${newer_main[@]}" ! "${newer_own[@]}" "${files[@]}" ! -path '*/.git/*' -printf '%s\t%T@\t%p\0' > "$work/range_main" 2> /dev/null
-    \\: > "$work/own_root"
-    \\: > "$work/range_root"
-    \\if [ -s .git/fx-bring-back ]; then
-    \\  xargs -0 -I{} find ./{} "${newer_own[@]}" "${files[@]}" -printf '%s\t%T@\t%p\0' < .git/fx-bring-back > "$work/own_root" 2> /dev/null || true
-    \\  xargs -0 -I{} find ./{} "${newer_root[@]}" ! "${newer_own[@]}" "${files[@]}" -printf '%s\t%T@\t%p\0' < .git/fx-bring-back > "$work/range_root" 2> /dev/null || true
-    \\fi
-    \\: > "$work/args"
-    \\if [ -s .git/fx-pending-back ]; then
-    \\  physroot=$(pwd -P)
-    \\  : > "$work/pkept"
-    \\  xargs -0 -r dirname -z -- < .git/fx-pending-back > "$work/pdirs" 2> /dev/null || true
-    \\  xargs -0 -r realpath -m -z --relative-to="$physroot" -- < "$work/pdirs" > "$work/prel" 2> /dev/null || true
-    \\  if cmp -s "$work/pdirs" "$work/prel"; then
-    \\    cp .git/fx-pending-back "$work/pkept"
-    \\  else
-    \\    mapfile -d '' -t pending < .git/fx-pending-back
-    \\    mapfile -d '' -t pdir_list < "$work/pdirs"
-    \\    mapfile -d '' -t prel_list < "$work/prel"
-    \\    kept=()
-    \\    if [ "${#prel_list[@]}" -eq "${#pdir_list[@]}" ] && [ "${#pdir_list[@]}" -eq "${#pending[@]}" ]; then
-    \\      for i in "${!pending[@]}"; do
-    \\        if [ "${prel_list[$i]}" = "${pdir_list[$i]}" ]; then kept+=("${pending[$i]}"); fi
-    \\      done
-    \\    fi
-    \\    if [ "${#kept[@]}" -gt 0 ]; then printf '%s\0' "${kept[@]}" > "$work/pkept"; fi
-    \\    linked=$(( ${#pending[@]} - ${#kept[@]} ))
-    \\    if [ "$linked" -gt 0 ]; then printf 'linked %s\n' "$linked" >&2; fi
-    \\  fi
-    \\  if [ -s "$work/pkept" ]; then
-    \\    find -files0-from "$work/pkept" -maxdepth 0 "${files[@]}" -printf '%s\t%T@\t%p\0' > "$work/args" 2> /dev/null || true
-    \\  fi
-    \\fi
-    \\check_list=()
-    \\check_group() {
-    \\  local rec rest size mtime path
-    \\  local -a recs
-    \\  mapfile -d '' -t recs < "$2"
-    \\  for rec in "${recs[@]}"; do
-    \\    size=${rec%%$'\t'*}
-    \\    rest=${rec#*$'\t'}
-    \\    mtime=${rest%%$'\t'*}
-    \\    path=${rest#*$'\t'}
-    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then continue; fi
-    \\    check_list+=("${path#./}")
-    \\  done
-    \\}
-    \\check_group o "$work/own_main"
-    \\check_group m "$work/range_main"
-    \\check_group a "$work/args"
-    \\: > "$work/check"
-    \\if [ "${#check_list[@]}" -gt 0 ]; then printf '%s\0' "${check_list[@]}" > "$work/check"; fi
-    \\git check-ignore --no-index --stdin -z < "$work/check" > "$work/ignored" 2> /dev/null || true
-    \\mapfile -d '' -t ignored_list < "$work/ignored"
-    \\for p in "${ignored_list[@]}"; do ignored[${p#./}]=1; done
-    \\if [ -s .git/fx-pushed ]; then
-    \\  mapfile -d '' -t pushed_list < .git/fx-pushed
-    \\  for p in "${pushed_list[@]}"; do pushed[$p]=1; done
-    \\fi
-    \\keep=()
-    \\count=0
-    \\bytes=0
-    \\full=0
-    \\dropped=0
-    \\take_group() {
-    \\  local origin=$1 rec rest size mtime path key esc
-    \\  local -a recs
-    \\  mapfile -d '' -t recs < "$2"
-    \\  for rec in "${recs[@]}"; do
-    \\    size=${rec%%$'\t'*}
-    \\    rest=${rec#*$'\t'}
-    \\    mtime=${rest%%$'\t'*}
-    \\    path=${rest#*$'\t'}
-    \\    key=${path#./}
-    \\    if [ "$origin" = o ] || [ "$origin" = m ]; then
-    \\      if [ "${#roots[@]}" -gt 0 ] && under_root "$key"; then continue; fi
-    \\    fi
-    \\    if [ "$origin" = m ] || [ "$origin" = r ] || [ "$origin" = a ]; then
-    \\      if [ -n "${sent[$key]:-}" ]; then continue; fi
-    \\    fi
-    \\    if [ -n "${seen[$key]:-}" ]; then continue; fi
-    \\    seen[$key]=1
-    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
-    \\    if [ -n "${ignored[$key]:-}" ] && [ -z "${pushed[$key]:-}" ] && { [ "${#roots[@]}" -eq 0 ] || ! under_root "$key"; }; then
-    \\      dropped=$((dropped + 1))
-    \\      continue
-    \\    fi
-    \\    if [ "$full" -eq 0 ] && [ $((count + 1)) -le @@MAX_FILES@@ ] && [ $((bytes + size)) -le @@MAX_BYTES@@ ]; then
-    \\      keep+=("$path")
-    \\      count=$((count + 1))
-    \\      bytes=$((bytes + size))
-    \\    else
-    \\      full=1
-    \\      esc=${key//'\'/'\\'}
-    \\      esc=${esc//$'\n'/'\n'}
-    \\      esc=${esc//$'\r'/'\r'}
-    \\      printf 'deferred %s\n' "$esc" >&2
-    \\    fi
-    \\  done
-    \\}
-    \\take_group o "$work/own_main"
-    \\take_group R "$work/own_root"
-    \\take_group m "$work/range_main"
-    \\take_group r "$work/range_root"
-    \\take_group a "$work/args"
-    \\: > "$work/keep"
-    \\if [ "${#keep[@]}" -gt 0 ]; then printf '%s\0' "${keep[@]}" > "$work/keep"; fi
-    \\      for p in "${pushed_list[@]}"; do
-    \\        if [ ! -e "$p" ] && [ ! -L "$p" ]; then
-    \\      esc=${p//'\'/'\\'}
-    \\      esc=${esc//$'\n'/'\n'}
-    \\      esc=${esc//$'\r'/'\r'}
-    \\      printf 'gone %s\n' "$esc" >&2
-    \\        fi
-    \\      done
-    \\printf 'dropped %s\n' "$dropped" >&2
-    \\tar -cz --no-recursion --null -T - < "$work/keep" | base64
-    \\status=$?
-    \\rm -f -- "$sent_file"
-    \\while IFS= read -r -d '' name; do printf 'covered %s\n' "$name" >&2; done < "$work/covered"
-    \\exit $status
-;
 
 /// What the bring-back did with the sandbox's files. Each count feeds one note (N8, N9, N14).
 pub const Counts = struct {
@@ -455,12 +300,12 @@ fn buildArgs(
         if (entry.baseline) |files| try baselines.put(arena, entry.stamp, try baselineMapOf(arena, files));
     }
     try args.append(arena, own_stamp);
-    try args.append(arena, try arena.print("{d}", .{ordered.len}));
-    try args.append(arena, try arena.print("{d}", .{spent.len}));
+    try args.append(arena, try fmt_rt.allocPrint(arena, "{d}", .{ordered.len}));
+    try args.append(arena, try fmt_rt.allocPrint(arena, "{d}", .{spent.len}));
     for (spent) |name| try args.append(arena, name);
     for (ordered) |entry| {
         const mark: []const u8 = if (entry.baseline != null) "b" else "n";
-        try args.append(arena, try arena.print("{s}{s}", .{ mark, entry.stamp }));
+        try args.append(arena, try fmt_rt.allocPrint(arena, "{s}{s}", .{ mark, entry.stamp }));
     }
 }
 
@@ -779,7 +624,7 @@ fn applyArchive(reader: *std.Io.Reader, apply: *Apply) !void {
 /// The request body: the script as one argument, then its arguments (see `script`).
 fn encodeRequest(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]u8 {
     var all: std.ArrayList([]const u8) = .empty;
-    try all.appendSlice(arena, &.{ "-c", script, "fx" });
+    try all.appendSlice(arena, &.{ "-c", script(), "fx" });
     try all.appendSlice(arena, args);
     return sandbox.encodeJsonOmitNulls(arena, sandbox.CommandBody{
         .command = "bash",
@@ -1505,15 +1350,12 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\fi
         \\check_list=()
         \\check_group() {
-        \\  local rec rest size mtime path
+        \\  local rec rest path
         \\  local -a recs
         \\  mapfile -d '' -t recs < "$2"
         \\  for rec in "${recs[@]}"; do
-        \\    size=${rec%%$'\t'*}
         \\    rest=${rec#*$'\t'}
-        \\    mtime=${rest%%$'\t'*}
         \\    path=${rest#*$'\t'}
-        \\    if [ "$size" -gt 67108864 ]; then continue; fi
         \\    check_list+=("${path#./}")
         \\  done
         \\}
@@ -1552,11 +1394,11 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\    fi
         \\    if [ -n "${seen[$key]:-}" ]; then continue; fi
         \\    seen[$key]=1
-        \\    if [ "$size" -gt 67108864 ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
         \\    if [ -n "${ignored[$key]:-}" ] && [ -z "${pushed[$key]:-}" ] && { [ "${#roots[@]}" -eq 0 ] || ! under_root "$key"; }; then
         \\      dropped=$((dropped + 1))
         \\      continue
         \\    fi
+        \\    if [ "$size" -gt 67108864 ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
         \\    if [ "$full" -eq 0 ] && [ $((count + 1)) -le 2000 ] && [ $((bytes + size)) -le 67108864 ]; then
         \\      keep+=("$path")
         \\      count=$((count + 1))
@@ -1591,7 +1433,7 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\rm -f -- "$sent_file"
         \\while IFS= read -r -d '' name; do printf 'covered %s\n' "$name" >&2; done < "$work/covered"
         \\exit $status
-    , script);
+    , script());
 }
 
 test "a path is checked before any byte is written (V9)" {
@@ -2328,4 +2170,8 @@ test "a lock timeout ends the bring-back with its busy detail, and the pending r
     const pending = try sandbox.readPending(arena, &context);
     try testing.expectEqual(@as(usize, 1), pending.len);
     try testing.expectEqualStrings("out/app", pending[0].baseline.?[0].rel);
+}
+
+test "bring_back raw template inflates byte for byte" {
+    try std.testing.expectEqualStrings(@embedFile("bring_back_script.txt"), cold_blob.bring_back.get());
 }

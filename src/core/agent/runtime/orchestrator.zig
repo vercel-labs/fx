@@ -29,6 +29,8 @@ const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
+const hold_marker = @import("../../shared/hold_marker.zig");
+const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
 const runtime_profile = @import("../../hosts/runtime_profile.zig");
@@ -829,9 +831,11 @@ const StepCancel = struct {
 
     /// Ends the step once its request stopped and its calls settled.
     /// `partial_assistant` is the text the request wrote. Steering that set
-    /// the flag joins the turn after that text, and the caller starts the
-    /// next step with it. With no steering, the turn is saved as interrupted
-    /// with that text, as a cancel of what `origin` names.
+    /// the flag joins the turn after that text. The caller runs this step
+    /// again with it when the step kept no reply, and starts the next step
+    /// after a reply the step kept (`steering_joins_step`). With no
+    /// steering, the turn is saved as interrupted with that text, as a cancel
+    /// of what `origin` names.
     fn end(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         // Nothing more comes of the step's calls, so their Ctrl+O lines that
@@ -5591,6 +5595,10 @@ const CompactionSource = struct {
     arena: Allocator,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
+    /// The reply text the step holds, such as a resumed turn's earlier text
+    /// or the text a cut-off attempt wrote, which a crash during the
+    /// compaction must not lose.
+    assistant_source: []const u8,
     route_model: []const u8,
     requested_fast_mode: bool,
     fast_mode: bool,
@@ -5611,7 +5619,7 @@ const CompactionSource = struct {
         try effect.set(deps.ctx, .{
             .turn_id = job.turn_id,
             .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-            .assistant_source = @constCast(""),
+            .assistant_source = @constCast(self.assistant_source),
             .execution = try self.finalization.persistedExecution(self.arena, execution),
             .cause = .compaction_prepared,
             .action = if (self.tool_evidence == .confirmed) .continuing_after_tool else .retrying_request,
@@ -5863,13 +5871,15 @@ fn noteSettledCall(
 ///   carries on (`RequestRecovery.tryNumber`).
 /// - A call that answered, after earlier tries, says `recovered on try N`.
 ///   A reply that did not answer is a failed try (`settledCallRecord`).
-/// - A failed call says `retrying (try N)` when the next send of its request
-///   is try N, made by the module on its own; otherwise it is an error.
+/// - A failed call says `<cause> · retrying (try N)` when the next send of
+///   its request is try N, made by the module on its own, with the status
+///   row's cause (`recovery.automaticRetryCause`); otherwise it is an error.
 ///
 /// The session log never rewrites a record, and fx saves a failed call
 /// before it knows what comes next. So the write before the send that
-/// retries it keeps N beside the module's record (an `own_resend` item),
-/// and that send's first record keeps it too (`resent_as_try`), for hosts
+/// retries it keeps N and the cause beside the module's record (an
+/// `own_resend` item), and that send's first record keeps them too
+/// (`resent_as_try`, `resent_cause`), for hosts
 /// that save no module record, such as ACP; a replay reads it from either
 /// (`full_transcript_metadata.savedNextTry`). Live, the failed call waits
 /// until that write lands, or until the module says it sends nothing on its
@@ -5885,9 +5895,12 @@ const CallRows = struct {
     waiting: ?types.ModelCallRecord = null,
     /// The failed call is the one in `held`.
     in_held: bool = false,
-    /// The try the send on the wire is, when the module made it on its own
-    /// after a failure. Its first record takes it.
-    resent_as_try: ?u16 = null,
+    /// The try and cause of the send on the wire, when the module made it
+    /// on its own after a failure. Its first record takes them.
+    resent: ?types.OwnResend = null,
+    /// The resend `withTries` last gave a record. That record borrows its
+    /// cause until the caller copies it, so it lives here, not on the stack.
+    marked: types.OwnResend = .{ .try_number = 0 },
     /// Calls of the step that settled while the failed call waits, such as
     /// a compaction's, owned with `std.heap.c_allocator`. They show after
     /// it, in the order the turn saved them.
@@ -5909,19 +5922,33 @@ const CallRows = struct {
     }
 
     /// Marks the failed call with the try that sends its request again, if
-    /// fx made it on its own, and shows it unless `held` still keeps it.
-    fn settle(self: *CallRows, next_try: ?u16) void {
-        const marked: ?u32 = if (next_try) |try_number| try_number else null;
-        if (self.in_held) if (self.held.*) |*held| {
-            held.next_try = marked;
-        };
+    /// fx made it on its own, and the status row's cause for it, and shows
+    /// it unless `held` still keeps it.
+    fn settle(self: *CallRows, next: ?types.OwnResend) void {
+        if (self.in_held) if (self.held.*) |*held| markRetry(held, next);
         if (self.waiting) |record| {
             var shown = record;
-            shown.next_try = marked;
+            markRetry(&shown, next);
             publishHeldModelCall(self.deps, shown);
         }
         self.waiting = null;
         self.in_held = false;
+    }
+
+    /// Sets `next_try` and `retry_cause` on a failed call's record owned
+    /// with `std.heap.c_allocator`. A cause that can't be copied is traced
+    /// and left out, so the line names the failure instead.
+    fn markRetry(record: *types.ModelCallRecord, next: ?types.OwnResend) void {
+        if (record.retry_cause) |old| std.heap.c_allocator.free(old);
+        record.retry_cause = null;
+        record.next_try = null;
+        const resend = next orelse return;
+        record.next_try = resend.try_number;
+        const cause = resend.recordCause() orelse return;
+        record.retry_cause = std.heap.c_allocator.dupe(u8, cause) catch |err| {
+            debug_trace.logf("agent", "model call retry cause dropped err={s} dropped=retry_cause", .{@errorName(err)});
+            return;
+        };
     }
 
     /// Shows `held`, then the calls that waited behind the failed one.
@@ -5963,20 +5990,25 @@ const CallRows = struct {
     /// send the module made on its own (`SavedRecoveryRecord`): the failed
     /// call before it shows with that try.
     fn beginSend(self: *CallRows, request: *runtime_request_recovery.RequestRecovery) void {
-        self.resent_as_try = request.takeOwnResendTry();
-        self.settle(self.resent_as_try);
+        self.resent = request.takeOwnResend();
+        self.settle(self.resent);
         self.showHeld();
     }
 
     /// A turn call's record with its request's tries: the try that worked
     /// for a call that answered after earlier tries, and, on the send's
-    /// first record, the try the module resent the request as.
+    /// first record, the try the module resent the request as and its
+    /// cause. The record borrows that cause from `self` until the next call.
     fn withTries(self: *CallRows, record: types.ModelCallRecord, request: *runtime_request_recovery.RequestRecovery) types.ModelCallRecord {
         var marked = record;
         const try_number = request.tryNumber();
         if (marked.outcome == .completed and try_number > 1) marked.recovered_on_try = try_number;
-        if (self.resent_as_try) |try_number_sent| marked.resent_as_try = try_number_sent;
-        self.resent_as_try = null;
+        if (self.resent) |sent| {
+            self.marked = sent;
+            marked.resent_as_try = sent.try_number;
+            marked.resent_cause = self.marked.recordCause();
+        }
+        self.resent = null;
         return marked;
     }
 
@@ -6263,7 +6295,7 @@ fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: [
 fn blockedRefoldReason(arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) ![]u8 {
     const shown = text_utils.terminalSafe(model);
     if (stopped_by_changed_hook) {
-        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted it.", .{shown});
+        return arena.print("This session needs a new summary before {f} can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.", .{shown});
     }
     return arena.print("This session needs a new summary before {f} can continue; a PreCompact hook blocked it.", .{shown});
 }
@@ -6274,7 +6306,7 @@ test "a refold a changed PreCompact hook stopped says fx stopped it" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
+        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted this folder.",
         try blockedRefoldReason(arena, "example/model-a", true),
     );
     try std.testing.expectEqualStrings(
@@ -7459,6 +7491,22 @@ fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_clo
     return finalization.state == .open and finalization.turn_saved and !request_closed;
 }
 
+/// The error a failed turn reports when the write that ends it fails too.
+/// After `SessionPersistenceUncertain` the session takes no more writes
+/// (D40), so that write can only fail with the fault the session keeps, and
+/// the turn's own error, which says to reopen the session, stays the one the
+/// caller reports (`tests/tla/compaction/CompactionCancel.tla`
+/// `FaultSaysReopen`). Any other error gives way to the failed write, as
+/// before.
+fn errorAfterFailedFinish(deps: *const AgentRuntimeDeps, ctx: TraceContext, err: anyerror, finish_err: anyerror) anyerror {
+    if (err == error.SessionPersistenceUncertain) {
+        debug_trace.eventf("agent", "failed_turn_left_open", ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(finish_err) });
+        return err;
+    }
+    if (deps.compaction_failure) |out| out.* = null;
+    return finish_err;
+}
+
 /// Whether a failed write, or one another fx now owns, is why the turn
 /// ended, so another write to end it cannot land either.
 pub fn sessionWriteFailure(err: anyerror) bool {
@@ -7507,6 +7555,7 @@ fn persistCancelledTurn(
         clearRecoveryCheckpoint(deps, "cancel");
         return;
     }
+    holdBeforeCancelEnd();
     runtime_interruption.persistCancelledTurnOnce(
         deps,
         finalization,
@@ -7530,6 +7579,22 @@ fn persistCancelledTurn(
         );
         return err;
     };
+}
+
+/// Test-only, from the environment: with `FX_TEST_CANCEL_END_HELD` and
+/// `FX_TEST_CANCEL_END_RELEASE` set, a cancelled turn writes the held marker
+/// before it saves its own end and waits until the release file exists, for
+/// at most a minute. A test then ends fx after the turn's cancel mark and
+/// before its end (`tests/tla/drivers/acp_eof/cancel_mark.test.ts`). libfx
+/// and the unit tests leave it out, and a build without the controls reads
+/// one variable.
+fn holdBeforeCancelEnd() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const held = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_HELD") orelse return;
+    const release = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_RELEASE") orelse return;
+    hold_marker.write(held, "cancel_end_held") catch return;
+    const deadline = io_mod.milliTimestamp() + 60 * std.time.ms_per_s;
+    while (!test_markers.pathExists(release) and io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
 }
 
 fn prepareExternalFailureDiagnostic(
@@ -8701,10 +8766,7 @@ fn processQueuedPromptInner(
                 stop_state.retained_candidate,
                 stop_state.latest_partial,
                 &stop_state.terminal_materializing,
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (err == error.CompactionBlockedByHook and
             !stop_state.terminal_materializing and
             finalization.state == .open)
@@ -8719,10 +8781,7 @@ fn processQueuedPromptInner(
                 &finish_trace,
                 &stop_state.terminal_materializing,
                 "error",
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
@@ -8736,10 +8795,7 @@ fn processQueuedPromptInner(
                 &finish_trace,
                 &stop_state.terminal_materializing,
                 "error",
-            ) catch |secondary_err| {
-                if (deps.compaction_failure) |out| out.* = null;
-                return secondary_err;
-            };
+            ) catch |secondary_err| return errorAfterFailedFinish(deps, finish_trace.ctx, err, secondary_err);
             if (!committed and !sessionWriteFailure(err) and
                 endsSavedTurnAsFailed(finalization, finalization.request_closed))
             {
@@ -11052,6 +11108,7 @@ fn processQueuedPromptLoop(
                         .arena = arena,
                         .job = job,
                         .current_turn_messages = within_turn_suffix.items,
+                        .assistant_source = stream_ctx.interruption_source_or(""),
                         .route_model = gateway_model,
                         .requested_fast_mode = selected_fast_mode,
                         .fast_mode = attempt_fast_mode,
@@ -11718,7 +11775,6 @@ fn processQueuedPromptLoop(
                         .gateway_with_direct_credential = job.provider == .gateway and
                             job.credential_source != .host_managed and active_api_key.len > 0,
                         .model = gateway_model,
-                        .root_turn = config.origin == .root,
                         .prompt_caching = request_data.provider_options.prompt_caching,
                         .reasoning = request_data.provider_options.reasoning != null,
                         .model_has_efforts = request_capabilities.reasoning_efforts.len > 0,
@@ -16679,6 +16735,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         .arena = arena_state.allocator(),
         .job = job,
         .current_turn_messages = &.{},
+        .assistant_source = "",
         .route_model = "gateway/model",
         .requested_fast_mode = false,
         .fast_mode = false,
@@ -16917,4 +16974,73 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
     try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
+}
+
+test "a live-authority call whose arguments give no permission target is refused, not an error that ends the turn" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        targets: std.ArrayList([]const u8) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            target: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.targets.append(self.hooks.alloc, target);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"web_fetch"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.targets.deinit(alloc);
+    probe.hooks.resolve_permission_target = true;
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.web_fetch} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const padded = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-padded",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\" https://example.com/x \"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expect(padded == .resolved);
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+    try std.testing.expectEqualStrings("domain:example.com", probe.targets.items[0]);
+
+    const unsupported = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-ftp",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"ftp://example.com/x\"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expectEqualStrings(
+        "The tool arguments are not valid for this call.",
+        switch (unsupported) {
+            .tool_failure => |failure| failure.model,
+            .resolved => return error.TestExpectedToolFailure,
+        },
+    );
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
 }

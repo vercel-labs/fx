@@ -84,10 +84,7 @@ fn functionNamed(projection: tool_projection.EffectiveToolProjection, name: []co
 }
 
 fn hasProperty(function: model_tool_schema.FunctionSchema, name: []const u8) bool {
-    for (function.input_schema.properties) |property| {
-        if (std.mem.eql(u8, property.name, name)) return true;
-    }
-    return false;
+    return function.input_schema.hasProperty(name);
 }
 
 test "the default variant is the plain projection, and each runner variant adds only its shell schema" {

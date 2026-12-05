@@ -39,6 +39,9 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
+const permission_request = @import("../permissions/permission_request.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -96,6 +99,12 @@ const Context = struct {
     output_tokens: u64 = 0,
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
+    /// Guards the sign-in in `config.tool_context`, which a refresh on the
+    /// run's thread replaces while a command's `fx mcp call` reads it.
+    credential_mutex: std.Io.Mutex = .init,
+    /// This run as the agent its commands' `fx mcp call` acts for, or 0
+    /// where no bridge exists (`McpCallRun`).
+    mcp_call: McpCallRun = .{},
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -137,8 +146,99 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        // Every child of this engine is in the one host of the chat's agent
+        // (`subagent_host` above), so its own name is its whole path.
+        result.program_identity = .{
+            .session_id = self.config.tool_context.programIdentity().session_id,
+            .agent = self.turn.child_name,
+        };
         result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
+        // Never the parent's: the child's commands act for the child.
+        result.mcp_call_agent = if (self.mcp_call.id != 0)
+            .{ .context = @ptrCast(self), .id = self.mcp_call.id, .open_fn = openMcpCall }
+        else
+            null;
         return result;
+    }
+};
+
+/// A subagent's run outside the terminal app, as the agent its commands'
+/// `fx mcp call` acts for. The child is checked by its parent only inside a
+/// run, whose context lives as long as the run, so each run is an agent of
+/// its own: during it, a command's call is checked as the child's own direct
+/// call then, and asks the parent as such a call does; when it ends, the
+/// bridge lets the calls of its commands go, and a later call is refused.
+const McpCallRun = struct {
+    id: u32 = 0,
+    /// Set when the run ends, before the bridge hears it.
+    ended: std.atomic.Value(bool) = .init(false),
+    /// Requests that ask the parent now.
+    asking: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *McpCallRun) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        self.id = mcp_call_capability.nextAgentId();
+    }
+
+    /// The run ends: a request that asks the parent hears no answer, and this
+    /// returns once no request of the run's commands uses the run.
+    fn end(self: *McpCallRun, turn: *execution.TurnContext) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        if (self.id == 0) return;
+        self.ended.store(true, .seq_cst);
+        if (self.asking.load(.seq_cst) > 0) {
+            debug_trace.logf("mcp-call", "subagent run ended while a command's fx mcp call asked its parent; the question is dropped dropped=bridge_approval", .{});
+            // The run's own work is done, and the run's worker ends with it.
+            // A hosted run's worker is the app's child agent's, which the
+            // app's own end of the agent stops.
+            if (turn.hosted_worker == null) turn.worker.requestStop();
+        }
+        mcp_call_bridge.agentEnded(self.id);
+    }
+};
+
+/// Runs on a bridge thread: one request's check and call, built from the
+/// run's context now, with its own copy of the sign-in.
+fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    if (context.mcp_call.ended.load(.seq_cst)) return error.AgentEnded;
+    var ctx = blk: {
+        context.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer context.credential_mutex.unlock(io_mod.getIo());
+        var ctx = context.toolContext();
+        ctx.api_key = try arena.dupe(u8, ctx.api_key);
+        ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
+        break :blk ctx;
+    };
+    // Its prompts go to the parent, as the child's own direct calls' do.
+    const asker = try arena.create(RunAsker);
+    asker.* = .{ .context = context };
+    ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = RunAsker.request };
+    // No command of its own, and no part of the run's cancel.
+    ctx.mcp_call_agent = null;
+    ctx.cancel_flag = null;
+    return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+}
+
+/// The child's prompter, which a run's end can stop (`McpCallRun.end`).
+const RunAsker = struct {
+    context: *Context,
+
+    fn request(
+        raw: *anyopaque,
+        alloc: Allocator,
+        request_value: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        review: ?*const diff_mod.FileReview,
+        grants: ?[]const types.PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *RunAsker = @ptrCast(@alignCast(raw));
+        const bridge_run = &self.context.mcp_call;
+        _ = bridge_run.asking.fetchAdd(1, .seq_cst);
+        defer _ = bridge_run.asking.fetchSub(1, .seq_cst);
+        if (bridge_run.ended.load(.seq_cst)) return error.PermissionPromptUnavailable;
+        return self.context.turn.permissionPrompter().request(alloc, request_value, call, review, grants);
     }
 };
 
@@ -229,6 +329,9 @@ pub fn run(
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
     // Declared after the deinit above, so it runs first: no field of `context` changes before it is detached.
     defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
+    context.mcp_call.start();
+    // Declared last, so it runs first: the calls of the run's commands use `context`.
+    defer context.mcp_call.end(turn);
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
@@ -754,6 +857,9 @@ fn refreshGatewayCredential(
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
+    // A command's `fx mcp call` copies the sign-in under this lock.
+    context.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
     context.refreshed_credential = refreshed;
     refreshed.token = &.{};

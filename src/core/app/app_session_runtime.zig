@@ -671,6 +671,7 @@ pub fn Runtime(comptime App: type) type {
                     try app.alloc.dupe(u8, selected_model);
             }
             agent.session_persistence.process_effort_override = effort_process_override;
+            agent.session_persistence.process_effort_checked = false;
             agent.session_persistence.process_fast_override = fast_process_override;
             agent.session_persistence.process_ultrafast_override = ultrafast_process_override;
             agent.session_persistence.process_provider_override = provider_process_override;
@@ -739,6 +740,27 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
         }
 
+        /// Says once at start, in a notice, that this chat will not be saved
+        /// because the sessions store did not open (D67), so a chat that can't
+        /// be resumed is never a surprise later. The folder name is
+        /// `profile_paths.displayRoot()` and the error name is fixed text.
+        pub fn writeSessionsUnsavedNotice(app: *App, agent: *AppAgent) !void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            const err = agent.session_persistence.open_failure orelse return;
+            // With no HOME and no FX_HOME there is no folder to name, so the
+            // notice says why in words.
+            const body = if (err == error.HomeNotSet)
+                try app.alloc.dupe(u8, "Sessions are not saved: HOME is not set, so fx has no folder to keep them in. This chat cannot be resumed.")
+            else
+                try app.alloc.print(
+                    "Sessions are not saved: fx could not open {s}/sessions ({s}). This chat cannot be resumed.",
+                    .{ profile_paths.displayRoot(), @errorName(err) },
+                );
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
+        }
+
         pub fn initializePersistence(
             app: *App,
             agent: *AppAgent,
@@ -747,6 +769,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const opened = session_adapter.Store.openFromEnv(app.alloc) catch |err| {
                 if (required) return err;
+                debug_trace.logf("session", "event=sessions_v2_unavailable err={s}", .{@errorName(err)});
+                agent.session_persistence.open_failure = err;
                 return;
             };
             const store = try agent.session_persistence.adoptStore(app.alloc, opened);
@@ -3635,7 +3659,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves a finished turn to v2 with v1's failure modes. Returning
         /// cleanly means the caller commits the turn in memory: it was saved,
-        /// or its failure was recorded and shown.
+        /// a close held its end back, or its failure was recorded and shown.
         fn commitV2HistoryTurn(
             app: *App,
             agent: *AppAgent,
@@ -3664,6 +3688,12 @@ pub fn Runtime(comptime App: type) type {
                 captures.committed(capture_token);
                 return null;
             };
+            // A close held the turn's end back (`Session.admit`): the turn
+            // stays open for the next launch, so nothing failed to save. This
+            // is the one place a finished turn's save becomes a save failure,
+            // so no notice, deferred notice, or shutdown failure ever carries
+            // it (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+            if (failure == error.TurnEndHeld) return null;
             switch (mode) {
                 .strict => return failure,
                 .finished_prompt => {
@@ -5920,7 +5950,10 @@ pub fn Runtime(comptime App: type) type {
             const first = if (part == .before) 0 else calls.before.len;
             for (records, first..) |saved, index| {
                 var record = saved;
-                if (record.next_try == null) record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
+                if (record.next_try == null) {
+                    record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
+                    record.retry_cause = full_transcript_metadata.savedRetryCause(calls.all, index);
+                }
                 var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
                 defer body.deinit();
                 try full_transcript_metadata.writeModelCallText(&body.writer, record);
@@ -8852,6 +8885,27 @@ test "initializePersistence silently skips optional missing home and errors when
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), false);
     try std.testing.expect(app.agent().session_persistence.v2_store == null);
     try std.testing.expectError(error.HomeNotSet, Runtime(TestApp).initializePersistence(&app, (&app).agent(), true));
+}
+
+test "initializePersistence keeps why an optional store did not open, for the start notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, null);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), false);
+    try std.testing.expectEqual(error.HomeNotSet, app.agent().session_persistence.open_failure.?);
 }
 
 test "a fresh session clears usage counters without a durable store" {
@@ -16999,6 +17053,48 @@ test "a save failure that finishes while a session switch waits shows once after
     try Runtime(SwitchSaveNoticeApp).cancelPendingLiveSessionForTimeout(&app, app.agent());
     try std.testing.expectEqual(before + 1, countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "a turn end that a close held back is no save failure: a waiting switch still shows the earlier real one once" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+    const Bindings = app_callbacks.Bindings(SwitchSaveNoticeApp);
+    const v2 = app.agent().session_persistence.v2.?;
+
+    // The turn's pieces are saved, and then the close marks its session, so
+    // the session holds back the turn's cancelled end.
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    try v2.appendProgress(user, .{}, .{});
+    _ = session_adapter.closeOpenTurns();
+    // /new waits for the turn, and a real save failure finished first.
+    app.agent().session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig }) == .committed);
+    var prepared: types.HistoryTurn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } };
+    const failure = try Runtime(SwitchSaveNoticeApp).commitV2HistoryTurn(&app, app.agent(), v2, &prepared, .finished_prompt, 0, true);
+    // A deferred notice goes to the turn's presentation, as the pacer
+    // carries it.
+    if (failure) |held| try std.testing.expect(Bindings.finishPromptPresentation(&app, .{ .save_failure = held }) == .committed);
+    try Runtime(SwitchSaveNoticeApp).settlePendingLiveSessionTransition(&app, app.agent());
+
+    try std.testing.expectEqual(@as(?anyerror, null), failure);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expectEqual(@as(?anyerror, null), app.agent().session_persistence.shutdown_failure);
 }
 
 test "a save failure whose notice no frame painted yet shows once after a switch that starts later" {

@@ -16,6 +16,7 @@ const session_runtime = @import("../session/session.zig");
 const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
+const mcp_call_agent = @import("mcp_call_agent.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 
@@ -65,6 +66,9 @@ pub const Agent = struct {
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
     /// Commands this agent started as monitors; they run in `managed_executions`.
     monitors: monitor.Registry = .{},
+    /// What its commands' `fx mcp call` asks of this agent, which the app builds
+    /// on its own thread. Ended before `managed_executions` stops.
+    mcp_call: mcp_call_agent.McpCallAgent = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,

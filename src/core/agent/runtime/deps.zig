@@ -15,7 +15,7 @@ const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
-const request_recovery = @import("request_recovery.zig");
+const close_latch = @import("../../shared/close_latch.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -353,6 +353,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// The host's flag that says the person cancelled this turn, the one its
+    /// session's cancel mark follows (D108). A close writes no clean record
+    /// for such a turn's request: its mark decides the next launch
+    /// (`tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel). Null on
+    /// hosts that keep no cancel mark.
+    cancel_intent: ?*const std.atomic.Value(bool) = null,
     /// `append_turn_piece` writes to a session log, which keeps the turn
     /// open until its end is written: a failure that ends the turn with no
     /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
@@ -524,7 +530,7 @@ pub const AgentRuntimeDeps = struct {
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
         // No tool starts once a close has saved the turn
         // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
-        request_recovery.RequestRecovery.holdWhileClosing();
+        close_latch.holdWhileClosing("tool_start");
         // No tool acts before the turn's start capture is saved (D98).
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
         if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
@@ -532,6 +538,7 @@ pub const AgentRuntimeDeps = struct {
         var observed_request = request;
         observed_request.observer = self.observer orelse request.observer;
         const result = self.execute_tool_call(self.ctx, observed_request) catch |err| {
+            close_latch.holdToolEnd();
             if (self.observer) |observer| observer.emit(.{ .tool_end = .{
                 .call = request.call,
                 .status = if (err == error.Cancelled) "cancelled" else "failure",
@@ -539,6 +546,10 @@ pub const AgentRuntimeDeps = struct {
             } });
             return err;
         };
+        // Nor is its end saved once the close stopped the process it may
+        // have waited on (`tests/tla/recovery/HeadlessClose.tla`
+        // StoppedToolUnsaved).
+        close_latch.holdToolEnd();
         if (self.observer) |observer| observer.emit(.{ .tool_end = .{
             .call = request.call,
             .output = result.model_output,

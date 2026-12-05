@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("pathing.zig");
@@ -115,10 +116,10 @@ pub const WorkspaceAccess = struct {
         command_line_directories: []const []const u8,
         saved_suppressed: bool,
     ) Error!WorkspaceAccess {
-        var entries: std.ArrayList(Entry) = .empty;
+        var entries: collections.List(Entry) = .empty;
         errdefer entries.deinit(alloc);
         errdefer freeEntries(alloc, entries.items);
-        var saved_sources: std.ArrayList(SavedSource) = .empty;
+        var saved_sources: collections.List(SavedSource) = .empty;
         errdefer saved_sources.deinit(alloc);
         errdefer freeSavedSources(alloc, saved_sources.items);
 
@@ -753,7 +754,7 @@ fn removeIdentity(
 
 fn appendOrMerge(
     alloc: Allocator,
-    entries: *std.ArrayList(Entry),
+    entries: *collections.List(Entry),
     owned_path: []u8,
     saved: bool,
     command_line: bool,

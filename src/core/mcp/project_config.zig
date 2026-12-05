@@ -5,6 +5,7 @@
 //! moved into `McpRuntime`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
@@ -40,6 +41,9 @@ pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
     reject: []const u8,
     approve_all,
+    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
+    /// approved or rejected by itself, which keeps that choice.
+    revoke_all,
     reset,
 };
 
@@ -226,7 +230,8 @@ pub fn renderWorkspaceDiagnostic(
             @tagName(value)
         else
             "value";
-        return alloc.print(
+        return fmt_rt.allocPrint(
+            alloc,
             "{s} server '{s}' field {s} requires environment variable '{s}'; set it or use ${{{s}:-default}}.",
             .{
                 file,
@@ -237,7 +242,8 @@ pub fn renderWorkspaceDiagnostic(
             },
         );
     }
-    if (diagnostic.cause == .ignored_key) return alloc.print(
+    if (diagnostic.cause == .ignored_key) return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' sets \"{s}\", which fx ignores; remove it.",
         .{ file, encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
     );
@@ -245,9 +251,10 @@ pub fn renderWorkspaceDiagnostic(
         const misspelled = diagnostic.misspelled orelse return alloc.dupe(u8, "the profile has a key that looks like a misspelling of its servers key.");
         const words = try misspelledWords(alloc, misspelled);
         defer alloc.free(words);
-        return alloc.print("{s}: {s}.", .{ file, words });
+        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
     }
-    if (diagnostic.cause == .mod_clash) return alloc.print(
+    if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
+        alloc,
         "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
         .{ encoded_server.bytes, diagnostic.mod_list orelse "multiple mods" },
     );
@@ -256,7 +263,8 @@ pub fn renderWorkspaceDiagnostic(
         "the file has both \"mcp\" and \"mcpServers\", and fx reads only \"mcp\"; merge them into one"
     else
         @tagName(diagnostic.cause);
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s} server '{s}' was skipped: {s}.",
         .{ file, encoded_server.bytes, why },
     );
@@ -309,7 +317,7 @@ fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Alloca
     if (diagnostic.mod_name) |mod_name| {
         var encoded_mod = try text_utils.encodeTerminalSafe(alloc, mod_name, 160);
         defer encoded_mod.deinit(alloc);
-        return alloc.print("{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
+        return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
     }
     return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
 }
@@ -392,11 +400,13 @@ pub fn misspelledWords(alloc: Allocator, misspelled: MisspelledKey) Allocator.Er
     var encoded = try text_utils.encodeTerminalSafe(alloc, misspelled.key(), max_misspelled_key_words_bytes);
     defer encoded.deinit(alloc);
     const real = misspelled.real();
-    if (misspelled.cut or encoded.truncated) return alloc.print(
+    if (misspelled.cut or encoded.truncated) return fmt_rt.allocPrint(
+        alloc,
         "the key that starts with \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete that key",
         .{ encoded.bytes, real, real },
     );
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "the key \"{s}\" looks like a misspelling of \"{s}\", so fx doesn't read it. Move its servers into \"{s}\", then delete \"{s}\"",
         .{ encoded.bytes, real, real, encoded.bytes },
     );
@@ -1189,7 +1199,7 @@ pub fn applyAction(
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all => {
+        .approve_all, .revoke_all => {
             try appendNamesExcept(alloc, &approved, current.approved, null);
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
@@ -1199,6 +1209,7 @@ pub fn applyAction(
     const authority_reduced = switch (action) {
         .approve, .approve_all => false,
         .reject => |name| current.enable_all or containsName(current.approved, name),
+        .revoke_all => current.enable_all,
         .reset => current.enable_all or current.approved.len > 0,
     };
     const approved_slice = try approved.toOwnedSlice(alloc);
@@ -1208,7 +1219,7 @@ pub fn applyAction(
         .choices = .{
             .enable_all = switch (action) {
                 .approve_all => true,
-                .reset => false,
+                .revoke_all, .reset => false,
                 else => current.enable_all,
             },
             .approved = approved_slice,
@@ -2696,4 +2707,23 @@ test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name t
     const rendered = try renderWorkspaceDiagnostic(alloc, diag);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
+}
+
+test "revoke_all takes back approve_all and keeps each server's own choice" {
+    const alloc = std.testing.allocator;
+    var approved = [_][]u8{@constCast("docs")};
+    var rejected = [_][]u8{@constCast("other")};
+    const current: ProjectMcpChoices = .{ .enable_all = true, .approved = &approved, .rejected = &rejected };
+    var transition = try applyAction(alloc, current, .revoke_all);
+    defer transition.choices.deinit(alloc);
+    try std.testing.expect(!transition.choices.enable_all);
+    try std.testing.expect(transition.authority_reduced);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
+    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
+    try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
+    try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
+
+    var unchanged = try applyAction(alloc, .{}, .revoke_all);
+    defer unchanged.choices.deinit(alloc);
+    try std.testing.expect(!unchanged.authority_reduced);
 }

@@ -529,6 +529,18 @@ pub fn prepareCredential(
     );
 }
 
+/// `prepareCredential` for a credential the caller already read with
+/// `credentials.resolveForProvider` in `.refresh_if_needed` mode, as ACP's
+/// startup does, so the store is not read a second time. Takes
+/// `resolution.credential`; the caller owns the result.
+pub fn prepareReadCredential(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    resolution: *credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    return prepareResolvedCredential(alloc, provider, io_mod.milliTimestamp(), resolution);
+}
+
 fn prepareResolvedCredential(
     alloc: Allocator,
     provider: model_provider.ProviderId,
@@ -1332,7 +1344,7 @@ pub const RemoteRevocation = union(enum) {
     }
 };
 
-const RemoteRevocationOutcome = struct {
+pub const RemoteRevocationOutcome = struct {
     source: credentials.Source,
     failed: bool,
     /// The failed revocation's tokens are kept, and fx revokes them later.
@@ -1353,14 +1365,15 @@ const RemoteRevocationTask = struct {
     done: std.Io.Event = .unset,
     cancel: std.atomic.Value(bool) = .init(false),
     failed: bool = false,
-    /// Whether `target`'s tokens are kept (`pending_revocation`): a
-    /// confirmed revocation forgets them, and any other end leaves them for a
-    /// later retry.
-    kept: bool,
+    /// This fx's lease on `target`'s tokens, kept to revoke later
+    /// (`pending_revocation`), or null when they are not kept: a confirmed
+    /// revocation forgets them, and any other end leaves them for a later
+    /// retry.
+    kept: ?pending_revocation.Lease,
     quiet: bool = false,
 
     /// Takes ownership of `target` only when the task starts.
-    fn start(transport: oauth_transport.Provider, target: RemoteRevocation, kept: bool, quiet: bool) !*RemoteRevocationTask {
+    fn start(transport: oauth_transport.Provider, target: RemoteRevocation, kept: ?pending_revocation.Lease, quiet: bool) !*RemoteRevocationTask {
         const alloc = std.heap.c_allocator;
         const task = try alloc.create(RemoteRevocationTask);
         errdefer alloc.destroy(task);
@@ -1379,16 +1392,26 @@ const RemoteRevocationTask = struct {
             .google => |token| google_oauth.revokeToken(alloc, transport.provider(), token),
         };
         revoked catch |err| {
-            debug_trace.logf("auth", "remote revocation failed source={t} err={s} kept={}", .{ self.target.source(), @errorName(err), self.kept });
+            debug_trace.logf("auth", "remote revocation failed source={t} err={s} kept={}", .{ self.target.source(), @errorName(err), self.kept != null });
             self.failed = true;
-            if (self.kept and !pending_revocation.retryable(err)) {
-                // A retry could never revoke it, so nothing stays kept.
-                pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
-                self.kept = false;
-            }
+            if (self.kept) |lease| self.keepFailed(alloc, err, lease);
         };
-        if (!self.failed and self.kept) pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
+        if (!self.failed and self.kept != null) pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
         self.done.set(io_mod.getIo());
+    }
+
+    /// The revocation failed with `err`. One that a retry could never send is
+    /// forgotten. Any other stays kept, and its lease goes back, since no
+    /// request sends it now: the next retry, in another fx too, sends it while
+    /// this one stays open. On shutdown's cancel, the lease ends with this fx.
+    fn keepFailed(self: *RemoteRevocationTask, alloc: Allocator, err: anyerror, lease: pending_revocation.Lease) void {
+        if (!pending_revocation.retryable(err)) {
+            pending_revocation.forget(alloc, self.target.keptSource(), self.target.refreshToken());
+            self.kept = null;
+            return;
+        }
+        if (self.cancel.load(.acquire)) return;
+        pending_revocation.release(alloc, self.target.keptSource(), self.target.refreshToken(), lease);
     }
 
     /// Awaits the task, releases it, and returns its outcome.
@@ -1397,7 +1420,7 @@ const RemoteRevocationTask = struct {
         const outcome: RemoteRevocationOutcome = .{
             .source = self.target.source(),
             .failed = self.failed,
-            .retry_kept = self.failed and self.kept,
+            .retry_kept = self.failed and self.kept != null,
             .quiet = self.quiet,
         };
         self.target.deinit();
@@ -1408,11 +1431,21 @@ const RemoteRevocationTask = struct {
 
 /// Revokes, on a worker, the sign-outs that earlier logouts kept because their
 /// provider did not confirm them (`pending_revocation`). The TUI starts one at
-/// launch, and shutdown cancels it: what it did not revoke stays kept.
+/// launch, and shutdown cancels it: what it did not revoke stays kept, and so
+/// does what it found dropped and the TUI did not tell yet.
 const KeptSignOutRetryTask = struct {
     transport: oauth_transport.Provider,
     future: std.Io.Future(void) = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
+    /// Sign-outs of every source that were dropped before fx could revoke
+    /// them, set by the worker when it ends and taken once by the main
+    /// thread (`takeDropped`).
+    dropped: std.atomic.Value(u32) = .init(0),
+    /// Each source's outcome, in `sources` order. The worker writes them
+    /// before it ends, and `stop` reads them after it joins the worker.
+    outcomes: [sources.len]pending_revocation.RetryOutcome = @splat(.{}),
+
+    const sources = [_]pending_revocation.Source{ .codex, .grok, .google, .fx_login, .mcp };
 
     fn start(transport: oauth_transport.Provider) !*KeptSignOutRetryTask {
         const alloc = std.heap.c_allocator;
@@ -1426,26 +1459,64 @@ const KeptSignOutRetryTask = struct {
     fn workerMain(self: *KeptSignOutRetryTask) void {
         const alloc = std.heap.c_allocator;
         var transport: oauth_transport.Cancellable = .{ .inner = self.transport, .cancel_flag = &self.cancel };
-        const codex = chatgpt_oauth.retryKeptSignOuts(alloc, transport.provider(), null);
-        const grok = grok_oauth.retryKeptSignOuts(alloc, transport.provider(), null);
-        const google = google_oauth.retryKeptSignOuts(alloc, transport.provider(), null);
-        const fx_login = login_flow.retryKeptSignOuts(alloc, transport.provider(), null);
-        const mcp: pending_revocation.RetryOutcome = if (io_mod.homeDir()) |home| mcp_kept_sign_outs.retry(alloc, home, transport.provider(), null) else .{};
-        const failed = codex.failed or grok.failed or google.failed or fx_login.failed or mcp.failed;
-        if (codex.revoked + grok.revoked + google.revoked + fx_login.revoked + mcp.revoked == 0 and !failed) return;
-        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={}", .{
-            codex.revoked,
-            grok.revoked,
-            google.revoked,
-            fx_login.revoked,
-            mcp.revoked,
+        for (sources, &self.outcomes) |source, *outcome| {
+            // A quit ends the retry here: the sources it did not reach keep
+            // their records, with what they dropped, for the next start.
+            if (self.cancel.load(.seq_cst)) break;
+            outcome.* = retrySource(alloc, source, transport.provider());
+        }
+        var revoked: usize = 0;
+        var failed = false;
+        var dropped: u32 = 0;
+        for (self.outcomes) |outcome| {
+            revoked += outcome.revoked;
+            failed = failed or outcome.failed;
+            dropped +|= outcome.dropped;
+        }
+        self.dropped.store(dropped, .release);
+        if (revoked == 0 and !failed and dropped == 0) return;
+        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={} dropped={d}", .{
+            self.outcomes[0].revoked,
+            self.outcomes[1].revoked,
+            self.outcomes[2].revoked,
+            self.outcomes[3].revoked,
+            self.outcomes[4].revoked,
             failed,
+            dropped,
         });
+    }
+
+    fn retrySource(alloc: Allocator, source: pending_revocation.Source, transport: oauth_transport.Provider) pending_revocation.RetryOutcome {
+        return switch (source) {
+            .codex => chatgpt_oauth.retryKeptSignOuts(alloc, transport, null),
+            .grok => grok_oauth.retryKeptSignOuts(alloc, transport, null),
+            .google => google_oauth.retryKeptSignOuts(alloc, transport, null),
+            .fx_login => login_flow.retryKeptSignOuts(alloc, transport, null),
+            .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.retry(alloc, home, transport, null) else .{},
+        };
+    }
+
+    /// The sign-outs the worker found dropped, once: 0 before it ends and
+    /// after the first call.
+    fn takeDropped(self: *KeptSignOutRetryTask) u32 {
+        return self.dropped.swap(0, .acq_rel);
     }
 
     fn stop(self: *KeptSignOutRetryTask) void {
         self.cancel.store(true, .seq_cst);
         self.future.await(io_mod.getIo());
+        // The retry took these counts from their records; the TUI quit
+        // before it told them, so they go back for the next retry to tell.
+        if (self.takeDropped() != 0) {
+            const alloc = std.heap.c_allocator;
+            for (sources, self.outcomes) |source, outcome| {
+                if (outcome.dropped == 0) continue;
+                switch (source) {
+                    .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.restoreDropped(alloc, home, outcome.dropped),
+                    else => pending_revocation.restoreDropped(alloc, source, outcome.dropped),
+                }
+            }
+        }
         std.heap.c_allocator.destroy(self);
     }
 };
@@ -2716,7 +2787,7 @@ pub fn loadStatusSnapshotForProvider(
         error.OutOfMemory => return err,
         // The store could not be interrogated, so its contents are unknown rather than absent.
         else => blk: {
-            debug_trace.logf("auth", "status snapshot failed step=resolve err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "status snapshot failed step=resolve err={t}", .{err});
             break :blk credentials.Resolution{ .stored_key_status = .unavailable };
         },
     };
@@ -3012,7 +3083,7 @@ pub const Runtime = struct {
                 };
             }
             if (!task.done.isSet()) {
-                debug_trace.logf("auth", "remote revocation dropped reason=shutdown source={t} kept={}", .{ task.target.source(), task.kept });
+                debug_trace.logf("auth", "remote revocation dropped reason=shutdown source={t} kept={}", .{ task.target.source(), task.kept != null });
                 task.cancel.store(true, .seq_cst);
             }
             _ = task.finish();
@@ -4215,8 +4286,9 @@ pub const Runtime = struct {
         return cancelled;
     }
 
-    /// Revokes the tokens of a sign-in that a cancel dropped after its
-    /// provider granted them, quietly, since the person did not ask for it.
+    /// Revokes the tokens of a sign-in that a cancel or a failed completion
+    /// dropped after its provider granted them, quietly, since the person did
+    /// not ask for it.
     /// The tokens are kept first (`pending_revocation`), so a revocation
     /// that does not finish now runs again at the next start.
     fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: enum { now, keep_only }) void {
@@ -4225,15 +4297,20 @@ pub const Runtime = struct {
         if (comptime host_target.is_wasm) return;
         const source = self.sign_in_source;
         const target = (RemoteRevocation.ofDiscardedSignIn(source, discarded) catch null) orelse {
-            debug_trace.logf("auth", "cancelled sign-in tokens not revoked source={t} reason=unrevocable", .{source});
+            debug_trace.logf("auth", "dropped sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
         };
-        const kept = pending_revocation.keep(alloc, target.keptSource(), target.keptTokens());
-        debug_trace.logf("auth", "cancelled sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
+        // Only a revocation that starts now holds the kept tokens with a lease.
         switch (when) {
-            // Releases `target` itself when the worker cannot start.
-            .now => _ = self.startRemoteRevocation(target, kept, true),
+            .now => {
+                const kept = pending_revocation.keep(alloc, target.keptSource(), target.keptTokens());
+                debug_trace.logf("auth", "dropped sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept != null, when });
+                // Releases `target` itself when the worker cannot start.
+                _ = self.startRemoteRevocation(target, kept, true);
+            },
             .keep_only => {
+                const kept = pending_revocation.keepUnleased(alloc, target.keptSource(), target.keptTokens());
+                debug_trace.logf("auth", "dropped sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
                 var owned = target;
                 owned.deinit();
             },
@@ -4432,13 +4509,14 @@ pub const Runtime = struct {
 
     /// Revokes a signed-out session's tokens on a worker and takes ownership
     /// of `target`. Returns false, after releasing `target`, when the worker
-    /// cannot start; the revocation then did not happen. `kept` says whether
-    /// `target`'s tokens are kept to revoke later (`pending_revocation`).
-    pub fn beginRemoteRevocation(self: *Self, target: RemoteRevocation, kept: bool) bool {
+    /// cannot start; the revocation then did not happen. `kept` is this fx's
+    /// lease on `target`'s tokens, kept to revoke later
+    /// (`pending_revocation`), or null when they are not kept.
+    pub fn beginRemoteRevocation(self: *Self, target: RemoteRevocation, kept: ?pending_revocation.Lease) bool {
         return self.startRemoteRevocation(target, kept, false);
     }
 
-    fn startRemoteRevocation(self: *Self, target: RemoteRevocation, kept: bool, quiet: bool) bool {
+    fn startRemoteRevocation(self: *Self, target: RemoteRevocation, kept: ?pending_revocation.Lease, quiet: bool) bool {
         var owned = target;
         if (comptime builtin.single_threaded) {
             owned.deinit();
@@ -4467,6 +4545,13 @@ pub const Runtime = struct {
             debug_trace.logf("auth", "kept sign-out retry unavailable err={s}", .{@errorName(err)});
             break :blk null;
         };
+    }
+
+    /// How many kept sign-outs the start retry found dropped before fx could
+    /// revoke them, once; 0 until that retry ends.
+    pub fn takeKeptSignOutsDropped(self: *Self) u32 {
+        const task = self.kept_sign_out_retry_task orelse return 0;
+        return task.takeDropped();
     }
 
     /// Returns one finished revocation's outcome, or null when none finished.
@@ -7100,6 +7185,30 @@ test "manual code visibility preserves a draft across Tab toggles and clears it 
     try std.testing.expectEqual(@as(usize, 0), runtime.pickerView().sign_in_code_mask_count);
 }
 
+test "a dropped sign-in becomes the revocation its sign-in source needs" {
+    const alloc = std.testing.allocator;
+    var discarded = try login_flow.DiscardedSignIn.copy(alloc, "access", "refresh", "https://vercel.test", "client");
+    defer discarded.deinit(alloc);
+    for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription, .google_subscription }) |source| {
+        var target = (try RemoteRevocation.ofDiscardedSignIn(source, discarded)).?;
+        defer target.deinit();
+        try std.testing.expectEqual(source, target.source());
+        try std.testing.expectEqualStrings("refresh", target.refreshToken());
+        try std.testing.expectEqualStrings("refresh", target.keptTokens().refresh_token);
+    }
+    var fx_login = (try RemoteRevocation.ofDiscardedSignIn(.fx_login, discarded)).?;
+    defer fx_login.deinit();
+    const kept = fx_login.keptTokens();
+    try std.testing.expectEqualStrings("access", kept.access_token);
+    try std.testing.expectEqualStrings("https://vercel.test", kept.issuer);
+    try std.testing.expectEqualStrings("client", kept.client_id);
+    // A source fx cannot revoke, and tokens without a refresh token, give none.
+    try std.testing.expect((try RemoteRevocation.ofDiscardedSignIn(.ai_gateway_api_key, discarded)) == null);
+    var without_refresh = try login_flow.DiscardedSignIn.copy(alloc, "access", null, "https://vercel.test", "client");
+    defer without_refresh.deinit(alloc);
+    try std.testing.expect((try RemoteRevocation.ofDiscardedSignIn(.fx_login, without_refresh)) == null);
+}
+
 test "fx exit during a sign-in keeps its granted tokens, and the next start revokes them" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7128,18 +7237,8 @@ test "fx exit during a sign-in keeps its granted tokens, and the next start revo
     }
     try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"granted-refresh"});
 
-    // The next start is another process, so the exited fx's lease no longer
-    // holds the sign-out back.
-    var fx_dir = try tmp.dir.openDir(io_mod.getIo(), ".fx", .{});
-    defer fx_dir.close(io_mod.getIo());
-    const record = try fx_dir.readFileAlloc(io_mod.getIo(), "auth-revocations.json", alloc, .limited(64 * 1024));
-    defer alloc.free(record);
-    const lease_start = std.mem.find(u8, record, ",\"sender_pid\"") orelse return error.TestExpectedLease;
-    const lease_end = lease_start + (std.mem.findScalar(u8, record[lease_start..], '}') orelse return error.TestExpectedLease);
-    const unleased = try std.mem.concat(alloc, u8, &.{ record[0..lease_start], record[lease_end..] });
-    defer alloc.free(unleased);
-    try fx_dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth-revocations.json", .data = unleased });
-
+    // Nothing sends it now, so no lease holds it back: a retry, as the next
+    // start runs, sends it at once.
     const Issuer = struct {
         revoked: std.ArrayList([]u8) = .empty,
         fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
@@ -7215,7 +7314,7 @@ test "auth runtime revokes a signed-out Grok session on a worker" {
         defer runtime.deinit(std.testing.allocator);
 
         const token = try std.heap.c_allocator.dupe(u8, "grok-refresh-token");
-        try std.testing.expect(runtime.beginRemoteRevocation(.{ .grok = token }, false));
+        try std.testing.expect(runtime.beginRemoteRevocation(.{ .grok = token }, null));
         const outcome = while (true) {
             if (runtime.takeRemoteRevocation()) |finished| break finished;
             std.Thread.yield() catch {};
@@ -7233,10 +7332,50 @@ test "auth runtime shutdown waits for a remote revocation in flight" {
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
 
     const token = try std.heap.c_allocator.dupe(u8, "grok-refresh-token");
-    try std.testing.expect(runtime.beginRemoteRevocation(.{ .grok = token }, false));
+    try std.testing.expect(runtime.beginRemoteRevocation(.{ .grok = token }, null));
     runtime.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), transport.calls.load(.seq_cst));
+}
+
+test "a refused revocation on a worker gives its lease back, so a retry while the TUI stays open sends it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // As `/logout` keeps the Grok token, leased to this fx, then revokes it
+    // on a worker, which the issuer refuses for now.
+    const kept = pending_revocation.keep(alloc, .grok, .{ .refresh_token = "grok-refused" }).?;
+    var refusing: RevocationTestTransport = .{ .accept = false };
+    var runtime: Runtime = .{ .oauth_transport = refusing.provider() };
+    defer runtime.deinit(alloc);
+    const token = try std.heap.c_allocator.dupe(u8, "grok-refused");
+    try std.testing.expect(runtime.beginRemoteRevocation(.{ .grok = token }, kept));
+    const outcome = while (true) {
+        if (runtime.takeRemoteRevocation()) |finished| break finished;
+        // A yield that fails only makes the loop look again sooner.
+        std.Thread.yield() catch {};
+    };
+    try std.testing.expect(outcome.failed);
+    try std.testing.expect(outcome.retry_kept);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{"grok-refused"});
+
+    // The runtime stays open. A retry, as another fx's `fx login grok` runs,
+    // finds no live lease on it and sends it.
+    var accepting: RevocationTestTransport = .{ .accept = true };
+    const retried = grok_oauth.retryKeptSignOuts(alloc, accepting.provider(), null);
+    try std.testing.expectEqual(@as(usize, 1), retried.revoked);
+    try std.testing.expectEqual(@as(usize, 1), accepting.calls.load(.seq_cst));
+    try pending_revocation.expectKept(pending_revocation.Place.of(.grok), &.{});
 }
 
 /// Answers discovery, then holds the token request until the test releases
@@ -7551,4 +7690,13 @@ test "auth provider stage lists Vercel, Google, Codex, then Grok" {
     for (expected, 0..) |id, index| {
         try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
     }
+}
+
+test "the start retry hands its dropped sign-out count to the main thread once" {
+    // Never started: the worker would retry the real profile's sign-outs.
+    var task: KeptSignOutRetryTask = .{ .transport = undefined };
+    try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
+    task.dropped.store(3, .release);
+    try std.testing.expectEqual(@as(u32, 3), task.takeDropped());
+    try std.testing.expectEqual(@as(u32, 0), task.takeDropped());
 }
