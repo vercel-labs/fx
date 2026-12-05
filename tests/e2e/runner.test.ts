@@ -1559,6 +1559,45 @@ describe("remote setup over ACP: destination defaults, copy question, and consen
     });
   }, TIMEOUT * 3);
 
+  test("a user check answered 503 once is sent again, and the command runs remote", async () => {
+    await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
+      setup.api.faults.setupStatus = { user: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo after-retry", runner: "remote" }),
+        async (fixture) => {
+          const run = await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(run.elicitations).toHaveLength(1);
+          const users = setup.api.log.filter((entry) => entry.route === "user");
+          expect(users.map((entry) => entry.status).slice(0, 2)).toEqual([503, 200]);
+          const texts = toolTexts(fixture.gateway);
+          expect(texts).not.toContain("remote setup failed");
+          expect(texts).toContain("after-retry");
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
+  test("a create of fx-sandbox answered 503 is sent once and refused, and nothing runs", async () => {
+    await withSetup({ teams: [fakeTeam] }, async (setup) => {
+      setup.api.faults.setupStatus = { createProject: 503 };
+      await withSandboxFixture(
+        shellCall({ command: "echo never", runner: "remote" }),
+        async (fixture) => {
+          await acpRun(fixture, ["Run it."], answerCopy("Yes"));
+          expect(setup.api.log.filter((entry) => entry.route === "createProject")).toHaveLength(1);
+          expect(toolTexts(fixture.gateway)).toContain("could not create project `fx-sandbox` (HTTP 503)");
+          expect(execEvents(fixture)).toEqual([]);
+        },
+        NO_REMOTE,
+        true,
+        setup,
+      );
+    });
+  }, TIMEOUT * 3);
+
   test("consent in repo A asks again in repo B, and a destination change asks again", async () => {
     await withSetup({ teams: [teamWithSandbox(fakeTeam), teamWithSandbox(fakeSecondTeam)] }, async (setup) => {
       await withSandboxFixture(

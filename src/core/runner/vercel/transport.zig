@@ -113,7 +113,8 @@ pub fn request(
     return requestWithin(alloc, cancel_flag, base, real, trace, call, request_deadline_ms);
 }
 
-fn requestWithin(
+/// `request` with its own deadline, for a send that gets only what is left of a budget.
+pub fn requestWithin(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     base: BaseUrl,
