@@ -7,41 +7,14 @@
 const std = @import("std");
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
+const records = @import("../../libfx/lib.zig").trace_sink;
 
 pub const ring_capacity = 16;
 const max_model_bytes = 96;
 const max_tool_bytes = 64;
 
-pub const Action = enum {
-    ran_complete_calls,
-    asked_smaller_steps,
-    /// The reply was cut before any tool call; the model goes on from its text.
-    continued_text,
-    /// The reply was cut before any text or tool call; the model takes a
-    /// smaller step.
-    asked_to_act,
-    ended_turn,
-};
-
-/// What the caller reports. Strings are copied, and cut on a UTF-8 boundary.
-pub const Record = struct {
-    model: []const u8,
-    subagent_id: u64 = 0,
-    turn_id: u64,
-    step_id: u64,
-    /// The limit the request asked for, or null when fx sent none.
-    output_limit: ?u32,
-    /// The limit fx raised the rest of the turn to, if it did.
-    raised_to: ?u32,
-    output_tokens: ?u64,
-    complete_calls: usize,
-    cut_calls: usize,
-    /// Cut replies in a row, this one included.
-    in_a_row: usize,
-    /// The tool the first cut call named.
-    cut_tool: ?[]const u8,
-    action: Action,
-};
+pub const Action = records.OutputLimitAction;
+pub const Record = records.OutputLimitRecord;
 
 pub const Stop = struct {
     sequence: u64 = 0,

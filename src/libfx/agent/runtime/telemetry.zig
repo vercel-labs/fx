@@ -3,17 +3,17 @@ const model_capabilities = @import("../../../core/config/model_capabilities.zig"
 const types = @import("shared").types;
 const token_estimate = @import("shared").token_estimate;
 const debug_trace = @import("shared").debug_trace;
-const diagnostics = @import("../../../core/workspace/diagnostics.zig");
+const trace_records = @import("trace_records.zig");
+const trace_testing = @import("trace_records_testing.zig");
 const io_mod = @import("shared").io;
 const testing_allocator = @import("shared").testing_allocator;
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
-const network_metrics = @import("../../../core/workspace/network_metrics.zig");
 const configured_provider = @import("../../../core/config/configured_provider.zig");
 
 comptime {
     // A custom connection's id is never cut in the trace.
-    std.debug.assert(network_metrics.max_provider_len >= configured_provider.max_id_bytes);
+    std.debug.assert(trace_records.max_provider_len >= configured_provider.max_id_bytes);
 }
 
 const Allocator = std.mem.Allocator;
@@ -81,7 +81,7 @@ pub fn recordGatewayCallMetricWithDiagnostics(
 ) void {
     const now_ms = io_mod.milliTimestamp();
     const elapsed = if (now_ms > started_at_ms) now_ms - started_at_ms else 0;
-    var call: diagnostics.NetworkCall = .{
+    var call: trace_records.NetworkCall = .{
         .started_at_ms = started_at_ms,
         .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
         .status = status,
@@ -106,7 +106,7 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     call.cache_read_tokens = facts.cache_read_tokens;
     call.cache_write_tokens = facts.cache_write_tokens;
     call.first_output_ms = facts.first_output_ms;
-    diagnostics.recordNetworkCall(call);
+    trace_records.recordNetworkCall(call);
 }
 
 pub const TurnSummaryAccumulator = struct {
@@ -385,15 +385,15 @@ pub fn toolExecutionResultKind(result: ToolExecutionResult) []const u8 {
 }
 
 test "gateway call metrics retain provider terminal stop reason" {
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
 
     recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop", .{}, .{});
     recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 2, 0, "", "length", .{}, .{});
     recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish", .{}, .{});
 
-    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
-    const count = diagnostics.snapshotNetworkCalls(&calls);
+    const calls = trace_testing.networkCalls();
+    const count = calls.len;
     try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expectEqualStrings("stop", calls[0].terminalStopReason());
     try std.testing.expectEqualStrings("length", calls[1].terminalStopReason());

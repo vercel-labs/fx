@@ -52,6 +52,9 @@ pub const workspace = @import("workspace/workspace.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
+/// The `/trace` records the engine writes, and the process-wide sink a host
+/// installs once for them.
+pub const trace_sink = @import("agent/agent.zig").runtime_trace_records;
 pub const io_mod = @import("shared").io;
 pub const http_config = @import("mcp/mcp.zig").http_config;
 pub const openai_codex = @import("../gateway/openai_codex.zig");

@@ -27,7 +27,8 @@ const turn_event = @import("../turn_event.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 const context_limits = @import("../../../../core/config/context_limits.zig");
 const vision_executor = @import("../vision_executor.zig");
-const diagnostics = @import("../../../../core/workspace/diagnostics.zig");
+const trace_records = @import("../trace_records.zig");
+const trace_testing = @import("../trace_records_testing.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
 const model_tool_schema = @import("../../../tools/tools.zig").model_tool_schema;
@@ -6461,8 +6462,8 @@ fn runFakeSubagentPrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fi
 }
 
 test "a subagent turn is recorded for the trace with its session, model, prompt, and outcome" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{ .{ .content = "done" }, .{ .content = "main done" } };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -6475,23 +6476,23 @@ test "a subagent turn is recorded for the trace with its session, model, prompt,
     // A main turn is not a subagent turn, so it is not recorded.
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    var turns: [diagnostics.subagent_turn_capacity]diagnostics.SubagentTurn = undefined;
-    const n = diagnostics.snapshotSubagentTurns(&turns);
-    try std.testing.expectEqual(@as(usize, 1), n);
-    try std.testing.expectEqual(@as(u64, 1), diagnostics.subagentTurnTotal());
-    const turn = &turns[0];
+    const starts = trace_testing.turnStarts();
+    const ends = trace_testing.turnEnds();
+    try std.testing.expectEqual(@as(usize, 1), starts.len);
+    try std.testing.expectEqual(@as(usize, 1), ends.len);
+    const turn = &starts[0];
     try std.testing.expect(turn.subagent_id != 0);
-    try std.testing.expectEqualStrings("child-trace", turn.sessionId());
-    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", turn.model());
-    try std.testing.expectEqualStrings("user prompt", turn.prompt());
-    try std.testing.expectEqualStrings("completed", turn.outcome());
+    try std.testing.expectEqualStrings("child-trace", turn.session_id.get());
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", turn.model.get());
+    try std.testing.expectEqualStrings("user prompt", turn.prompt.get());
     try std.testing.expect(turn.started_at_ms > 0);
-    try std.testing.expect(turn.ended_at_ms >= turn.started_at_ms);
+    try std.testing.expectEqual(turn.subagent_id, ends[0].subagent_id);
+    try std.testing.expectEqualStrings("completed", ends[0].outcome.get());
 }
 
 test "a subagent turn whose request is rejected is recorded with how it ended" {
-    diagnostics.resetSession();
-    defer diagnostics.resetSession();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"rejected\"}}" }};
     var gateway = FakeGateway.init(alloc, &completions);
@@ -6502,12 +6503,13 @@ test "a subagent turn whose request is rejected is recorded with how it ended" {
 
     runFakeSubagentPrompt(&gateway, &hooks, &fixture, "child-rejected") catch {};
 
-    var turns: [diagnostics.subagent_turn_capacity]diagnostics.SubagentTurn = undefined;
-    const n = diagnostics.snapshotSubagentTurns(&turns);
-    try std.testing.expectEqual(@as(usize, 1), n);
-    try std.testing.expectEqualStrings("child-rejected", turns[0].sessionId());
-    try std.testing.expectEqualStrings("failed", turns[0].outcome());
-    try std.testing.expect(turns[0].ended_at_ms != 0);
+    const starts = trace_testing.turnStarts();
+    const ends = trace_testing.turnEnds();
+    try std.testing.expectEqual(@as(usize, 1), starts.len);
+    try std.testing.expectEqualStrings("child-rejected", starts[0].session_id.get());
+    try std.testing.expectEqual(@as(usize, 1), ends.len);
+    try std.testing.expectEqual(starts[0].subagent_id, ends[0].subagent_id);
+    try std.testing.expectEqualStrings("failed", ends[0].outcome.get());
 }
 
 test "processQueuedPrompt estimates raw reasoning and content independently of chunk boundaries" {
@@ -10937,6 +10939,8 @@ test "processQueuedPrompt saves the turn as failed when the prompt saved before 
 }
 
 test "processQueuedPrompt saves the turn as failed when an image the model cannot take ends it before any request" {
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
     // The image save opens the turn on disk, then the model's image support
@@ -10952,6 +10956,14 @@ test "processQueuedPrompt saves the turn as failed when an image the model canno
     job.images = &images;
 
     try std.testing.expectError(error.ModelImageCapabilityUnavailable, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+    // The image gate's catalog event reaches the host's sink with the bytes
+    // `/trace` shows.
+    const events = trace_testing.catalogEvents();
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqual(trace_records.ModelCatalogKind.image_gate, events[0].kind);
+    try std.testing.expect(events[0].failed);
+    try std.testing.expect(!events[0].cut);
+    try std.testing.expectEqualStrings("model=anthropic/claude-opus-4.6 image_support=unknown err=ModelImageCapabilityUnavailable", events[0].detail.get());
     try std.testing.expectEqual(@as(usize, 1), hooks.prompt_image_saves);
     try std.testing.expectEqual(@as(usize, 0), gateway.request_models.items.len);
     try expectOneFailedTurn(&hooks);
@@ -12898,8 +12910,8 @@ test "a question a length-cut reply finished runs, and the calls after it start 
 
 test "processQueuedPrompt asks the model to act after replies cut before any text, with no silent-tool summary" {
     const alloc = std.testing.allocator;
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     const call_one = [_]ToolCall{toolCall("call_1", "read_file", "{\"path\":\"a\"}")};
     const call_two = [_]ToolCall{toolCall("call_2", "read_file", "{\"path\":\"b\"}")};
     const completions = [_]FakeCompletion{
@@ -12931,9 +12943,9 @@ test "processQueuedPrompt asks the model to act after replies cut before any tex
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     try std.testing.expectEqual(@as(usize, 1), hooks.finalization_count);
     try std.testing.expectEqualStrings("Finished after thinking less", hooks.finish_assistant_text.?);
-    var stops: [2]diagnostics.OutputLimitStop = undefined;
-    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotOutputLimitStops(&stops));
-    try std.testing.expectEqual(diagnostics.OutputLimitAction.asked_to_act, stops[0].action);
+    const stops = trace_testing.outputLimitStops();
+    try std.testing.expectEqual(@as(usize, 2), stops.len);
+    try std.testing.expectEqual(trace_records.OutputLimitAction.asked_to_act, stops[0].record.action);
 }
 
 test "processQueuedPrompt non-ok gateway response trims and clips HTTP detail" {
@@ -12959,8 +12971,8 @@ test "processQueuedPrompt non-ok gateway response trims and clips HTTP detail" {
 
 test "processQueuedPrompt non-ok gateway response records schema diagnostics" {
     const alloc = std.testing.allocator;
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
 
     const detail =
         \\{"error":{"message":"Invalid input: expected string, received array","param":["prompt",0,"content"]}}
@@ -12979,8 +12991,8 @@ test "processQueuedPrompt non-ok gateway response records schema diagnostics" {
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
-    const count = diagnostics.snapshotNetworkCalls(&calls);
+    const calls = trace_testing.networkCalls();
+    const count = calls.len;
     try std.testing.expect(count > 0);
     const call = calls[count - 1];
     try std.testing.expectEqual(@as(u16, 400), call.status);
@@ -13340,8 +13352,8 @@ test "processQueuedPrompt does not refresh or retry non-refreshable credential s
 
 test "processQueuedPrompt runs a cut reply's complete calls and tells the model what was cut" {
     const alloc = std.testing.allocator;
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     const complete = [_]ToolCall{
         toolCall("call_read_a", "read_file", "{\"path\":\"a\"}"),
         toolCall("call_read_b", "read_file", "{\"path\":\"b\"}"),
@@ -13378,11 +13390,11 @@ test "processQueuedPrompt runs a cut reply's complete calls and tells the model 
     try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings("Finished in smaller steps", hooks.finish_assistant_text.?);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
-    var stops: [1]diagnostics.OutputLimitStop = undefined;
-    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotOutputLimitStops(&stops));
+    const stops = trace_testing.outputLimitStops();
+    try std.testing.expectEqual(@as(usize, 1), stops.len);
     try std.testing.expectEqualStrings("edit_file", stops[0].cutTool().?);
-    try std.testing.expectEqual(@as(u32, 2), stops[0].complete_calls);
-    try std.testing.expectEqual(@as(u32, 1), stops[0].cut_calls);
+    try std.testing.expectEqual(@as(usize, 2), stops[0].record.complete_calls);
+    try std.testing.expectEqual(@as(usize, 1), stops[0].record.cut_calls);
 }
 
 test "processQueuedPrompt asks again in smaller steps after a reply holding only a cut-off call and never runs the call" {

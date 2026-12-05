@@ -15,6 +15,7 @@ const output_limit_metrics = @import("output_limit_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("shared").io;
 const os_errors = @import("shared").os_errors;
+const trace_sink = @import("../../libfx/lib.zig").trace_sink;
 
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;
@@ -258,3 +259,17 @@ pub fn resetSession() void {
 pub fn resetForTest() void {
     resetSession();
 }
+
+fn recordFormattedModelCatalogEvent(failed: bool, kind: model_catalog_metrics.Kind, detail: []const u8, cut: bool) void {
+    model_catalog_metrics.recordFormatted(kind, failed, detail, cut);
+}
+
+/// The engine's `/trace` records land in these rings. fx's host installs it
+/// once, before any model call (`trace_sink.install` in src/main.zig).
+pub const sink = trace_sink.Sink{
+    .network_call = recordNetworkCall,
+    .subagent_turn_start = recordSubagentTurnStart,
+    .subagent_turn_end = recordSubagentTurnEnd,
+    .model_catalog_event = recordFormattedModelCatalogEvent,
+    .output_limit_stop = recordOutputLimitStop,
+};

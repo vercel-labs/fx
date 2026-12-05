@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cache_warming = @import("cache_warming.zig");
 const gateway_step = @import("gateway_step.zig");
+const trace_testing = @import("trace_records_testing.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const credentials = @import("../../../core/auth/credentials.zig");
 const types = @import("shared").types;
@@ -718,6 +719,8 @@ fn warmerSettled(warmer: *Warmer) bool {
 }
 
 test "a due ping resends the exact request with a one-token reply and keeps its usage" {
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     var fake: FakeProvider = .{};
     defer fake.deinit();
     const warmer = try armedForTest(&fake);
@@ -732,6 +735,11 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     , fake.bodies.items[0]);
     try testing.expectEqualStrings("anthropic/claude-opus-5.5", fake.models.items[0]);
     try testing.expectEqualStrings("s1", fake.session_ids.items[0].?);
+    // The ping is a model call outside any turn, and its network record
+    // reaches the host's sink too.
+    const calls = trace_testing.networkCalls();
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("anthropic/claude-opus-5.5", calls[0].model());
     try testing.expectEqual(@as(?u32, 1), fake.max_output_tokens);
     try testing.expectEqual(@as(usize, 1), fake.retry_count);
     // A ping on a conversation of several hundred thousand tokens can take

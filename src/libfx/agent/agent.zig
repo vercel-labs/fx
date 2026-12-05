@@ -45,6 +45,7 @@ pub const runtime_tool_admission = @import("runtime/tool_admission.zig");
 pub const runtime_tool_batch = @import("runtime/tool_batch.zig");
 pub const runtime_tool_contracts = @import("runtime/tool_contracts.zig");
 pub const runtime_tool_presentation = @import("runtime/tool_presentation.zig");
+pub const runtime_trace_records = @import("runtime/trace_records.zig");
 pub const runtime_turn_event = @import("runtime/turn_event.zig");
 pub const runtime_user_hooks = @import("runtime/user_hooks.zig");
 pub const runtime_vision_contracts = @import("runtime/vision_contracts.zig");

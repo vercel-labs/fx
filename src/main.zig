@@ -76,6 +76,8 @@ const app_commands = @import("core/app/app_commands.zig");
 const trace_report = @import("core/app/trace_report.zig");
 const change_tracker_mod = @import("core/workspace/change_tracker.zig");
 const context_contract = @import("libfx/lib.zig").workspace.context_contract;
+const trace_sink = @import("libfx/lib.zig").trace_sink;
+const diagnostics = @import("core/workspace/diagnostics.zig");
 const statusline_identity = @import("core/workspace/statusline_identity.zig");
 const collections = @import("shared").collections;
 const agent_steps = @import("core/config/agent_steps.zig");
@@ -4353,6 +4355,7 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
     }
     io_mod.setIo(init.io);
     io_mod.setEnvironMap(init.environ_map);
+    installTraceSink();
     const alloc = std.heap.c_allocator;
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args.deinit();
@@ -4394,7 +4397,15 @@ pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char)
     return 0;
 }
 
+/// The engine's `/trace` records reach `/trace`'s rings. Process-wide, as
+/// `debug_trace` is, so each entry installs it first, before any thread that
+/// can make a model call starts.
+fn installTraceSink() void {
+    _ = trace_sink.install(&diagnostics.sink);
+}
+
 fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !void {
+    installTraceSink();
     // Before any mode reads the environment or starts a program, so none inherits the terminal's token.
     ui_program_resume.takeToken(c_envp);
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);

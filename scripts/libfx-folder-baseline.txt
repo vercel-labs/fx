@@ -24,8 +24,6 @@ src/libfx/agent/runtime/execution_memory.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/gateway_step.zig -> src/core/config/context_limits.zig
 src/libfx/agent/runtime/gateway_step.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/runtime/gateway_step.zig -> src/core/images/image_route.zig
-src/libfx/agent/runtime/gateway_step.zig -> src/core/workspace/diagnostics.zig
-src/libfx/agent/runtime/gateway_step.zig -> src/core/workspace/network_metrics.zig
 src/libfx/agent/runtime/image_provider.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/journal.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/lifecycle.zig -> src/core/hooks_host/hooks_host.zig
@@ -45,7 +43,6 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_attachments.zi
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/output/compaction_activity.zig
-src/libfx/agent/runtime/orchestrator.zig -> src/core/workspace/diagnostics.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/permissions/auto_classifier.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/permissions/auto_classifier_context.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/host/tools/file_mutation_contract.zig
@@ -57,8 +54,6 @@ src/libfx/agent/runtime/request_image_budget.zig -> src/core/images/image_data.z
 src/libfx/agent/runtime/request_recovery.zig -> src/core/config/configured_provider.zig
 src/libfx/agent/runtime/telemetry.zig -> src/core/config/configured_provider.zig
 src/libfx/agent/runtime/telemetry.zig -> src/core/config/model_capabilities.zig
-src/libfx/agent/runtime/telemetry.zig -> src/core/workspace/diagnostics.zig
-src/libfx/agent/runtime/telemetry.zig -> src/core/workspace/network_metrics.zig
 src/libfx/agent/runtime/tests/assistant_tail_flow.zig -> src/host/agent/assistant_presentation.zig
 src/libfx/agent/runtime/tests/finalization_flow.zig -> src/core/hooks_host/hooks_host.zig
 src/libfx/agent/runtime/tests/finalization_flow.zig -> src/hooks/hooks.zig
@@ -69,7 +64,6 @@ src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/config/model_provider
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/images/png_downscale.zig
 src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/output/full_transcript_metadata.zig
-src/libfx/agent/runtime/tests/gateway_flow.zig -> src/core/workspace/diagnostics.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/tests/support.zig -> src/core/gateway/model_catalog.zig

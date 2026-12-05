@@ -27,7 +27,7 @@ const session_codec = @import("../../session/session.zig").session_codec;
 const result_store = @import("../../session/session.zig").result_store;
 const debug_trace = @import("shared").debug_trace;
 const gateway_error_format = @import("shared").gateway_error_format;
-const diagnostics = @import("../../../core/workspace/diagnostics.zig");
+const trace_records = @import("trace_records.zig");
 const mem_utils = @import("shared").mem_utils;
 const text_utils = @import("shared").text_utils;
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
@@ -7251,7 +7251,7 @@ pub fn processAgentPrompt(
     // A subagent's turn is recorded for `/trace`, which says which subagent
     // each `subagent_id` in its tool and network records belongs to.
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
-    if (traced_subagent_id != 0) diagnostics.recordSubagentTurnStart(.{
+    if (traced_subagent_id != 0) trace_records.recordSubagentTurnStart(.{
         .subagent_id = traced_subagent_id,
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
@@ -7272,7 +7272,7 @@ pub fn processAgentPrompt(
             }
         }
         if (deps.observer) |observer| observer.endTurn(outcome, if (observed_error) |err| @errorName(err) else null);
-        if (traced_subagent_id != 0) diagnostics.recordSubagentTurnEnd(traced_subagent_id, @tagName(outcome));
+        if (traced_subagent_id != 0) trace_records.recordSubagentTurnEnd(traced_subagent_id, @tagName(outcome));
     }
 
     processQueuedPromptInner(deps, semantic_presentation, effective_lifecycle, effective_config, effective_job, &finalization, agent) catch |err| {
@@ -10025,7 +10025,7 @@ fn processQueuedPromptLoop(
             }
             if (image_failure) |reason| switch (reason) {
                 .capability_unknown => {
-                    diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=unknown err=ModelImageCapabilityUnavailable", .{gateway_model});
+                    trace_records.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=unknown err=ModelImageCapabilityUnavailable", .{gateway_model});
                     // The host's error says the image was not sent. A fresh
                     // reading, since resolving capabilities may have made the
                     // first catalog request, says first when the cause is a
@@ -10038,7 +10038,7 @@ fn processQueuedPromptLoop(
                     return error.ModelImageCapabilityUnavailable;
                 },
                 .no_native_image => {
-                    diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
+                    trace_records.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
                     return error.SubscriptionNativeImageUnavailable;
                 },
             };
@@ -12306,7 +12306,7 @@ fn processQueuedPromptLoop(
                 raised,
                 if (lowered_effort) |effort| effort.label() else step_effort.label(),
             });
-            diagnostics.recordOutputLimitStop(.{
+            trace_records.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
                 .turn_id = turn_id,
@@ -12383,7 +12383,7 @@ fn processQueuedPromptLoop(
 
         if (output_limit_action == .end_turn) {
             const calls = cut_reply.?;
-            diagnostics.recordOutputLimitStop(.{
+            trace_records.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
                 .turn_id = turn_id,
