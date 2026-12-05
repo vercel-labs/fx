@@ -315,10 +315,7 @@ pub const ProvisionalToolStatuses = struct {
         call: ToolCall,
     ) !void {
         const call_id = self.visibleId(call) orelse return;
-        const summary = try arena.print(
-            "{s} failed: {s}",
-            .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
-        );
+        const summary = (try streamedEndRow(arena, hooks.tool_registry, call.name, null, .failed, argumentsReason(call.argument_integrity) orelse .invalid_json)).?;
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = call_id },
@@ -640,14 +637,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try arena.print("Cancelled {s}", .{encoded.bytes});
+            const summary = (try streamedEndRow(arena, hooks.tool_registry, status.tool_name, status.label_value, .cancelled, null)).?;
             try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -666,7 +656,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         recovered_calls: []const ToolCall,
     ) !void {
-        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, "Connection interrupted before {s} ran", .connection_interrupted);
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, .connection_interrupted);
     }
 
     /// Settles the row of each streamed start that none of `calls` finished:
@@ -679,7 +669,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         complete_calls: []const ToolCall,
     ) !void {
-        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran", .cut_off);
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, .cut_off);
     }
 
     fn finishUnmatchedStarts(
@@ -689,7 +679,6 @@ pub const ProvisionalToolStatuses = struct {
         arena: Allocator,
         turn_id: u64,
         recovered_calls: []const ToolCall,
-        comptime summary_format: []const u8,
         reason: types.ToolOutcomeReason,
     ) !void {
         var index = self.tracked.items.len;
@@ -712,14 +701,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try arena.print(summary_format, .{encoded.bytes});
+            const summary = (try streamedEndRow(arena, hooks.tool_registry, status.tool_name, status.label_value, .failed, reason)).?;
             try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .failed, .summary = summary },
@@ -1317,13 +1299,8 @@ pub noinline fn startToolVisibleLifecycle(
     const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
     const redacted_arguments = try text_utils.maskSecrets(arena, call.arguments_json);
-    const activity_line = if (call.argument_integrity == .valid) try hooks.describe_tool_action(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-    ) else null;
+    const mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names);
+    const activity_line = try startRow(.ofHooks(hooks), arena, call, display_target, mcp_tool_available);
     // A target is a fact for every client, so it is named from the masked arguments, as the
     // card's `rawInput` is, and a display target has its secrets masked too.
     var masked_call = call;
@@ -1348,7 +1325,7 @@ pub noinline fn startToolVisibleLifecycle(
         .command_placement = call.command_placement,
         .target = target,
         .local_arguments_json = call.arguments_json,
-        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        .mcp_tool_available = mcp_tool_available,
         .display_target = masked_display_target,
         .local_display_target = display_target,
     } } } });
@@ -1758,11 +1735,13 @@ fn failureFacts(
 }
 
 /// What words a row beyond its call's facts: the host's describe hooks,
-/// which word a call's success or a labelled end from the call alone, the
+/// which word a call's start, its success or a labelled end from the call
+/// alone, the
 /// renderer of a subagent's status line, and the colors of a change's
 /// line counts.
 pub const RowWords = struct {
     ctx: *anyopaque,
+    describe_active: @FieldType(AgentRuntimeDeps, "describe_tool_action"),
     describe_completed: @FieldType(AgentRuntimeDeps, "describe_tool_action_completed"),
     describe_denied: @FieldType(AgentRuntimeDeps, "describe_tool_action_denied"),
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
@@ -1771,6 +1750,7 @@ pub const RowWords = struct {
     pub fn ofHooks(hooks: *const AgentRuntimeDeps) RowWords {
         return .{
             .ctx = hooks.ctx,
+            .describe_active = hooks.describe_tool_action,
             .describe_completed = hooks.describe_tool_action_completed,
             .describe_denied = hooks.describe_tool_action_denied,
             .subagent_status_renderer = hooks.subagent_status_renderer,
@@ -1808,6 +1788,45 @@ pub const EndedCall = struct {
     result_text: []const u8 = "",
     diff_stats: ?DiffStats = null,
 };
+
+/// The row of a call that starts, from its card: what the host's describe
+/// hook words for it, or null for a call whose arguments are no JSON object,
+/// which has no start row.
+pub fn startRow(words: RowWords, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) !?[]const u8 {
+    if (call.argument_integrity != .valid) return null;
+    return try words.describe_active(words.ctx, arena, call, display_target, mcp_tool_available);
+}
+
+/// The row of a call that only streamed, whose card never started, when it
+/// ends: cancelled, or cut off at the output limit or by a broken connection
+/// before it ran, naming what its streamed row named (`label`) or else its
+/// tool; or failed on arguments that are no JSON object, naming its tool.
+/// Null for any other end.
+pub fn streamedEndRow(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    label: ?[]const u8,
+    kind: types.ToolOutcomeKind,
+    reason: ?types.ToolOutcomeReason,
+) !?[]const u8 {
+    const tool = fallbackToolDisplay(registry, tool_name);
+    if (kind == .failed) if (reason) |value| switch (value) {
+        .invalid_json => return try arena.print("{s} failed: invalid JSON arguments", .{tool}),
+        .non_object_arguments => return try arena.print("{s} failed: non-object arguments", .{tool}),
+        else => {},
+    };
+    const named = (try text_utils.encodeTerminalSafe(arena, label orelse tool, diff.max_encoded_label_bytes)).bytes;
+    return switch (kind) {
+        .cancelled => try arena.print("Cancelled {s}", .{named}),
+        .failed => if (reason) |value| switch (value) {
+            .cut_off => try arena.print("Cut off at the output limit before {s} ran", .{named}),
+            .connection_interrupted => try arena.print("Connection interrupted before {s} ran", .{named}),
+            else => null,
+        } else null,
+        .completed, .denied, .deferred => null,
+    };
+}
 
 /// The row of a call that ended, from its kind and facts: a deferred, denied
 /// or cancelled call's label (`unrunLabel`), or the row of a call that ran
@@ -5102,6 +5121,86 @@ test "the row worded from an unrun, committed or previewed call's facts is the t
         });
         try std.testing.expectEqualStrings(progress.text, row);
     }
+}
+
+// The row a front end words from a call that only streamed, when it ends,
+// and from a call's start, is the text core sent. A streamed row's label is
+// the provisional card's own (`local_target`).
+test "the row worded from a streamed call's end or a call's start is the text core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const long_label = text_utils.repeat("x", 300);
+    const Check = struct {
+        fn ends(h: *const AgentRuntimeDeps, a: Allocator, events: []const types.ToolLifecycleEvent, from: usize) !usize {
+            var checked: usize = 0;
+            for (events[from..]) |event| switch (event) {
+                .terminal => |terminal| {
+                    var label: ?[]const u8 = null;
+                    var name: []const u8 = "";
+                    for (events) |earlier| switch (earlier) {
+                        .provisional => |provisional| if (std.mem.eql(u8, provisional.id.call_id, terminal.id.call_id)) {
+                            label = provisional.local_target;
+                            name = provisional.tool_name orelse "";
+                        },
+                        else => {},
+                    };
+                    const row = (try streamedEndRow(a, h.tool_registry, name, label, terminal.outcome.kind, terminal.facts.reason)) orelse return error.TestExpectedRow;
+                    try std.testing.expectEqualStrings(terminal.outcome.summary, row);
+                    checked += 1;
+                },
+                else => {},
+            };
+            return checked;
+        }
+    };
+
+    var cancelled = ProvisionalToolStatuses{};
+    defer cancelled.deinit(alloc);
+    try cancelled.publish(&hooks, alloc, 5, "named", "read_file", .read, "Reading", "notes.md", null);
+    try cancelled.publish(&hooks, alloc, 5, "long", "read_file", .read, "Reading", long_label, null);
+    try cancelled.publish(&hooks, alloc, 5, "unnamed", "read_file", .read, "Reading", null, null);
+    var from = capture.events.items.len;
+    try cancelled.finishTrackedCancelled(&hooks, alloc, arena, 5);
+    try std.testing.expectEqual(@as(usize, 3), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    var cut = ProvisionalToolStatuses{};
+    defer cut.deinit(alloc);
+    try cut.publish(&hooks, alloc, 5, "cut", "read_file", .read, "Reading", "notes.md", null);
+    from = capture.events.items.len;
+    try cut.finishCutStarts(&hooks, alloc, arena, 5, &.{});
+    try std.testing.expectEqual(@as(usize, 1), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    var broken = ProvisionalToolStatuses{};
+    defer broken.deinit(alloc);
+    try broken.publish(&hooks, alloc, 5, "broken", "read_file", .read, "Reading", long_label, null);
+    from = capture.events.items.len;
+    try broken.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, 5, &.{});
+    try std.testing.expectEqual(@as(usize, 1), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    var malformed = ProvisionalToolStatuses{};
+    defer malformed.deinit(alloc);
+    try malformed.publish(&hooks, alloc, 5, "malformed", "read_file", .read, "Reading", null, "{");
+    from = capture.events.items.len;
+    try malformed.finishMalformedToolArguments(&hooks, arena, 5, .{ .id = "malformed", .name = "read_file", .arguments_json = "{", .argument_integrity = .malformed_json });
+    try std.testing.expectEqual(@as(usize, 1), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    // A call's start: its row from the card's own facts.
+    const read = ToolCall{ .id = "start", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
+    from = capture.events.items.len;
+    try std.testing.expectEqual(true, try startToolVisibleLifecycle(&hooks, arena, 5, null, read, "notes.md", &.{}));
+    const started = capture.events.items[from].authoritative_started;
+    const progress = capture.events.items[from + 1].progress;
+    const call = ToolCall{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = started.local_arguments_json orelse "" };
+    try std.testing.expectEqualStrings(progress.text, (try startRow(.ofHooks(&hooks), arena, call, started.local_display_target, started.mcp_tool_available)) orelse "");
+    // A call whose arguments are no JSON object has no start row.
+    var broken_call = read;
+    broken_call.argument_integrity = .malformed_json;
+    try std.testing.expectEqual(@as(?[]const u8, null), try startRow(.ofHooks(&hooks), arena, broken_call, null, false));
 }
 
 test "cancelled command ignores malformed artifact metadata" {
