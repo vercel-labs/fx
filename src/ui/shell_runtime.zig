@@ -4,6 +4,8 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const process_group = @import("../core/shared/process_group.zig");
+const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
 const poll_once = @import("../core/shared/poll_once.zig");
@@ -462,7 +464,7 @@ fn waitForTmuxScreenClear(alloc: Allocator, pane: []const u8) void {
 }
 
 fn tmuxScreenIsClear(alloc: Allocator, pane: []const u8) !bool {
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &.{ "tmux", "capture-pane", "-p", "-t", pane },
     });
     defer alloc.free(result.stdout);
@@ -484,7 +486,7 @@ fn runTmuxHistoryClear(alloc: Allocator, pane: []const u8) !void {
     if (comptime builtin.is_test) {
         if (tmux_history_clear_test_runner) |runner| return runner(alloc, &argv);
     }
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &argv,
     });
     defer alloc.free(result.stdout);
@@ -1244,4 +1246,21 @@ test {
     _ = @import("../core/terminal/engine.zig");
     _ = @import("resize_tests.zig");
     _ = @import("../core/cli/cli_replay.zig");
+}
+
+test "the tmux pane checks hold at the process door once a close saved" {
+    const Capture = struct {
+        fn run() void {
+            // Only whether the start held counts; tmux may be missing.
+            _ = tmuxScreenIsClear(std.testing.allocator, "%0") catch return;
+        }
+    };
+    const Clear = struct {
+        fn run() void {
+            // Only whether the start held counts; tmux may be missing.
+            runTmuxHistoryClear(std.testing.allocator, "%0") catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Capture.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Clear.run, .{}));
 }

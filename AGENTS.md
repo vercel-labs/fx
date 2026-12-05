@@ -279,6 +279,8 @@ fx does not use declarations that Zig 0.17 deprecates or removed. They can still
 
 * In test blocks, use `std.testing.io` for the `Io` parameter. `io_mod.getIo()` automatically returns `std.testing.io` in test builds.
 
+* A test waits on the event the code emits, never on a sleep (R7.3). CI's `python3 -m scripts.check_test_sleeps` holds the sleeps in Zig test code, in tests and in the helpers that only tests use, to the counts in `scripts/test_sleep_baseline.json`. When you remove a sleep, or move a test file, run it with `--write`.
+
 * A new `std.testing.fuzz` test needs an entry in `tests/fuzz/targets.json` and its saved inputs passed as its corpus, as **Fuzz a parser** in `CONTRIBUTING.md` describes. The nightly Fuzz workflow fuzzes every entry.
 
 * Use `io_mod.dirRealpathAlloc(alloc, dir, sub_path)` to resolve paths within `std.testing.tmpDir()`.
