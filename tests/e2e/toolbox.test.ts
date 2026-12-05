@@ -937,4 +937,74 @@ describe("toolbox", () => {
     // Nothing changed before the third turn, so it adds no note.
     expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
   }, 120_000);
+
+  test("disable-model-invocation hides skills from discovery while preserving explicit invocation, cached opens, resource routing, and skill deny rules", async () => {
+    const root = createRoot();
+    const writeHidden = (base: string, name: string, skillBody: string, extraFile?: [string, string]) => {
+      const dir = join(base, ".fx", "skills", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Manual ${name}.\ndisable-model-invocation: true\n---\n${skillBody}\n`);
+      if (extraFile) writeFileSync(join(dir, extraFile[0]), extraFile[1]);
+    };
+    writeSkill(root.home, "demo-deploy", "Deploy staging automatically.", "DEMO_DEPLOY_BODY");
+    writeHidden(root.workspace, "manual-deploy", "MANUAL_DEPLOY_BODY");
+    writeHidden(root.workspace, "install_skill", "MANUAL_INSTALL_BODY", ["guide.md", "x".repeat(22 * 1024) + "\nBIG_HIDDEN_TAIL\n"]);
+    writeHidden(root.workspace, "read_file", "HIDDEN_READ_FILE_BODY");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { skill: { read_file: "deny" } } }));
+
+    // Turn 1: menu and search omit hidden skills (with demo-deploy as positive control),
+    // and skill deny blocks opening hidden `read_file`.
+    let turn = 0;
+    gateway = startDynamicFakeGateway((raw) => {
+      if (turn === 0) {
+        if (!raw.includes('"toolCallId":"search_deploy"')) return fakeGatewayToolCall("search_deploy", "toolbox", { search: "deploy" });
+        if (!raw.includes('"toolCallId":"open_denied"')) return fakeGatewayToolCall("open_denied", "toolbox", { open: "read_file" });
+        return fakeGatewayFinalText("TURN_ONE_DONE");
+      }
+      if (!raw.includes('"toolCallId":"open_review"')) return fakeGatewayToolCall("open_review", "toolbox", { open: "demo-review" });
+      if (!raw.includes('"toolCallId":"open_guide"')) return fakeGatewayToolCall("open_guide", "toolbox", { open: "install_skill", resource: "guide.md" });
+      return fakeGatewayFinalText("TURN_TWO_DONE");
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+    const first = await runFx(["ask", "--json", "--auto", "Check deploy skills and read_file."], {
+      cwd: root.workspace,
+      env: env(root, gateway),
+      timeoutMs: 30_000,
+    });
+    expect(first.code).toBe(0);
+    const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+
+    // Add a hidden duplicate of cached `demo-review` before resuming with explicit `$install_skill`.
+    writeHidden(root.workspace, "demo-review", "HIDDEN_DUPLICATE_BODY");
+    turn = 1;
+    const resumed = await runFx(["ask", "--json", "--auto", "--resume", sessionId, "$install_skill open review and guide"], {
+      cwd: root.workspace,
+      env: env(root, gateway),
+      timeoutMs: 30_000,
+    });
+    expect(resumed.code).toBe(0);
+
+    const raws = modelRequests(gateway);
+    expectEveryRequestExtendsThePrevious(raws);
+    const firstSystem = JSON.stringify(body(raws[0]!).prompt.filter((m) => m.role === "system"));
+    expect(firstSystem).toContain("demo-deploy");
+    expect(firstSystem).not.toContain("manual-deploy");
+    const searchPayload = JSON.parse(resultValue(body(raws[1]!), "search_deploy")) as { skills?: Array<{ name: string }>; error?: unknown };
+    expect(searchPayload.error).toBeUndefined();
+    expect(searchPayload.skills?.map((s) => s.name)).toContain("demo-deploy");
+    expect(searchPayload.skills?.map((s) => s.name)).not.toContain("manual-deploy");
+
+    const denied = toolResultText(body(raws[2]!), "open_denied");
+    expect(denied).not.toContain("HIDDEN_READ_FILE_BODY");
+    expect(denied.toLowerCase()).toContain("denied");
+
+    const last = body(raws.at(-1)!);
+    expect(JSON.stringify(last.prompt)).toContain("MANUAL_INSTALL_BODY");
+    const reviewResult = resultValue(last, "open_review");
+    expect(reviewResult).toContain(SKILL_BODY);
+    expect(reviewResult).not.toContain("ambiguous");
+    const guideResult = resultValue(last, "open_guide");
+    expect(guideResult).toContain('complete="true"');
+    expect(guideResult).toContain("BIG_HIDDEN_TAIL");
+  }, 60_000);
 });

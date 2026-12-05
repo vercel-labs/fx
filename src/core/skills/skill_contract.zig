@@ -35,6 +35,7 @@ pub const Skill = struct {
     description: []const u8,
     path: []const u8,
     source: SkillSource,
+    disable_model_invocation: bool = false,
     /// Owned with discovered entries. Null keeps managed skills strict.
     read_authority: ?[]const u8 = null,
     /// Owned with discovered entries: "mod <name>" for a skill a mod ships.
@@ -200,6 +201,7 @@ pub const InvalidMetadataCause = enum {
     duplicate_recognized_key,
     invalid_name,
     name_too_long,
+    invalid_boolean,
     malformed_quote,
     unsupported_multiline,
     invalid_utf8,
@@ -238,6 +240,7 @@ pub const ParsedSkillFile = struct {
     name: ?[]const u8,
     description: ?[]const u8,
     description_block: ?BlockDescription = null,
+    disable_model_invocation: bool = false,
     body: []const u8,
     status: MetadataStatus,
 };
@@ -246,6 +249,7 @@ pub const SkillMetadata = struct {
     name: []const u8,
     description: []const u8,
     description_block: ?BlockDescription,
+    disable_model_invocation: bool = false,
 
     pub fn description_len(self: SkillMetadata) usize {
         return if (self.description_block) |block| block.decoded_len else self.description.len;
@@ -276,6 +280,7 @@ pub fn resolveMetadata(parsed: ParsedSkillFile, fallback_name: []const u8) Skill
             .name = parsed.name.?,
             .description = parsed.description orelse "",
             .description_block = parsed.description_block,
+            .disable_model_invocation = parsed.disable_model_invocation,
         } },
         .invalid => |cause| .{ .invalid = cause },
     };
@@ -311,9 +316,11 @@ pub fn parseSkillFile(content: []const u8) ParsedSkillFile {
     var name: ?[]const u8 = null;
     var description: ?[]const u8 = null;
     var description_block: ?BlockDescription = null;
+    var disable_model_invocation = false;
     var invalid_cause: ?InvalidMetadataCause = null;
     var saw_name = false;
     var saw_description = false;
+    var saw_disable_model_invocation = false;
     var previous_line_recognized = false;
 
     var line_offset: usize = 0;
@@ -322,8 +329,9 @@ pub fn parseSkillFile(content: []const u8) ParsedSkillFile {
         const trimmed = std.mem.trim(u8, line.bytes, " \t");
         if (trimmed.len == 0 or trimmed[0] == '#') continue;
         // Recognized keys live only at the top level. An indented line continues
-        // the previous key's value, so a `name` or `description` nested under a
-        // map such as `metadata:` belongs to that map, not to the skill.
+        // the previous key's value, so a `name`, `description`, or
+        // `disable-model-invocation` nested under a map such as `metadata:`
+        // belongs to that map, not to the skill.
         if (line.bytes[0] == ' ' or line.bytes[0] == '\t') {
             if (previous_line_recognized) setFirstInvalidCause(&invalid_cause, .unsupported_multiline);
             previous_line_recognized = false;
@@ -367,6 +375,15 @@ pub fn parseSkillFile(content: []const u8) ParsedSkillFile {
                 description_block = null;
                 if (parsed_value.invalid_cause) |cause| setFirstInvalidCause(&invalid_cause, cause);
             }
+        } else if (std.mem.eql(u8, key, "disable-model-invocation")) {
+            previous_line_recognized = true;
+            if (saw_disable_model_invocation) setFirstInvalidCause(&invalid_cause, .duplicate_recognized_key);
+            saw_disable_model_invocation = true;
+            const parsed_bool = parseRecognizedBool(raw_value);
+            if (parsed_bool.value) |value| {
+                disable_model_invocation = value;
+            }
+            if (parsed_bool.invalid_cause) |cause| setFirstInvalidCause(&invalid_cause, cause);
         } else {
             previous_line_recognized = false;
         }
@@ -390,6 +407,7 @@ pub fn parseSkillFile(content: []const u8) ParsedSkillFile {
         .name = name,
         .description = description,
         .description_block = description_block,
+        .disable_model_invocation = disable_model_invocation,
         .body = body,
         .status = if (invalid_cause) |cause| .{ .invalid = cause } else .valid,
     };
@@ -797,6 +815,21 @@ fn parseRecognizedValue(value: []const u8) ParsedRecognizedValue {
         return .{ .value = value, .invalid_cause = .malformed_quote };
     }
     return .{ .value = value };
+}
+
+const ParsedRecognizedBool = struct {
+    value: ?bool = null,
+    invalid_cause: ?InvalidMetadataCause = null,
+};
+
+fn parseRecognizedBool(value: []const u8) ParsedRecognizedBool {
+    if (value.len > 0 and (value[0] == '|' or value[0] == '>')) {
+        return .{ .invalid_cause = .unsupported_multiline };
+    }
+    const content = plain_content(value);
+    if (std.mem.eql(u8, content, "true")) return .{ .value = true };
+    if (std.mem.eql(u8, content, "false")) return .{ .value = false };
+    return .{ .invalid_cause = invalidTextCause(content) orelse .invalid_boolean };
 }
 
 fn setFirstInvalidCause(current: *?InvalidMetadataCause, cause: InvalidMetadataCause) void {
@@ -1289,6 +1322,75 @@ test "parseSkillFile ignores recognized keys nested under other keys" {
     }
 }
 
+test "parseSkillFile parses top-level disable-model-invocation and rejects invalid values" {
+    const enabled = parseSkillFile(
+        \\---
+        \\name: manual-deploy
+        \\description: Deploy to production
+        \\disable-model-invocation: true
+        \\---
+        \\Run deploy steps.
+    );
+    try std.testing.expectEqual(MetadataStatus.valid, enabled.status);
+    try std.testing.expect(enabled.disable_model_invocation);
+    const resolved_enabled = resolveMetadata(enabled, "fallback");
+    try std.testing.expect(resolved_enabled.valid.disable_model_invocation);
+
+    const disabled = parseSkillFile("---\ndisable-model-invocation: false\nname: auto-ok\n---\nBody");
+    try std.testing.expectEqual(MetadataStatus.valid, disabled.status);
+    try std.testing.expect(!disabled.disable_model_invocation);
+    try std.testing.expect(!resolveMetadata(disabled, "fallback").valid.disable_model_invocation);
+
+    const omitted = parseSkillFile("---\nname: omitted\n---\nBody");
+    try std.testing.expectEqual(MetadataStatus.valid, omitted.status);
+    try std.testing.expect(!omitted.disable_model_invocation);
+    try std.testing.expect(!resolveMetadata(omitted, "fallback").valid.disable_model_invocation);
+
+    const no_frontmatter = parseSkillFile("# Legacy skill\n");
+    try std.testing.expect(!no_frontmatter.disable_model_invocation);
+    try std.testing.expect(!resolveMetadata(no_frontmatter, "legacy").valid.disable_model_invocation);
+
+    const with_comment = parseSkillFile("---\nname: commented\ndescription: >-\n  Multi-line\n  description.\ndisable-model-invocation: true # manual only\n---\nBody");
+    try std.testing.expectEqual(MetadataStatus.valid, with_comment.status);
+    try std.testing.expect(with_comment.disable_model_invocation);
+
+    const nested_ignored = parseSkillFile(
+        \\---
+        \\name: nested
+        \\description: Top level
+        \\metadata:
+        \\  disable-model-invocation: true
+        \\---
+        \\Body
+    );
+    try std.testing.expectEqual(MetadataStatus.valid, nested_ignored.status);
+    try std.testing.expect(!nested_ignored.disable_model_invocation);
+
+    const Case = struct {
+        content: []const u8,
+        cause: InvalidMetadataCause,
+    };
+    const invalid_cases = [_]Case{
+        .{ .content = "---\nname: a\ndisable-model-invocation:\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: a\ndisable-model-invocation: yes\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: a\ndisable-model-invocation: 1\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: a\ndisable-model-invocation: True\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: a\ndisable-model-invocation: \"true\"\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: a\ndisable-model-invocation: 'false'\n---\n", .cause = .invalid_boolean },
+        .{ .content = "---\nname: a\ndisable-model-invocation: true\ndisable-model-invocation: false\n---\n", .cause = .duplicate_recognized_key },
+        .{ .content = "---\nname: a\ndisable-model-invocation: |\n  true\n---\n", .cause = .unsupported_multiline },
+        .{ .content = "---\nname: a\ndisable-model-invocation: true\n  continued\n---\n", .cause = .unsupported_multiline },
+        .{ .content = "---\nname: a\ndisable-model-invocation: bad\xff\n---\n", .cause = .invalid_utf8 },
+        .{ .content = "---\nname: a\ndisable-model-invocation: bad\x01\n---\n", .cause = .control_byte },
+    };
+    for (invalid_cases) |case| {
+        try std.testing.expectEqual(
+            MetadataStatus{ .invalid = case.cause },
+            parseSkillFile(case.content).status,
+        );
+    }
+}
+
 test "parseSkillFile keeps fuzzed borrowed slices inside the input" {
     try std.testing.fuzz({}, fuzzParseSkillFile, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -1299,6 +1401,7 @@ test "parseSkillFile keeps fuzzed borrowed slices inside the input" {
             "---\nname: quoted\ndescription: 'single line'\n---\nbody",
             "---\nname: block\ndescription: >-\n  first line\n  second line\n---\nbody",
             "---\nname: plain\ndescription:\n  first line\n\n  second line\n---\nbody",
+            "---\nname: manual\ndescription: Manual only\ndisable-model-invocation: true\n---\nbody",
         }) ++ @import("fuzz_corpus").skill_file.*),
     });
 }

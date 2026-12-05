@@ -55,22 +55,40 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 /// sending them, unless settings say otherwise.
 pub const default_behind = [_][]const u8{"install_skill"};
 
+/// Whether `toolbox {open}` can return the definition of built-in `name`: a
+/// model-visible registered tool placed behind toolbox, never toolbox itself.
+/// Both `lookupOf` and `describeToolboxTool` check this so admission never
+/// skips a `skill` check for a name execution falls through to reading as a
+/// skill.
+pub fn opensBehindBuiltin(registry: tool_dispatch.Registry, behind: []const []const u8, name: []const u8) bool {
+    if (std.mem.eql(u8, name, tool_name)) return false;
+    const spec = registry.lookup(name) orelse return false;
+    if (!spec.model_visible) return false;
+    for (behind) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
 /// What a toolbox open or search stands for, so the permission rules and a
 /// subagent's profile decide it as the tool it replaced: reading a skill is
 /// `skill` with the skill's name, opening an MCP server or tool is
 /// `mcp_select_tool` with its name, and searching is `capability_search`.
 /// Null for a run, which is admitted as the call it carries, for opening a
 /// built-in tool's definition, and for arguments that don't parse. An open
-/// with `kind` is decided as that kind. Without one it is decided in the
-/// order open reads: a skill in `locations` first, whatever other tool or
-/// server shares its name, then a built-in, an MCP tool, and one of the
-/// turn's `servers`. Any other name is taken as a skill's, since open reads
-/// it as a skill installed since the turn began. The result borrows `arena`.
+/// with `kind` is decided as that kind, and an open with skill-only arguments
+/// (`resource` or `offset`) is decided as a skill. Otherwise it is decided in
+/// the order open reads: a visible skill in `locations` first, whatever other
+/// tool or server shares its name, then a built-in placed behind `behind`, an
+/// MCP tool, and one of the turn's `servers`. Any other name is taken as a
+/// skill's, since open reads it as a skill installed since the turn began or a
+/// manual-only skill. The result borrows `arena`.
 pub fn lookupOf(
     arena: Allocator,
     call: core_types.ToolCall,
     locations: ?*const skill_contract.Locations,
     servers: []const []const u8,
+    behind: []const []const u8,
     registry: tool_dispatch.Registry,
 ) Allocator.Error!?core_types.ToolboxLookup {
     if (!isCall(call.name)) return null;
@@ -92,8 +110,11 @@ pub fn lookupOf(
         .mcp_server => .{ .permission = "mcp_select_tool", .target = target },
         .tool => if (registry.lookup(target) != null) null else .{ .permission = "mcp_select_tool", .target = target },
     };
+    if (parsed.object.get("resource") != null or parsed.object.get("offset") != null) {
+        return .{ .permission = "skill", .target = (try skillNamed(arena, locations, target)) orelse target };
+    }
     if (try skillNamed(arena, locations, target)) |skill| return .{ .permission = "skill", .target = skill };
-    if (registry.lookup(target) != null) return null;
+    if (opensBehindBuiltin(registry, behind, target)) return null;
     if (core_types.isMcpToolName(target)) return .{ .permission = "mcp_select_tool", .target = target };
     for (servers) |server| {
         if (std.mem.eql(u8, server, target)) return .{ .permission = "mcp_select_tool", .target = target };
@@ -108,7 +129,10 @@ fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, tar
     const catalog = if (locations) |value| value.* else skill_contract.Locations{};
     const is_location = std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
     if (!is_location) {
-        for (catalog.skills) |skill| if (std.mem.eql(u8, skill.name, target)) return skill.name;
+        for (catalog.skills) |skill| {
+            if (skill.disable_model_invocation) continue;
+            if (std.mem.eql(u8, skill.name, target)) return skill.name;
+        }
         return null;
     }
     const path = catalog.resolve(arena, target) catch |err| switch (err) {
@@ -317,7 +341,7 @@ test "an open of a skill named like a tool or server is decided as the skill, un
         .{ .arguments = "{\"open\":\"elsewhere\",\"kind\":\"skill\"}", .permission = "skill", .target = "elsewhere" },
     };
     for (cases) |case| {
-        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, &servers, registry);
+        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, &servers, &default_behind, registry);
         if (case.permission) |permission| {
             try std.testing.expectEqualStrings(permission, lookup.?.permission);
             try std.testing.expectEqualStrings(case.target, lookup.?.target);
@@ -346,20 +370,61 @@ test "an open or search is decided as the tool it replaced" {
         // turn began.
         .{ .arguments = "{\"open\":\"installed-later\"}", .permission = "skill", .target = "installed-later" },
         .{ .arguments = "{\"search\":\"issues\",\"server\":\"linear\"}", .permission = "capability_search", .target = "*" },
-        // A built-in tool's definition, a run, and arguments that don't
+        // A built-in placed behind toolbox, a run, and arguments that don't
         // parse are decided as toolbox itself or as the call a run carries.
         .{ .arguments = "{\"open\":\"install_skill\"}", .permission = null },
         .{ .arguments = "{\"run\":\"read_file\",\"arguments\":{}}", .permission = null },
         .{ .arguments = "not json", .permission = null },
     };
     for (cases) |case| {
-        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, &servers, registry);
+        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, &servers, &default_behind, registry);
         if (case.permission) |permission| {
             try std.testing.expectEqualStrings(permission, lookup.?.permission);
             try std.testing.expectEqualStrings(case.target, lookup.?.target);
         } else try std.testing.expect(lookup == null);
     }
-    try std.testing.expect(try lookupOf(arena, .{ .id = "2", .name = "read_file", .arguments_json = "{\"open\":\"workflow\"}" }, &locations, &servers, registry) == null);
+    try std.testing.expect(try lookupOf(arena, .{ .id = "2", .name = "read_file", .arguments_json = "{\"open\":\"workflow\"}" }, &locations, &servers, &default_behind, registry) == null);
+}
+
+test "a disable-model-invocation skill aligns lookupOf admission with toolbox dispatch" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = @import("../../builtins/tools.zig").registry;
+    const skills = [_]skill_contract.Skill{
+        .{ .name = "linear", .description = "", .path = "/skills/linear", .source = .global_fx, .disable_model_invocation = true },
+        .{ .name = "install_skill", .description = "", .path = "/skills/install_skill", .source = .global_fx, .disable_model_invocation = true },
+        .{ .name = "read_file", .description = "", .path = "/skills/read_file", .source = .global_fx, .disable_model_invocation = true },
+        .{ .name = "manual-only", .description = "", .path = "/skills/manual-only", .source = .global_fx, .disable_model_invocation = true },
+    };
+    const locations: skill_contract.Locations = .{ .namespace = 7, .roots = &.{"/skills"}, .skills = &skills };
+    const servers = [_][]const u8{"linear"};
+
+    // Bare open of a listed MCP server or behind-toolbox built-in does not
+    // shadow them with a hidden skill.
+    const server_open = (try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = "{\"open\":\"linear\"}" }, &locations, &servers, &default_behind, registry)).?;
+    try std.testing.expectEqualStrings("mcp_select_tool", server_open.permission);
+    try std.testing.expectEqualStrings("linear", server_open.target);
+    try std.testing.expect(try lookupOf(arena, .{ .id = "2", .name = tool_name, .arguments_json = "{\"open\":\"install_skill\"}" }, &locations, &servers, &default_behind, registry) == null);
+
+    // A built-in NOT placed behind toolbox cannot be opened by describeToolboxTool,
+    // so execution falls through to reading a skill; admission must decide it as `skill`.
+    const non_behind = (try lookupOf(arena, .{ .id = "3", .name = tool_name, .arguments_json = "{\"open\":\"read_file\"}" }, &locations, &servers, &default_behind, registry)).?;
+    try std.testing.expectEqualStrings("skill", non_behind.permission);
+    try std.testing.expectEqualStrings("read_file", non_behind.target);
+
+    // Skill-only arguments (`resource` or `offset`) and `kind:"skill"` always
+    // admit as `skill`, even when the name is a listed built-in or server.
+    for ([_][]const u8{
+        "{\"open\":\"linear\",\"kind\":\"skill\"}",
+        "{\"open\":\"linear\",\"resource\":\"guide.md\"}",
+        "{\"open\":\"install_skill\",\"resource\":\"guide.md\"}",
+        "{\"open\":\"install_skill\",\"offset\":10}",
+        "{\"open\":\"manual-only\",\"resource\":\"guide.md\"}",
+    }) |args| {
+        const lookup = (try lookupOf(arena, .{ .id = "4", .name = tool_name, .arguments_json = args }, &locations, &servers, &default_behind, registry)).?;
+        try std.testing.expectEqualStrings("skill", lookup.permission);
+    }
 }
 
 test "a toolbox run carries the tool it names and that tool's arguments" {
