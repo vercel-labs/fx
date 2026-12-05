@@ -36,10 +36,10 @@ pub const FrameSinkWriteResult = union(enum) {
 pub const FrameSink = struct {
     ctx: *anyopaque,
     write_frame: *const fn (ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) FrameSinkWriteResult,
-    /// Keeps `bytes` that a busy terminal did not take, and writes them
-    /// before any later byte. They replace bytes owed before, which they make
-    /// moot. False when the sink cannot keep them; null for a sink that never
-    /// does.
+    /// Owes a cut frame's cleanup that a busy terminal did not take: the sink
+    /// writes it after the bytes it already owes and before any later byte,
+    /// never in place of them (`transcript/io.zig` OwedBytes). False when the
+    /// sink cannot keep it; null for a sink that never does.
     owe_bytes: ?*const fn (ctx: *anyopaque, bytes: []const u8) bool = null,
 };
 
@@ -1072,9 +1072,12 @@ fn cutCharacterRest(wire: []const u8, accepted: usize) []const u8 {
     while (start > 0 and accepted - start < max_character_rest_bytes and wire[start - 1] & 0xc0 == 0x80) start -= 1;
     if (start == 0) return wire[0..0];
     const length = std.unicode.utf8ByteSequenceLength(wire[start - 1]) catch return wire[0..0];
-    const end = start - 1 + length;
-    if (end <= accepted) return wire[0..0];
-    return wire[accepted..@min(end, wire.len)];
+    const end = @min(start - 1 + length, wire.len);
+    // Only continuation bytes finish it: a lead byte followed by anything
+    // else, such as `\xe2\r\n`, is a broken character, not a split one.
+    var rest_end = accepted;
+    while (rest_end < end and wire[rest_end] & 0xc0 == 0x80) rest_end += 1;
+    return wire[accepted..rest_end];
 }
 
 test "cutCharacterRest finishes only a character the cut split" {
@@ -1084,6 +1087,17 @@ test "cutCharacterRest finishes only a character the cut split" {
     try std.testing.expectEqualStrings("\x8c", cutCharacterRest("\xe7\x95\x8cx", 2));
     try std.testing.expectEqualStrings("", cutCharacterRest("\xe7\x95\x8cx", 3));
     try std.testing.expectEqualStrings("", cutCharacterRest("\x1b[0m", 2));
+    try std.testing.expectEqualStrings("\x81", cutCharacterRest("\xc3\x81x", 1));
+    try std.testing.expectEqualStrings("\x9f\x98\x80", cutCharacterRest("\xf0\x9f\x98\x80x", 1));
+    try std.testing.expectEqualStrings("\x80", cutCharacterRest("\xf0\x9f\x98\x80x", 3));
+}
+
+test "cutCharacterRest takes no byte after a lead byte that is not a continuation byte" {
+    // A broken character before a line end: the cleanup must not carry the
+    // line end, which the frame did not write yet.
+    try std.testing.expectEqualStrings("", cutCharacterRest("ab\xe2\r\ncd", 3));
+    try std.testing.expectEqualStrings("\x83", cutCharacterRest("\xe2\x83\r\n", 1));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\xf0\x9f\x1b[0m", 2));
 }
 
 fn recoveryBytes(synchronized_update: bool, expected_autowrap: bool) []const u8 {

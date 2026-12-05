@@ -353,6 +353,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// The host's flag that says the person cancelled this turn, the one its
+    /// session's cancel mark follows (D108). A close writes no clean record
+    /// for such a turn's request: its mark decides the next launch
+    /// (`tests/tla/recovery/HeadlessClose.tla` NoCleanAfterCancel). Null on
+    /// hosts that keep no cancel mark.
+    cancel_intent: ?*const std.atomic.Value(bool) = null,
     /// `append_turn_piece` writes to a session log, which keeps the turn
     /// open until its end is written: a failure that ends the turn with no
     /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
