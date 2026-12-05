@@ -1,6 +1,6 @@
 const std = @import("std");
-const entity_spans = @import("../shared/entity_spans.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const entity_spans = @import("shared").entity_spans;
+const text_utils = @import("shared").text_utils;
 const Allocator = std.mem.Allocator;
 
 /// Pasted text stays visible inline until it exceeds the threshold; oversized

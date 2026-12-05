@@ -47,7 +47,7 @@
 (* model's own provider fails, the AI Gateway's fallback may refuse a      *)
 (* request with updates (refused); fx sends that compaction request once   *)
 (* more without them and with the same effort, so the block it writes      *)
-(* stands for the same turns (src/core/agent/runtime/text_completion.zig   *)
+(* stands for the same turns (src/libfx/agent/runtime/text_completion.zig   *)
 (* compactWithProvider).                                                   *)
 (*                                                                         *)
 (* A model in Unbound, such as Gemini, keeps no reasoning bound to what    *)
@@ -395,7 +395,7 @@ OpenKept(kept) == IF open = 0 \/ OpenFrom > Len(ctx) THEN 0 ELSE Len(ctx) - Open
 \* items whatever they held, the running turn's steps among them. The
 \* summary records how many items it kept, as a resume counts them from the
 \* log: every item saved before the summary's line, the running turn's too
-\* (`src/core/session/session_adapter.zig` KeptTurns). A running turn on a
+\* (`src/libfx/session/session_adapter.zig` KeptTurns). A running turn on a
 \* model that binds goes on in that older fx, whose later steps follow the
 \* summary they were written after; the model ends it there, so the next
 \* request is the resumed fx's.
@@ -443,7 +443,7 @@ Refold ==
 \* comes first, and a summary between turns on a model in Unbound keeps no
 \* bound turn (FxKeeps), as the refold does. A PreCompact hook can block the
 \* refold: the turn then ends before its first request (Abort) and sends
-\* nothing (`src/core/agent/runtime/orchestrator.zig`,
+\* nothing (`src/libfx/agent/runtime/orchestrator.zig`,
 \* CompactionBlockedByHook). Planted defect blocked_refold_sends sends the
 \* step anyway.
 RefoldNext ==

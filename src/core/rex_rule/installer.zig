@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const apply = @import("apply.zig");
 const gate = @import("gate.zig");
 const rex_cli = @import("rex_cli.zig");

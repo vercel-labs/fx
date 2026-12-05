@@ -1,5 +1,5 @@
 // Rebuilds the v1 session fixtures that the converter's unit tests read
-// (src/core/session/session_adapter.zig). Each kind is what the real v0.0.14
+// (src/libfx/session/session_adapter.zig). Each kind is what the real v0.0.14
 // release saved under ~/.fx, made through the conversion driver's release
 // builder, fake gateway and recipes:
 //

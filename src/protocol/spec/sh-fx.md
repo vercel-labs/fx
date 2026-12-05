@@ -174,7 +174,7 @@ A host that keeps the session's journal itself, such as fx's SDK, steers through
 
 | Method | Params | What it does | Result |
 | --- | --- | --- | --- |
-| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply | `null` |
+| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply. A steer that arrives when no turn takes input, such as after a cancel, is kept for the session's next turn, as a steer that no turn took is | `null` |
 | `_sh.fx/session/withdraw_steer` | `sessionId` and the input `id` | Takes back a steer that no turn has taken | `{ "result": "withdrawn" }`, or `{ "result": "already_placed" }` when a turn has taken it |
 | `_sh.fx/session/end_turn_for_steer` | `sessionId` | Ends the running turn at its next safe point, so that a steer that can't join it, such as one with images, runs next | `null` |
 | `_sh.fx/session/follow_up` | `sessionId`, the input `id`, and 1 byte to 64 KiB of `text` | Records in the journal a prompt that the host queued behind the running turn. The host runs the prompt itself | `null` |
@@ -694,6 +694,8 @@ A host that keeps a session's journal itself, such as fx's SDK, uses these metho
 
 `_sh.fx/journal/open` fails with `-32602` when the host doesn't list `sh.fx/journal`, because an open journal sends `_sh.fx/journal/append` and `_sh.fx/journal/flush`.
 
+Its `hostRunsWithdrawnInputs` boolean, default `false`, says that the host runs the inputs a turn ends with unplaced itself, as a durable host does. With `true`, the turn's end records each such input as withdrawn, so the host can run it next. With `false`, the turn keeps it and runs it in its next turn, as a steer that no journal holds does. A value that isn't a boolean fails with `-32602`.
+
 A journaled turn's `session/prompt` carries its host's bookkeeping in `_meta`: `sh.fx/inputId` and `sh.fx/inputAccepted` for the follow-up it runs, `sh.fx/turnId`, `sh.fx/yieldAt`, and for a resumed turn `sh.fx/continueRecovery`, `sh.fx/freshOutput`, and `sh.fx/rerun`. An image block carries `sh.fx/attachment` in place of `data`, and `sh.fx/storedImage` when the host already stored it. "Keys fx used before sh.fx" describes each key.
 
 ### Hooks
@@ -755,9 +757,14 @@ Five keys add fx's details to standard ACP messages. Each has a capability of th
 
 #### A resumed request that crashed fx twice
 
-A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. While it asks, `sh.fx/modelResponseRecovery` reports `need_user` with `need` `crash_loop` and the `message` `This request crashed fx twice`, without the keys that fx's terminal app names. Retry sends the request. Cancel, any other answer, and a `session/cancel` end the prompt with `cancelled` and end the request for good, as Esc does in fx's terminal app, so a later `continueRecovery` fails with "No interrupted turn to resume". A `session/cancel` also withdraws the open `elicitation/create` with `$/cancel_request`, as for an MCP server's question.
+A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. While it asks, `sh.fx/modelResponseRecovery` reports `need_user` with `need` `crash_loop` and the `message` `This request crashed fx twice`, without the keys that fx's terminal app names. Retry sends the request. A `session/cancel` also withdraws the open `elicitation/create` with `$/cancel_request`, as for an MCP server's question. What every other reply does:
 
-fx asks only a client that lists `elicitation.form`. With no such client, the prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. When the asked client leaves before it answers, with or without `sh.fx/keepTurnOnDisconnect`, fx keeps the request with its question, and the next `continueRecovery` asks again.
+| The client's reply | What fx does |
+| --- | --- |
+| Cancel, any other answer, such as a decline or a choice that the form does not offer, or a `session/cancel` | The prompt ends with `cancelled`, and the request ends for good, as Esc does in fx's terminal app, so a later `continueRecovery` fails with `-32602`, "No interrupted turn to resume". |
+| A JSON-RPC error to the `elicitation/create` | It is no answer, so nobody chose: the prompt fails with `-32602`, "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.". The turn stays interrupted with its request and its question, and the next `continueRecovery` asks again, as fx's question before a remote copy asks again after it fails. |
+| None, because no client of the session lists `elicitation.form` | fx doesn't ask. The prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. |
+| None, because the asked client leaves before it answers, with or without `sh.fx/keepTurnOnDisconnect` | fx keeps the request with its question, and the next `continueRecovery` asks again. |
 
 ### Keys a client sends
 
@@ -769,7 +776,7 @@ Before sh.fx, fx's ACP server named its additions with a `libfx/` prefix, which 
 
 | Before | Direction | New name | What it does |
 | --- | --- | --- | --- |
-| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text to the running turn |
+| `libfx/steer` | client to fx, request | `_sh.fx/session/steer` | Adds text to the running turn, or keeps it for the next turn when the turn stopped taking input |
 | `libfx/withdraw` | client to fx, request | `_sh.fx/session/withdraw_steer` | Takes back a steer that the running turn hasn't given to the model yet |
 | `libfx/handoff` | client to fx, request | `_sh.fx/session/end_turn_for_steer` | Ends the running turn at its next safe point, so that a steer that can't join the turn, such as one with images, runs next |
 | `libfx/yield` | client to fx, request | `_sh.fx/session/yield` | Stops the running turn at its next safe point, the save before a model request after the turn's first, so that a later process can continue it from the session's journal. A session without a journal can't yield |

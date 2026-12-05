@@ -7,13 +7,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const vercel = @import("vercel/vercel.zig");
 const sha256 = @import("sha256.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const cli_flags = @import("../slash_commands/cli_flags.zig");
 const flags = @import("flags.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const OptionDoc = @import("../slash_commands/command_specs.zig").OptionDoc;
 
 /// The word after the binary name that selects this process (L4).

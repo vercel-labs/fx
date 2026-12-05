@@ -1,11 +1,11 @@
 const std = @import("std");
 const context_limits = @import("../../core/config/context_limits.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const model_tool_schema = @import("../../core/tooling/tooling.zig").model_tool_schema;
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
+const model_context_encoding = @import("shared").model_context_encoding;
+const model_tool_schema = @import("../tools/tools.zig").model_tool_schema;
+const tool_mcp_runtime = @import("../tools/tools.zig").tool_mcp_runtime;
 const McpTool = @import("catalog_state.zig").McpTool;
 const Allocator = std.mem.Allocator;
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const encodeScalarAlloc = model_context_encoding.scalarAlloc;
 
 pub const AlwaysLoadedTools = struct {

@@ -257,8 +257,9 @@ const fifo_c = struct {
 };
 
 /// A FIFO named `name` in `tmp`, which no one writes to: opening it to read
-/// waits until the open is cancelled. The caller frees the path.
-fn makeFifo(tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
+/// waits until the open is cancelled. The caller frees the path. Tests only;
+/// the MCP host's runtime tests use it too.
+pub fn makeFifo(tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
     const gpa = std.testing.allocator;
     const dir = try io_mod.dirRealpathAlloc(gpa, tmp.dir, ".");
     defer gpa.free(dir);
@@ -495,26 +496,4 @@ test "a cancelled read of SSL_CERT_FILE ends as a cancel, not as an unusable fil
     const io = std.testing.io;
     var loading = try io.concurrent(loadFrom, .{ std.testing.allocator, io, std.Io.Timestamp.zero, &bundle, path, emptyScan });
     try std.testing.expectError(error.Canceled, loading.cancel(io));
-}
-
-test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots error" {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const mcp_http = @import("../../mcp/io/http.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try makeFifo(&tmp, "ca.pem");
-    defer std.testing.allocator.free(path);
-    var env = std.process.Environ.Map.init(std.testing.allocator);
-    defer env.deinit();
-    try env.put(cert_file_env, path);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-
-    var c: mcp_http.Client = undefined;
-    try c.init(std.testing.io, std.testing.allocator, .{ .url = "https://127.0.0.1:1/mcp", .prepare_tls = &prepareAnyClient });
-    defer c.deinit();
-    try c.send(1, .post, "{}", &.{});
-    // The request waits in its roots load on the FIFO until this cancel ends it.
-    c.cancel(1);
-    try std.testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }

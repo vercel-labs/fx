@@ -1,6 +1,7 @@
 const std = @import("std");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -8,19 +9,19 @@ const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
 const auth_runtime = @import("../auth/auth_runtime.zig");
-const collections = @import("../shared/collections.zig");
+const collections = @import("shared").collections;
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const host = @import("../hosts/host.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const fuzzy_match = @import("shared").fuzzy_match;
+const host = @import("../../libfx/lib.zig").host;
+const io_mod = @import("shared").io;
 const model_cache_runtime = @import("model_cache_runtime.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../../libfx/lib.zig").permissions;
@@ -28,8 +29,8 @@ const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const prompt_history_runtime = @import("prompt_history_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const info_panel = @import("../input/info_panel.zig");
@@ -4413,6 +4414,7 @@ test "session_commands startsWithWord matches word boundary" {
 /// view opened the picker for.
 const ModelTargetFakeApp = struct {
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     model_choice_target: ?*agents.Agent = null,
 };
 
@@ -4434,6 +4436,7 @@ test "wait card: the picker's target holds while it is open, and the choice clea
 const ModelNoticeFakeApp = struct {
     alloc: std.mem.Allocator,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     child_agent: agents.Agent = .{},
     fast_mode: bool = false,
     child_fast: bool = true,

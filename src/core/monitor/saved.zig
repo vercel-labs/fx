@@ -7,10 +7,10 @@
 //! file means no monitors were running.
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

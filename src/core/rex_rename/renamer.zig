@@ -5,8 +5,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const plan = @import("plan.zig");
 const queue_rules = @import("queue.zig");
 const answers = @import("answers.zig");

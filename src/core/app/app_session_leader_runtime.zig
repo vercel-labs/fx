@@ -11,7 +11,7 @@ const leader_start = @import("../../acp/leader_start.zig");
 const process_host = @import("../../acp/process_host/process_host.zig");
 const transport = @import("../../acp/transport.zig");
 const libfx = @import("../../libfx/lib.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 
@@ -118,5 +118,5 @@ test "the leader socket refuses a request with method not found, and answers no 
 
     const out = capture.bytes.items;
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "\n"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}") != null);
 }

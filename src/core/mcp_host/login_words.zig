@@ -13,7 +13,7 @@
 //!
 //! `tests/tla/mcp_host/SignIn.tla` says when each reason can happen.
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const discovery = @import("../../mcp/auth/discovery.zig");
 
 const Allocator = std.mem.Allocator;

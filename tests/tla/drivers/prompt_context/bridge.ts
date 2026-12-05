@@ -90,7 +90,7 @@ function systemKind(content: string): SystemKind {
   if (content.startsWith(SKILL_TEXT)) return "skill";
   // The project rules open with their guidance, checked first because a repository's own AGENTS.md may name the menu's tag.
   if (content.startsWith("<project-instructions-guidance>")) return "project";
-  // The toolbox menu (src/core/tooling/toolbox.zig renderTo), which lists the skills, MCP servers and tools behind toolbox in place of a skill catalog and an MCP catalog. A skipped skill's warning may lead it.
+  // The toolbox menu (src/libfx/tools/toolbox.zig renderTo), which lists the skills, MCP servers and tools behind toolbox in place of a skill catalog and an MCP catalog. A skipped skill's warning may lead it.
   if (content.includes("<toolbox>\n")) return "menu";
   // The catalogs the menu replaced: fx sends them only when toolbox is not advertised, which this driver does not model.
   if (content.startsWith("Skills provide task instructions") || content.includes("<available_skills>") || content.startsWith("Configured MCP servers")) return "catalog";
@@ -122,10 +122,10 @@ function noteKind(content: string): "note" | "skilltext" | "skillnote" | null {
   return null;
 }
 
-/** The note a resumed turn's user message carries when earlier shell handles are gone (src/core/session/session.zig stale_shell_handles_note). */
+/** The note a resumed turn's user message carries when earlier shell handles are gone (src/libfx/session/session.zig stale_shell_handles_note). */
 export const STALE_SHELL_NOTE = "Runtime context: fx restarted since this session was last active";
 
-/** Opens the note a changed runtime context rides in (src/core/agent/runtime/runtime_context.zig update_open_tag). */
+/** Opens the note a changed runtime context rides in (src/libfx/agent/runtime/runtime_context.zig update_open_tag). */
 export const RUNTIME_UPDATE = "<fx-context-update>";
 
 function text(message: any): string {

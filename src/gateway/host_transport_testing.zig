@@ -1,7 +1,7 @@
 //! A fake host transport for tests of the host-backed providers: it serves
 //! canned responses in order and records each request.
 const std = @import("std");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const host_stream = @import("host_stream_provider.zig");
 
 /// Serves canned responses in order and records each request.

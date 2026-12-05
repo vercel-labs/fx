@@ -1,7 +1,7 @@
 const std = @import("std");
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
-const stream_provider = @import("../core/agent/stream_provider.zig");
-const types = @import("../core/shared/types.zig");
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
+const types = @import("shared").types;
 const openai_codex = @import("openai_codex.zig");
 const openai_codex_models = @import("openai_codex_models.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
@@ -68,7 +68,7 @@ test "Codex reviewer builds a direct Responses request with gpt-5.6-luna" {
         &instructions,
         &messages,
         "call_review",
-        std.Io.Clock.Timestamp.fromNow(@import("../core/shared/io.zig").getIo(), .{
+        std.Io.Clock.Timestamp.fromNow(@import("shared").io.getIo(), .{
             .clock = .awake,
             .raw = .fromSeconds(5),
         }),

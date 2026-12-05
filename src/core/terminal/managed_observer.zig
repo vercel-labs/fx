@@ -1,13 +1,13 @@
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const action_executor = @import("action_executor.zig");
 const client = @import("client.zig");
 const contracts = @import("contracts.zig");
 const identity = @import("identity.zig");
 const operation = @import("operation.zig");
 const store = @import("store.zig");
-const session_child_store = @import("../session/session_child_store.zig");
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 
 const Allocator = std.mem.Allocator;
 

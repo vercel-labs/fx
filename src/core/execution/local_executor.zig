@@ -1,5 +1,5 @@
 const std = @import("std");
-const self_exe = @import("../shared/self_exe.zig");
+const self_exe = @import("shared").self_exe;
 
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const direct_command = @import("../../libfx/permissions/permissions.zig").direct_command;

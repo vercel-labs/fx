@@ -10,9 +10,9 @@
 
 const std = @import("std");
 const live_groups = @import("live_groups.zig");
-const process_group = @import("../shared/process_group.zig");
-const request_recovery = @import("../agent/runtime/request_recovery.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("shared").process_group;
+const request_recovery = @import("../../libfx/agent/agent.zig").runtime_request_recovery;
+const debug_trace = @import("shared").debug_trace;
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.

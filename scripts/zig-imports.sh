@@ -26,6 +26,30 @@ zig_imports_in() {
   ' -- "$@"
 }
 
+# Prints the names that the given files take from the named module MODULE:
+# zig_module_members_in MODULE FILE... prints path:line:MODULE.name for each
+# @import("MODULE").name, and path:line:MODULE.* for an import of MODULE that
+# takes no name, so a check that allows only some names can reject it. The
+# gaps Zig allows between @import, its bracket and the name count, as above.
+zig_module_members_in() {
+  local module="$1"
+  shift
+  perl -e '
+    my $module = shift @ARGV;
+    my $gap = qr{(?:\s|//[^\n]*(?:\n|\z))*};
+    for my $path (@ARGV) {
+      open(my $file, "<", $path) or die "zig-imports: cannot read $path: $!\n";
+      my $text = do { local $/; <$file> };
+      close($file);
+      while ($text =~ /\@import(?![A-Za-z0-9_])$gap\($gap"\Q$module\E"$gap,?$gap\)(?:$gap\.$gap([A-Za-z_][A-Za-z0-9_]*))?/g) {
+        my $line = 1 + (substr($text, 0, $-[0]) =~ tr/\n//);
+        my $name = defined $1 ? $1 : "*";
+        print "$path:$line:$module.$name\n";
+      }
+    }
+  ' -- "$module" "$@"
+}
+
 # Prints the imports in the files git grep finds with the given options and
 # pathspecs, such as --untracked -- src. It fails when git grep fails, other
 # than by finding no file, or when a file cannot be read. git grep exits 1,

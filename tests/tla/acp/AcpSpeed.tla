@@ -7,7 +7,7 @@
 (*    the `ultrafast` option only for models that offer Ultrafast.         *)
 (*  - Turning one lane on turns the other off.                            *)
 (*  - Enabling a lane the model lacks is rejected; disabling always works. *)
-(*  - Switching models turns off a lane the new model lacks.               *)
+(*  - A real model change turns off both lanes, as the TUI's /model does.   *)
 (*  - The choice is saved with the chat and survives resume.               *)
 (*  - Unknown config ids are rejected instead of silently succeeding.      *)
 (*  - A prompt carries Ultrafast, else Fast when the model supports it.   *)
@@ -68,8 +68,8 @@ SetUltra(b) ==
 
 SetModel(m) ==
     /\ model' = m
-    /\ fast' = (fast /\ m \in SupFast)
-    /\ ultra' = (ultra /\ m \in SupUltra)
+    /\ fast' = (fast /\ m = model)
+    /\ ultra' = (ultra /\ m = model)
     /\ last' = Result("model", m, TRUE, "none")
 
 SetUnknown ==
@@ -111,8 +111,7 @@ Exclusive == ~(fast /\ ultra)
 (* Ultrafast is never on while hidden: a hidden lane would fail prompts. *)
 UltraValid == ultra => model \in SupUltra
 
-(* Fast is never left on after a switch to a model without it. *)
-SwitchClearsFast == last.op = "model" => (fast => model \in SupFast)
+(* A real model change clears both lanes; ModelChangeClearsLanes, below, says so for every step. *)
 
 (* An accepted lane request takes effect. *)
 RequestHonored ==
@@ -135,4 +134,9 @@ UnknownRejected == last.op = "unknown" => ~last.ok
 PromptLaneSupported ==
     /\ (last.op = "prompt" /\ last.speed = "fast") => model \in SupFast
     /\ (last.op = "prompt" /\ last.speed = "ultrafast") => model \in SupUltra
+
+(* A real model change turns Fast and Ultrafast off, as the TUI's typed /model does, even when the new model   *)
+(* offers them. Choosing the model the session already has keeps them. An action property, because it needs  *)
+(* the model before the step.                                                                                 *)
+ModelChangeClearsLanes == [][ (model' # model) => (~fast' /\ ~ultra') ]_vars
 =============================================================================

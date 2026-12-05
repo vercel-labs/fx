@@ -2,8 +2,8 @@ const std = @import("std");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const profile_shortcuts = @import("../config/profile_shortcuts.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("session_commands.zig");
 

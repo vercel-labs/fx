@@ -8,7 +8,7 @@
 (* src/acp/prompt.zig pushContextNotice).                                  *)
 (*                                                                         *)
 (* The runtime tags each text with its kind: the TextEmission variants in  *)
-(* src/core/agent/runtime/deps.zig, plus the system-notice, turn-failure-  *)
+(* src/libfx/agent/runtime/deps.zig, plus the system-notice, turn-failure-  *)
 (* notice, HTTP-failure, diff, and context-notice callbacks. A text is     *)
 (* blank when it holds only whitespace, such as the "\n" the runtime sends *)
 (* after a line.                                                           *)

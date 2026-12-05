@@ -1,7 +1,7 @@
 const std = @import("std");
-const profile_paths = @import("../shared/profile_paths.zig");
-const types = @import("../shared/types.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const profile_paths = @import("shared").profile_paths;
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 const subscription_session = @import("subscription_session.zig");
 
 const store = subscription_session.Store(.{

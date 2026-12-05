@@ -3,24 +3,24 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
-const host = @import("../hosts/host.zig");
-const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const host = @import("../../libfx/lib.zig").host;
+const host_target = @import("shared").target;
+const io_mod = @import("shared").io;
 const jwt_claims = @import("jwt_claims.zig");
-const leased_lock = @import("../shared/leased_lock.zig");
+const leased_lock = @import("shared").leased_lock;
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
-const testing_event = @import("../shared/testing_event.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
-const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const testing_event = @import("shared").testing_event;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
+const terminal_hangup = @import("shared").terminal_hangup;
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -2216,7 +2216,7 @@ test "Google token response checks required scope and id_token claims" {
 }
 
 test "checking a Google ID token gives back no block that still holds its claims" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     const now_s: i64 = 1_700_000_000;
     const id_token = try buildTestIdToken(testing.allocator, accepted_issuer_https, "cid", now_s + 3600, "SECRET_MARK_nonce", "sub1", "a@b.com");
     defer testing.allocator.free(id_token);
@@ -2972,7 +2972,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
 }
 
 test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3057,7 +3057,7 @@ test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
 }
 
 test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
-    const test_pty = @import("../shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 

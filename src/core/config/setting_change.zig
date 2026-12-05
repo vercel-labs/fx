@@ -4,7 +4,7 @@
 //! setting, so it imports nothing from the screen.
 
 const settings_catalog = @import("settings_catalog.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 /// How a setting's apply step reports itself: the feedback the synchronous path gave. `saved`, `named`, and `none`
 /// are the effort's reports; `announce` and `silent` are the statusline's.

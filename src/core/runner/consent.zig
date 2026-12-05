@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const config_write = @import("config_write.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const sha256 = @import("sha256.zig");
 
 const Allocator = std.mem.Allocator;
