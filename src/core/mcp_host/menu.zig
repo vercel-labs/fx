@@ -6,6 +6,7 @@
 //! TLA+ model: `tests/tla/mcp_host/HostLifecycle.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
@@ -548,11 +549,11 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
     }
     if (needs == 1) {
         writeSafe(&w, first.?.name);
-        w.print(" {s} · /mcp", .{attention(first.?).?}) catch {};
+        fmt_rt.print(&w, " {s} · /mcp", .{attention(first.?).?}) catch {};
     } else if (needs > 1) {
-        w.print("{d} MCP need attention · /mcp", .{needs}) catch {};
+        fmt_rt.print(&w, "{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
-        w.print("MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
+        fmt_rt.print(&w, "MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
     }
     return whole(w.buffered());
 }
