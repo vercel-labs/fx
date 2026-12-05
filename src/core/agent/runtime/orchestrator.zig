@@ -3481,6 +3481,7 @@ const LateTargetResolution = enum {
 const NotExecutedReason = struct {
     result_kind: []const u8,
     model_output: []const u8,
+    cause: ?types.NotExecutedCause = null,
 };
 
 fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedReason {
@@ -3511,6 +3512,34 @@ fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedRea
             .model_output = types.deferred_tool_result_output,
         },
     };
+}
+
+/// Why a subagent's call does not run when its current permissions deny it
+/// or cannot be read (`liveAuthorityRejectsExecution`).
+fn liveAuthorityNotExecutedReason(decision: runtime_deps.LiveToolAuthorityDecision) NotExecutedReason {
+    return .{
+        .result_kind = if (decision == .deny) "live_authority_denied" else "live_authority_unavailable",
+        .model_output = types.deferred_tool_result_output,
+    };
+}
+
+test "each reason fx does not run a prepared call names its cause" {
+    const late = [_]struct { resolution: LateTargetResolution, cause: types.NotExecutedCause }{
+        .{ .resolution = .scoped_instructions_pending, .cause = .scoped_instructions_pending },
+        .{ .resolution = .target_changed, .cause = .target_changed },
+        .{ .resolution = .target_unavailable, .cause = .target_unavailable },
+        .{ .resolution = .file_mutation_target_changed, .cause = .file_mutation_target_changed },
+        .{ .resolution = .non_file_mutation, .cause = .not_file_mutation },
+        .{ .resolution = .file_mutation_decode_failed, .cause = .file_mutation_decode_failed },
+    };
+    try std.testing.expectEqual(std.enums.values(LateTargetResolution).len - 1, late.len);
+    try std.testing.expect(lateTargetNotExecutedReason(.may_run) == null);
+    for (late) |case| {
+        const reason = lateTargetNotExecutedReason(case.resolution).?;
+        try std.testing.expectEqual(@as(?types.NotExecutedCause, case.cause), reason.cause);
+    }
+    try std.testing.expectEqual(@as(?types.NotExecutedCause, .live_authority_denied), liveAuthorityNotExecutedReason(.deny).cause);
+    try std.testing.expectEqual(@as(?types.NotExecutedCause, .live_authority_unavailable), liveAuthorityNotExecutedReason(.unavailable).cause);
 }
 
 fn staleLateTargetResolution(freshness: PreparedCallFreshness) LateTargetResolution {

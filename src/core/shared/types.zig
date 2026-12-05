@@ -312,6 +312,29 @@ pub const ToolOutcomeReason = enum {
     review_evidence_incomplete,
     review_unavailable,
     permission_required,
+    /// fx did not run the call: a check just before it ran stopped it, for
+    /// the outcome's `NotExecutedCause`.
+    not_executed,
+};
+
+/// Why fx did not run a call it had prepared (`ToolOutcomeReason.not_executed`).
+pub const NotExecutedCause = enum {
+    /// Instructions that apply to the call's target are not read yet.
+    scoped_instructions_pending,
+    /// The call's target changed after its step was prepared.
+    target_changed,
+    /// The call's target was deleted or can no longer be resolved.
+    target_unavailable,
+    /// The file a file change targets changed after its step was prepared.
+    file_mutation_target_changed,
+    /// The call was prepared as a file change and no longer is one.
+    not_file_mutation,
+    /// fx could not read the file change's arguments again.
+    file_mutation_decode_failed,
+    /// The subagent's current permissions deny the call.
+    live_authority_denied,
+    /// The subagent's current permissions could not be read.
+    live_authority_unavailable,
 };
 
 /// What core knows about how a call ended, as facts, on the terminal event
@@ -320,6 +343,8 @@ pub const ToolOutcomeReason = enum {
 /// the strings of `subagent`.
 pub const ToolOutcomeFacts = struct {
     reason: ?ToolOutcomeReason = null,
+    /// Why fx did not run the call, beside the reason `not_executed`.
+    not_executed_cause: ?NotExecutedCause = null,
     /// Why a `shell` action failed, in place of `reason`.
     terminal_failure: ?TerminalFailurePresentation = null,
     exit_code: ?i64 = null,
