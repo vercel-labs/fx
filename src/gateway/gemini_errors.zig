@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_decode = @import("../core/shared/json_decode.zig");
 
 pub const Classification = union(enum) {
     rate_limited: struct { retry_after_s: u32 },
@@ -176,7 +177,7 @@ fn parseErrorBody(body: []const u8, buffer: []u8) ?ErrorBody {
         .ignore_unknown_fields = true,
         .duplicate_field_behavior = .use_last,
     };
-    return std.json.parseFromSliceLeaky(ErrorBody, fixed.allocator(), body, options) catch null;
+    return json_decode.parseFromSliceLeaky(ErrorBody, fixed.allocator(), body, options) catch null;
 }
 
 fn nestingWithinLimit(body: []const u8) bool {
