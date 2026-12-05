@@ -6573,6 +6573,56 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
     );
   }
 
+  // A subagent's safety review that gives no decision goes to main like any
+  // approval. Main's approve runs the call through main's own check, whose
+  // review gives none either, so the person sees one prompt on main's screen
+  // (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
+  test(
+    "a subagent's review with no decision goes to main, and main's approve asks the person once",
+    async () => {
+      const file = "spike-unreviewed.txt";
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "unauthorized" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+      let childCalls = 0;
+      let noteSeen = false;
+      await withFx((body) => {
+        if (!SPIKE_MAIN(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return toolCall("child_run", "shell", { action: "run", command: `printf ran > ${file}` });
+          return text("child_done", "SPIKE_CHILD_DONE");
+        }
+        if (!body.includes('"main_start"')) {
+          return toolCall("main_start", "subagent", {
+            request: { action: "message", agent: "runner", message: "SPIKE_TASK", profile: "runner" },
+          });
+        }
+        if (body.includes(SPIKE_NOTE) && !body.includes('"main_answer"')) {
+          noteSeen = true;
+          return toolCall("main_answer", "subagent", { action: "approve", agent: "runner" });
+        }
+        return text("main_done", "SPIKE_MAIN_DONE");
+      }, async (session, { workspace, classifierRequests }) => {
+        await session.sendText("SPIKE_USER_r1");
+        await session.waitForText("Safety review unavailable: the reviewer refused the request (HTTP 401)", 30_000);
+        expect(noteSeen).toBe(true);
+        expect(existsSync(join(workspace, file))).toBe(false);
+        await session.sendKeys("1");
+        await until("the command", () => existsSync(join(workspace, file)), 30_000);
+        expect(readFileSync(join(workspace, file), "utf8")).toBe("ran");
+        await session.waitForText("SPIKE_MAIN_DONE", 30_000);
+        // The child's review and main's check each asked the reviewer once.
+        expect(classifierRequests).toHaveLength(2);
+      }, (home) => {
+        const folder = join(home, ".fx", "agents", "runner");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"] }));
+      }, false, {}, { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+    },
+    TIMEOUT,
+  );
+
   test(
     "the person answers on the subagent's screen first, and main is told it no longer waits",
     async () => {

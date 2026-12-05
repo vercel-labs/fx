@@ -30,6 +30,7 @@ const render_request = @import("render_request.zig");
 const shell_runtime = @import("shell_runtime.zig");
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const transcript_painter = @import("transcript/painter.zig");
+const transcript_io = @import("transcript/io.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
@@ -11345,7 +11346,10 @@ fn appendFuzzHistory(
                 try text.print(alloc, "MK{d:0>5} raw entry", .{marker});
                 for (0..@as(usize, size % 8) + 1) |line| {
                     try text.print(alloc, " row {d} ", .{line});
-                    for (0..@as(usize, size) % 5) |_| try text.appendSlice(alloc, "alpha beta gamma delta ");
+                    // Characters of 2, 3, and 4 bytes give cuts inside a
+                    // character to split.
+                    const words = if (size & 0x20 != 0) "café € naïve 𝒇x " else "alpha beta gamma delta ";
+                    for (0..@as(usize, size) % 5) |_| try text.appendSlice(alloc, words);
                     try text.append(alloc, '\n');
                 }
                 _ = try projection.appendRawClassified(text.items, .unknown_raw);
@@ -11499,6 +11503,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
             11 => "switch",
             12 => "partial",
             13 => "raw_row",
+            14 => "drains",
             else => "frame",
         }});
         switch (step) {
@@ -11595,6 +11600,22 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 try live.note("accepted={d}", .{partial.accepted});
                 continue;
             },
+            14 => {
+                // The terminal stays busy for a few frames and takes only a
+                // few bytes of each, so the bytes fx owes drain across frames
+                // while new cuts come (`tests/tla/flow_ledger/FlowLedger.tla`
+                // OwedInOrder). Later frames find it reading again.
+                var tty = transcript_io.TestTty{ .file = h.file };
+                h.shell.test_tty = &tty;
+                defer h.shell.test_tty = null;
+                const frames = 1 + (in.next() & 3);
+                for (0..frames) |_| {
+                    tty.budget = in.next() & 0x1f;
+                    try fillFrame(&h, &screen, &input, &approval);
+                }
+                try live.note("frames={d} owed={d}", .{ frames, h.shell.terminal_owed.len });
+                continue;
+            },
             else => {},
         }
         try fillFrameNotBusy(&h, &screen, &input, &approval, &live);
@@ -11671,7 +11692,7 @@ const PartialFrameSink = struct {
     fn oweBytes(ctx: *anyopaque, bytes: []const u8) bool {
         const self: *PartialFrameSink = @ptrCast(@alignCast(ctx));
         const owed = self.owed orelse return false;
-        return owed.replace(bytes);
+        return owed.oweCleanup(bytes);
     }
 
     fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
@@ -11684,6 +11705,9 @@ const PartialFrameSink = struct {
             return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
         };
         if (first) self.accepted = taken;
+        // As the shell's own writer does: some of a write that stopped short
+        // went out, so it needs its cleanup (`transcript_io` OwedBytes).
+        if (self.owed) |owed| owed.frame_cut_open = taken > 0 and taken < bytes.len;
         if (taken < bytes.len) return .{ .partial = .{ .accepted_bytes = taken, .err = error.WouldBlock } };
         return .complete;
     }

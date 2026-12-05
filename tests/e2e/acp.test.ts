@@ -19301,6 +19301,71 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // A subagent's safety review that gives no decision goes to main as an
+  // approval request, never a silent hold. Main's turn leaves it unanswered,
+  // so fx runs the call through main's own check, whose review gives no
+  // decision either, and the client sees one prompt
+  // (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
+  test(
+    "ACP asks the client once when a subagent's safety review gives no decision",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-review-unavailable-");
+      const marker = join(root.workspace, "child-review-unavailable.txt");
+      writeAcpProfile(root.workspace, "worker", { description: "Runs one command", tools: ["shell"] });
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "unauthorized" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) return fakeShellRun("child_command", `printf ran > ${JSON.stringify(marker)}`);
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "worker", message: "Run the command." },
+        });
+      }, { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate the command.", TIMEOUT);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:worker:child_command");
+        expect(permissions[0]!.params.toolCall.content).toEqual([{
+          type: "content",
+          content: {
+            type: "text",
+            text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+          },
+        }]);
+        // The child's review and main's check each asked the reviewer once.
+        expect(gateway.classifierRequests).toHaveLength(2);
+        expect(readFileSync(marker, "utf8")).toBe("ran");
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).not.toContain("review_unavailable");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP denies an unanswered subagent approval when the client rejects the request",
     async () => {

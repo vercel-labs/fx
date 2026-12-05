@@ -360,6 +360,33 @@ pub fn effectiveEffortIn(listed: []const types.ReasoningEffort, wish: types.Reas
     return below orelse lowest orelse .auto;
 }
 
+/// Why an effort the person chose for this run cannot be sent to `model` as
+/// chosen, or null when the model lists it. A saved effort that the model
+/// does not list runs at the nearest listed level (`effectiveEffort`); one
+/// the person just named would change without a word, so fx acp and fx ask
+/// refuse such an `--effort` with this text. Caller owns the returned text.
+pub fn chosenEffortRejection(
+    alloc: std.mem.Allocator,
+    capabilities: Capabilities,
+    effort: types.ReasoningEffort,
+    model: []const u8,
+) std.mem.Allocator.Error!?[]u8 {
+    if (reasoningEffortSupported(capabilities, effort)) return null;
+    if (capabilities.reasoning_efforts.len == 0) {
+        return try alloc.dupe(u8, "Reasoning effort is unavailable for the active model");
+    }
+    var set: std.ArrayList(u8) = .empty;
+    defer set.deinit(alloc);
+    for (capabilities.reasoning_efforts.slice(), 0..) |option, index| {
+        if (index > 0) try set.appendSlice(alloc, ", ");
+        try set.appendSlice(alloc, option.label());
+    }
+    return try alloc.print(
+        "Reasoning effort \"{s}\" is not available for model \"{s}\" (available: {s})",
+        .{ effort.label(), model, set.items },
+    );
+}
+
 pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) types.ReasoningEffort {
     return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
 }
@@ -937,4 +964,38 @@ test "request controls remain safe across repeated state transitions" {
 test "generic fallback capabilities contain no vendor policy" {
     const fallback = capabilitiesForModel("anthropic/claude-any");
     try std.testing.expect(fallback.context_window == null);
+}
+
+test "chosenEffortRejection accepts default and advertised efforts" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(alloc, capabilities, .auto, "provider/model"));
+    try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(alloc, capabilities, .literal("high"), "provider/model"));
+}
+
+test "chosenEffortRejection names the advertised set" {
+    const alloc = std.testing.allocator;
+    const capabilities = Capabilities{
+        .reasoning_efforts = .fromSlice(&.{
+            types.ReasoningEffort.literal("low"),
+            types.ReasoningEffort.literal("high"),
+        }),
+    };
+    const rejection = (try chosenEffortRejection(alloc, capabilities, .literal("max"), "provider/model")).?;
+    defer alloc.free(rejection);
+    try std.testing.expect(std.mem.find(u8, rejection, "\"max\"") != null);
+    try std.testing.expect(std.mem.find(u8, rejection, "provider/model") != null);
+    try std.testing.expect(std.mem.find(u8, rejection, "low, high") != null);
+}
+
+test "chosenEffortRejection reports models without advertised efforts" {
+    const alloc = std.testing.allocator;
+    const rejection = (try chosenEffortRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
+    defer alloc.free(rejection);
+    try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
 }

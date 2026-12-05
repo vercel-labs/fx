@@ -215,7 +215,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
-                debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 var problem: Problem = .{};
                 kindProblem(&store, alloc, id, err, &problem) catch {};
                 roots.appendAssumeCapacity(.{ .id = id, .unreadable = try alloc.dupe(u8, problem.text()) });
@@ -331,7 +331,7 @@ pub fn rememberedId(alloc: Allocator, home: []const u8, workspace: []const u8) !
     return store.readRememberedSessionId(alloc) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => {
-            debug_trace.logf("convert", "action=RememberedUnreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("convert", "action=RememberedUnreadable err={t}", .{err});
             return error.RememberedSessionUnavailable;
         },
     };
@@ -365,7 +365,7 @@ fn appendUnreadableRoots(
         const kind = kindOf(store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
-                debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
+                debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 break :blk .root;
             },
         };
@@ -373,7 +373,7 @@ fn appendUnreadableRoots(
         const changed_ms: i64 = if (sessions.dir.statFile(io_mod.getIo(), id, .{ .follow_symlinks = false })) |stat|
             std.math.cast(i64, @divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms)) orelse 0
         else |err| blk: {
-            debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={t}", .{ id, err });
             break :blk 0;
         };
         const owned_id = try alloc.dupe(u8, id);
