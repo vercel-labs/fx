@@ -5068,24 +5068,17 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
     const output = JSON.parse(result.stdout);
     expect(existsSync(join(fixture.workspace, "stopped.txt"))).toBe(false);
     expect(output.output).toContain("MAIN_STOPPED");
-    // The stop refused the waiting request before it ended the turn: the trace
-    // names the request it refused, and the unit test proves the worker read
-    // the reason. The stop ends the child's turn only after the refusal, so a
-    // child that reads the refusal first saves it as the call's result; either
-    // way the call is refused with the stop's reason and nothing runs
-    // (`tests/tla/subagent/ParentApproval.tla` Stop).
+    // The stop cancelled the child's turn and only then refused the waiting
+    // request: the trace names the request it refused, and the unit tests in
+    // tool_host.zig prove the cancel came first. So the child's turn ended
+    // cancelled, the call never returned a result, and nothing ran
+    // (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled).
     expect(readFileSync(trace, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
     const lines = childLines(fixture.home, output.session_id);
-    const childLog = logLines(fixture.home, lines[0].child);
-    expect(JSON.stringify(childLog)).toContain("call_child_shell");
-    expect(childLog.some((line) => line.kind === "turn_interrupted")).toBe(true);
-    for (const line of childLog as any[]) {
-      if (line.kind !== "item" || line.type !== "tool_result") continue;
-      expect(line.data.call_id).toBe("call_child_shell");
-      expect(line.data.status).toBe("failure");
-      expect(line.data.preview).toContain("tool_permission_denied");
-      expect(line.data.permission_feedback).toEqual(["Your parent stopped you before answering this request. Do not retry it."]);
-    }
+    const childLog = JSON.stringify(logLines(fixture.home, lines[0].child));
+    expect(childLog).toContain("call_child_shell");
+    expect(childLog).toContain("turn_interrupted");
+    expect(childLog).not.toContain("tool_result");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
