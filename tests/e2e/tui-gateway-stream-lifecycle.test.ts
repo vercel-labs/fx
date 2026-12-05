@@ -3910,19 +3910,28 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       // The gateway sends no headers while a model thinks, so the resend is
       // silent. For all of it, the status row says the request is a retry,
-      // in the thinking row's place, and never plain "Thinking". Its bullet
-      // blinks, so the row reads with or without it.
-      const retryRow = /^(?:•| ) Gateway error · retrying \(try 2\)$/;
+      // in the thinking row's place, and never plain "Thinking". Nothing
+      // else on screen changes, yet its bullet blinks once a second, like
+      // the thinking row's, so the row never looks stuck.
+      const retryRow = /^(•| ) Gateway error · retrying \(try 2\)$/;
       await session.waitForText("Gateway error · retrying (try 2)", TIMEOUT);
       const silentUntil = Date.now() + 5_000;
       let silentFrames = 0;
+      let bulletFlips = 0;
+      let lastBullet: string | undefined;
       while (Date.now() < silentUntil) {
         const pane = await session.capturePane();
         expect(pane).not.toContain("Thinking");
-        expect(pane.split("\n").filter((row) => retryRow.test(row.trimEnd()))).toHaveLength(1);
+        const matches = pane.split("\n").map((row) => retryRow.exec(row.trimEnd())).filter((match) => match !== null);
+        expect(matches).toHaveLength(1);
+        const bullet = matches[0]![1];
+        if (lastBullet !== undefined && bullet !== lastBullet) bulletFlips += 1;
+        lastBullet = bullet;
         silentFrames += 1;
       }
       expect(silentFrames).toBeGreaterThan(5);
+      // Ten flips in five seconds; a slow capture can miss a few.
+      expect(bulletFlips).toBeGreaterThanOrEqual(4);
       expect(queuedGateway.requests.length).toBe(2);
 
       await session.resizeWindow(32, 24);
