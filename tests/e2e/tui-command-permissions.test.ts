@@ -21,6 +21,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -366,9 +367,11 @@ function startFakeGateway(
   const confirmationRequests: GatewayRequest[] = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
   const confirmations = confirmationReplay();
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
+    fetch: (req) => untilStopped(pending, (async () => {
       const url = new URL(req.url);
       if (url.pathname === "/v1/models") {
         return Response.json({
@@ -397,7 +400,7 @@ function startFakeGateway(
       const response = responses.shift();
       if (!response) return new Response("unexpected request", { status: 500 });
       return typeof response === "function" ? await response(body) : response;
-    },
+    })(), "fake gateway stopped"),
   });
   const gateway = {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -407,6 +410,7 @@ function startFakeGateway(
     confirmationRequests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
   gateways.push(gateway);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -443,7 +444,7 @@ fn buildGatewayRequestBodyValidated(
     }
 
     if (max_output_tokens) |value| {
-        try out.writer.print(",\"maxOutputTokens\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{value});
     }
 
     if (options.reasoning) |*reasoning| {

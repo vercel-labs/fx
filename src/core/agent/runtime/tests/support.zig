@@ -791,8 +791,8 @@ pub const FakeAgentRuntimeDeps = struct {
     enable_recovery_record: bool = false,
     /// The newest record the hook saved; null once cleared.
     recovery_record: ?[32]u8 = null,
-    /// The own resend's try the newest saved record went with.
-    recovery_own_resend_try: ?u16 = null,
+    /// The own resend's try and cause the newest saved record went with.
+    recovery_own_resend: ?types.OwnResend = null,
     recovery_record_writes: usize = 0,
     recovery_record_clears: usize = 0,
     /// The next record saves through `save_recovery_record` fail, as a
@@ -866,6 +866,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// comes while fx inspects the workspace does.
     cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
+    /// The steering that a second cancel brings, as a person who steers
+    /// again does; none by default, so a second cancel interrupts.
+    second_immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
     /// A real worker wired as the app wires it: the turn takes its steering
@@ -1210,9 +1213,14 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .cancelled => blk: {
                 self.immediate_steering_take_count += 1;
-                if (self.immediate_steering_take_count != 1) return .interrupt;
+                const messages = switch (self.immediate_steering_take_count) {
+                    1 => self.immediate_steering_messages,
+                    2 => self.second_immediate_steering_messages,
+                    else => return .interrupt,
+                };
+                if (messages.len == 0) return .interrupt;
                 if (self.immediate_steering_cancel_flag) |flag| flag.store(false, .seq_cst);
-                break :blk self.immediate_steering_messages;
+                break :blk messages;
             },
         };
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
@@ -1253,7 +1261,7 @@ pub const FakeAgentRuntimeDeps = struct {
             self.noteRecordSave('P');
         }
         switch (progress.recovery_record) {
-            .save => |saved| if (saved.own_resend_try) |try_number| try self.record("turn_piece:own_resend_try={d}", .{try_number}),
+            .save => |saved| if (saved.own_resend) |resend| try self.record("turn_piece:own_resend_try={d}", .{resend.try_number}),
             .keep, .clear => {},
         }
     }
@@ -1281,7 +1289,7 @@ pub const FakeAgentRuntimeDeps = struct {
                     return error.WriteFailed;
                 }
                 self.recovery_record = saved.record;
-                self.recovery_own_resend_try = saved.own_resend_try;
+                self.recovery_own_resend = saved.own_resend;
                 self.recovery_record_writes += 1;
                 self.noteRecordSave('S');
             },

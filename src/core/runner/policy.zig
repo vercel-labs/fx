@@ -4,6 +4,7 @@
 //! command. This file does I/O, so it is native only: a WASM build must not
 //! reference it.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const builtin = @import("builtin");
 const config = @import("config.zig");
@@ -588,7 +589,7 @@ pub fn repoKey(arena: Allocator, user_id: []const u8, root: []const u8) Allocato
 fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) Allocator.Error!?[]const u8 {
     if (std.Io.Dir.path.isAbsolute(program)) {
         if (isExecutableFile(program)) return null;
-        return try arena.print("the provider {s} is not an executable file", .{program});
+        return try fmt_rt.allocPrint(arena, "the provider {s} is not an executable file", .{program});
     }
     var dirs = std.mem.splitScalar(u8, path_env orelse "", ':');
     while (dirs.next()) |dir| {
@@ -596,7 +597,7 @@ fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) 
         const candidate = try std.Io.Dir.path.join(arena, &.{ dir, program });
         if (isExecutableFile(candidate)) return null;
     }
-    return try arena.print("the provider {s} is not on PATH", .{program});
+    return try fmt_rt.allocPrint(arena, "the provider {s} is not on PATH", .{program});
 }
 
 fn isExecutableFile(path: []const u8) bool {

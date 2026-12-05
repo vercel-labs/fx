@@ -64,6 +64,7 @@ const prompt_policy = @import("../config/prompt_policy.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const child_env = @import("../child_env/child_env.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
@@ -447,11 +448,14 @@ const WorkspaceOptions = struct {
 
 const SessionDetailTarget = union(enum) {
     last,
+    /// The session of the command that runs `fx session`: the one its
+    /// environment names (`child_env.sessionTarget`).
+    current,
     id: []u8,
 
     fn deinit(self: *SessionDetailTarget, alloc: Allocator) void {
         switch (self.*) {
-            .last => {},
+            .last, .current => {},
             .id => |value| alloc.free(value),
         }
         self.* = undefined;
@@ -480,9 +484,23 @@ const SessionRecoveryOptions = struct {
     }
 };
 
+/// What `fx session fork` copies: the newest session here, or an id.
+const SessionForkTarget = union(enum) {
+    last,
+    id: []u8,
+
+    fn deinit(self: *SessionForkTarget, alloc: Allocator) void {
+        switch (self.*) {
+            .last => {},
+            .id => |value| alloc.free(value),
+        }
+        self.* = undefined;
+    }
+};
+
 const SessionForkOptions = struct {
     format: output_contracts.OutputFormat = .text,
-    target: SessionDetailTarget,
+    target: SessionForkTarget,
 
     fn deinit(self: *SessionForkOptions, alloc: Allocator) void {
         self.target.deinit(alloc);
@@ -1224,14 +1242,30 @@ const OwnOutput = struct {
     fn commandError(self: *const OwnOutput, err: anyerror) anyerror {
         if (err != error.WriteFailed and err != error.BrokenPipe) return err;
         if (self.reader_gone.load(.acquire)) {
-            debug_trace.logf("core", "command output reader went away err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "command output reader went away err={t}", .{err});
             return error.OutputReaderGone;
         }
         if (err != error.WriteFailed or !self.failed.load(.acquire)) return err;
-        debug_trace.logf("core", "command output write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command output write failed err={t}", .{err});
         return error.OutputWriteFailed;
     }
 };
+
+test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var watch: StdoutHangupWatch = .{};
+    watch.start();
+    try std.testing.expect(watch.task != null);
+    watch.stop();
+    try std.testing.expect(watch.task == null);
+    try std.testing.expect(!watch.hung_up.load(.seq_cst));
+    try std.testing.expect(!watch.cancel.load(.seq_cst));
+    // A second stop, or a stop of a watch that never started, does nothing.
+    watch.stop();
+    var never_started: StdoutHangupWatch = .{};
+    never_started.stop();
+}
 
 test "a command that ends because fx couldn't write its output reports that write" {
     var output: OwnOutput = .{};
@@ -1315,6 +1349,10 @@ const CliTeamValidationContext = struct {
     /// What AI Gateway answered when it did not serve the pick: the HTTP
     /// status, or 0 for no connection, and the team's slug. Owns `slug`.
     unanswered: ?struct { status: u16, slug: []u8 } = null,
+    /// Watches stdout for all of `fx teams`'s waits. When the terminal hangs
+    /// up while the pick's check waits, the check stops and the pick is
+    /// refused with nothing saved.
+    hangup_watch: *StdoutHangupWatch,
 
     fn deinit(self: *CliTeamValidationContext) void {
         if (self.unanswered) |value| self.alloc.free(value.slug);
@@ -1344,6 +1382,7 @@ fn validateCliTeamCredential(
     const fetched = try provider.fetch(context.alloc, .{
         .access = access,
         .endpoint = context.cfg.models_path,
+        .cancel_flag = &context.hangup_watch.cancel,
         .view = .picker,
     });
     return switch (fetched) {
@@ -1352,6 +1391,9 @@ fn validateCliTeamCredential(
             // (`app_auth_runtime.zig` `validateTeamCatalog`), so a trace shows
             // why `fx teams` kept or refused the picked team.
             debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+            // The terminal hung up while the check waited: a refused pick
+            // saves nothing, and `fx teams` then exits quietly.
+            if (context.hangup_watch.hung_up.load(.seq_cst)) break :failed .rejected;
             // The pick's request is the team's last try: only a lasting answer
             // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
             break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
@@ -1460,6 +1502,43 @@ const CliTeamCreditsTask = struct {
     }
 };
 
+/// Waits until `task` is done, `wait_ms` passes (`RULES.md` R2.3), or the
+/// terminal hangs up. The last two cancel the task's request.
+fn waitForTeamCredits(task: *CliTeamCreditsTask, hung_up: *const std.atomic.Value(bool), wait_ms: i64) void {
+    const deadline = io_mod.awakeMilliTimestamp() + wait_ms;
+    while (!task.done.load(.acquire)) {
+        if (hung_up.load(.seq_cst) or io_mod.awakeMilliTimestamp() >= deadline) {
+            task.cancel.store(true, .seq_cst);
+            return;
+        }
+        // The task and the hang-up watch only set flags, so the wait polls them.
+        io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
+    }
+}
+
+test "the wait for a team's credits ends at once when the terminal hung up" {
+    var task: CliTeamCreditsTask = .{
+        .alloc = std.testing.allocator,
+        .provider = gateway_provider.unavailable_credits_provider,
+        .credential = null,
+        .credential_source = .fx_login,
+        .tenant = null,
+    };
+    const long_wait_ms: i64 = 10_000;
+    var hung_up = std.atomic.Value(bool).init(false);
+    // A task that is done ends the wait without a cancel.
+    task.done.store(true, .release);
+    waitForTeamCredits(&task, &hung_up, long_wait_ms);
+    try std.testing.expect(!task.cancel.load(.seq_cst));
+    // A hang-up ends the wait for a task that never answers, long before its budget.
+    task.done.store(false, .release);
+    hung_up.store(true, .seq_cst);
+    const started_ms = io_mod.awakeMilliTimestamp();
+    waitForTeamCredits(&task, &hung_up, long_wait_ms);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < long_wait_ms);
+    try std.testing.expect(task.cancel.load(.seq_cst));
+}
+
 fn catalogHasTokenPassMarks(entries: []const model_catalog.ModelCatalogEntry) bool {
     for (entries) |entry| {
         if (entry.token_pass) return true;
@@ -1524,8 +1603,8 @@ fn configureCommandTrace(alloc: Allocator) void {
     debug_trace.configureFromEnv(alloc, workspace_root);
 }
 
+/// Its callers, `fx login` and `fx provider`, start the command trace first.
 fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    configureCommandTrace(alloc);
     switch (provider) {
         .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
@@ -1552,6 +1631,73 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         else => "failed to sign in",
     });
 }
+
+/// Watches stdout while a CLI command waits on requests: the model list and
+/// the team's credits of `fx login` and `fx provider`, the sign-in refresh
+/// and the list or lookup of `fx models` and `fx credits`, and the team list
+/// and checks of `fx teams`. When the terminal hangs up, it sets `cancel`,
+/// which the requests watch, so the command exits 129 quietly instead of
+/// waiting out a request that hangs (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`). It checks stdout, as a sign-in wait does: a stdin that
+/// hung up while the output still works keeps the command going, as before.
+/// Its task holds a pointer to it, so it stays in place from `start` to
+/// `stop`.
+const StdoutHangupWatch = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    hung_up: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    task: ?std.Io.Future(void) = null,
+
+    const check_interval_ms = 50;
+
+    /// Starts the watch on its own task. Without a thread to spare, such as in
+    /// a single-threaded build, nothing watches and the request waits as it
+    /// did before.
+    fn start(self: *StdoutHangupWatch) void {
+        if (comptime builtin.single_threaded) return;
+        self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
+            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// `inner` with `cancel` on each request, for one sign-in refresh. A
+    /// hang-up stops the refresh only until it starts to send: a sent refresh
+    /// has already retired the stored token, so it runs to its end
+    /// (`oauth_transport.Cancellable` `cancel_until_sent`).
+    fn signInTransport(self: *StdoutHangupWatch, inner: oauth_transport.Provider) oauth_transport.Cancellable {
+        return .{ .inner = inner, .cancel_flag = &self.cancel, .cancel_until_sent = true };
+    }
+
+    /// Ends the watch once its request has returned. It does nothing when the
+    /// watch never started.
+    fn stop(self: *StdoutHangupWatch) void {
+        if (self.task) |*task| {
+            self.done.set(io_mod.getIo());
+            task.await(io_mod.getIo());
+            self.task = null;
+        }
+    }
+
+    fn watchStdout(self: *StdoutHangupWatch) void {
+        const io = io_mod.getIo();
+        while (true) {
+            login_flow.failIfTerminalHungUp(null, std.posix.STDOUT_FILENO) catch {
+                self.hung_up.store(true, .seq_cst);
+                self.cancel.store(true, .seq_cst);
+                return;
+            };
+            self.done.waitTimeout(io, .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(check_interval_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return,
+            };
+            return;
+        }
+    }
+};
 
 fn activateProviderSelectionFallible(
     alloc: Allocator,
@@ -1640,6 +1786,11 @@ fn activateProviderSelectionFallible(
 
     var performed_login: ?model_provider.ProviderId = null;
     if (cfg.auth_mode == .local and prepared_credential == null and provider_catalog.find(target).subscription and caller == .provider_command) {
+        // As in `fx login`: a hung-up terminal ends the sign-in before any
+        // request (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`), and
+        // the sign-outs that earlier stopped logins kept are sent first.
+        try failIfLoginTerminalHungUp();
+        retryKeptSignOuts(alloc, cfg, deps, target);
         runProviderLogin(alloc, cfg, target) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
@@ -1706,6 +1857,10 @@ fn activateProviderSelectionFallible(
         credits_task.snapshot.deinit(alloc);
     };
 
+    // The watch also covers the wait for the team's credits below.
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
     const fetch_result = model_catalog.fetchWithPublicFallback(catalog_provider, alloc, .{
         .access = if (cfg.auth_mode == .host_managed)
             .host_managed
@@ -1715,6 +1870,7 @@ fn activateProviderSelectionFallible(
                 io_mod.milliTimestamp(),
             ).withExplicitAuthority(),
         .endpoint = cfg.models_path,
+        .cancel_flag = &hangup_watch.cancel,
         .view = .picker,
     });
     var loaded = switch (fetch_result) {
@@ -1737,6 +1893,9 @@ fn activateProviderSelectionFallible(
         .failed => |failure| {
             const http_status: u16 = if (failure.failure.http_status) |code| @backingInt(code) else 0;
             debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s} http_status={d}", .{ @tagName(target), @tagName(failure.failure.category), http_status });
+            // The terminal hung up while the list loaded: the login stays
+            // saved, the provider stays unchanged, and fx exits quietly.
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             // A lost connection keeps its own words, which scripts may match.
             const detail = if (failure.failure.category == .transport)
                 try alloc.print(
@@ -1783,15 +1942,7 @@ fn activateProviderSelectionFallible(
             var credits_snapshot: ?output_contracts.CreditsSnapshot = null;
             defer if (credits_snapshot) |*snapshot| snapshot.deinit(alloc);
             if (credits_future) |*future| {
-                const deadline = io_mod.awakeMilliTimestamp() + auth_runtime.default_team_credits_wait_ms;
-                while (!credits_task.done.load(.acquire)) {
-                    if (io_mod.awakeMilliTimestamp() >= deadline) {
-                        credits_task.cancel.store(true, .seq_cst);
-                        break;
-                    }
-                    // Poll the concurrent credits task until it finishes or hits the wait budget (RULES.md R2.3).
-                    io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
-                }
+                waitForTeamCredits(&credits_task, &hangup_watch.hung_up, auth_runtime.default_team_credits_wait_ms);
                 const finished_in_time = credits_task.done.load(.acquire);
                 future.await(io_mod.getIo());
                 credits_future = null;
@@ -1801,6 +1952,9 @@ fn activateProviderSelectionFallible(
                     credits_task.snapshot.deinit(alloc);
                 }
             }
+            // The terminal hung up while the credits waited: fx saves no
+            // Token Pass answer and exits quietly.
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             const catalog_has_marks = catalogHasTokenPassMarks(loaded.catalog.items);
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
             const remaining = if (credits_snapshot) |snapshot|
@@ -1817,6 +1971,9 @@ fn activateProviderSelectionFallible(
             };
         }
     }
+    // As `fx login` does once it signed in: the sign-outs a refused retry
+    // before the sign-in left kept go again.
+    if (performed_login) |provider| retryKeptSignOuts(alloc, cfg, deps, provider);
     if (performed_login) |provider| switch (provider) {
         .codex => try writeStdout(deps, "Signed in with Codex.\n"),
         .grok => try writeStdout(deps, "Signed in with Grok.\n"),
@@ -2052,6 +2209,16 @@ fn runNonInteractiveWithDeps(
                     try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
                 return if (saved) .handled_success else .handled_failure;
             }
+            // A hung-up terminal still ends the login before any request
+            // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Then the
+            // sign-outs that earlier stopped logins or failed logouts kept are
+            // sent first, so logins stopped one after another do not fill the
+            // record past `pending_revocation.max_entries`, which drops the
+            // oldest unrevoked. The trace starts before them, so it keeps
+            // their failures.
+            try failIfLoginTerminalHungUp();
+            configureCommandTrace(alloc);
+            retryKeptSignOuts(alloc, cfg, deps, login_provider);
             if (login_provider == .google) {
                 return runGooglePlanLogin(alloc, cfg, deps);
             }
@@ -2190,8 +2357,8 @@ fn runNonInteractiveWithDeps(
                     .failure => |failure| {
                         debug_trace.logf(
                             "auth",
-                            "logout credential preference clear failed err={s}",
-                            .{@errorName(failure.err)},
+                            "logout credential preference clear failed err={t}",
+                            .{failure.err},
                         );
                         try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
                         return .handled_failure;
@@ -2224,13 +2391,20 @@ fn runNonInteractiveWithDeps(
                 return .handled_success;
             }
             configureCommandTrace(alloc);
-            var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg, .gateway_ready = gatewayReadyForTeams(alloc, cfg) };
+            var hangup_watch: StdoutHangupWatch = .{};
+            var validation_context = CliTeamValidationContext{
+                .alloc = alloc,
+                .cfg = &cfg,
+                .gateway_ready = gatewayReadyForTeams(alloc, cfg),
+                .hangup_watch = &hangup_watch,
+            };
             defer validation_context.deinit();
             const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
                 .{ .catalog_provider = provider, .models_path = cfg.models_path }
             else
                 null;
-            login_flow.runTeams(
+            hangup_watch.start();
+            const teams_result = login_flow.runTeams(
                 alloc,
                 cfg.gateway_provider.oauth_transport,
                 .{
@@ -2238,7 +2412,14 @@ fn runNonInteractiveWithDeps(
                     .validate_fn = validateCliTeamCredential,
                 },
                 if (team_check) |*check| check.checker() else null,
-            ) catch |err| {
+                &hangup_watch.cancel,
+            );
+            hangup_watch.stop();
+            teams_result catch |err| {
+                // The terminal hung up while the team list, a team's check,
+                // or the pick's check waited: fx saves no team and exits
+                // quietly.
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
                 if (isTerminalOrOutputGone(err)) return err;
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
@@ -2270,7 +2451,7 @@ fn runNonInteractiveWithDeps(
                 defer attempt.deinit(alloc);
                 switch (attempt) {
                     .failure => |failure| {
-                        debug_trace.logf("config", "teams credential source save failed err={s}", .{@errorName(failure.err)});
+                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
                         try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
                         return .handled_failure;
                     },
@@ -2435,8 +2616,12 @@ fn runNonInteractiveWithDeps(
                 return usage_failure;
             };
 
-            var startup = if (cfg.auth_mode == .host_managed)
-                try deps.load_catalog_startup_state_with_auth_mode(
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+            const startup_result = if (cfg.auth_mode == .host_managed)
+                deps.load_catalog_startup_state_with_auth_mode(
                     alloc,
                     cfg.secret_store,
                     cfg.default_model,
@@ -2446,14 +2631,21 @@ fn runNonInteractiveWithDeps(
                     null,
                 )
             else
-                try deps.load_startup_state(
+                deps.load_startup_state(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                 );
+            var startup = startup_result catch |err| {
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                return err;
+            };
             defer startup.deinit(alloc);
+            // The terminal hung up while a sign-in refresh waited: fx exits
+            // quietly before it asks for the list.
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const catalog_access = startup.modelCatalogAccess();
@@ -2469,12 +2661,17 @@ fn runNonInteractiveWithDeps(
                 });
                 return .handled_failure;
             };
-            const loaded = switch (catalog_provider.fetch(alloc, .{
+            const fetch_result = catalog_provider.fetch(alloc, .{
                 .access = catalog_access,
                 .endpoint = cfg.models_path,
-            })) {
+                .cancel_flag = &hangup_watch.cancel,
+            });
+            hangup_watch.stop();
+            const loaded = switch (fetch_result) {
                 .loaded => |loaded| loaded,
                 .failure => |failure| {
+                    // The terminal hung up while the list loaded: fx exits quietly.
+                    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
                     const error_name = @errorName(failure.failure.asError());
                     const message = try modelListFailureMessage(alloc, failure.failure, startup.provider);
                     defer alloc.free(message);
@@ -2667,24 +2864,35 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .credits, "credits", err, rest);
                 return usage_failure;
             };
-            var startup = if (cfg.auth_mode == .host_managed)
-                try deps.load_startup_state_with_auth_mode(
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+            const startup_result = if (cfg.auth_mode == .host_managed)
+                deps.load_startup_state_with_auth_mode(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                     cfg.auth_mode,
                 )
             else
-                try deps.load_startup_state(
+                deps.load_startup_state(
                     alloc,
-                    cfg.gateway_provider.oauth_transport,
+                    sign_in_transport.provider(),
                     cfg.secret_store,
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                 );
+            var startup = startup_result catch |err| {
+                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                return err;
+            };
             defer startup.deinit(alloc);
+            // The terminal hung up while a sign-in refresh waited: fx exits
+            // quietly before it asks for the credits.
+            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const credits = cfg.provider_set.select(startup.provider).credits orelse
@@ -2698,8 +2906,12 @@ fn runNonInteractiveWithDeps(
                 else
                     null,
                 .tenant = startup.gatewayTeam(),
+                .cancel_flag = &hangup_watch.cancel,
             });
+            hangup_watch.stop();
             defer snapshot.deinit(alloc);
+            // The terminal hung up while the lookup waited: fx exits quietly.
+            if (snapshot.err_message != null and hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             const text = try snapshot.render(alloc, opts.format);
             defer alloc.free(text);
             if (snapshot.err_message != null) {
@@ -3069,8 +3281,8 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     try writeStderr(deps, message);
 }
 
+/// `fx login google`, which starts the command trace first.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
-    configureCommandTrace(alloc);
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
@@ -4677,9 +4889,10 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
     return if (skipped.len == 0) .handled_success else .handled_failure;
 }
 
-/// `fx session last|{id}|{id}/{agent}` on v2, read without the session's
-/// lock (D37). `last` alone is a summary; with `--tail` it is the newest
-/// session's last turns.
+/// `fx session last|current|{id}|{id}/{agent}` on v2, read without the
+/// session's lock (D37). `last` alone is a summary; with `--tail` it is the
+/// newest session's last turns. `current` reads `{id}` or `{id}/{agent}` from
+/// the environment that fx gives its agent's commands.
 fn runSessionDetail(
     alloc: Allocator,
     deps: RunDeps,
@@ -4708,19 +4921,48 @@ fn runSessionDetail(
             if (tail == null) return writeSessionSummary(alloc, deps, page.summaries.items[0], format);
             return writeRootDetail(alloc, deps, &store, page.summaries.items[0].id, format, tail);
         },
-        .id => |id| {
-            const parsed = session_adapter.parseSessionTarget(id) catch |err| {
-                try writeLookupFailure(alloc, deps, "session", err, format);
-                return .handled_failure;
+        .current => {
+            const identity: child_env.Identity = .{
+                .session_id = io_mod.getenv(child_env.session_id_name),
+                .agent = io_mod.getenv(child_env.agent_name),
             };
-            switch (parsed) {
-                .session => return writeRootDetail(alloc, deps, &store, id, format, tail),
-                .agent => |address| return writeAgentDetail(alloc, deps, &store, id, address, format, tail),
-                .invalid => |problem| {
-                    try writeAgentAddressInvalid(alloc, deps, id, problem, format);
+            const named = child_env.sessionTarget(alloc, identity) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidSessionId => {
+                    try writeLookupFailure(alloc, deps, "session", err, format);
                     return .handled_failure;
                 },
-            }
+            };
+            const id = named orelse {
+                try writeLookupFailure(alloc, deps, "session", error.NotInFxSession, format);
+                return .handled_failure;
+            };
+            defer alloc.free(id);
+            return writeTargetDetail(alloc, deps, &store, id, format, tail);
+        },
+        .id => |id| return writeTargetDetail(alloc, deps, &store, id, format, tail),
+    }
+}
+
+/// `fx session {id}` or `fx session {id}/{agent}`.
+fn writeTargetDetail(
+    alloc: Allocator,
+    deps: RunDeps,
+    store: *session_adapter.Store,
+    id: []const u8,
+    format: output_contracts.OutputFormat,
+    tail: ?usize,
+) !RunResult {
+    const parsed = session_adapter.parseSessionTarget(id) catch |err| {
+        try writeLookupFailure(alloc, deps, "session", err, format);
+        return .handled_failure;
+    };
+    switch (parsed) {
+        .session => return writeRootDetail(alloc, deps, store, id, format, tail),
+        .agent => |address| return writeAgentDetail(alloc, deps, store, id, address, format, tail),
+        .invalid => |problem| {
+            try writeAgentAddressInvalid(alloc, deps, id, problem, format);
+            return .handled_failure;
         },
     }
 }
@@ -4895,7 +5137,7 @@ fn resolveForkSource(
     alloc: Allocator,
     deps: RunDeps,
     store: *session_adapter.Store,
-    target: SessionDetailTarget,
+    target: SessionForkTarget,
     format: output_contracts.OutputFormat,
 ) !?[]u8 {
     switch (target) {
@@ -4952,6 +5194,9 @@ fn writeLookupFailure(
         },
         error.InvalidSessionId => {
             try writeStderr(deps, "fx session: invalid session id\n");
+        },
+        error.NotInFxSession => {
+            try writeStderr(deps, "fx session: " ++ not_in_fx_session_message ++ "\n");
         },
         error.SessionRecoveryNotNeeded => {
             try writeStderr(
@@ -5066,6 +5311,9 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
     };
 }
 
+/// Why `fx session current` has no session to read.
+const not_in_fx_session_message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";
+
 fn lookupFailureMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NoSavedSessions => "no saved sessions for this workspace",
@@ -5074,6 +5322,7 @@ fn lookupFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionFormat => "record is corrupt; run `fx doctor` for recovery guidance",
         error.UnsupportedSessionSchema => "record uses an unsupported session version",
         error.InvalidSessionId => "invalid session id",
+        error.NotInFxSession => not_in_fx_session_message,
         error.SessionRecoveryNotNeeded => "recovery was refused because the session has a valid commit boundary; resume it normally",
         error.SessionRecoveryBoundaryInvalid => "no exact trustworthy recovery boundary was found; the source was left unchanged",
         error.SessionBusy => "session is busy or the filesystem cannot provide the required lock",
@@ -5776,30 +6025,52 @@ const LogoutWaitLine = struct {
     }
 };
 
+/// Ends `fx login`, or the sign-in of `fx provider`, before its first request
+/// when its terminal hung up, with the same check each sign-in starts with.
+fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+}
+
 /// Revokes the provider's sign-outs that earlier logouts kept because it did
 /// not confirm them (`pending_revocation`). A refused retry keeps them for the
 /// next one and prints nothing: the logout that kept them already warned.
+/// Sign-outs fx dropped before it could revoke them get one stderr line.
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
         .codex => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex_kept };
-            _ = chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Codex", chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .grok => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok_kept };
-            _ = grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Grok", grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .google => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google_kept };
-            _ = google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Google", google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         .gateway => {
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login_kept };
-            _ = login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice());
+            writeDroppedKeptSignOuts(alloc, deps, "Vercel", login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice()));
         },
         else => {},
     }
+}
+
+/// Tells the person on stderr how many of `provider`'s kept sign-outs fx
+/// dropped before it could revoke them, when the retry reports any.
+fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, provider: []const u8, outcome: pending_revocation.RetryOutcome) void {
+    if (outcome.dropped == 0) return;
+    const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = provider };
+    const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+        return;
+    };
+    defer alloc.free(line);
+    writeStderr(deps, line) catch |err| {
+        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+    };
 }
 
 /// Whether doctor's stderr is a terminal, for its wait notice.
@@ -6233,7 +6504,7 @@ const SessionTargetArgs = struct {
     format: output_contracts.OutputFormat = .text,
     /// Trimmed and non-empty; null when no target was given.
     target: ?[]const u8 = null,
-    /// The target came from `--id`, so `last` is a literal ID.
+    /// The target came from `--id`, so `last` and `current` are literal IDs.
     exact_id: bool = false,
     /// `--tail`, from 1 to `session_tail_max`; only `fx session` takes it.
     tail: ?usize = null,
@@ -6277,6 +6548,8 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
+    else if (!parsed.exact_id and std.mem.eql(u8, target, "current"))
+        .current
     else
         .{ .id = try alloc.dupe(u8, target) };
     return options;
@@ -7140,6 +7413,21 @@ test "parse session detail args owns string ids and frees through deinit" {
     try std.testing.expectError(error.InvalidSessionDetailArgs, parseSessionDetailArgs(std.testing.allocator, &.{@constCast("")}));
 }
 
+test "session detail args read current as this session, and --id current as an id" {
+    var current = try parseSessionDetailArgs(std.testing.allocator, &.{ "current", "--tail", "2", "--json" });
+    defer current.deinit(std.testing.allocator);
+    try std.testing.expectEqual(SessionDetailTarget.current, current.target.?);
+    try std.testing.expectEqual(@as(?usize, 2), current.tail);
+    try std.testing.expectEqual(output_contracts.OutputFormat.json, current.format);
+
+    var exact = try parseSessionDetailArgs(std.testing.allocator, &.{ "--id", "current" });
+    defer exact.deinit(std.testing.allocator);
+    switch (exact.target.?) {
+        .id => |value| try std.testing.expectEqualStrings("current", value),
+        else => return error.TestExpectedExactId,
+    }
+}
+
 test "session target flags keep the last --id and reject two targets" {
     var repeated = try parseSessionDetailArgs(std.testing.allocator, &.{ "--id=a", "--id", "last", "--json" });
     defer repeated.deinit(std.testing.allocator);
@@ -7179,7 +7467,7 @@ test "parse session detail args accepts explicit id flag" {
 
     try std.testing.expectEqual(output_contracts.OutputFormat.json, specific.format);
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("release.2026.06", id),
     }
 }
@@ -7192,7 +7480,7 @@ test "parse session detail args treats last after id flag as exact id" {
     defer specific.deinit(std.testing.allocator);
 
     switch (specific.target.?) {
-        .last => return error.TestExpectedExactResumeId,
+        .last, .current => return error.TestExpectedExactResumeId,
         .id => |id| try std.testing.expectEqualStrings("last", id),
     }
 }
@@ -9464,7 +9752,8 @@ const ModelFetchProbe = struct {
             !std.mem.eql(u8, input.access.teamContext() orelse "", "team_123") or
             input.access.credentialSource() != .ai_gateway_api_key or
             !std.mem.eql(u8, input.endpoint, "/v1/models") or
-            input.cancel_flag != null)
+            // The stdout hang-up watch's flag, unset while stdout stays.
+            input.cancel_flag == null or input.cancel_flag.?.load(.seq_cst))
         {
             return failure(input, .runtime);
         }

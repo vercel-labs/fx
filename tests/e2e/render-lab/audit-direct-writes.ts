@@ -41,7 +41,6 @@ type StdioProvenance = {
 const allowlist: AllowRule[] = [
   rule("src/ui/transcript/io.zig", "writeFrameBytes", /stdio_write/, "frame_commit", "normal interactive frame delivery"),
   rule("src/ui/transcript/runtime.zig", "<top-level>", /stdio_acquisition/, "interactive_terminal_owner", "stored interactive stdout handle"),
-  rule("src/core/app/app_lifecycle.zig", "writeLifecycleTerminalBytes", /stdio_write/, "initialization_teardown", "interactive startup and teardown control"),
   rule("src/ui/shell_runtime.zig", "clearTmuxScreenAndHistory", /stdio_(?:acquisition|write)/, "terminal_reset", "tmux pane reset before history cleanup"),
   rule("src/ui/shell_runtime.zig", "enableThemeNotifications", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal theme notification control"),
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
@@ -73,6 +72,8 @@ const allowlist: AllowRule[] = [
   rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write|fixed_descriptor)/, "noninteractive_output", "top-level CLI output"),
   rule("src/core/cli/cli_surface.zig", "(?:setupTerminalAvailableDefault|enable)", /fixed_descriptor/, "terminal_probe", "masked setup prompt TTY and raw-mode setup"),
   rule("src/core/cli/cli_surface.zig", "stderrIsTerminal", /stdio_acquisition/, "terminal_probe", "fx doctor wait notice TTY probe"),
+  rule("src/core/cli/cli_surface.zig", "failIfLoginTerminalHungUp", /fixed_descriptor/, "terminal_probe", "fx login hang-up probe of stdin and stdout before it sends kept sign-outs"),
+  rule("src/core/cli/cli_surface.zig", "watchStdout", /fixed_descriptor/, "terminal_probe", "fx login, fx provider, fx models, fx teams, and fx credits hang-up probe of stdout while a request waits"),
   rule("src/core/auth/login_flow.zig", "(?:canUseInteractiveTeamPicker|enable)", /fixed_descriptor/, "terminal_probe", "auth login team-picker TTY probe"),
   rule("src/core/auth/login_flow.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "CLI auth login output"),
   rule("src/core/auth/chatgpt_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Codex CLI login output"),

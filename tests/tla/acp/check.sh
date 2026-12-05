@@ -67,7 +67,7 @@ MCAcpPermissionModes MCAcpPermissionModes -
 # ends a turn. MCAcpNotices must pass; Before is fx before the rule, the two
 # Head configs are fx before the turn-failure notice (the provider error exit
 # or the response-language exit still sends a system notice), and the other
-# five are planted bugs, each caught by the invariant named.
+# seven are planted bugs, each caught by the invariant named.
 # ../drivers/acp/notices/driver.ts runs the real fx acp.
 AcpNotices MCAcpNotices -
 AcpNotices MCAcpNoticesBefore OperationalAsNotice
@@ -78,6 +78,8 @@ AcpNotices MCAcpNoticesSavedReplyNotice ConversationStaysMessages
 AcpNotices MCAcpNoticesFragmentNotice OneNoticePerMessage
 AcpNotices MCAcpNoticesPlainNotice NoticeNeedsCapability
 AcpNotices MCAcpNoticesNoRotate AssistantSplit
+AcpNotices MCAcpNoticesLibfxContextText LibfxShowsNoContext
+AcpNotices MCAcpNoticesLibfxHidesSession LibfxOtherwisePlain
 MCAcpSpeed MCAcpSpeed -
 AcpStopReasons MCAcpStopReasons -
 AcpStopReasons MCAcpStopReasonsUnmapped AcpStopReasonValid

@@ -8,17 +8,20 @@
 //! it reads one event per line and prints one line per event:
 //!
 //!   in:  {"event":"started","token":"t1"}
+//!        {"event":"owner_added","owner":"child","token":"t2","agent":"a2"}
+//!        {"event":"turn_started","agent":"a2"}
 //!        {"event":"request","token":"t1","version":1}
-//!        {"event":"authorized","id":0,"allow":true}
+//!        {"event":"authorized","id":0,"decision":"needs_turn"}
 //!        {"event":"call_finished","id":0,"outcome":"ok"}
 //!        {"event":"queue_timeout","id":1}
-//!   out: {"state":{"open":true,"next":1,"registered":[...],"entries":[...]},"out":[...]}
+//!        {"event":"turn_wait_timeout","id":1}
+//!   out: {"state":{"open":true,"next":1,"registered":[...],"turning":[...],"entries":[...]},"out":[...]}
 //!
 //! `state` is `mcp_call.abstract`, and `out` is the effects `step` returned,
 //! in the spec's record shapes. The harness is a shell: it maps the model's
-//! names for owners and tokens onto the core's ids and 32-byte tokens and
-//! back, and holds the state between lines. A crash is the driver killing
-//! this process.
+//! names for owners, agents, and tokens onto the core's ids and 32-byte tokens
+//! and back, and holds the state between lines. The bridge's own owner acts
+//! for agent a1, as in the model. A crash is the driver killing this process.
 const std = @import("std");
 const mcp_call = @import("mcp_call");
 
@@ -26,20 +29,21 @@ const Input = struct {
     event: []const u8,
     token: ?[]const u8 = null,
     owner: ?[]const u8 = null,
-    cancel: ?bool = null,
+    agent: ?[]const u8 = null,
     version: ?u32 = null,
     id: ?u64 = null,
-    allow: ?bool = null,
+    decision: ?mcp_call.Decision = null,
     outcome: ?mcp_call.Outcome = null,
     delivered: ?bool = null,
 };
 
-const RegisteredJson = struct { owner: []const u8, token: []const u8, followed: bool };
+const RegisteredJson = struct { owner: []const u8, token: []const u8, agent: []const u8 };
 const EntryJson = struct { id: u64, owner: []const u8, stage: mcp_call.Stage };
 const StateJson = struct {
     open: bool,
     next: u64,
     registered: []const RegisteredJson,
+    turning: []const []const u8,
     entries: []const EntryJson,
 };
 const EffectJson = struct {
@@ -79,7 +83,21 @@ fn ownerName(id: mcp_call.OwnerId) []const u8 {
     return if (id == .main) "main" else "child";
 }
 
-const InputError = error{ InvalidEvent, InvalidToken, InvalidOwner };
+fn agent(name: []const u8) error{InvalidAgent}!mcp_call.AgentId {
+    if (std.mem.eql(u8, name, "a1")) return @fromBackingInt(1);
+    if (std.mem.eql(u8, name, "a2")) return @fromBackingInt(2);
+    return error.InvalidAgent;
+}
+
+fn agentName(id: mcp_call.AgentId) []const u8 {
+    return switch (@backingInt(id)) {
+        1 => "a1",
+        2 => "a2",
+        else => "unknown",
+    };
+}
+
+const InputError = error{ InvalidEvent, InvalidToken, InvalidOwner, InvalidAgent };
 
 fn need(comptime T: type, value: ?T) InputError!T {
     return value orelse error.InvalidEvent;
@@ -87,28 +105,30 @@ fn need(comptime T: type, value: ?T) InputError!T {
 
 fn event(input: Input) InputError!mcp_call.Event {
     const name = input.event;
-    if (std.mem.eql(u8, name, "started")) return .{ .started = try token(try need([]const u8, input.token)) };
+    if (std.mem.eql(u8, name, "started")) return .{ .started = .{
+        .token = try token(try need([]const u8, input.token)),
+        .agent = try agent(input.agent orelse "a1"),
+    } };
     if (std.mem.eql(u8, name, "stopped")) return .stopped;
     if (std.mem.eql(u8, name, "owner_added")) return .{ .owner_added = .{
         .owner = try owner(try need([]const u8, input.owner)),
         .token = try token(try need([]const u8, input.token)),
-    } };
-    if (std.mem.eql(u8, name, "owner_followed")) return .{ .owner_followed = try owner(try need([]const u8, input.owner)) };
-    if (std.mem.eql(u8, name, "owner_unfollowed")) return .{ .owner_unfollowed = .{
-        .owner = try owner(try need([]const u8, input.owner)),
-        .cancel = try need(bool, input.cancel),
+        .agent = try agent(try need([]const u8, input.agent)),
     } };
     if (std.mem.eql(u8, name, "owner_removed")) return .{ .owner_removed = try owner(try need([]const u8, input.owner)) };
+    if (std.mem.eql(u8, name, "turn_started")) return .{ .turn_started = try agent(try need([]const u8, input.agent)) };
+    if (std.mem.eql(u8, name, "turn_ended")) return .{ .turn_ended = try agent(try need([]const u8, input.agent)) };
     if (std.mem.eql(u8, name, "request")) return .{ .request = .{
         .token = try token(try need([]const u8, input.token)),
         .version = try need(u32, input.version),
     } };
     const id: mcp_call.RequestId = @fromBackingInt(try need(u64, input.id));
-    if (std.mem.eql(u8, name, "authorized")) return .{ .authorized = .{ .id = id, .decision = if (try need(bool, input.allow)) .allow else .deny } };
+    if (std.mem.eql(u8, name, "authorized")) return .{ .authorized = .{ .id = id, .decision = try need(mcp_call.Decision, input.decision) } };
     if (std.mem.eql(u8, name, "call_finished")) return .{ .call_finished = .{ .id = id, .outcome = try need(mcp_call.Outcome, input.outcome) } };
     if (std.mem.eql(u8, name, "reply_done")) return .{ .reply_done = .{ .id = id, .delivery = if (try need(bool, input.delivered)) .delivered else .lost } };
     if (std.mem.eql(u8, name, "client_gone")) return .{ .client_gone = id };
     if (std.mem.eql(u8, name, "queue_timeout")) return .{ .queue_timeout = id };
+    if (std.mem.eql(u8, name, "turn_wait_timeout")) return .{ .turn_wait_timeout = id };
     return error.InvalidEvent;
 }
 
@@ -130,14 +150,16 @@ fn writeLine(writer: *std.Io.Writer, state: *const mcp_call.State, effects: []co
     for (view.owners(), 0..) |registration, index| registered[index] = .{
         .owner = ownerName(registration.id),
         .token = tokenName(registration.token),
-        .followed = registration.followed,
+        .agent = agentName(registration.agent),
     };
+    var turning: [mcp_call.max_owners][]const u8 = undefined;
+    for (view.turning(), 0..) |id, index| turning[index] = agentName(id);
     var entries: [mcp_call.max_entries]EntryJson = undefined;
     for (view.entries(), 0..) |entry, index| entries[index] = .{ .id = @backingInt(entry.id), .owner = ownerName(entry.owner), .stage = entry.stage };
     var out: [mcp_call.max_effects]EffectJson = undefined;
     for (effects, 0..) |effect, index| out[index] = effectJson(effect);
     const line: Line = .{
-        .state = .{ .open = view.open, .next = view.next, .registered = registered[0..view.owners().len], .entries = entries[0..view.entries().len] },
+        .state = .{ .open = view.open, .next = view.next, .registered = registered[0..view.owners().len], .turning = turning[0..view.turning().len], .entries = entries[0..view.entries().len] },
         .out = out[0..effects.len],
     };
     try std.json.Stringify.value(line, .{ .emit_null_optional_fields = false }, writer);

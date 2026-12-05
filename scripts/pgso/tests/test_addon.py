@@ -584,13 +584,52 @@ class RepositoryCopyTests(unittest.TestCase):
             with self.subTest(beside_the_snapshot=there):
                 if there:
                     beside.mkdir()
-                with self.assertRaisesRegex(PgsoError, r"^out leads outside the snapshot, so the outputs in it cannot be linked there$"):
+                with self.assertRaisesRegex(PgsoError, r"^out goes through out, which is not a folder of the snapshot$"):
                     with self.snapshot(linked=("out",)):
                         self.fail("the block ran")
                 if there:
                     self.assertEqual([], list(beside.iterdir()))
                     beside.rmdir()
                 self.assertEqual([], list(self.temp.iterdir()))
+
+    def test_a_linked_folder_that_is_a_tracked_link_back_inside_the_snapshot_is_refused(self) -> None:
+        # The deep review of #4336: `out -> .` led inside the snapshot, so the
+        # walk went through it and linked .git and the untracked files of the
+        # repository's root into the snapshot's root.
+        os.symlink(".", self.repo / "out")
+        subprocess.run(("git", "-C", str(self.repo), "add", "out"), check=True)
+        commit(self.repo)
+        # A placed file in a tracked folder, so nothing else stops the run.
+        with self.assertRaisesRegex(PgsoError, r"^out goes through out, which is not a folder of the snapshot$"):
+            with self.snapshot({"sdk/candidate.node": self.candidate}, linked=("out",)) as copy:
+                self.fail(f"the block ran, and the snapshot holds .git: {os.path.lexists(copy / '.git')}")
+        self.assertEqual([], list(self.temp.iterdir()))
+
+    def test_each_output_is_linked_once_when_linked_folders_repeat_or_nest(self) -> None:
+        # The deep review of #4336: the second walk went into the link the
+        # first one made, and failed.
+        core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
+        core.parent.mkdir(parents=True)
+        core.write_bytes(b"CORE")
+        for linked in (("zig-out", "zig-out"), ("zig-out", "zig-out/bin"), ("zig-out/bin", "zig-out")):
+            with self.subTest(linked=linked):
+                with self.snapshot(linked=linked) as copy:
+                    self.assertEqual(b"CORE", (copy / "zig-out/bin/fx-core.wasm").read_bytes())
+                    self.assertEqual(core.parent.resolve(), (copy / "zig-out/bin").readlink())
+                    self.assertEqual(b"CANDIDATE", (copy / addon.ADDON_IN_REPOSITORY).read_bytes())
+                self.assertEqual([], list(self.temp.iterdir()))
+
+    def test_git_s_own_error_is_shown_when_it_writes_no_tree(self) -> None:
+        # The deep review of #4336: the empty stream failed the read first, so
+        # the error said `empty file` and git's own error was lost.
+        missing = "0" * 40
+        with mock.patch("scripts.pgso.repository_copy._head", return_value=missing):
+            with self.assertRaises(PgsoError) as raised:
+                with self.snapshot():
+                    self.fail("the block ran")
+        self.assertRegex(str(raised.exception), rf"^git archive {missing} failed: fatal: ")
+        self.assertNotIn("empty file", str(raised.exception))
+        self.assertEqual([], list(self.temp.iterdir()))
 
     def test_an_untracked_output_beside_a_tracked_file_is_linked(self) -> None:
         # The deep review of #4267: a tracked zig-out/bin/.gitkeep made the

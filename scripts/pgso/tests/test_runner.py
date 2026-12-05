@@ -85,7 +85,8 @@ class PgsoRunnerTests(unittest.TestCase):
                     errors.append(error)
 
             with (
-                mock.patch("scripts.pgso.runner.subprocess.Popen", return_value=process),
+                mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(process)),
+                mock.patch("scripts.pgso.runner.child_process.stop"),
                 mock.patch("scripts.pgso.runner.time.monotonic", side_effect=clock),
                 mock.patch("scripts.pgso.runner._stream_pipe", side_effect=delayed_output),
                 contextlib.redirect_stdout(io.StringIO()),
@@ -333,8 +334,8 @@ class PgsoRunnerTests(unittest.TestCase):
             log_path = root / "cancelled.json"
 
             with (
-                mock.patch("scripts.pgso.runner.subprocess.Popen", return_value=process),
-                mock.patch("scripts.pgso.runner._terminate_process_group") as terminate,
+                mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(process)),
+                mock.patch("scripts.pgso.runner.child_process.stop") as terminate,
                 self.assertRaises(KeyboardInterrupt),
             ):
                 run_checked(

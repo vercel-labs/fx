@@ -36,6 +36,12 @@ pub const RedrawMode = resize_runtime.RedrawMode;
 var resize_wake_write_fd: if (supports_resize_signal) std.atomic.Value(std.posix.fd_t) else void =
     if (supports_resize_signal) .init(-1) else {};
 
+/// Ends the loop's wait for input from any thread, as a resize does: the loop
+/// only drains the pipe, then runs one pass.
+pub fn wakeLoop() void {
+    notifyResizeWakePipe();
+}
+
 /// Called from the SIGWINCH handler, so it only loads an atomic and writes one
 /// byte, and it keeps the interrupted code's errno.
 pub fn notifyResizeWakePipe() void {

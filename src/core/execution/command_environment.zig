@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const host_target = @import("../hosts/target.zig");
 const types = @import("../shared/types.zig");
 
@@ -222,19 +223,23 @@ pub fn formatApprovalCommand(
     command: []const u8,
 ) ![]u8 {
     return switch (environment) {
-        .legacy => alloc.print(
+        .legacy => fmt_rt.allocPrint(
+            alloc,
             "# shell.run profile=omitted (legacy)\n{s}",
             .{command},
         ),
-        .workspace_clean => alloc.print(
+        .workspace_clean => fmt_rt.allocPrint(
+            alloc,
             "# shell.run profile=clean workspace=root-fixed\n{s}",
             .{command},
         ),
-        .clean => |path| alloc.print(
+        .clean => |path| fmt_rt.allocPrint(
+            alloc,
             "# shell.run profile=clean shell={s}\n{s}",
             .{ path, command },
         ),
-        .user => |path| alloc.print(
+        .user => |path| fmt_rt.allocPrint(
+            alloc,
             "# shell.run profile=user shell={s}\n{s}",
             .{ path, command },
         ),

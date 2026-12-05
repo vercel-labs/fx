@@ -10,6 +10,7 @@
 //! Pure: encoding and decoding work on bytes, with no I/O. The socket shells
 //! (`owner.zig`, `owner_client.zig`) read and write the frames.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const share_key = @import("share_key.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -333,7 +334,7 @@ fn writeServerConfig(writer: *std.Io.Writer, config: ServerConfig) std.Io.Writer
     try writer.writeByte(']');
     if (config.cwd) |cwd| try textField(writer, "cwd", cwd);
     if (config.timeouts) |t| {
-        try writer.print(",\"timeouts\":{{\"start_ms\":{d},\"idle_ms\":{d},\"hard_ms\":{d},\"reset_idle_on_progress\":{s},\"refresh_ms\":{d},\"refused_ms\":{d}}}", .{ t.start_ms, t.idle_ms, t.hard_ms, if (t.reset_idle_on_progress) "true" else "false", t.refresh_ms, t.refused_ms });
+        try fmt_rt.print(writer, ",\"timeouts\":{{\"start_ms\":{d},\"idle_ms\":{d},\"hard_ms\":{d},\"reset_idle_on_progress\":{s},\"refresh_ms\":{d},\"refused_ms\":{d}}}", .{ t.start_ms, t.idle_ms, t.hard_ms, if (t.reset_idle_on_progress) "true" else "false", t.refresh_ms, t.refused_ms });
     }
     const auth = config.auth;
     inline for (.{ "client_id", "client_secret", "client_metadata_url", "resource", "scopes" }) |field| {
@@ -633,11 +634,11 @@ fn bytes(writer: *std.Io.Writer, comptime key: []const u8, value: *const share_k
 }
 
 fn uint(writer: *std.Io.Writer, comptime key: []const u8, value: u32) std.Io.Writer.Error!void {
-    try writer.print(",\"" ++ key ++ "\":{d}", .{value});
+    try fmt_rt.print(writer, ",\"" ++ key ++ "\":{d}", .{value});
 }
 
 fn boolean(writer: *std.Io.Writer, comptime key: []const u8, value: bool) std.Io.Writer.Error!void {
-    try writer.print(",\"" ++ key ++ "\":{s}", .{if (value) "true" else "false"});
+    try fmt_rt.print(writer, ",\"" ++ key ++ "\":{s}", .{if (value) "true" else "false"});
 }
 
 const testing = std.testing;

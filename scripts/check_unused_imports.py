@@ -41,9 +41,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts import child_process
 from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
+# How long `git ls-files` may take. A git that hangs fails the check instead.
+GIT_SECONDS = 60
 
 # A string, char literal, or quoted name that is not closed on its line runs
 # to the line's end, where Zig reports it, so the next line is read as code. A
@@ -227,12 +230,15 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
 
 
 def tracked_zig_files(root: Path) -> list[str]:
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    ).stdout.decode("utf-8", errors="surrogateescape")
+    try:
+        listed = child_process.run(
+            ["git", "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"],
+            timeout_s=GIT_SECONDS,
+            cwd=root,
+            check=True,
+        ).stdout.decode("utf-8", errors="surrogateescape")
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"git ls-files did not finish in {GIT_SECONDS} s") from None
     # A path that is not UTF-8 keeps its bytes, so the file is still read, and
     # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)

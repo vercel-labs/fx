@@ -66,6 +66,8 @@ else
     struct {};
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const session_permission_state = @import("../permissions/session_permission_state.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
@@ -609,6 +611,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
+                .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
             };
@@ -647,6 +650,7 @@ pub fn Runtime(comptime App: type) type {
             if (instanceMcpProfile(agent)) |profile| {
                 ctx.mcp_access = .{ .servers = .{ .context = @ptrCast(profile), .allows_fn = profileAllowsMcpServer } };
             }
+            if (comptime agents.hasAgentField(App, "mcp_call")) ctx.mcp_call_agent = mcpCallAgent(agent);
             if (childRun(agent)) |run| applyChildToolContext(app, &ctx, run);
             return ctx;
         }
@@ -1168,8 +1172,8 @@ pub fn Runtime(comptime App: type) type {
             ctx.root_user_evidence_complete = request.root_user_evidence_complete;
             // The execution reads the approvals the call began with, from the
             // request, and the copy ends with the call. A command's
-            // `fx mcp call` borrows it only while a shell call follows the
-            // command, since `mcp_call_bridge.unfollow` waits for its borrowers.
+            // `fx mcp call` never reads it: each request reads the agent's own
+            // approvals then (`serviceMcpCallBuilds`).
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
@@ -1207,6 +1211,107 @@ pub fn Runtime(comptime App: type) type {
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
             }
+        }
+
+        /// What `agent` lends its commands' `fx mcp call` for their whole life:
+        /// a check and a call built for each request on the app's thread, from
+        /// the agent's state then (`serviceMcpCallBuilds`).
+        pub fn mcpCallAgent(agent: *AppAgent) mcp_call_capability.AgentCapability {
+            return .{ .context = @ptrCast(agent), .id = agent.mcp_call.agentId(), .open_fn = openMcpCall };
+        }
+
+        /// Runs on a bridge thread: waits for the app's thread to build the
+        /// request's context, then opens its check and call over it.
+        fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            var build: agents.McpCallBuild = .{ .arena = arena };
+            try agent.mcp_call.request(&build);
+            if (build.failure) |err| return err;
+            const built: *const tool_runtime.BridgeContext = @ptrCast(@alignCast(build.result.?));
+            return tool_runtime.openBridgeRequest(arena, built.*, opening);
+        }
+
+        /// On the app's thread, at each pass of its loop: builds the context of
+        /// every `fx mcp call` request of `agent` that waits for one.
+        pub fn serviceMcpCallBuilds(
+            app: *App,
+            agent: *AppAgent,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) void {
+            var next = agent.mcp_call.take();
+            while (next) |build| {
+                // Read before `finish`: the waiting request owns `build`.
+                next = build.next;
+                const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+                if (ownMcpCallContext(app, agent, build.arena, ctx)) |built| {
+                    build.result = built;
+                } else |err| {
+                    debug_trace.logf("mcp-call", "agent context not built err={s}; the call is denied", .{@errorName(err)});
+                    build.failure = err;
+                }
+                agent.mcp_call.finish(build);
+            }
+        }
+
+        /// `ctx` with its own copy, in `arena`, of every value the app or a
+        /// subagent's run can change or free while the request runs: the model,
+        /// the sign-in, the rules and approvals, and a subagent's view and
+        /// rules. Its prompts go to the agent's worker, which the person
+        /// answers on screen at once, turn or not; no turn's cancel or observer
+        /// applies.
+        fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
+            var ctx = base;
+            ctx.model = try arena.dupe(u8, ctx.model);
+            ctx.reviewer_model = try arena.dupe(u8, ctx.reviewer_model);
+            const order = try arena.alloc([]const u8, ctx.provider_order.len);
+            for (ctx.provider_order, order) |name, *copy| copy.* = try arena.dupe(u8, name);
+            ctx.provider_order = order;
+            ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
+            ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
+            ctx.session_grants = try types.dupePermissionGrantSlice(arena, mergeLiveGrants(app, agent, arena, ctx.session_grants));
+            ctx.cancel_flag = null;
+            ctx.observer = null;
+            // The person answers on screen at once, turn or not, when the
+            // agent's own worker asks; a run its parent started asks the
+            // parent, as its direct calls do.
+            if (ctx.permission_prompter) |prompter| if (prompter.context == @as(*anyopaque, @ptrCast(&agent.worker))) {
+                ctx.permission_prompter = tool_admission.anyTimeWorkerPrompter(&agent.worker);
+            };
+            if (childRun(agent)) |run| {
+                if (run.admission.mcp_view) |*view| {
+                    const copy = try arena.create(@TypeOf(view.*));
+                    copy.* = try view.clone(arena);
+                    ctx.mcp_access = .{ .scoped = .{ .captured = copy } };
+                }
+                const state = try arena.create(@TypeOf(run.admission.permission_state));
+                state.* = try session_permission_state.dupe(arena, run.admission.permission_state);
+                ctx.permission_state_override = state;
+                const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len);
+                for (ctx.advertised_dynamic_tool_names, names) |name, *copy| copy.* = try arena.dupe(u8, name);
+                ctx.advertised_dynamic_tool_names = names;
+                if (run.credential) |credential| {
+                    ctx.api_key = try arena.dupe(u8, credential.token);
+                    ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
+                    ctx.credential_source = credential.source;
+                    ctx.account_id = if (credential.accountId()) |id| try arena.dupe(u8, id) else null;
+                }
+            } else if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) {
+                if (app.auth.queuedPromptCredential()) |credential| {
+                    ctx.api_key = if (credential.api_key) |key| try arena.dupe(u8, key) else "";
+                    ctx.gateway_team = if (credential.gateway_team) |team| try arena.dupe(u8, team) else null;
+                    ctx.credential_source = credential.source;
+                }
+            }
+            const built = try arena.create(tool_runtime.BridgeContext);
+            built.* = .{ .ctx = ctx };
+            return built;
         }
 
         pub fn appendStaticContextMessage(
