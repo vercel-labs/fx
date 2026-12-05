@@ -1842,10 +1842,9 @@ fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const
         if (!foldedClosed(entry)) open += 1;
         generation = @max(generation, entry.seq);
     }
-    if (open > max_children) return error.StateTooLarge;
     registry.generation = generation;
     if (open == 0) return registry;
-    var children: std.ArrayList(Child) = try .initCapacity(alloc, open);
+    var children: std.ArrayList(Child) = try .initCapacity(alloc, @min(open, max_children));
     errdefer {
         for (children.items) |*child| child.deinit(alloc);
         children.deinit(alloc);
@@ -1853,13 +1852,20 @@ fn registryFromChildren(alloc: Allocator, parent_id: []const u8, folded: []const
     for (folded) |entry| {
         if (foldedClosed(entry)) continue;
         if (entry.open) return error.InvalidState;
-        const child = childFromFolded(alloc, entry) catch |err| switch (err) {
+        var child = childFromFolded(alloc, entry) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try leaveOut(alloc, unread, entry, err);
                 continue;
             },
         };
+        // Only the children listed count toward the limit, as when one is
+        // added (`Registry.appendChild`): one left out can't be closed, so
+        // counting it would refuse the log once its place was taken.
+        if (children.items.len == max_children) {
+            child.deinit(alloc);
+            return error.StateTooLarge;
+        }
         children.appendAssumeCapacity(child);
     }
     registry.children = try children.toOwnedSlice(alloc);
@@ -3184,6 +3190,40 @@ test "only open children count toward the registry's limit" {
     try std.testing.expectEqual(max_children, registry.children.len);
     try std.testing.expectEqual(@as(u64, max_children + 1), registry.generation);
     folded[0].finish_data = null;
+    try std.testing.expectError(error.StateTooLarge, testRegistry(alloc, "1786460757753-parent", folded));
+}
+
+test "a child left out as unreadable does not count toward the registry's limit" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const spawn = try spawnData(arena, "reviewer", &std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower), null, null, .parent, null, null, null);
+    // The limit's open children, and one whose spawn line has a mode as a
+    // number, which fx never writes: as after a child was left out and
+    // another took its place.
+    const folded = try arena.alloc(session_adapter.Child, max_children + 1);
+    for (folded, 0..) |*entry, i| entry.* = .{
+        .id = try arena.dupe(u8, try arena.print("1786460757753-{d:0>4}", .{i})),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = if (i == 0) try arena.dupe(u8, "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"permission_mode\":5}") else try arena.dupe(u8, spawn),
+        .finish_data = null,
+        .seq = i + 1,
+    };
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var registry = try registryFromChildren(alloc, "1786460757753-parent", folded, &unread);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(max_children, registry.children.len);
+    try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+    try std.testing.expectEqualStrings("1786460757753-0000", unread.items[0].id);
+    // One more child that fx can read is past the limit.
+    folded[0].spawn_data = try arena.dupe(u8, spawn);
     try std.testing.expectError(error.StateTooLarge, testRegistry(alloc, "1786460757753-parent", folded));
 }
 
