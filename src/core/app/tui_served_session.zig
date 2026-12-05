@@ -15,12 +15,13 @@
 //! answer, while a join in progress finishes on the handle it pinned. The retire never closes a
 //! pinned handle: the last join to unpin closes it.
 const std = @import("std");
-const session_adapter = @import("../session/session_adapter.zig");
+const libfx = @import("../../libfx/lib.zig");
 const session_join = @import("../../acp/session_join.zig");
-const model_provider = @import("../config/model_provider.zig");
-const types = @import("../shared/types.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const session_adapter = libfx.session_adapter;
+const model_provider = libfx.model_provider;
+const types = libfx.types;
+const io_mod = libfx.io_mod;
+const debug_trace = libfx.debug_trace;
 
 const Allocator = std.mem.Allocator;
 
