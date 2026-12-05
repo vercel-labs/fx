@@ -525,7 +525,7 @@ pub fn Runtime(comptime App: type) type {
                 // search follows the app's").
                 .api_key = "",
                 .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
-                    app.agentStreamProvider()
+                    app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
                 .gateway_team = null,
@@ -539,7 +539,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     host.unavailable_secret_store,
                 .model = provider_runtime.modelOf(app, agent),
-                .reviewer_model = if (comptime @hasField(App, "review_model")) app.review_model else "",
+                .reviewer_model = agent_settings.review_model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
@@ -595,7 +595,7 @@ pub fn Runtime(comptime App: type) type {
                     .allow_sandboxed => .allow_sandboxed,
                     .prompt => .prompt,
                 } else .none,
-                .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider() else null,
+                .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress_ctx = @ptrCast(agent),
                 .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,
@@ -1545,6 +1545,8 @@ pub fn Runtime(comptime App: type) type {
             const arena = arena_state.allocator();
 
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
+            // The compaction stops the warmer before its summary request.
+            deps.cache_warmer = cacheWarmerFor(app, agent);
             const provider_capabilities: provider_set.Bundle.Capabilities = if (comptime @hasDecl(App, "providerSet")) blk: {
                 const bundle = app.providerSet().select(job.provider);
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
@@ -2510,7 +2512,7 @@ const FakeApp = struct {
         return test_prompt_policy;
     }
 
-    pub fn agentStreamProvider(self: *const FakeApp) agent_stream_provider.Provider {
+    pub fn agentStreamProvider(self: *const FakeApp, _: anytype) agent_stream_provider.Provider {
         return self.agent_stream_provider;
     }
 

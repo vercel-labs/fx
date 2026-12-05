@@ -17,6 +17,22 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
+# Every argument is checked before any file runs, so a malformed plan fails at
+# once. A part is refused here exactly when tests/e2e/e2e-part.ts would refuse
+# it: <part> and <parts> are at most Number.MAX_SAFE_INTEGER, and <part> is not
+# past <parts>. At most 16 digits keeps the numbers far below the 64-bit limit
+# of bash arithmetic.
+readonly max_safe_integer=9007199254740991
+split_unit='^[^#]+#([1-9][0-9]{0,15})/([1-9][0-9]{0,15})$'
+for unit in "$@"; do
+  [[ "$unit" == *"#"* ]] || continue
+  if [[ ! "$unit" =~ $split_unit ]] ||
+    ((BASH_REMATCH[1] > BASH_REMATCH[2] || BASH_REMATCH[2] > max_safe_integer)); then
+    printf '%s: each argument must be <test-file> or <test-file>#<part>/<parts>, such as 1/2: %s\n' "$0" "$unit" >&2
+    exit 2
+  fi
+done
+
 CDPATH='' cd -- "$(dirname -- "$0")/." || exit 1
 
 readonly MAX_TARGETED_RETRIES=20

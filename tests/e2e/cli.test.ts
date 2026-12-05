@@ -62,6 +62,12 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 
+/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
+function turnOnGoogle(home: string): void {
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
+}
+
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
 
@@ -418,7 +424,9 @@ describe("cli: help", () => {
       expect(outputs[2]).toBe(outputs[0]);
       const stdout = outputs[0]!;
       expect(stdout).not.toContain("\x1b[");
+      expect(stdout).not.toContain("\x1b]0;");
       expect(stdout).not.toContain("\x1b]2;");
+      expect(stdout).not.toContain("\x1b]9;4;");
       expect(stdout).toStartWith(
         `𝒇x v${sourceVersion()}\nFast, native coding agent for the terminal.\n`,
       );
@@ -1258,6 +1266,7 @@ describe("cli: closed terminal", () => {
     "fx login --api-key with stdin closed exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
+      turnOnGoogle(home);
       try {
         for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
@@ -1289,6 +1298,7 @@ describe("cli: closed terminal", () => {
     "fx login google with stdin closed exits 129 with empty stderr without hanging",
     async () => {
       const home = createIsolatedTestHome();
+      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -1436,6 +1446,7 @@ describe("cli: closed terminal", () => {
     "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
+      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -3972,6 +3983,29 @@ describe("cli: permissions", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "fx permissions draws escape bytes in configured rules as text",
+    async () => {
+      const home = createIsolatedTestHome();
+      try {
+        // A rule from settings.json, with ESC, a C1 CSI, and a BiDi override.
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        writeFileSync(
+          join(home, ".fx", "settings.json"),
+          JSON.stringify({ permission: { bash: { "make \u001b]0;t\u0007 \u009b31m\u202ex": "allow" } } }) + "\n",
+          { mode: 0o600 },
+        );
+        const r = await runFx(["permissions"], { env: { ...NO_GATEWAY_AUTH, HOME: home } });
+        expect(r.code).toBe(0);
+        expect(r.stdout).toContain(" - allow bash -> make \\x1b]0;t\\x07 \\u{009b}31m\\u{202e}x\n");
+        for (const raw of ["\u001b", "\u0007", "\u009b", "\u202e"]) expect(r.stdout).not.toContain(raw);
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("cli: doctor", () => {
@@ -5062,6 +5096,37 @@ describe("cli: sessions", () => {
         expect(renamed.stderr).toBe("");
         expect(renamed.stdout).toMatch(/^Investigate cache hits +2 +\S+ +named-session$/m);
         expect(renamed.stdout).not.toContain("Investigate cache misses");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx session last draws escape bytes in the saved language as text",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-language-"));
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(join(home, ".fx", "sessions"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        const workspaceRoot = realpathSync(workspace);
+        // A saved file's language can hold a C1 CSI and a BiDi override:
+        // only ASCII control bytes are refused when it loads.
+        writeConversationSession(home, workspaceRoot, "language-session", {
+          conversationLanguage: "es\u009b31m\u202ex",
+        });
+        const shown = await runFx(["session", "last"], {
+          cwd: workspaceRoot,
+          env: { HOME: home, ...NO_GATEWAY_AUTH },
+          timeoutMs: TIMEOUT,
+        });
+        expect(shown.code, `stdout: ${shown.stdout}\nstderr: ${shown.stderr}`).toBe(0);
+        expect(shown.stdout).toContain("[session] language-session\n");
+        expect(shown.stdout).toContain("\nlanguage: es\\u{009b}31m\\u{202e}x\n");
+        for (const raw of ["\u009b", "\u202e"]) expect(shown.stdout).not.toContain(raw);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -10287,6 +10352,7 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
+      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -10297,6 +10363,45 @@ describe("fx login Token Pass status", () => {
       const again = await runFx(["teams"], { env });
       expect(again.code).toBe(0);
       expect(again.stdout).not.toContain("New chats now use");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("fx teams draws escape bytes in the model it switches new chats to as text", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-teams-switch-safe-")));
+    const issuer = startCliLoginIssuer({ id: "team_sw", slug: "sw-team", name: "Switch Team" });
+    // The catalog's only model, with a C1 CSI and a BiDi override. fx
+    // refuses to save a model id with an ASCII control byte.
+    const gateway = startFakeGateway([], {
+      models: [{ id: "acme/x\u009b31m\u202ey", type: "language", tags: ["tool-use"] }],
+    });
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    };
+    try {
+      const login = await runFx(["login"], { env });
+      expect(login.code, `stdout: ${login.stdout}\nstderr: ${login.stderr}`).toBe(0);
+      const settingsPath = join(home, ".fx", "settings.json");
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+      settings.provider = "google";
+      settings.experimental = { google: true };
+      writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
+
+      const switched = await runFx(["teams"], { env });
+      expect(switched.code, `stdout: ${switched.stdout}\nstderr: ${switched.stderr}`).toBe(0);
+      expect(switched.stdout).toContain(
+        "New chats now use Vercel AI Gateway with acme/x\\u{009b}31m\\u{202e}y. To go back, run fx provider google.\n",
+      );
+      for (const raw of ["\u009b", "\u202e"]) expect(switched.stdout).not.toContain(raw);
     } finally {
       gateway.stop();
       issuer.stop();

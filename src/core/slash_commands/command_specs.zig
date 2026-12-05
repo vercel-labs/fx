@@ -211,6 +211,11 @@ pub const SlashPresentationCategory = enum {
     }
 };
 
+/// What `/compact` does, as the slash command menu says it. ACP clients and
+/// `fx status --json` show it with a capital letter
+/// (`output_contracts.StatusSnapshot.native_acp_commands`).
+pub const compact_description = "summarize context into a fresh window";
+
 pub const SlashSpec = struct {
     kind: SlashKind,
     command: []const u8,
@@ -317,9 +322,12 @@ const HelpRole = enum {
     link,
 };
 
+/// False when `registry` leaves `kind` out, as the registry without mods does.
 pub fn matchesTopLevel(registry: TopLevelRegistry, token: []const u8, kind: TopLevelKind) bool {
-    const spec = topLevelSpec(registry, kind);
-    return matchesCommandToken(token, spec.token, spec.aliases);
+    for (registry.specs) |spec| {
+        if (spec.kind == kind) return matchesCommandToken(token, spec.token, spec.aliases);
+    }
+    return false;
 }
 
 pub fn matchesSlashExact(registry: SlashRegistry, cmd: []const u8, kind: SlashKind) bool {

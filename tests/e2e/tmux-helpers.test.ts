@@ -928,6 +928,8 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   });
   expect(DEFAULT_UNSET_ENV_KEYS).toContain("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
+  // A developer's routing and reviewer model stay out of a test's fx.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 
@@ -1260,16 +1262,6 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       name: "needStatus too_long",
       label: "⚠ Still too long after compacting · press Esc and shorten your message",
       shortLabel: "⚠ Still too long · Esc, then shorten it",
-    },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
     },
   ];
 

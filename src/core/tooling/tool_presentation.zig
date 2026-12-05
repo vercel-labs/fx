@@ -1875,7 +1875,7 @@ fn resolveTerminalDisplayTargetBounded(
         &.{},
         max_encoded_bytes,
     ));
-    var snapshot = try runtime.terminalProjection(std.heap.c_allocator);
+    var snapshot = try runtime.terminalProjection(tool_dispatch.presentation_scratch_allocator);
     defer snapshot.deinit();
     return @as(?[]const u8, try resolveTerminalSessionTargetFromRows(
         alloc,
@@ -2962,6 +2962,106 @@ test "terminal display target is call-local across a cold inspect projection upd
     ) orelse return error.TestExpectedEqual;
     defer alloc.free(next_target);
     try std.testing.expectEqualStrings("npm run dev", next_target);
+}
+
+test "the live terminal display target frees its copy of the session rows" {
+    const alloc = std.testing.allocator;
+    const session_id = "terminal-live-session";
+    const facts = terminal_contracts.SessionFacts{
+        .session_id = session_id,
+        .lifecycle = .running,
+        .attention = .{},
+        .backend = .native,
+        .output_cursor = .{ .segment = 1, .offset = 0 },
+        .screen_recovery = .{ .unavailable = .missing },
+    };
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
+        alloc,
+        .{ .inspect = .{ .session_id = session_id } },
+        .{ .success = .{ .inspect = .{
+            .session = facts,
+            .shell = "/bin/zsh",
+            .cwd = "/tmp/workspace",
+            .command = "npm run dev",
+        } } },
+    );
+
+    const target = (try resolveTerminalDisplayTarget(alloc, test_tool_registry, "/tmp/workspace", &terminal_client, null, .{
+        .id = "interact",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-live-session\"}",
+    })).?;
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("npm run dev", target);
+}
+
+test "the live terminal display target copies the session rows on the leak-checked scratch allocator" {
+    const alloc = std.testing.allocator;
+    const session_id = "terminal-live-session";
+    // Larger than any std.heap.SafeAllocator bucket, so the row copy of this
+    // label is a backing allocation of its own, which the sweep below refuses.
+    const command = try alloc.alloc(u8, 1 << 20);
+    defer alloc.free(command);
+    @memset(command, 'x');
+    @memcpy(command[0.."npm run dev ".len], "npm run dev ");
+    const facts = terminal_contracts.SessionFacts{
+        .session_id = session_id,
+        .lifecycle = .running,
+        .attention = .{},
+        .backend = .native,
+        .output_cursor = .{ .segment = 1, .offset = 0 },
+        .screen_recovery = .{ .unavailable = .missing },
+    };
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
+        alloc,
+        .{ .inspect = .{ .session_id = session_id } },
+        .{ .success = .{ .inspect = .{
+            .session = facts,
+            .shell = "/bin/zsh",
+            .cwd = "/tmp/workspace",
+            .command = command,
+        } } },
+    );
+
+    // A refused session id parse gives null; a refused row copy gives
+    // error.OutOfMemory only while the copy is on the testing allocator.
+    var parse_refusals: usize = 0;
+    var row_copy_refusals: usize = 0;
+    var output_buffer: [8192]u8 = undefined;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var output: std.heap.FixedBufferAllocator = .init(&output_buffer);
+        // The backing is not the testing allocator, which this swap replaces.
+        var once: testing_allocator.OneShotFailure = .{ .child = std.heap.page_allocator, .fail_index = fail_index };
+        const saved = std.testing.allocator_instance;
+        std.testing.allocator_instance = .init(once.allocator(), .{});
+        const result = resolveTerminalDisplayTarget(output.allocator(), test_tool_registry, "/tmp/workspace", &terminal_client, null, .{
+            .id = "interact",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-live-session\"}",
+        });
+        const leaks = std.testing.allocator_instance.deinit();
+        testing_allocator.restore(saved);
+        try std.testing.expectEqual(@as(usize, 0), leaks);
+        if (!once.induced) {
+            const target = (try result) orelse return error.TestExpectedDisplayTarget;
+            try std.testing.expectStringStartsWith(target, "npm run dev");
+            break;
+        }
+        if (result) |target| {
+            try std.testing.expect(target == null);
+            parse_refusals += 1;
+        } else |err| {
+            if (err != error.OutOfMemory) return err;
+            row_copy_refusals += 1;
+        }
+    }
+    try std.testing.expect(parse_refusals > 0);
+    try std.testing.expect(row_copy_refusals > 0);
 }
 
 test "tool presentation frees all formatted output with a normal allocator" {

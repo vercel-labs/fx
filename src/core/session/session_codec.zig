@@ -3199,8 +3199,14 @@ fn parseToolSteps(
     return steps;
 }
 
+/// A saved step's provider replay, or null for none. fx writes its model
+/// and its parts as JSON strings, and a typed parse also takes an array of
+/// numbers as text's bytes, so each must be a JSON string.
 fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.ProviderReplay {
     if (value == .null) return null;
+    const object = try requireObject(value);
+    _ = try requireString(try requireObject(object.get("source") orelse return error.InvalidSessionFormat), "model");
+    _ = try requireString(object, "parts_json");
     const parsed = std.json.parseFromValue(types.ProviderReplay, alloc, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidSessionFormat,
@@ -3211,6 +3217,31 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
         replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
         !std.unicode.utf8ValidateSlice(replay.parts_json)) return error.InvalidSessionFormat;
     return try types.dupeProviderReplay(alloc, replay);
+}
+
+test "a saved provider replay reads its model and parts only from JSON strings" {
+    const alloc = std.testing.allocator;
+    const saved = "{\"source\":{\"provider\":\"gateway\",\"model\":\"m\"},\"parts_json\":\"[]\"}";
+    {
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, saved, .{});
+        defer tree.deinit();
+        const replay = (try parseProviderReplay(alloc, tree.value)).?;
+        defer types.freeProviderReplay(alloc, replay);
+        try std.testing.expectEqualStrings("m", replay.source.model);
+        try std.testing.expectEqualStrings("[]", replay.parts_json);
+    }
+    // The model as the escape ESC [2J, and the parts as "[]", each as an
+    // array of its bytes, which fx never writes.
+    for ([_][2][]const u8{
+        .{ "\"model\":\"m\"", "\"model\":[27,91,50,74]" },
+        .{ "\"parts_json\":\"[]\"", "\"parts_json\":[91,93]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
+        defer alloc.free(bytes);
+        var tree = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer tree.deinit();
+        try std.testing.expectError(error.InvalidSessionFormat, parseProviderReplay(alloc, tree.value));
+    }
 }
 
 /// Writes `calls` as the JSON array durable history stores them in.

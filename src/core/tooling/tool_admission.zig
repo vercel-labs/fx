@@ -1799,6 +1799,14 @@ fn requestPermissionOutcomeResolved(
         if (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
             return .{ .tool_failure = failure.model, .display_output = failure.display };
         }
+        // Vision's decoder refuses paths with the same text. Paths with different
+        // text, such as `logo.png` and `./logo.png`, are found only here, once
+        // they resolve to the same file.
+        if (err == error.InvalidToolArguments and std.mem.eql(u8, call.name, "vision")) {
+            return .{
+                .tool_failure = "Vision paths must reference different files; two paths resolve to the same file.",
+            };
+        }
         return err;
     };
     defer targets.deinit(arena);
@@ -4344,6 +4352,105 @@ test "Vision path admission returns a tool failure for directories" {
     );
 }
 
+test "Vision path admission returns a tool failure when two paths name the same file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "logo.png", .{});
+    file.close(std.testing.io);
+    try tmp.dir.symLink(std.testing.io, "logo.png", "alias.png", .{ .is_directory = false });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.vision} };
+
+    const duplicate_calls = [_][]const u8{
+        "{\"paths\":[\"logo.png\",\"./logo.png\"],\"focus\":\"dup\"}",
+        "{\"paths\":[\"logo.png\",\"alias.png\"],\"focus\":\"dup\"}",
+    };
+    for (duplicate_calls) |arguments_json| {
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena_state.allocator(),
+                .{ .id = "vision-duplicate", .name = "vision", .arguments_json = arguments_json },
+                mode,
+                &.{},
+            );
+            try std.testing.expect(outcome.execution_authority == null);
+            try std.testing.expectEqualStrings(
+                "Vision paths must reference different files; two paths resolve to the same file.",
+                outcome.tool_failure orelse return error.TestExpectedEqual,
+            );
+        }
+    }
+}
+
+test "Vision path revalidation returns a tool failure when two approved paths become one file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "first.png", "second.png" }) |name| {
+        var file = try tmp.dir.createFile(std.testing.io, name, .{});
+        file.close(std.testing.io);
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.vision} };
+
+    const call: ToolCall = .{
+        .id = "vision-paths-merge",
+        .name = "vision",
+        .arguments_json = "{\"paths\":[\"first.png\",\"second.png\"],\"focus\":\"compare\"}",
+    };
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        call,
+        .yolo,
+        &.{},
+    );
+    try std.testing.expect(outcome.execution_authority.? == .vision_paths);
+
+    // Between the approval and the run, the first path becomes a link to the second.
+    try tmp.dir.deleteFile(std.testing.io, "first.png");
+    try tmp.dir.symLink(std.testing.io, "second.png", "first.png", .{ .is_directory = false });
+    const revalidated = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        call,
+        .ask,
+        &.{},
+        outcome.execution_authority.?,
+        .{ .kind = .once, .shell_epoch = 0 },
+    );
+    try std.testing.expect(revalidated.decision.isDenied());
+    try std.testing.expect(revalidated.execution_authority == null);
+    try std.testing.expectEqualStrings(
+        "Vision paths must reference different files; two paths resolve to the same file.",
+        revalidated.tool_failure orelse return error.TestExpectedEqual,
+    );
+}
+
 test "Vision path admission retains the canonical execution targets" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6222,10 +6329,14 @@ test "automatic admission honors reviewer clear when command appears in tool out
     try std.testing.expectEqualStrings(command, fake.exact_command.?);
 }
 
-test "missing contextual review authority maps to unavailable without reviewer transport" {
+// A turn with no words of the user's, such as one a subagent's report opened
+// after compaction folded every request of the user's, still gets its
+// review: the reviewer decides, and the person is never asked in its place.
+test "a command in a turn with no words of the user's is reviewed, never put to the person" {
     const State = struct {
         review_calls: usize = 0,
         transport_calls: usize = 0,
+        calls: [1]types.ToolCall = undefined,
 
         fn send(
             raw_ctx: *anyopaque,
@@ -6237,7 +6348,8 @@ test "missing contextual review authority maps to unavailable without reviewer t
         ) anyerror!permission_auto_classifier.TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.transport_calls += 1;
-            return .{ .failed = permission_auto_classifier.TransportFailure.ofHttpStatus(400, null) };
+            self.calls = .{.{ .id = "review", .name = permission_auto_classifier.tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
         }
 
         fn build(
@@ -6286,6 +6398,8 @@ test "missing contextual review authority maps to unavailable without reviewer t
     var review_turn = testReviewTurn();
     review_turn.trusted_root_context = "";
     input.permission_review_turn = review_turn;
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.personPrompter();
 
     const outcome = try requestPermissionOutcome(
         input,
@@ -6299,11 +6413,11 @@ test "missing contextual review authority maps to unavailable without reviewer t
         &.{},
     );
 
-    try std.testing.expectEqual(ToolPermissionDecision.deny, outcome.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, outcome.denial_reason.?);
-    try std.testing.expect(outcome.execution_authority == null);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expect(outcome.execution_authority != null);
     try std.testing.expectEqual(@as(usize, 1), state.review_calls);
-    try std.testing.expectEqual(@as(usize, 0), state.transport_calls);
+    try std.testing.expectEqual(@as(usize, 1), state.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
 test "ask-only policy bypasses prompt and reviewer in auto and uses the ordinary prompt in ask" {

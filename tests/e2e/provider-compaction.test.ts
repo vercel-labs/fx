@@ -308,6 +308,15 @@ function startDirectRoute(route: "google" | "grok") {
 }
 
 /** A Grok subscription login that stays fresh for the whole test. */
+/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
+function turnOnGoogle(home: string) {
+  const path = join(home, ".fx", "settings.json");
+  const settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  settings.experimental = { ...(settings.experimental ?? {}), google: true };
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(settings) + "\n", { mode: 0o600 });
+}
+
 function writeGrokLogin(home: string) {
   writeFileSync(join(home, ".fx/grok-auth.json"), JSON.stringify({ version: 1, access_token: "grok-direct-route", refresh_token: "grok-refresh", expires_at_ms: Date.now() + 3_600_000, account_id: "acct_direct_route" }) + "\n", { mode: 0o600 });
 }
@@ -1066,6 +1075,7 @@ describe("provider compaction", () => {
         await withSession(claude, { models }, async (session, { observed, counts, edits }) => {
           const { root, home, cwd, env, sessionId } = session;
           if (route === "grok") writeGrokLogin(home);
+          if (route === "google") turnOnGoogle(home);
           const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
           expect(seventh.code, seventh.stderr).toBe(0);
           expect(direct.sentSummary()).toBe(true);
@@ -1157,7 +1167,7 @@ describe("provider compaction", () => {
       const hooksPath = join(cwd, ".fx", "hooks.json");
       mkdirSync(join(cwd, ".fx"), { recursive: true });
       writeFileSync(hooksPath, JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
-      const trust = Bun.spawnSync([binary, "hook", "trust", "--all"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      const trust = Bun.spawnSync([binary, "hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" });
       expect(trust.exitCode).toBe(0);
 
       // Each turn stops before any request: no summary, and no turn sent
@@ -1222,7 +1232,7 @@ describe("provider compaction", () => {
     writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
     mkdirSync(join(cwd, ".fx"), { recursive: true });
     writeFileSync(join(cwd, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
-    expect(Bun.spawnSync([binary, "hook", "trust", "--all"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+    expect(Bun.spawnSync([binary, "hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
     return boundSonnet;
   }
 

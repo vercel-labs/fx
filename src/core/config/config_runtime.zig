@@ -4,6 +4,7 @@ const agent_steps = @import("agent_steps.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
@@ -445,7 +446,7 @@ pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CodexModelNotSelected => "no Codex model is selected; run `fx provider codex` to choose one, " ++ for_this_run,
         error.GrokModelNotSelected => "no Grok model is selected; run `fx provider grok` to choose one, " ++ for_this_run,
-        error.ConfiguredModelNotSelected => profile_paths.displayText("no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, choose one with /model in a session, " ++ for_this_run),
+        error.ConfiguredModelNotSelected => profile_paths.displayText("no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, " ++ for_this_run),
         else => null,
     };
 }
@@ -504,6 +505,7 @@ fn mergeProfileAndModProviders(
     var settings_reg = settings_providers;
     errdefer if (settings_reg) |*reg| reg.deinit(alloc);
 
+    if (!experiments.on(.mods)) return settings_reg;
     const root_path = mods_root_path orelse return settings_reg;
     // The merged registry keeps the settings definitions as they are, so they
     // must live in the arena it takes over. A registry without an arena owns
@@ -675,6 +677,16 @@ pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ConfiguredProviderChanged => profile_paths.displayText("This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."),
         error.ConfiguredProviderRemoved => profile_paths.displayText("This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session."),
+        else => null,
+    };
+}
+
+/// fx's words when `/provider` picks a custom connection that changed or went
+/// away in the settings after fx loaded them, or null for any other error.
+pub fn switchConnectionNotice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.ConfiguredProviderChanged => profile_paths.displayText("This custom connection changed in ~/.fx/settings.json after fx started: its protocol, base_url, or auth. Restart fx to use it."),
+        error.ConfiguredProviderRemoved => profile_paths.displayText("This custom connection is no longer in ~/.fx/settings.json or an installed mod. Restart fx to update the list."),
         else => null,
     };
 }
@@ -5692,7 +5704,9 @@ test "modelNotSelectedMessage names the provider and both ways to recover" {
     try std.testing.expect(std.mem.find(u8, codex, "`fx provider codex`") != null);
     try std.testing.expect(std.mem.find(u8, codex, "--model or FX_MODEL") != null);
     try std.testing.expect(std.mem.find(u8, modelNotSelectedMessage(error.GrokModelNotSelected).?, "`fx provider grok`") != null);
-    try std.testing.expect(std.mem.find(u8, modelNotSelectedMessage(error.ConfiguredModelNotSelected).?, "\"models\" in ~/.fx/settings.json") != null);
+    const configured = modelNotSelectedMessage(error.ConfiguredModelNotSelected).?;
+    try std.testing.expect(std.mem.find(u8, configured, "\"models\" in ~/.fx/settings.json") != null);
+    try std.testing.expect(std.mem.find(u8, configured, "/model") == null);
     try std.testing.expect(modelNotSelectedMessage(error.OutOfMemory) == null);
 }
 
@@ -5997,6 +6011,51 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
 }
 
+test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an entry it leaves empty goes away" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    // `fx hook trust` with no per-server choice leaves the folder's entry as the flag alone.
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer approved.deinit(alloc);
+    try std.testing.expect(approved == .outcome);
+
+    var revoked = attemptProjectMcpMutationInHome(alloc, home, workspace, .revoke_all);
+    defer revoked.deinit(alloc);
+    try std.testing.expect(revoked == .outcome);
+    try std.testing.expect(revoked.outcome != .unchanged);
+
+    var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(!loaded.choices.enable_all);
+
+    // The empty entry is gone, and the file stays one the store reads and writes.
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{});
+    defer file.close(io_mod.getIo());
+    const raw = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("workspaces") == null);
+
+    var again = attemptProjectMcpMutationInHome(alloc, home, workspace, .revoke_all);
+    defer again.deinit(alloc);
+    try std.testing.expect(again == .outcome);
+    try std.testing.expect(again.outcome == .unchanged);
+    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer trusted_again.deinit(alloc);
+    try std.testing.expect(trusted_again == .outcome);
+}
+
 test "shortcuts are read from the profile top level only" {
     const alloc = std.testing.allocator;
     const valid = "{\"shortcuts\":{\"alt+m\":\"/model\"}}";
@@ -6213,6 +6272,55 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
     try std.testing.expect(hasDiagnosticContaining(detailed.diagnostics, "escape-mod"));
     try std.testing.expect(hasDiagnosticContaining(detailed.diagnostics, "must stay inside the mod"));
     try std.testing.expect(!hasDiagnosticContaining(detailed.diagnostics, "off-mod"));
+}
+
+test "with experimental.mods off, every loader keeps the settings providers and no mod provider or mod diagnostic" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const mods_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    try writeFixtureFile(
+        tmp.dir,
+        "home/.fx/settings.json",
+        "{\"providers\":{\"winner\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://settings.example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
+    );
+    try installFixtureMod(alloc, &tmp, mods_root, "mod-win",
+        \\{"name":"mod-win","version":"1","providers":{"from-mod":{"protocol":"openai-chat-completions","base_url":"https://mod.example.com/v1","auth":{"type":"none"}}}}
+    );
+    var mods_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx/mods", .{});
+    defer mods_dir.close(io_mod.getIo());
+    try mods_dir.symLink(io_mod.getIo(), ".store/dangling-0000000000000001", "broken-mod", .{ .is_directory = true });
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    var merged_settings = try loadMergedSettingsFromHome(alloc, home_root, workspace_root);
+    defer merged_settings.deinit(alloc);
+    var direct = try loadConfiguredProviders(alloc);
+    defer direct.deinit(alloc);
+
+    for ([_]configured_provider.Registry{ detailed.settings.providers.?, merged_settings.providers.?, direct }) |reg| {
+        try std.testing.expectEqual(@as(usize, 1), reg.definitions.len);
+        try std.testing.expectEqualStrings("https://settings.example.com/v1", reg.get("winner").?.base_url);
+        try std.testing.expect(reg.get("from-mod") == null);
+    }
+    try std.testing.expect(!hasDiagnosticContaining(detailed.diagnostics, "broken-mod"));
+    try std.testing.expect(!hasDiagnosticContaining(detailed.diagnostics, "mod-win"));
 }
 
 test "mod provider binding_identity stays stable across unchanged update and changes when provider changes" {

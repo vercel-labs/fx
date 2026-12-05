@@ -3,8 +3,11 @@
 
 pub const trust = @import("trust.zig");
 pub const loader = @import("loader.zig");
+pub const folder_trust = @import("folder_trust.zig");
 pub const test_signal = @import("test_signal.zig");
 pub const Runtime = @import("runtime.zig").Runtime;
+/// The hook files whose hooks do not run here, as the notices name them.
+pub const Held = @import("runtime.zig").Held;
 pub const logPath = @import("runtime.zig").logPath;
 pub const oldLogPath = @import("runtime.zig").oldLogPath;
 /// Stops every hook process group still live. A signal handler may call it (R3.9).
@@ -22,6 +25,7 @@ test {
     _ = @import("native.zig");
     _ = @import("trust.zig");
     _ = @import("loader.zig");
+    _ = @import("folder_trust.zig");
     _ = @import("runtime.zig");
     _ = @import("test_signal.zig");
 }

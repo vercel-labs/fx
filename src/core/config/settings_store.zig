@@ -140,6 +140,10 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.mods` and `experimental.google`, the secret switches in
+    /// `experiments.zig`.
+    experimental_mods: ?bool = null,
+    experimental_google: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -184,6 +188,8 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
+            self.experimental_mods == null and
+            self.experimental_google == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1002,7 +1008,7 @@ fn validateMutation(mutation: SettingsMutation) !void {
                         return error.InvalidDurableField;
                     }
                 },
-                .approve_all, .reset => {},
+                .approve_all, .revoke_all, .reset => {},
             }
         },
     }
@@ -1453,6 +1459,21 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("experimental").?;
         };
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
+    }
+
+    for ([_]struct { name: []const u8, enabled: ?bool }{
+        .{ .name = "mods", .enabled = patch.experimental_mods },
+        .{ .name = "google", .enabled = patch.experimental_google },
+    }) |secret| {
+        const enabled = secret.enabled orelse continue;
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, secret.name, enabled) or application.changed;
     }
 
     // The browser build has no monitor tool, so it writes no such setting.
@@ -2315,7 +2336,12 @@ fn validateCandidate(
     };
     const workspace_may_be_absent = switch (mutation) {
         .workspace_directory => |workspace| workspace.patch != .add,
-        .project_mcp => |project_mcp| project_mcp.action == .reset,
+        // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
+        // (removeWorkspaceIfEmpty), so its absence is the valid result.
+        .project_mcp => |project_mcp| switch (project_mcp.action) {
+            .reset, .revoke_all => true,
+            .approve, .reject, .approve_all => false,
+        },
         else => false,
     };
     const workspaces = parsed.value.object.get("workspaces") orelse {
@@ -2892,6 +2918,44 @@ test "experimental user patch writes the switch and removes it on unset" {
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("hooks") == null);
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "the secret experiment switches are written and unset in the experimental group" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"hooks\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true, .experimental_google = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("mods").?.bool);
+    try std.testing.expectEqual(true, experimental.get("google").?.bool);
+    try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.mods" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("mods") == null);
+    try std.testing.expectEqual(true, after_experimental.get("google").?.bool);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {

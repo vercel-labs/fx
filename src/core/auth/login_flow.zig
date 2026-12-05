@@ -7,6 +7,7 @@ const chatgpt_session = @import("chatgpt_session.zig");
 const google_session = @import("google_session.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const display_width = @import("../shared/display_width.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
@@ -18,11 +19,16 @@ const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
+else
+    struct {};
+const test_vt = if (builtin.is_test)
+    @import("../terminal/engine.zig")
 else
     struct {};
 
@@ -400,12 +406,13 @@ fn checkTeamBatch(
 
 /// The warning when fx switched to a team that AI Gateway did not answer
 /// for. `http_status` 0 means fx could not reach AI Gateway. The team list
-/// and `fx teams` share it. The caller owns the returned text.
+/// and `fx teams` share it. The team's name comes from Vercel, so it is
+/// written terminal-safe. The caller owns the returned text.
 pub fn teamUnansweredText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
     if (http_status == 0) {
-        return alloc.print("fx could not reach AI Gateway to check {s}. fx switched to it; check your network connection if your next prompt fails.", .{team_label});
+        return alloc.print("fx could not reach AI Gateway to check {f}. fx switched to it; check your network connection if your next prompt fails.", .{text_utils.terminalSafe(team_label)});
     }
-    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ team_label, http_status });
+    return alloc.print("AI Gateway did not answer for {f} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ text_utils.terminalSafe(team_label), http_status });
 }
 
 /// Why fx kept the team and the provider when a team pick must also switch
@@ -414,9 +421,9 @@ pub fn teamUnansweredText(alloc: Allocator, team_label: []const u8, http_status:
 /// caller owns the returned text.
 pub fn teamUnansweredSwitchText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
     if (http_status == 0) {
-        return alloc.print("fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{team_label});
+        return alloc.print("fx could not reach AI Gateway to check {f}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{text_utils.terminalSafe(team_label)});
     }
-    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ team_label, http_status });
+    return alloc.print("AI Gateway did not answer for {f} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ text_utils.terminalSafe(team_label), http_status });
 }
 
 test "a team AI Gateway did not answer for gets the same words with and without an HTTP status" {
@@ -432,6 +439,58 @@ test "a team AI Gateway did not answer for gets the same words with and without 
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.want, text);
     }
+}
+
+test "a team AI Gateway did not answer for has its name drawn as text" {
+    const alloc = std.testing.allocator;
+    const name = "Labs\x1b]0;t\x07\u{009b}31m\u{202e}";
+    for ([_]bool{ true, false }) |switched| {
+        for ([_]u16{ 0, 503 }) |status| {
+            const text = if (switched) try teamUnansweredText(alloc, name, status) else try teamUnansweredSwitchText(alloc, name, status);
+            defer alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, text, "Labs\\x1b]0;t\\x07\\u{009b}31m\\u{202e}") != null);
+            try expectNoRawEscapes(text);
+        }
+    }
+}
+
+/// Fails when `text` holds ESC, BEL, a C1 CSI, or a BiDi override as is.
+fn expectNoRawEscapes(text: []const u8) !void {
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{009b}") == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+}
+
+test "team picker rows and the selected-team line draw escapes in a team's name and slug as text" {
+    const alloc = std.testing.allocator;
+    const plain: Team = .{ .id = @constCast("team_h"), .slug = @constCast("labs\u{009b}"), .name = @constCast("Labs\x1b]0;t\x07\u{202e}") };
+    var refused = plain;
+    refused.state = .{ .refused = .{ .reason = .no_models, .http_status = 0 } };
+    const shown = "Labs\\x1b]0;t\\x07\\u{202e} (labs\\u{009b})";
+
+    const selected = try selectedTeamText(alloc, plain);
+    defer alloc.free(selected);
+    try std.testing.expectEqualStrings("Selected Vercel team: " ++ shown ++ ".\n", selected);
+    for ([_]struct { team: Team, current: bool }{ .{ .team = plain, .current = true }, .{ .team = refused, .current = false } }) |case| {
+        const row = try teamPickerRow(alloc, case.team, case.current);
+        defer alloc.free(row);
+        try std.testing.expect(std.mem.startsWith(u8, row, shown ++ " ("));
+        try expectNoRawEscapes(row);
+    }
+
+    // The numbered list a choices file answers.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "1\n" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    const teams = [_]Team{ plain, refused };
+    try std.testing.expectEqual(@as(usize, 0), try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest }));
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "  1. " ++ shown ++ " (default)\n") != null);
+    try expectNoRawEscapes(out.buffered());
 }
 
 /// Records each team fx cannot use as it is, with why, in the sign-in ring
@@ -710,6 +769,48 @@ fn addTeamToDevice(alloc: Allocator, device: *oauth.DeviceAuthorization, team_id
     device.verification_uri_complete = url;
 }
 
+/// The tokens of a sign-in that fx dropped after a cancel. The provider
+/// granted them, so the caller revokes them. Every field is owned.
+pub const DiscardedSignIn = struct {
+    access_token: []u8,
+    refresh_token: ?[]u8,
+    /// The fx login's issuer, or empty for a subscription.
+    issuer: []u8,
+    client_id: []u8,
+
+    fn copy(alloc: Allocator, access_token: []const u8, refresh_token: ?[]const u8, issuer: []const u8, client_id: []const u8) Allocator.Error!DiscardedSignIn {
+        const access = try alloc.dupe(u8, access_token);
+        errdefer secret.zeroAndFree(alloc, access);
+        const refresh = if (refresh_token) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (refresh) |value| secret.zeroAndFree(alloc, value);
+        const owned_issuer = try alloc.dupe(u8, issuer);
+        errdefer alloc.free(owned_issuer);
+        return .{ .access_token = access, .refresh_token = refresh, .issuer = owned_issuer, .client_id = try alloc.dupe(u8, client_id) };
+    }
+
+    /// The tokens a completion holds, or null when it holds none, such as a
+    /// team sign-in that already revoked its login.
+    fn ofCompletion(alloc: Allocator, completion: *const SignInCompletion) Allocator.Error!?DiscardedSignIn {
+        return switch (completion.*) {
+            .vercel => |selection| if (selection.session) |session|
+                try copy(alloc, session.access_token, session.refresh_token, session.issuer, session.client_id)
+            else
+                null,
+            .chatgpt => |session| try copy(alloc, session.access_token, session.refresh_token, "", ""),
+            .grok => |session| try copy(alloc, session.access_token, session.refresh_token, "", ""),
+            .google => |account| try copy(alloc, account.access_token, account.refresh_token, "", account.client_id),
+        };
+    }
+
+    pub fn deinit(self: *DiscardedSignIn, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.access_token);
+        if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        alloc.free(self.issuer);
+        alloc.free(self.client_id);
+        self.* = undefined;
+    }
+};
+
 pub const SignInRuntime = struct {
     const Self = @This();
 
@@ -730,6 +831,13 @@ pub const SignInRuntime = struct {
     /// that waits for this sign-in can tell the login it saved, before its
     /// team is chosen, from one another fx process saved. Guarded by `mutex`.
     saved_token_digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
+    /// A token the poll got after a cancel (`LoginPollDeps.granted_after_cancel`).
+    /// Only the worker writes it, until `cancel` joins the worker.
+    granted_after_cancel: ?oauth.TokenSet = null,
+    /// The tokens of the sign-in that a cancel dropped, until
+    /// `takeDiscarded`. Only the worker writes it, until `cancel` joins the
+    /// worker.
+    discarded: ?DiscardedSignIn = null,
 
     /// Starts an fx login sign-in. On native hosts the issuer discovery and
     /// device-code request run on the sign-in worker, so the input loop never
@@ -851,6 +959,7 @@ pub const SignInRuntime = struct {
             if (deps.deinit_ctx) |deinit_ctx| deinit_ctx(deps.ctx, alloc);
             return false;
         }
+        self.dropDiscarded(alloc);
         self.state = .polling;
         self.failure = null;
         self.flow = prepared;
@@ -859,6 +968,7 @@ pub const SignInRuntime = struct {
         self.poll_state = poll_state;
         self.deps = deps;
         self.deps.poll.cancel_flag = &self.cancel_requested;
+        self.deps.poll.granted_after_cancel = &self.granted_after_cancel;
         self.cancel_requested.store(false, .seq_cst);
         self.mutex.unlock(io_mod.getIo());
 
@@ -896,8 +1006,57 @@ pub const SignInRuntime = struct {
         _ = self.cancel(alloc);
         if (self.completion) |*selection| selection.deinit(alloc);
         self.completion = null;
+        self.dropDiscarded(alloc);
         self.failure = null;
         self.state = .idle;
+    }
+
+    /// Hands over the tokens of the sign-in that a cancel dropped, for the
+    /// caller to revoke. Call it after `cancel`, which ends the worker.
+    pub fn takeDiscarded(self: *Self) ?DiscardedSignIn {
+        const discarded = self.discarded;
+        self.discarded = null;
+        return discarded;
+    }
+
+    fn dropDiscarded(self: *Self, alloc: Allocator) void {
+        if (self.granted_after_cancel) |*token| token.deinit(alloc);
+        self.granted_after_cancel = null;
+        if (self.discarded) |*discarded| {
+            debug_trace.logf("auth", "sign-in dropped granted tokens reason=not_taken", .{});
+            discarded.deinit(alloc);
+        }
+        self.discarded = null;
+    }
+
+    /// Keeps a copy of a token set's secrets that a cancel dropped, for the
+    /// caller to revoke. On the worker.
+    fn keepDiscardedToken(self: *Self, alloc: Allocator, flow: *const PreparedLogin, token: *const oauth.TokenSet) void {
+        if (self.discarded != null or token.access_token.len == 0) return;
+        self.discarded = DiscardedSignIn.copy(alloc, token.access_token, token.refresh_token, flow.metadata.issuer, flow.client_id) catch {
+            debug_trace.logf("auth", "sign-in dropped granted tokens after cancel reason=out_of_memory", .{});
+            return;
+        };
+        debug_trace.logf("auth", "sign-in kept granted tokens after cancel to revoke them", .{});
+    }
+
+    /// `keepDiscardedToken` for a completion, which holds the tokens once
+    /// the provider's completion took them out of the token set.
+    fn keepDiscardedCompletion(self: *Self, alloc: Allocator, completion: *const SignInCompletion) void {
+        if (self.discarded != null) return;
+        self.discarded = DiscardedSignIn.ofCompletion(alloc, completion) catch {
+            debug_trace.logf("auth", "sign-in dropped granted tokens after cancel reason=out_of_memory", .{});
+            return;
+        };
+        if (self.discarded != null) debug_trace.logf("auth", "sign-in kept granted tokens after cancel to revoke them", .{});
+    }
+
+    /// Moves the token the poll got after a cancel into `discarded`.
+    fn keepGrantedAfterCancel(self: *Self, alloc: Allocator, flow: *const PreparedLogin) void {
+        var token = self.granted_after_cancel orelse return;
+        self.granted_after_cancel = null;
+        defer token.deinit(alloc);
+        self.keepDiscardedToken(alloc, flow, &token);
     }
 
     pub fn snapshot(self: *const Self) SignInSnapshot {
@@ -1041,6 +1200,7 @@ pub const SignInRuntime = struct {
             &prompt,
             self.deps.poll,
         ) catch |err| {
+            self.keepGrantedAfterCancel(alloc, flow);
             self.publishFailure(err);
             return;
         };
@@ -1071,6 +1231,7 @@ pub const SignInRuntime = struct {
             self.deps.poll,
             poll_state,
         ) catch |err| {
+            self.keepGrantedAfterCancel(alloc, flow);
             self.publishFailure(err);
             return;
         };
@@ -1091,6 +1252,7 @@ pub const SignInRuntime = struct {
         };
         if (self.cancel_requested.load(.seq_cst)) {
             debug_trace.logf("auth", "sign-in discarded token after cancel", .{});
+            self.keepDiscardedToken(alloc, flow, token);
             return;
         }
         var transport: oauth_transport.Cancellable = .{ .inner = self.deps.oauth_transport, .cancel_flag = &self.cancel_requested };
@@ -1102,6 +1264,8 @@ pub const SignInRuntime = struct {
             flow.client_id,
             token,
         ) catch |err| {
+            // A completion that a cancel stopped leaves the tokens in `token`.
+            if (self.cancel_requested.load(.seq_cst)) self.keepDiscardedToken(alloc, flow, token);
             self.publishFailure(err);
             return;
         };
@@ -1111,6 +1275,7 @@ pub const SignInRuntime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .polling or self.cancel_requested.load(.seq_cst)) {
             debug_trace.logf("auth", "sign-in discarded session after cancel state={t}", .{self.state});
+            self.keepDiscardedCompletion(alloc, &completion);
             return;
         }
         self.deps.save(self.deps.ctx, alloc, completion) catch |err| {
@@ -1272,14 +1437,17 @@ fn completeTeamSignIn(
     sign_in_trace.record(.team_sso, !team_readiness.savesNewLogin(plan), "outcome=signed_in plan={t}", .{plan});
     if (team_readiness.savesNewLogin(plan)) return .{ .vercel = selection };
 
-    var session = selection.session.?;
-    selection.session = null;
-    defer session.deinit(alloc);
-    revokeLoggedOutSession(alloc, transport, session) catch |err| {
+    revokeLoggedOutSession(alloc, transport, selection.session.?) catch |err| {
         if (err == error.OutOfMemory) return err;
+        // A cancel stops the revocation too, so the session stays in the
+        // completion, and the sign-in hands it to its caller to revoke.
+        if (context.cancel_flag.load(.seq_cst)) return .{ .vercel = selection };
         debug_trace.logf("auth", "team sign-in login not revoked err={s}", .{@errorName(err)});
         sign_in_trace.record(.team_sso, true, "outcome=revoke_failed", .{});
     };
+    var session = selection.session.?;
+    selection.session = null;
+    session.deinit(alloc);
     return .{ .vercel = selection };
 }
 
@@ -1488,7 +1656,15 @@ pub fn runTeams(
     }
     var changed_team = try validateAndSelectTeam(alloc, &selection, selected_index, validator);
     defer changed_team.deinit(alloc);
-    try writeStdoutFmt("Selected Vercel team: {s} ({s}).\n", .{ selected.name, selected.slug });
+    const line = try selectedTeamText(alloc, selected);
+    defer alloc.free(line);
+    try writeStdout(line);
+}
+
+/// The line `fx teams` prints for the team it switched to. The name and
+/// slug come from Vercel. The caller owns the returned text.
+fn selectedTeamText(alloc: Allocator, team: Team) Allocator.Error![]u8 {
+    return alloc.print("Selected Vercel team: {f} ({f}).\n", .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug) });
 }
 
 pub fn loadTeamSelection(
@@ -1711,6 +1887,9 @@ pub const LoginPollDeps = struct {
     is_cancelled: *const fn (?*anyopaque) bool = neverCancelled,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     request_timeout_ms: i64 = poll_request_timeout_ms,
+    /// Where a token the provider granted after a cancel goes, so its owner
+    /// can revoke it. Null drops it.
+    granted_after_cancel: ?*?oauth.TokenSet = null,
 };
 
 const LoginPollState = struct {
@@ -1799,6 +1978,13 @@ fn pollTokenStep(
         .success => |token| {
             if (pollCancelled(deps)) {
                 var owned = token;
+                if (deps.granted_after_cancel) |slot| {
+                    if (slot.* == null) {
+                        slot.* = owned;
+                        debug_trace.logf("auth", "sign-in poll kept granted token after cancel to revoke it", .{});
+                        return error.Cancelled;
+                    }
+                }
                 owned.deinit(alloc);
                 debug_trace.logf("auth", "sign-in poll discarded granted token after cancel", .{});
                 return error.Cancelled;
@@ -2216,10 +2402,12 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     for (teams, 0..) |team, i| {
         const marker = if (i == default_index) " (default)" else "";
         const mark = team_readiness.rowMark(team.state);
+        const name = text_utils.terminalSafe(team.name);
+        const slug = text_utils.terminalSafe(team.slug);
         const text = if (mark.len > 0)
-            try alloc.print("  {d}. {s} ({s}) ({s}){s}\n", .{ i + 1, team.name, team.slug, mark, marker })
+            try alloc.print("  {d}. {f} ({f}) ({s}){s}\n", .{ i + 1, name, slug, mark, marker })
         else
-            try alloc.print("  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
+            try alloc.print("  {d}. {f} ({f}){s}\n", .{ i + 1, name, slug, marker });
         defer alloc.free(text);
         try sink.write(sink.ctx, text);
     }
@@ -2245,6 +2433,17 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     }
 }
 
+/// One team's row in the interactive team picker: its name and slug, which
+/// come from Vercel, then why it cannot be used, or "(current)" for the
+/// team the login already uses. The caller owns the returned text.
+fn teamPickerRow(alloc: Allocator, team: Team, current: bool) Allocator.Error![]u8 {
+    const mark = team_readiness.rowMark(team.state);
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (mark.len > 0) return alloc.print("{f} ({f}) ({s})", .{ name, slug, mark });
+    return alloc.print("{f} ({f}){s}", .{ name, slug, if (current) " (current)" else "" });
+}
+
 /// `current_index` is the team the login already uses, labeled "(current)";
 /// null when it has none in `teams`.
 fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: usize, current_index: ?usize) !usize {
@@ -2255,11 +2454,7 @@ fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: u
         alloc.free(rows);
     }
     for (teams, 0..) |team, i| {
-        const mark = team_readiness.rowMark(team.state);
-        rows[i] = if (mark.len > 0)
-            try alloc.print("{s} ({s}) ({s})", .{ team.name, team.slug, mark })
-        else
-            try alloc.print("{s} ({s}){s}", .{ team.name, team.slug, if (current_index == i) " (current)" else "" });
+        rows[i] = try teamPickerRow(alloc, team, current_index == i);
         filled += 1;
     }
     const heading = "\nSelect a Vercel team for AI Gateway:\n" ++
@@ -2284,18 +2479,19 @@ pub fn pickRow(alloc: Allocator, heading: []const u8, rows: []const []const u8, 
     try writeStdout(heading);
 
     var selected = @min(default_index, rows.len - 1);
-    var first_render = true;
-    try renderPickerRows(alloc, rows, selected, &first_render);
+    // The terminal's width when the rows were last drawn, if they were.
+    var drawn_cols: ?usize = null;
+    try renderPickerRows(alloc, rows, selected, &drawn_cols);
 
     while (true) {
         switch (try readTeamPickerKey()) {
             .up => {
                 selected = if (selected == 0) rows.len - 1 else selected - 1;
-                try renderPickerRows(alloc, rows, selected, &first_render);
+                try renderPickerRows(alloc, rows, selected, &drawn_cols);
             },
             .down => {
                 selected = if (selected + 1 == rows.len) 0 else selected + 1;
-                try renderPickerRows(alloc, rows, selected, &first_render);
+                try renderPickerRows(alloc, rows, selected, &drawn_cols);
             },
             .enter => return selected,
             .cancel => return null,
@@ -2311,19 +2507,291 @@ fn renderPickerRows(
     alloc: Allocator,
     rows: []const []const u8,
     selected: usize,
-    first_render: *bool,
+    drawn_cols: *?usize,
 ) !void {
-    if (!first_render.*) {
-        const move_up = try alloc.print("\x1b[{d}A\r", .{rows.len});
-        defer alloc.free(move_up);
-        try writeStdout(move_up);
+    const cols = terminal_env.stdoutColumns() orelse 80;
+    const frame = try pickerFrame(alloc, rows, selected, drawn_cols.*, cols);
+    defer alloc.free(frame);
+    try writeStdout(frame);
+    drawn_cols.* = cols;
+}
+
+/// The picker's numbered rows, with `selected` marked, each on one line of
+/// `cols` columns (`pickerLine`). After the first frame, whose width
+/// `drawn_cols` names, it starts by moving the cursor up over the rows drawn
+/// and clearing them. The terminal counts that move in lines: rows drawn
+/// wider than `cols` now take more lines each, because a terminal made
+/// narrower wraps its lines again, as tmux, iTerm2, Ghostty, and
+/// Terminal.app do. The caller owns the returned text.
+fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, drawn_cols: ?usize, cols: usize) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    if (drawn_cols) |old_cols| {
+        var lines: usize = 0;
+        for (rows, 0..) |row, i| {
+            var head_buf: [32]u8 = undefined;
+            lines += pickerLine(&head_buf, row, i, false, old_cols).wrappedLines(cols);
+        }
+        out.writer.print("\x1b[{d}A\r\x1b[J", .{lines}) catch return error.OutOfMemory;
+    }
+    for (rows, 0..) |row, i| {
+        var head_buf: [32]u8 = undefined;
+        const line = pickerLine(&head_buf, row, i, i == selected, cols);
+        out.writer.print("\x1b[2K{s}{s}{s}\n", .{ line.head, line.row, if (line.cut) "…" else "" }) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+/// One picker row as drawn on a line: its number, with "›" on the row
+/// picked, then the row's text.
+const PickerLine = struct {
+    head: []const u8,
+    row: []const u8,
+    /// Whether the line is cut, and "…" follows it.
+    cut: bool,
+
+    /// The lines the row takes on a terminal `cols` columns wide that wraps
+    /// it. A character that does not fit in what is left of a line starts
+    /// the next one, so a wide one, such as 漢 or an emoji, can leave the
+    /// last column of a line empty. A mark that takes no column, such as a
+    /// combining accent, stays with the character before it.
+    fn wrappedLines(self: PickerLine, cols: usize) usize {
+        if (cols == 0) return 1;
+        var lines: usize = 1;
+        var col: usize = 0;
+        for ([_][]const u8{ self.head, self.row, if (self.cut) "…" else "" }) |part| {
+            var index: usize = 0;
+            while (index < part.len) {
+                const unit = display_width.displayUnitAt(part, index);
+                index += @max(unit.byte_len, 1);
+                if (unit.cell_width == 0) continue;
+                if (col > 0 and col + unit.cell_width > cols) {
+                    lines += 1;
+                    col = 0;
+                }
+                col += unit.cell_width;
+            }
+        }
+        return lines;
+    }
+};
+
+/// Row `index` of the picker on a line of `cols` columns, with its number
+/// written to `head_buf`. A line too wide is cut, the number too on a
+/// terminal only a few columns wide, and "…" ends it. The last column stays
+/// empty: a line that fills it leaves the cursor waiting to wrap on some
+/// terminals.
+fn pickerLine(head_buf: *[32]u8, row: []const u8, index: usize, selected: bool, cols: usize) PickerLine {
+    var head: std.Io.Writer = .fixed(head_buf);
+    head.print("{s}{d}. ", .{ if (selected) "  › " else "    ", index + 1 }) catch unreachable;
+    const full = head.buffered();
+    const line_width = cols -| 1;
+    if (display_width.visibleWidth(full) + display_width.visibleWidth(row) <= line_width) return .{ .head = full, .row = row, .cut = false };
+    if (line_width == 0) return .{ .head = "", .row = "", .cut = false };
+    // "…" takes the line's last column.
+    const room = line_width - 1;
+    const shown_head = display_width.prefixByWidth(full, room);
+    return .{
+        .head = shown_head,
+        .row = display_width.prefixByWidth(row, room - display_width.visibleWidth(shown_head)),
+        .cut = true,
+    };
+}
+
+/// Feeds `frame` to `grid` as a terminal gets it: the tty turns each "\n"
+/// into "\r\n".
+fn feedPickerFrameForTest(alloc: Allocator, grid: *test_vt.Grid, frame: []const u8) !void {
+    const bytes = try std.mem.replaceOwned(u8, alloc, frame, "\n", "\r\n");
+    defer alloc.free(bytes);
+    try grid.feed(bytes);
+}
+
+test "the row picker keeps each row on one line, so Down and Up draw it again in place" {
+    const alloc = std.testing.allocator;
+    const long = "Labs " ++ text_utils.repeat("x", 600) ++ " (labs)";
+    // 315 bytes and 210 columns wide.
+    const wide = text_utils.repeat("漢", 105);
+    const rows = [_][]const u8{ long, "Beta (beta)", wide };
+    var grid = try test_vt.Grid.init(alloc, 80, 10);
+    defer grid.deinit();
+
+    // The first frame, then Down, Up, and Up again to the last row.
+    for ([_]struct { selected: usize, first: bool }{
+        .{ .selected = 0, .first = true },
+        .{ .selected = 1, .first = false },
+        .{ .selected = 0, .first = false },
+        .{ .selected = 2, .first = false },
+    }) |step| {
+        const frame = try pickerFrame(alloc, &rows, step.selected, if (step.first) null else 80, 80);
+        defer alloc.free(frame);
+        try feedPickerFrameForTest(alloc, &grid, frame);
+
+        var lines: [4]std.ArrayList(u8) = @splat(.empty);
+        defer {
+            for (&lines) |*line| line.deinit(alloc);
+        }
+        for (&lines, 1..) |*line, row| try grid.rowTextTrimmed(@intCast(row), line);
+        // One line for each row, with one marker, on the row picked.
+        for (lines[0..3], 0..) |line, i| {
+            const marker = if (i == step.selected) "  › " else "    ";
+            try std.testing.expect(std.mem.startsWith(u8, line.items, marker));
+            try std.testing.expect(display_width.visibleWidth(line.items) <= 79);
+        }
+        try std.testing.expect(std.mem.endsWith(u8, lines[0].items, " 1. Labs " ++ text_utils.repeat("x", 66) ++ "…"));
+        try std.testing.expect(std.mem.endsWith(u8, lines[1].items, " 2. Beta (beta)"));
+        try std.testing.expect(std.mem.endsWith(u8, lines[2].items, " 3. " ++ text_utils.repeat("漢", 35) ++ "…"));
+        try std.testing.expectEqualStrings("", lines[3].items);
     }
 
-    for (rows, 0..) |row, i| {
-        const prefix = if (i == selected) "  › " else "    ";
-        try writeStdoutFmt("\x1b[2K{s}{d}. {s}\n", .{ prefix, i + 1, row });
+    // A terminal wide enough shows the whole row, past 512 bytes.
+    const whole = try pickerFrame(alloc, &rows, 0, null, 1000);
+    defer alloc.free(whole);
+    try std.testing.expect(std.mem.startsWith(u8, whole, "\x1b[2K  › 1. " ++ long ++ "\n"));
+}
+
+test "the row picker counts no line for a mark that takes no column, also on a 1-column terminal" {
+    // A 2-column character overfills a 1-column line, and the accent after
+    // it still belongs to that line.
+    const accented: PickerLine = .{ .head = "", .row = "漢\u{0301}", .cut = false };
+    try std.testing.expectEqual(@as(usize, 1), accented.wrappedLines(1));
+    try std.testing.expectEqual(@as(usize, 1), accented.wrappedLines(2));
+    // Each 2-column character takes its own line, with the accent after the
+    // first one on the first line.
+    const two: PickerLine = .{ .head = "", .row = "漢\u{0301}漢", .cut = false };
+    try std.testing.expectEqual(@as(usize, 2), two.wrappedLines(1));
+    try std.testing.expectEqual(@as(usize, 2), two.wrappedLines(2));
+    // An accent on an ASCII letter at the end of a full line starts no line.
+    const ascii: PickerLine = .{ .head = "1. ", .row = "ab\u{0301}", .cut = false };
+    try std.testing.expectEqual(@as(usize, 1), ascii.wrappedLines(5));
+    try std.testing.expectEqual(@as(usize, 5), ascii.wrappedLines(1));
+}
+
+test "the row picker shows a row that fits whole and cuts a row one column longer" {
+    const alloc = std.testing.allocator;
+    // 20 columns leave 19 for a line, and 12 for a row after "    2. ".
+    const rows = [_][]const u8{ "first", "abcdefghijkl", "abcdefghijklm" };
+    const frame = try pickerFrame(alloc, &rows, 0, null, 20);
+    defer alloc.free(frame);
+    try std.testing.expectEqualStrings("\x1b[2K  › 1. first\n\x1b[2K    2. abcdefghijkl\n\x1b[2K    3. abcdefghijk…\n", frame);
+
+    // A terminal that says it has no columns gets empty lines, one a row.
+    const none = try pickerFrame(alloc, rows[0..2], 1, 0, 0);
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("\x1b[2A\r\x1b[J\x1b[2K\n\x1b[2K\n", none);
+}
+
+test "the row picker keeps each row on one line on a terminal of 1 to 12 columns" {
+    const alloc = std.testing.allocator;
+    // Twelve rows, so the numbers reach two digits. At 1 column each line
+    // is empty.
+    const rows: [12][]const u8 = @splat("Team (team)");
+    var cols: u16 = 1;
+    while (cols <= 12) : (cols += 1) {
+        var grid = try test_vt.Grid.init(alloc, cols, 20);
+        defer grid.deinit();
+        // The first frame, then Down.
+        for ([_]?usize{ null, cols }, 0..) |drawn, selected| {
+            const frame = try pickerFrame(alloc, &rows, selected, drawn, cols);
+            defer alloc.free(frame);
+            try feedPickerFrameForTest(alloc, &grid, frame);
+            try std.testing.expectEqual(@as(u16, rows.len + 1), grid.cursor_row);
+            for (1..rows.len + 1) |row| {
+                var line: std.ArrayList(u8) = .empty;
+                defer line.deinit(alloc);
+                try grid.rowTextTrimmed(@intCast(row), &line);
+                try std.testing.expect(display_width.visibleWidth(line.items) <= cols - 1);
+            }
+        }
     }
-    first_render.* = false;
+}
+
+test "the row picker draws again in place after the terminal gets narrower and wraps its rows again" {
+    const alloc = std.testing.allocator;
+    const rows = [_][]const u8{ text_utils.repeat("A", 120), "Beta (beta)", "Other (other-team)" };
+    var wide = try test_vt.Grid.init(alloc, 120, 10);
+    defer wide.deinit();
+    try wide.feed("Heading\r\n");
+    const first = try pickerFrame(alloc, &rows, 0, null, 120);
+    defer alloc.free(first);
+    try feedPickerFrameForTest(alloc, &wide, first);
+
+    // At 50 columns the terminal wraps the 119-column first row onto three
+    // lines; the cursor stays after the rows.
+    var narrow = try test_vt.Grid.init(alloc, 50, 10);
+    defer narrow.deinit();
+    for (1..rows.len + 2) |row| {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        try wide.rowTextTrimmed(@intCast(row), &line);
+        try narrow.feed(line.items);
+        try narrow.feed("\r\n");
+    }
+    try std.testing.expectEqual(@as(u16, 7), narrow.cursor_row);
+
+    // Down draws the rows again where they were, at 50 columns.
+    const down = try pickerFrame(alloc, &rows, 1, 120, 50);
+    defer alloc.free(down);
+    try feedPickerFrameForTest(alloc, &narrow, down);
+    var lines: [5]std.ArrayList(u8) = @splat(.empty);
+    defer {
+        for (&lines) |*line| line.deinit(alloc);
+    }
+    for (&lines, 1..) |*line, row| try narrow.rowTextTrimmed(@intCast(row), line);
+    try std.testing.expectEqualStrings("Heading", lines[0].items);
+    try std.testing.expectEqualStrings("    1. " ++ text_utils.repeat("A", 41) ++ "…", lines[1].items);
+    try std.testing.expectEqualStrings("  › 2. Beta (beta)", lines[2].items);
+    try std.testing.expectEqualStrings("    3. Other (other-team)", lines[3].items);
+    try std.testing.expectEqualStrings("", lines[4].items);
+    try std.testing.expectEqual(@as(u16, 5), narrow.cursor_row);
+}
+
+test "the row picker draws again in place after a resize when wide characters wrap a line early" {
+    const alloc = std.testing.allocator;
+    // A 2-column character with 1 column left on a line starts the next,
+    // so these rows take a line more than their width divided by the new
+    // width, and the last one gets wider.
+    const kanji = text_utils.repeat("漢", 100);
+    for ([_]struct { row: []const u8, old: u16, new: u16 }{
+        .{ .row = kanji, .old = 102, .new = 50 },
+        .{ .row = kanji, .old = 80, .new = 26 },
+        .{ .row = "A" ++ kanji, .old = 100, .new = 33 },
+        .{ .row = text_utils.repeat("🚀", 100), .old = 80, .new = 26 },
+        .{ .row = kanji, .old = 50, .new = 100 },
+    }) |case| {
+        const rows = [_][]const u8{ case.row, "Other Team (other-team)" };
+        var before = try test_vt.Grid.init(alloc, case.old, 12);
+        defer before.deinit();
+        try before.feed("Heading\r\n");
+        const first = try pickerFrame(alloc, &rows, 0, null, case.old);
+        defer alloc.free(first);
+        try feedPickerFrameForTest(alloc, &before, first);
+
+        // The resized terminal wraps the lines drawn before again.
+        var after = try test_vt.Grid.init(alloc, case.new, 20);
+        defer after.deinit();
+        for (1..rows.len + 2) |row| {
+            var line: std.ArrayList(u8) = .empty;
+            defer line.deinit(alloc);
+            try before.rowTextTrimmed(@intCast(row), &line);
+            try after.feed(line.items);
+            try after.feed("\r\n");
+        }
+
+        // Down draws the rows again where they were.
+        const down = try pickerFrame(alloc, &rows, 1, case.old, case.new);
+        defer alloc.free(down);
+        try feedPickerFrameForTest(alloc, &after, down);
+        var lines: [4]std.ArrayList(u8) = @splat(.empty);
+        defer {
+            for (&lines) |*line| line.deinit(alloc);
+        }
+        for (&lines, 1..) |*line, row| try after.rowTextTrimmed(@intCast(row), line);
+        try std.testing.expectEqualStrings("Heading", lines[0].items);
+        try std.testing.expect(std.mem.startsWith(u8, lines[1].items, "    1. "));
+        try std.testing.expect(std.mem.startsWith(u8, lines[2].items, "  › 2. "));
+        try std.testing.expectEqualStrings("", lines[3].items);
+        try std.testing.expectEqual(@as(u16, 4), after.cursor_row);
+    }
 }
 
 const TeamPickerKey = union(enum) {
@@ -2805,12 +3273,6 @@ fn writeStdout(text: []const u8) !void {
         if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
-}
-
-fn writeStdoutFmt(comptime fmt: []const u8, args: anytype) !void {
-    var buf: [512]u8 = undefined;
-    const text = try std.mem.print(&buf, fmt, args);
-    try writeStdout(text);
 }
 
 test "login flow parses teams" {
@@ -3346,6 +3808,8 @@ test "a team page over the first cap is asked for again with the full cap, and o
 const TeamSignInTransport = struct {
     teams_body: []const u8,
     revocations: usize = 0,
+    /// When set, a revocation sets this flag and fails, as Esc during it does.
+    cancel_on_revoke: ?*std.atomic.Value(bool) = null,
 
     fn provider(self: *TeamSignInTransport) oauth_transport.Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -3359,6 +3823,10 @@ const TeamSignInTransport = struct {
             "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"https://vercel.test/revoke\"}"
         else if (std.mem.endsWith(u8, request.url, "/revoke")) body: {
             self.revocations += 1;
+            if (self.cancel_on_revoke) |flag| {
+                flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
             break :body "{}";
         } else return error.UnexpectedTestRequest;
         return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
@@ -3439,6 +3907,30 @@ test "a team sign-in checks its own team first, so a team past the list's checks
         }
     }
     try std.testing.expectEqual(@as(usize, 1), target_rows);
+}
+
+test "a team sign-in cancelled during its revocation leaves its login to the caller to revoke" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var transport: TeamSignInTransport = .{
+        .teams_body =
+        \\{"teams":[{"id":"team_saml","slug":"playground","name":"Playground","saml":{"enforced":true}}]}
+        ,
+        .cancel_on_revoke = &cancel_flag,
+    };
+    // AI Gateway refuses the team for the new login, so fx revokes it.
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} };
+    const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    defer TeamSignInContext.deinit(context, alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+
+    try std.testing.expect(transport.revocations > 0);
+    const session = completion.vercel.session orelse return error.TestExpectedSessionForCaller;
+    try std.testing.expectEqualStrings("access", session.access_token);
 }
 
 test "a team check that fails waits for every other check of its batch before it returns" {
@@ -3933,6 +4425,65 @@ test "VT-8(b) cancelling sign-in during an in-flight poll publishes and saves no
     try std.testing.expectEqual(@as(usize, 0), state.save_count.load(.seq_cst));
     try std.testing.expect(runtime.thread == null);
     try std.testing.expect(runtime.flow == null);
+}
+
+test "a sign-in cancelled after the provider granted its tokens hands them over to revoke" {
+    const alloc = std.testing.allocator;
+    const Where = enum { poll, completion_stopped, after_completion };
+    const Cancels = struct {
+        where: Where,
+        cancel: *std.atomic.Value(bool),
+        done: std.atomic.Value(bool) = .init(false),
+        save_count: std.atomic.Value(usize) = .init(0),
+
+        fn of(raw: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw.?));
+        }
+
+        fn poll(raw: ?*anyopaque, poll_alloc: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            const self = of(raw);
+            // The person presses Esc while the provider grants the tokens.
+            if (self.where == .poll) {
+                self.cancel.store(true, .seq_cst);
+                self.done.store(true, .seq_cst);
+            }
+            return .{ .success = try testTokenSet(poll_alloc) };
+        }
+
+        fn complete(raw: ?*anyopaque, complete_alloc: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+            const self = of(raw);
+            defer self.done.store(true, .seq_cst);
+            self.cancel.store(true, .seq_cst);
+            if (self.where == .completion_stopped) return error.Cancelled;
+            return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
+        }
+
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+            _ = of(raw).save_count.fetchAdd(1, .seq_cst);
+        }
+    };
+    for ([_]Where{ .poll, .completion_stopped, .after_completion }) |where| {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        var cancels: Cancels = .{ .where = where, .cancel = &runtime.cancel_requested };
+        try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
+            .ctx = &cancels,
+            .poll = .{ .ctx = &cancels, .poll_device_token = Cancels.poll },
+            .complete = Cancels.complete,
+            .save = Cancels.save,
+        }));
+        try std.testing.expect(waitForAtomic(&cancels.done, 2000));
+        _ = runtime.cancel(alloc);
+
+        var discarded = runtime.takeDiscarded() orelse return error.TestExpectedDiscardedTokens;
+        defer discarded.deinit(alloc);
+        try std.testing.expectEqualStrings("access", discarded.access_token);
+        try std.testing.expectEqualStrings("refresh", discarded.refresh_token.?);
+        try std.testing.expectEqualStrings("https://vercel.test", discarded.issuer);
+        try std.testing.expectEqualStrings("client", discarded.client_id);
+        try std.testing.expect(runtime.takeDiscarded() == null);
+        try std.testing.expectEqual(@as(usize, 0), cancels.save_count.load(.seq_cst));
+    }
 }
 
 test "VT-8(c) cancelled sign-in is reaped before a second flow completes" {

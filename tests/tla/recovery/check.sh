@@ -54,6 +54,8 @@
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopStops
 #   guard-asks          at the guard, the launch asks                      ResumeNeverAsks
 #   no-guard            the turn continues whatever its count              CrashLoopStops
+#   guard-late          the guard looks only at the first send, after a    CrashLoopStops
+#                       steer hid the count or a saved answer was delivered
 #   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
 #   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
@@ -82,6 +84,7 @@
 #   recheck-skips-unregistered  Ctrl+G's check skips a message for a subagent the app does not list yet  NoMailLostAtExit
 #   copied-ask          a subagent the app lists after Ctrl+G asked begins its turn unasked  NoTurnPassesBoundaryWhileWaiting
 #   exit-skips-start    the restart exits while a subagent's start has not reached its worker  NoStartLostAtExit
+#   begun-at-take       a start counts as begun before its worker took the turn, so a failed one is left at exit  NoStartLostAtExit
 #
 # restart-wait-host-admits.cfg has the host admit a message while the
 # restart waits, and must pass: every worker reads the restart's stop
@@ -195,6 +198,7 @@ Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopStops
 Resume resume-mutation-guard-asks ResumeNeverAsks
 Resume resume-mutation-no-guard CrashLoopStops
+Resume resume-mutation-guard-late CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1
@@ -218,6 +222,7 @@ RestartWait restart-wait-mutation-steer-skips-ask NoMailLostAtExit
 RestartWait restart-wait-mutation-recheck-skips-unregistered NoMailLostAtExit
 RestartWait restart-wait-mutation-copied-ask NoTurnPassesBoundaryWhileWaiting
 RestartWait restart-wait-mutation-exit-skips-start NoStartLostAtExit
+RestartWait restart-wait-mutation-begun-at-take NoStartLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -

@@ -165,7 +165,10 @@ pub fn base_command_token(command: []const u8) ?[]const u8 {
     while (next_token(command, cursor)) |token| {
         if (is_env_assignment(token.text)) {
             if (!is_safe_env_assignment(token.text)) return null;
-            cursor = word_end(command, token.start) orelse return null;
+            // The redirections after the assignment go with it, as in
+            // `CI=1 >/dev/null grep foo`.
+            const end = word_end(command, token.start) orelse return null;
+            cursor = programStart(command, end, .word) orelse return null;
             continue;
         }
 
@@ -179,7 +182,7 @@ pub fn base_command_token(command: []const u8) ?[]const u8 {
 /// How a shell reads two or more digits right before `<` or `>`, as the `10`
 /// of `10>out`: dash, `/bin/sh` on Linux, and zsh read a word, and bash reads
 /// the file descriptor that the redirection opens.
-const RedirectDigits = enum { word, descriptor };
+pub const RedirectDigits = enum { word, descriptor };
 
 /// Returns the command tail after peeling only safe analysis prefixes, as
 /// dash and zsh read them.
@@ -204,7 +207,9 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
     // A skipped word that ends at a control operator, as in
     // `CI=a;rm -rf /tmp/x`, leaves the cursor on it, so the tail starts
     // there, `;rm -rf /tmp/x`, and the analysis splits it at its operators.
-    while (next_token(command, cursor)) |token| {
+    // Each word is read as the shell reads it, past the redirections before
+    // it, so `>/dev/null nohup rm` and `nohup>/dev/null rm` run `rm`.
+    while (true) {
         // A newline ends the command, so the next line starts a command of
         // its own: the loop reads its prefixes from the start, and a word
         // there that it refuses gives that line and the ones after it, not
@@ -213,22 +218,31 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
             const at = skipArgumentBlanks(command, cursor);
             if (at < command.len and command[at] == '\n') {
                 original = command[at + 1 ..];
-                cursor = at + 1;
+                cursor = skip_whitespace(command, at + 1);
                 peeled = false;
                 continue;
             }
         }
+        // A word that never closes, or one that opens a here-document, as
+        // `CI=1<<EOF` does, whose body is no command, keeps the command.
+        const token = nextArgument(command, cursor, digits) orelse return original;
+        // The end, a control operator, or a comment ends the command's words.
+        if (token.text.len == 0) {
+            if (token.start >= command.len) break;
+            return command[token.start..];
+        }
+        // A prefix's name may hold a line continuation, as the shell reads
+        // `no\<newline>hup` as `nohup`.
+        var name_buffer: [16]u8 = undefined;
+        const name = joinedName(token.text, &name_buffer);
         // A line continuation may split the name, as the shell reads
         // `NODE\<newline>_ENV=test` as `NODE_ENV=test`, also where a `$`
         // keeps the policy from joining the lines first. The redirections
         // after the assignment go with it, as in `CI=1 > out rm`.
         if (startsAssignment(command[token.start..])) {
-            const end = word_end(command, token.start) orelse return original;
-            const assignment = command[token.start..end];
+            const assignment = command[token.start..token.end];
             if (!isSafeEnvArgument(assignment)) return original;
-            // `CI=1<<EOF` opens a here-document, whose body is no command.
-            if (opensHereDocument(assignment)) return original;
-            cursor = programStart(command, end, digits) orelse return original;
+            cursor = programStart(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
         }
@@ -236,7 +250,7 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
         // A newline ends env's arguments, as it ends the command, and a word
         // that holds a here-document is refused. The redirections after the
         // assignment go with it, as in `env CI=1 > out rm`.
-        if (is_safe_env_command(token.text)) {
+        if (is_safe_env_command(name)) {
             const env_arg = nextArgument(command, token.end, digits) orelse return original;
             if (!isSafeEnvArgument(env_arg.text)) return original;
             cursor = programStart(command, env_arg.end, digits) orelse return original;
@@ -244,19 +258,19 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
             continue;
         }
 
-        if (is_safe_priority_prefix(token.text)) {
+        if (is_safe_priority_prefix(name)) {
             cursor = skip_nice_args(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
         }
-        if (is_safe_stdio_prefix(token.text)) {
+        if (is_safe_stdio_prefix(name)) {
             cursor = skip_stdbuf_args(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
         }
         // The redirections after the prefix go with it, as in
         // `nohup >/dev/null rm`.
-        if (is_safe_passthrough_prefix(token.text)) {
+        if (is_safe_passthrough_prefix(name)) {
             cursor = programStart(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
@@ -265,7 +279,7 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
         // own runs no command, and `5 rm` on the next line runs `5`. The
         // redirections after the duration go with it, as in
         // `timeout 5 > out rm`.
-        if (is_safe_timeout_prefix(token.text)) {
+        if (is_safe_timeout_prefix(name)) {
             const duration = nextArgument(command, token.end, digits) orelse return original;
             if (!is_timeout_duration(duration.text)) return original;
             cursor = programStart(command, duration.end, digits) orelse return original;
@@ -368,13 +382,13 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     return if (segment.len > 0) segment else last_segment;
 }
 
-pub fn skip_whitespace(input: []const u8, start: usize) usize {
+fn skip_whitespace(input: []const u8, start: usize) usize {
     var cursor = start;
     while (cursor < input.len and is_whitespace(input[cursor])) : (cursor += 1) {}
     return cursor;
 }
 
-pub fn next_token(input: []const u8, start: usize) ?Token {
+fn next_token(input: []const u8, start: usize) ?Token {
     const token_start = skip_whitespace(input, start);
     if (token_start >= input.len) return null;
     var token_end = token_start;
@@ -395,7 +409,7 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// `next_token` splits only on whitespace, so for `CI='x ls' rm` or
 /// `X=$(date +%s) rm` it would stop inside the value, and for `CI=a;rm` it
 /// would run past the `;`.
-pub fn word_end(input: []const u8, start: usize) ?usize {
+fn word_end(input: []const u8, start: usize) ?usize {
     return shellTextEnd(input, start, .word, 0);
 }
 
@@ -646,17 +660,17 @@ fn nextArgument(command: []const u8, start: usize, digits: RedirectDigits) ?stru
 /// words read as `commandWordEnd` reads them, so a quote or a `<( )` stays in
 /// its word, as in `--prompt=<(echo hi)`. A word that is only a redirection,
 /// as `&>/dev/null`, `> out`, or `2>&1`, is no argument, and the reader goes
-/// past it. Two or more digits before a `<` or `>` are an argument, as dash
-/// and zsh read them. Null at the end, at a newline, at a control operator,
+/// past it. Two or more digits before a `<` or `>` are read as `digits`
+/// says. Null at the end, at a newline, at a comment, at a control operator,
 /// or at a word that never closes.
-pub fn nextCommandArgument(command: []const u8, start: usize) ?Token {
+pub fn nextCommandArgument(command: []const u8, start: usize, digits: RedirectDigits) ?Token {
     var cursor = start;
     while (true) {
         const at = skipArgumentBlanks(command, cursor);
-        if (at >= command.len or command[at] == '\n') return null;
+        if (at >= command.len or command[at] == '\n' or command[at] == '#') return null;
         const end = commandWordEnd(command, at) orelse return null;
         if (end == at) return null;
-        const text = argumentPart(command[at..end], .word, .command_word);
+        const text = argumentPart(command[at..end], digits, .command_word);
         if (text.len > 0) return .{ .text = text, .start = at, .end = end };
         cursor = end;
     }
@@ -802,6 +816,21 @@ const JoinedBytes = struct {
     }
 };
 
+/// `text` with its line continuations taken out, in `buffer`, as the shell
+/// reads the `no\<newline>hup` of a prefix as `nohup`. `text` itself when
+/// it holds none or is longer than `buffer`, which no prefix's name is.
+fn joinedName(text: []const u8, buffer: []u8) []const u8 {
+    if (std.mem.findScalar(u8, text, '\\') == null) return text;
+    var bytes: JoinedBytes = .{ .text = text };
+    var len: usize = 0;
+    while (bytes.next()) |byte| {
+        if (len == buffer.len) return text;
+        buffer[len] = byte;
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
 /// Whether `text`, with its line continuations taken out, is `want`.
 fn joinedEql(text: []const u8, want: []const u8) bool {
     var bytes: JoinedBytes = .{ .text = text };
@@ -869,7 +898,7 @@ fn isSafeEnvArgument(text: []const u8) bool {
 /// continuations taken out, as the shell reads `NODE\<newline>_ENV=test`.
 /// The name is read as `is_env_name` reads one: an uppercase letter or `_`,
 /// then uppercase letters, digits, and `_`.
-fn startsAssignment(text: []const u8) bool {
+pub fn startsAssignment(text: []const u8) bool {
     var bytes: JoinedBytes = .{ .text = text };
     const first = bytes.next() orelse return false;
     if (!is_ascii_upper(first) and first != '_') return false;
@@ -1771,6 +1800,37 @@ test "an assignment and nohup, time, or unbuffer take the redirections after the
     try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail("CI=1 >/dev/null;rm -rf /tmp/x"));
 }
 
+test "a prefix's word is read past the redirections before and in it, and its name joins its lines" {
+    // sh, dash, bash, and zsh run `rm` in each: `nohup>/dev/null` is `nohup`
+    // and a redirection, a redirection before the prefix only redirects, and
+    // the shell removes a line continuation first, so `no\<newline>hup` is
+    // `nohup`, also after a `$`.
+    for ([_][]const u8{
+        "nohup>/dev/null rm -rf /tmp/x",
+        "time>/dev/null rm -rf /tmp/x",
+        ">/dev/null nohup rm -rf /tmp/x",
+        "2>&1 nice -n 5 rm -rf /tmp/x",
+        "env>/dev/null CI=1 rm -rf /tmp/x",
+        "timeout>/dev/null 5 rm -rf /tmp/x",
+        "CI=$(echo 1) no\\\nhup >/dev/null rm -rf /tmp/x",
+        "ni\\\nce -n 5 rm -rf /tmp/x",
+        ">/dev/null rm -rf /tmp/x",
+    }) |command| {
+        for ([_][]const u8{ analysis_command_tail(command), bashAnalysisCommandTail(command) }) |tail| {
+            std.testing.expectEqualStrings("rm -rf /tmp/x", tail) catch |err| {
+                std.debug.print("command: {s}\n", .{command});
+                return err;
+            };
+        }
+    }
+    // A here-document's body is no command, so the command stays as written.
+    const heredoc = "<<EOF nohup rm -rf /tmp/x\nhi\nEOF";
+    try std.testing.expectEqualStrings(heredoc, analysis_command_tail(heredoc));
+    // An assignment's redirections go with it before the program too.
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=1 >/dev/null grep foo").?);
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=1 2>&1 grep foo").?);
+}
+
 test "the tail reads the prefixes of the next line from its start" {
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=1\nnice rm -rf /tmp/x"));
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nstdbuf -oL rm -rf /tmp/x"));
@@ -1800,21 +1860,26 @@ test "a command's next argument goes past redirections and keeps a process subst
         // dash and zsh pass the `10` of `10>out` on as an argument.
         .{ .command = "10>out rm", .text = "10" },
         // A redirection with nothing after it, a control operator, a
-        // newline, and a word that never closes end the arguments.
+        // newline, a comment, and a word that never closes end the arguments.
         .{ .command = "&>/dev/null", .text = null },
+        .{ .command = "# rm -rf /tmp/x", .text = null },
+        .{ .command = ">/dev/null # rm", .text = null },
+        .{ .command = "a#b", .text = "a#b" },
         .{ .command = "  ", .text = null },
         .{ .command = "; rm", .text = null },
         .{ .command = "\nrm", .text = null },
         .{ .command = "'rm", .text = null },
     }) |case| {
-        const got: ?[]const u8 = if (nextCommandArgument(case.command, 0)) |argument| argument.text else null;
+        const got: ?[]const u8 = if (nextCommandArgument(case.command, 0, .word)) |argument| argument.text else null;
         std.testing.expectEqualDeep(case.text, got) catch |err| {
             std.debug.print("command: {s}\n", .{case.command});
             return err;
         };
     }
+    // bash reads the `10` of `10>out` as a file descriptor.
+    try std.testing.expectEqualStrings("rm", nextCommandArgument("10>out rm", 0, .descriptor).?.text);
     // Its start and end are its word's, past the redirections before it.
-    const argument = nextCommandArgument("> out -o>x y", 0).?;
+    const argument = nextCommandArgument("> out -o>x y", 0, .word).?;
     try std.testing.expectEqual(@as(usize, 6), argument.start);
     try std.testing.expectEqual(@as(usize, 10), argument.end);
 }
@@ -2011,6 +2076,16 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
     // A command's word only adds pieces to a word, so where `word_end` ends
     // a word, `commandWordEnd` ends it there too.
     if (word_end(command, 0)) |end| try std.testing.expectEqual(@as(?usize, end), commandWordEnd(command, 0));
+    // Each argument `nextCommandArgument` reads lies in its word, past where
+    // the reader started, so a caller that goes on from its end always moves.
+    for ([_]RedirectDigits{ .word, .descriptor }) |digits| {
+        var cursor: usize = 0;
+        while (nextCommandArgument(command, cursor, digits)) |argument| {
+            try std.testing.expect(argument.start >= cursor and argument.end > argument.start and argument.end <= command.len);
+            try std.testing.expect(argument.text.len > 0 and isWithin(command[argument.start..argument.end], argument.text));
+            cursor = argument.end;
+        }
+    }
     if (terminal_exit_segment(command)) |segment| {
         try std.testing.expect(isWithin(command, segment) and segment.len > 0);
         try std.testing.expectEqualStrings(lex.trimCommand(segment), segment);

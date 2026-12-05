@@ -57,7 +57,9 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
     return out.buffered();
 }
 
-fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
+/// What a finished compaction says to the person, the same in the terminal
+/// app and over ACP.
+pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.stopped_by_hook) return "";
     if (feedback.scheduled) return "Context will be compacted before your next message.";
     if (feedback.publication == .uncertain)
@@ -67,7 +69,7 @@ fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.outcome == .failed) {
         if (feedback.err) |err| {
             switch (err) {
-                error.CompactionAuthenticationRejected => return "Compaction was not started. Check authentication and try /compact again.",
+                error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
                 error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
                 else => {},
             }
@@ -98,11 +100,20 @@ test "compaction feedback distinguishes authentication and capacity from other s
         "Compaction was not started. Try /compact again.",
         compactionFeedbackLabel(compaction_activity.failure(error.OutOfMemory, .preparation, false)),
     );
+    // The compactor refuses a credential its provider does not take, which
+    // another try cannot change (`compactor.compact`).
+    try std.testing.expectEqualStrings(
+        "Compaction was not started. Check authentication and try /compact again.",
+        compactionFeedbackLabel(compaction_activity.failure(error.ContextCompactionUnavailable, .summary, false)),
+    );
 }
 
 test "a compaction stopped by a PreCompact hook has no label, and a plain no-op keeps its own" {
     try std.testing.expectEqualStrings("", compactionFeedbackLabel(.{ .outcome = .no_op, .stopped_by_hook = true }));
     try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(.{ .outcome = .no_op }));
+    // The compactor found no turns to compact (`compactor.compact`), the same
+    // as a compaction that chose none.
+    try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(compaction_activity.failure(error.NothingToCompact, .summary, false)));
 }
 
 const ActivityPart = struct {

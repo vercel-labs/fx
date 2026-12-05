@@ -220,10 +220,10 @@ function tokenPassCreditsReply(hasPass: boolean) {
     : null;
 }
 
-// Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. An ACP session
-// runs only trusted hooks, so a test that expects a hook to run trusts it before the session starts.
+// Trusts the workspace, as a person does with `fx hook trust`. An ACP session runs a folder's hooks only
+// once the folder is trusted, so a test that expects a hook to run trusts it before the session starts.
 async function trustProjectHooks(root: ReturnType<typeof createIsolatedRoot>) {
-  const result = await runFx(["hook", "trust", "--all"], {
+  const result = await runFx(["hook", "trust"], {
     cwd: root.workspace,
     env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
     timeoutMs: TIMEOUT,
@@ -1170,6 +1170,9 @@ test("configured provider ACP shows the served-model notice once per session, ac
 
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
+  // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+  Object.assign(fixture.settings, { experimental: { google: true } });
+  fixture.save();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
   try {
     const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
@@ -1185,6 +1188,31 @@ test("ACP lists the providers in catalog order, Google second, then configured c
       { value: "local", name: "local" },
       { value: "remote", name: "remote" },
     ]);
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+});
+
+test("with experimental.google off, ACP offers no Google and refuses it like an unknown provider", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, GEMINI_API_KEY: "gemini-key-that-does-nothing" } });
+  try {
+    const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+    expect(initialized.error).toBeUndefined();
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const sessionId = created.result.sessionId;
+    const provider = created.result.configOptions.find((option: any) => option.id === "provider");
+    expect(provider.options.map((option: any) => option.value)).toEqual(["gateway", "codex", "grok", "local", "remote"]);
+
+    const google = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "google" }) as any;
+    const unknown = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "zzzprov" }) as any;
+    expect(google.error).toBeDefined();
+    expect(google.error).toEqual(unknown.error);
     client.endStdin();
     expect(await client.waitForExit()).toBe(0);
     expect(client.stderr).toBe("");
@@ -1988,7 +2016,9 @@ async function startAutoSession(client: AcpClient, hooks = false) {
   const created = await client.request("session/new", { mcpServers: [], ...(hooks ? { _meta: { fx: { hooks: { captureContent: true } } } } : {}) }, 2) as any;
   await client.readLine(); // consume session/update notification
   await client.request("session/set_mode", { modeId: "auto" }, 3);
-  return created.result.sessionId as string;
+  const sessionId = created.result?.sessionId as string;
+  expect(sessionId).toBeTruthy();
+  return sessionId;
 }
 
 async function runPrompt(client: AcpClient, text: string, timeoutMs = LIVE_TIMEOUT) {
@@ -3711,6 +3741,94 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // fx acp lives as long as its client, so its gateway chat requests share one
+  // pool of keep-alive connections, as the TUI's do. Title calls are off: one
+  // runs beside the first turn's request and could open a second connection.
+  function createPooledGatewayRoot(prefix: string) {
+    const root = createIsolatedRoot(prefix);
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    return root;
+  }
+
+  test(
+    "fx acp sends a session's prompts over one gateway connection",
+    async () => {
+      const root = createPooledGatewayRoot("fx-acp-pool-turns-");
+      const gateway = startFakeGateway([finalText("first answer"), finalText("second answer")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        for (const text of ["First prompt.", "Second prompt."]) {
+          expect((await runPrompt(client, text, TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        }
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.completionConnectionCount()).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp keeps one gateway connection across sessions",
+    async () => {
+      const root = createPooledGatewayRoot("fx-acp-pool-sessions-");
+      const gateway = startFakeGateway([finalText("first session"), finalText("second session")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const firstSession = await startAutoSession(client);
+        expect((await runPrompt(client, "First session.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const second = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 4) as any;
+        expect(second.error).toBeUndefined();
+        expect(second.result.sessionId).not.toBe(firstSession);
+        expect((await runPrompt(client, "Second session.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.completionConnectionCount()).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx acp retries a gateway 503 on its pooled connection and completes the turn",
+    async () => {
+      const root = createPooledGatewayRoot("fx-acp-pool-retry-");
+      const gateway = startFakeGateway([
+        finalText("first answer"),
+        retryAfterUnavailable(0),
+        finalText("ACP_POOLED_RETRY_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "First prompt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        // The second prompt's first send goes out on the pooled connection
+        // and gets a 503; the retry answers.
+        const retried = await runPrompt(client, "Second prompt.", TIMEOUT);
+        expect(retried.promptResult.error).toBeUndefined();
+        expect(retried.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(retried.messages)).toContain("ACP_POOLED_RETRY_DONE");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.completionConnectionCount()).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP cancellation preserves earlier preview while replacement language is rejected",
     async () => {
@@ -4301,7 +4419,7 @@ describe("acp: model-independent", () => {
       });
       let traceClient: AcpClient | undefined;
       try {
-        traceClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        traceClient = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
         const sessionId = await startAutoSession(traceClient);
         expect((await runPrompt(traceClient, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
         expect((await runPrompt(traceClient, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
@@ -4318,6 +4436,7 @@ describe("acp: model-independent", () => {
           kind: summary.headers.get("x-ai-trace-kind"),
           parent: summary.headers.get("x-ai-parent-trace-id"),
         }).toEqual({ session: sessionId, trace: sessionId, kind: "main", parent: null });
+        expect(traceClient.stderr).toBe("");
       } finally {
         await traceClient?.close();
         gateway.stop();
@@ -4576,6 +4695,184 @@ describe("acp: model-independent", () => {
       } finally {
         releaseFirst.resolve();
         releaseCompact.resolve();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // Turns on hooks in the profile and trusts the workspace's `.fx/hooks.json`,
+  // as a person does, so the ACP session runs these compaction hooks.
+  async function trustCompactHooks(root: ReturnType<typeof createIsolatedRoot>, hooks: Record<string, unknown>) {
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks }));
+    await trustProjectHooks(root);
+  }
+
+  test(
+    "ACP /compact that a PreCompact hook blocks sends the hook notice, answers -32600, and leaves history untouched",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-hook-block-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_HOOK_BLOCK_LINE\n".repeat(4_000));
+      const prePayload = join(root.root, "pre-compact.json");
+      await trustCompactHooks(root, {
+        PreCompact: [{ hooks: [{ type: "command", command: `cat > '${prePayload}'; echo 'Blocked by policy' >&2; exit 2` }] }],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_block_read", "read_file", { path: "big.txt" }),
+        finalText("Read big.txt."),
+        finalText("Second reply."),
+        finalText("ACP_AFTER_BLOCKED_COMPACT"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+        expect((await noticeTurn(client, "Read big.txt.")).stopReason).toBe("end_turn");
+        expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.result).toBeUndefined();
+        expect(compact.promptResult.error?.code).toBe(-32600);
+        expect(compact.promptResult.error?.message).toBe("Compaction blocked by hook.");
+        expect(noticeUpdates(compact.messages).notices).toEqual([
+          { severity: "warning", title: "A hook blocked this compaction: Blocked by policy" },
+        ]);
+        // The hook stopped the compaction before its summary request.
+        expect(gateway.requests).toHaveLength(3);
+        const pre = JSON.parse(readFileSync(prePayload, "utf8"));
+        expect({ event: pre.hook_event_name, surface: pre.fx_surface, trigger: pre.trigger }).toEqual({
+          event: "PreCompact",
+          surface: "acp",
+          trigger: "manual",
+        });
+
+        expect((await noticeTurn(client, "Continue after blocked compact.")).stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(4);
+        const next = gateway.requests[3]!.body;
+        expect(next).toContain("ACP_COMPACT_HOOK_BLOCK_LINE");
+        expect(next).toContain("Read big.txt.");
+        expect(next).not.toContain("compacted_conversation");
+        expect(next).not.toContain("\"/compact\"");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP /compact runs PostCompact with the manual trigger after the compaction commits",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-post-hook-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_POST_HOOK_LINE\n".repeat(4_000));
+      const postPayload = join(root.root, "post-compact.json");
+      await trustCompactHooks(root, {
+        PostCompact: [{ hooks: [{ type: "command", command: `cat > '${postPayload}'` }] }],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_post_read", "read_file", { path: "big.txt" }),
+        finalText("Read big.txt."),
+        finalText("Second reply."),
+        finalText("Condensed notes from reading big.txt."),
+        finalText("ACP_AFTER_POST_COMPACT"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "Read big.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        // No compaction committed yet, so PostCompact has not run.
+        expect(existsSync(postPayload)).toBe(false);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.error).toBeUndefined();
+        expect(compact.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(4);
+        expect(gateway.requests[3]!.body).toContain("You write compaction notes");
+
+        // The hook ran before /compact answered, so its payload is already saved.
+        const post = JSON.parse(readFileSync(postPayload, "utf8"));
+        expect({ event: post.hook_event_name, surface: post.fx_surface, trigger: post.trigger }).toEqual({
+          event: "PostCompact",
+          surface: "acp",
+          trigger: "manual",
+        });
+        expect(post.removed_turns).toBeGreaterThanOrEqual(1);
+        expect(post.summary_bytes).toBeGreaterThan(0);
+
+        expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests[4]!.body).toContain("compacted_conversation");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP /compact whose summary request fails answers -32603 and leaves history untouched",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-provider-error-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_PROVIDER_ERROR_LINE\n".repeat(4_000));
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        // Every summary request fails, the fallback model's too.
+        if (body.includes("You write compaction notes")) {
+          return Response.json({ error: { message: "summary request rejected" } }, { status: 400 });
+        }
+        turnRequests += 1;
+        if (turnRequests === 1) return fakeGatewayToolCall("compact_error_read", "read_file", { path: "big.txt" });
+        if (turnRequests === 2) return finalText("Read big.txt.");
+        if (turnRequests === 3) return finalText("Second reply.");
+        return finalText("ACP_AFTER_FAILED_COMPACT");
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "Read big.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.result).toBeUndefined();
+        expect(compact.promptResult.error?.code).toBe(-32603);
+        expect(compact.promptResult.error?.message).toBe("Compaction failed. Try /compact again.");
+        // The summary went to the session's model, then once to another
+        // model family (`src/core/compactor/model.zig`), and both got the 400.
+        const summaries = gateway.requests.slice(3);
+        expect(summaries.every((request) => request.body.includes("You write compaction notes"))).toBe(true);
+        const summaryModels = summaries.map((request) => request.headers.get("ai-language-model-id"));
+        expect(summaryModels).toHaveLength(2);
+        expect(summaryModels[0]).toBe(FAKE_GATEWAY_MODEL);
+        expect(summaryModels[1]).not.toBe(FAKE_GATEWAY_MODEL);
+
+        const next = await runPrompt(client, "Continue after failed compact.", TIMEOUT);
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(6);
+        const body = gateway.requests[5]!.body;
+        expect(body).toContain("ACP_COMPACT_PROVIDER_ERROR_LINE");
+        expect(body).toContain("Read big.txt.");
+        expect(body).not.toContain("compacted_conversation");
+        expect(body).not.toContain("\"/compact\"");
+        expect(client.stderr).toBe("");
+      } finally {
         await client?.close();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
@@ -4860,6 +5157,86 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  test(
+    "ACP continueRecovery that messages a subagent runs the report's turn as a new turn, with nothing of the resume",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-report-fresh-");
+      const prompt = "ACP stopped turn that a report follows";
+      const notice = "Resuming from unexpected session interruption.";
+      const callId = "acp_continued_child";
+      let stoppedSends = 0;
+      let reportTurns = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Report follows");
+        if (acpLatestUserIsReport(body)) {
+          reportTurns += 1;
+          return finalText("ACP_REPORT_TURN_DONE");
+        }
+        if (body.includes(callId)) return finalText("ACP_CONTINUED_DONE");
+        if (body.includes(notice)) {
+          return fakeGatewayToolCall(callId, "subagent", {
+            request: { action: "message", agent: "worker", message: "Say hi." },
+          });
+        }
+        // The stopped turn: fx dies while its first request is out.
+        if (body.includes(prompt)) {
+          stoppedSends += 1;
+          return new Promise<Response>(() => {});
+        }
+        return finalText("ACP_CHILD_DONE");
+      });
+      let client: AcpClient | null = null;
+      try {
+        // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
+        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+          cwd: root.workspace,
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        const askExited = new Promise<void>((resolve) => ask.once("exit", () => resolve()));
+        await waitForCondition("the first send", () => stoppedSends === 1, TIMEOUT);
+        ask.kill("SIGKILL");
+        await askExited;
+        const sessionId = savedSessionIds(root.home)[0]!;
+        client = await loadAcpSession(root, gateway, sessionId);
+        await client.request("session/set_mode", { modeId: "auto" }, 12);
+        client.send({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "session/prompt",
+          params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+        });
+        const messages: any[] = [];
+        let response: any = null;
+        while (!response) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 13) response = message;
+          else messages.push(message);
+        }
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("end_turn");
+        expect(reportTurns).toBe(1);
+
+        // The report's turn starts once fx shows the report on the call.
+        const reportShown = messages.findLastIndex((message) =>
+          message.params?.update?.sessionUpdate === "tool_call_update" && message.params.update.toolCallId === callId
+        );
+        expect(reportShown).toBeGreaterThan(0);
+        const reportTurn = messages.slice(reportShown + 1);
+        expect(reportTurn.some((message) => JSON.stringify(message).includes("ACP_REPORT_TURN_DONE"))).toBe(true);
+        // A new turn resumes nothing: no recovery status and no resume text.
+        expect(reportTurn.filter((message) => message.params?.update?._meta?.fx?.modelResponseRecovery)).toEqual([]);
+        expect(reportTurn.filter((message) => JSON.stringify(message).includes("Resuming"))).toEqual([]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   // Starts an fx session over ACP, sends `prompt`, and kills fx with SIGKILL
   // once the gateway has `requests` more requests, as a crash stops the turn.
   async function crashAcpTurn(
@@ -4903,6 +5280,52 @@ describe("acp: model-independent", () => {
       params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
     });
     return readResponse(client, id, TIMEOUT);
+  }
+
+  // Loads the session, continues its stopped turn, and kills fx with
+  // SIGKILL once `ready()` holds, as a crash stops the continuation too.
+  async function crashAcpContinuation(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    sessionId: string,
+    ready: () => boolean,
+  ): Promise<void> {
+    const client = await loadAcpSession(root, gateway, sessionId);
+    client.send({
+      jsonrpc: "2.0",
+      id: 41,
+      method: "session/prompt",
+      params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+    });
+    await waitForCondition("the continuation's requests", ready, TIMEOUT);
+    const exited = client.waitForExit();
+    client.kill("SIGKILL");
+    await exited;
+    expect(client.signalCode).toBe("SIGKILL");
+  }
+
+  // Sends one prompt in the same process and one after a reload, and returns
+  // both request bodies: the history fx keeps and the one a reload reads.
+  async function liveAndReloadedBodies(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    sessionId: string,
+    client: AcpClient,
+  ): Promise<{ live: string; reloaded: string }> {
+    sendPrompt(client, 30, "ACP follow-up in the same process");
+    expect(((await readResponse(client, 30, TIMEOUT)) as any).result.stopReason).toBe("end_turn");
+    const live = gateway.requests.at(-1)!.body;
+    expect(client.stderr).toBe("");
+    await client.close();
+    const reloaded = await loadAcpSession(root, gateway, sessionId);
+    try {
+      sendPrompt(reloaded, 31, "ACP follow-up after the reload");
+      expect(((await readResponse(reloaded, 31, TIMEOUT)) as any).result.stopReason).toBe("end_turn");
+      expect(reloaded.stderr).toBe("");
+      return { live, reloaded: gateway.requests.at(-1)!.body };
+    } finally {
+      await reloaded.close();
+    }
   }
 
   for (const steps of ["no finished step", "a finished step"]) {
@@ -5147,6 +5570,165 @@ describe("acp: model-independent", () => {
   }
 
   test(
+    "ACP continueRecovery of a turn that crashed twice, which compacts and then fails to save, keeps both runs' steps live and after a reload",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-two-crashes-");
+      writeFileSync(join(root.workspace, "first.txt"), "ACP_FIRST_RUN_STEP " + "pad ".repeat(400));
+      writeFileSync(join(root.workspace, "second.txt"), "ACP_SECOND_RUN_STEP " + "pad ".repeat(400));
+      const prompt = "ACP stopped turn that crashes twice";
+      let run = 1;
+      let requests = 0;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Crashed twice");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+        if (!raw.includes(prompt)) return finalText("ACP_FIRST_OK");
+        requests += 1;
+        if (run < 3) {
+          if (requests > 1) return new Promise<Response>(() => {});
+          return fakeGatewayToolCall(`call_run_${run}`, "read_file", { path: run === 1 ? "first.txt" : "second.txt" });
+        }
+        // The third run's first request overflows the context, so it compacts.
+        if (requests === 1) {
+          return Response.json({ error: { message: "AI_APICallError: Your input exceeds the context window of this model." } }, { status: 400 });
+        }
+        return finalText("ACP_CONTINUED_OK");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const sessionId = await crashAcpTurn(root, gateway, prompt, 2, "ACP turn before the stopped one");
+        run = 2;
+        requests = 0;
+        await crashAcpContinuation(root, gateway, sessionId, () => requests >= 2);
+        run = 3;
+        requests = 0;
+        client = await loadAcpSession(root, gateway, sessionId, { FX_TEST_ACP_COMMIT_FAIL: "1" });
+        const failed = await continueRecovery(client, 12);
+        expect(failed.error?.message).toContain("Session could not be saved");
+        const log = parseCompleteJsonlLines<{ kind?: string }>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"));
+        expect(log.some((line) => line.kind === "compacted")).toBe(true);
+        const bodies = await liveAndReloadedBodies(root, gateway, sessionId, client);
+        client = null;
+        // Both runs' steps stay in the stopped turn, and a reload reads them as fx kept them.
+        expect(occurrenceCount(bodies.live, "ACP_FIRST_RUN_STEP")).toBe(1);
+        expect(occurrenceCount(bodies.live, "ACP_SECOND_RUN_STEP")).toBe(1);
+        for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "ACP_FIRST_RUN_STEP", "ACP_SECOND_RUN_STEP"]) {
+          expect(occurrenceCount(bodies.reloaded, text), text).toBe(occurrenceCount(bodies.live, text));
+        }
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP continueRecovery of a turn that compacted before it crashed, which compacts again and then fails to save, keeps the earlier cut live and after a reload",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-cut-before-");
+      for (const [name, marker] of [["one.txt", "ACP_CUT_STEP_ONE"], ["two.txt", "ACP_CUT_STEP_TWO"], ["three.txt", "ACP_CUT_STEP_THREE"]]) {
+        writeFileSync(join(root.workspace, name!), `${marker} ` + "pad ".repeat(600));
+      }
+      const prompt = "ACP stopped turn that compacted before it crashed";
+      const notice = "Resuming from unexpected session interruption.";
+      let stoppedRequests = 0;
+      let continued = 0;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Cut before");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+        const overflow = () => Response.json({ error: { message: "AI_APICallError: Your input exceeds the context window of this model." } }, { status: 400 });
+        if (raw.includes(notice)) {
+          continued += 1;
+          // The continuation's first request overflows the context, so it compacts again.
+          return continued === 1 ? overflow() : finalText("ACP_CONTINUED_OK");
+        }
+        if (!raw.includes(prompt)) return finalText("ACP_FIRST_OK");
+        stoppedRequests += 1;
+        if (stoppedRequests <= 3) {
+          const name = ["one.txt", "two.txt", "three.txt"][stoppedRequests - 1]!;
+          return fakeGatewayToolCall(`call_cut_${stoppedRequests}`, "read_file", { path: name });
+        }
+        // The fourth request overflows, so the turn compacts before it crashes.
+        if (stoppedRequests === 4) return overflow();
+        return new Promise<Response>(() => {});
+      });
+      let client: AcpClient | null = null;
+      try {
+        const sessionId = await crashAcpTurn(root, gateway, prompt, 6, "ACP turn before the stopped one");
+        expect(stoppedRequests).toBe(5);
+        client = await loadAcpSession(root, gateway, sessionId, { FX_TEST_ACP_COMMIT_FAIL: "1" });
+        const failed = await continueRecovery(client, 12);
+        expect(failed.error?.message).toContain("Session could not be saved");
+        expect(continued).toBe(2);
+        const bodies = await liveAndReloadedBodies(root, gateway, sessionId, client);
+        client = null;
+        // A reload reads the stopped turn with the cut fx's history had, not whole.
+        for (const text of ["ACP_COMPACTED_SUMMARY", prompt, "ACP_CUT_STEP_ONE", "ACP_CUT_STEP_TWO", "ACP_CUT_STEP_THREE"]) {
+          expect(occurrenceCount(bodies.reloaded, text), text).toBe(occurrenceCount(bodies.live, text));
+        }
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP continueRecovery after a new prompt fails at its first request continues the stopped turn as one turn, live and after a reload",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-after-dropped-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_STOPPED_TOOL_EVIDENCE");
+      const prompt = "ACP stopped turn before a failed prompt";
+      const failing = "ACP prompt whose request fails";
+      const notice = "Resuming from unexpected session interruption.";
+      let stoppedRequests = 0;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Failed prompt between");
+        if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+        if (raw.includes(notice)) return finalText("ACP_CONTINUED_OK");
+        // The provider rejects the new prompt's first request, so fx drops that turn.
+        if (raw.includes(failing)) {
+          return fakeGatewaySse([
+            { type: "error", error: { code: "invalid_request_error", message: "rejected" } },
+            { type: "finish", finishReason: { unified: "error" } },
+          ]);
+        }
+        stoppedRequests += 1;
+        if (stoppedRequests === 1) return fakeGatewayToolCall("call_notes_1", "read_file", { path: "notes.txt" });
+        return new Promise<Response>(() => {});
+      });
+      let client: AcpClient | null = null;
+      try {
+        const sessionId = await crashAcpTurn(root, gateway, prompt, 2);
+        client = await loadAcpSession(root, gateway, sessionId);
+        sendPrompt(client, 12, failing);
+        const failed = await readResponse(client, 12, TIMEOUT) as any;
+        expect(failed.error).toBeDefined();
+        const resumed = await continueRecovery(client, 13);
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        const bodies = await liveAndReloadedBodies(root, gateway, sessionId, client);
+        client = null;
+        // The model reads the stopped prompt once, with its step and the continued reply.
+        expect(occurrenceCount(bodies.live, prompt)).toBe(1);
+        for (const text of [prompt, "ACP_STOPPED_TOOL_EVIDENCE", "ACP_CONTINUED_OK", failing]) {
+          expect(occurrenceCount(bodies.reloaded, text), text).toBe(occurrenceCount(bodies.live, text));
+        }
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "ACP loads a session whose continued turn compacted inside and finished",
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-compacts-done-");
@@ -5263,6 +5845,96 @@ describe("acp: model-independent", () => {
       }
     },
     TIMEOUT * 2,
+  );
+
+  // Once compaction folds every request of the user's, a turn a subagent's
+  // report opens holds no words of the user's. Its command is still reviewed,
+  // on what it does alone: a clear runs it, a caution holds it, and the
+  // person is never asked to stand in for the missing words.
+  for (const decision of ["clear", "caution"] as const) test(
+    `ACP reviews a command in a report's turn after compaction folded the user's requests (${decision})`,
+    async () => {
+      const root = createIsolatedRoot(`fx-acp-report-no-user-words-${decision}-`);
+      const marker = join(root.workspace, "report-command.txt");
+      const userRequest = "Start both helpers and tell me what they find.";
+      // Replies without usage, so fx sizes the conversation by its text.
+      const text = (value: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: value },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      // ACP runs each report in a turn of its own, after the turn before it.
+      // The second helper answers once the first report's turn has sent its
+      // request, so that turn runs first and compacts the user's turn away
+      // before the second report's turn starts.
+      let releaseSecond: () => void = () => {};
+      const secondMayReply = new Promise<void>((resolve) => (releaseSecond = resolve));
+      let summaries = 0;
+      let commandSent = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        const request = JSON.parse(body);
+        if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
+          summaries += 1;
+          return text("The user started two helpers.\nIn between: none");
+        }
+        // A child has no subagent tool of its own.
+        if (!body.includes('"name":"subagent"')) {
+          if (!body.includes("Helper B task")) return text("REPORT_A_7K");
+          await secondMayReply;
+          return text("REPORT_B_7K");
+        }
+        if (acpLatestUserIsReport(body)) {
+          if (String(acpLatestReport(body)?.output).includes("REPORT_A_7K")) {
+            releaseSecond();
+            return text("FIRST_REPORT_SEEN_7K");
+          }
+          if (!commandSent) {
+            commandSent = true;
+            return fakeShellRun("report_command_7k", `printf ran > ${JSON.stringify(marker)}`);
+          }
+          return text("SECOND_REPORT_DONE_7K");
+        }
+        // The user's turn ends with a reply far past the compaction point.
+        if (acpHasCurrentToolResult(body, "send_b_7k")) return text(`USER_TURN_DONE_7K ${"detail ".repeat(30_000)}`);
+        if (acpHasCurrentToolResult(body, "send_a_7k")) {
+          return fakeGatewayToolCall("send_b_7k", "subagent", {
+            request: { action: "message", agent: "helper-b", message: "Helper B task: read the license." },
+          });
+        }
+        return fakeGatewayToolCall("send_a_7k", "subagent", {
+          request: { action: "message", agent: "helper-a", message: "Helper A task: read the README." },
+        });
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 4096 }],
+        classifierDecision: decision,
+      });
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_AUTO_COMPACT_PERCENT: "10" },
+        });
+        await startAutoSession(client);
+        const result = await runPrompt(client, userRequest, TIMEOUT * 2);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(summaries).toBeGreaterThan(0);
+
+        // One review of the command, on the action alone.
+        expect(gateway.classifierRequests).toHaveLength(1);
+        const review = gateway.classifierRequests[0]!.body;
+        expect(review).toContain("report-command.txt");
+        expect(review).toContain("review_context_kind: normal");
+        expect(review).not.toContain("review_context_kind: contextual");
+        expect(review).not.toContain(userRequest);
+        expect(client.rawLines.some((line) => JSON.parse(line).method === "session/request_permission")).toBe(false);
+        expect(existsSync(marker)).toBe(decision === "clear");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -6802,7 +7474,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an ACP session tells the client once that hooks wait for trust, as a notice",
+    "an ACP session tells the client once that the folder's hooks wait for its trust, as a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-waiting-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -6833,7 +7505,7 @@ describe("acp: model-independent", () => {
         const first = await runPrompt(client, "Say hello.", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
         expect(noticeTitles(first)).toEqual([
-          "1 hook waits for trust and does not run. Run fx hook list to review it.",
+          `This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in ${realpathSync(root.workspace)}.`,
         ]);
 
         const second = await runPrompt(client, "Say hello again.", TIMEOUT);
@@ -16053,7 +16725,7 @@ describe("acp: model-independent", () => {
       ]);
       let traceClient: AcpClient | undefined;
       try {
-        traceClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        traceClient = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
         const sessionId = await startAutoSession(traceClient);
         const prompt = await runPromptBlocks(traceClient, [
           { type: "text", text: "Describe the image." },
@@ -17533,6 +18205,90 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal in an su -c script gets its note after bash's 10> and after su's quoted options and redirections",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-digits-note-");
+      // bash reads `10>/dev/null` as a redirection, so it runs `rm` in the first two scripts. su gets `-c` and the
+      // script past the quoted value of `-s` and past the redirections around `-c`.
+      const commands = [
+        "su -c '10>/dev/null rm -rf /tmp/x'",
+        "su -c 'sudo -u 10>/dev/null root rm -rf /tmp/x'",
+        `su -s "a -c b" -c 'rm -rf /tmp/x'`,
+        `su -c 'su -c >/dev/null "rm -rf /tmp/x"'`,
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_digits_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal after a prefix with a redirection in or before its word, or a joined name, gets its note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-prefix-word-note-");
+      // Every shell runs `rm` here: `nohup>/dev/null` is `nohup` and a redirection, a redirection before `nohup`
+      // only redirects, and the shell reads `no\\<newline>hup` and `NODE\\<newline>_ENV=test` with their lines joined.
+      const commands = [
+        "nohup>/dev/null rm -rf /tmp/x",
+        "time>/dev/null rm -rf /tmp/x",
+        ">/dev/null nohup rm -rf /tmp/x",
+        "CI=$(echo 1) no\\\nhup >/dev/null rm -rf /tmp/x",
+        "su -c 'CI=$(echo 1) NODE\\\n_ENV=test rm -rf /tmp/x'",
+        "su -c 'sudo NODE\\\n_ENV=test CI=$(echo 1) rm -rf /tmp/x'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`prefix_word_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a removal after an assignment whose $( ) holds a pattern gets its note",
     async () => {
       const root = createIsolatedRoot("fx-acp-pattern-substitution-note-");
@@ -17661,6 +18417,120 @@ describe("acp: model-independent", () => {
         expect(child.turnId).toBe(dispatched.data.workId);
         expect(client.hookEvents.some(event => event.type === "model.start" && event.sessionId === child.sessionId)).toBe(true);
         expect(client.hookEvents.some(event => event.type === "delegation" && event.data.phase === "completed")).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The profile's gateway routing reaches each request of a prompt, its
+  // subagent's too, as in the terminal and `fx ask`.
+  for (const strict of [false, true]) {
+    test(
+      `ACP sends the profile's provider_order ${strict ? "as only, with provider_strict," : "as order"} on its prompt's and its subagent's requests`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-provider-routing-");
+        const order = ["azure", "anthropic"];
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: order, provider_strict: strict }));
+        const createId = "acp_routing_child";
+        const route = (body: string) => {
+          if (!body.includes('"name":"subagent"')) return finalText("child routing check done");
+          if (acpLatestUserIsReport(body)) return finalText("ACP_ROUTING_REPORT_DONE");
+          if (body.includes(createId)) return finalText("ACP_ROUTING_TURN_DONE");
+          return fakeGatewayToolCall(createId, "subagent", {
+            request: { action: "message", agent: "router", message: "Say that the routing check is done." },
+          });
+        };
+        const gateway = startFakeGateway([route, route, route, route]);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await startAutoSession(client);
+          const result = await runPrompt(client, "Delegate the routing check.", TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          // The parent's call, the child, the parent after its receipt, and the report turn.
+          expect(gateway.requests).toHaveLength(4);
+          expect(gateway.requests.filter((request) => !request.body.includes('"name":"subagent"'))).toHaveLength(1);
+          const routing = gateway.requests.map((request) => {
+            const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+            return { order: options.order, only: options.only };
+          });
+          const expected = strict ? { order: undefined, only: order } : { order, only: undefined };
+          expect(routing).toEqual([expected, expected, expected, expected]);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    // A manual compaction's summary carries the whole conversation, so it
+    // keeps the routing of the session's prompts.
+    test(
+      `ACP /compact sends the profile's provider_order ${strict ? "as only, with provider_strict," : "as order"} on its summary request`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-compact-routing-");
+        const order = ["azure", "anthropic"];
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: order, provider_strict: strict }));
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_COMPACT_ROUTING_LINE\n".repeat(3_500));
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("compact_routing_read", "read_file", { path: "notes.txt" }),
+          finalText("Read notes.txt."),
+          finalText("Second reply."),
+          finalText("Condensed notes from reading notes.txt."),
+        ], {
+          models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+        });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await startAutoSession(client);
+          expect((await runPrompt(client, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+          expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+          const compact = await runPrompt(client, "/compact", TIMEOUT);
+          expect(compact.promptResult.error).toBeUndefined();
+          expect(gateway.requests).toHaveLength(4);
+          expect(gateway.requests[3]!.body).toContain("You write compaction notes");
+          const routing = gateway.requests.map((request) => {
+            const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+            return { order: options.order, only: options.only };
+          });
+          const expected = strict ? { order: undefined, only: order } : { order, only: undefined };
+          expect(routing).toEqual([expected, expected, expected, expected]);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "ACP reviews an action with the profile's review_model",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-review-model-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_model: "openai/test-review-model" }));
+      const marker = join(root.workspace, "reviewed.txt");
+      const gateway = startFakeGateway([
+        fakeShellRun("acp_review_model_command", `printf reviewed > ${JSON.stringify(marker)}`),
+        finalText("ACP_REVIEW_MODEL_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Run the reviewed command.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(gateway.classifierRequests[0]!.headers.get("ai-language-model-id")).toBe("openai/test-review-model");
+        expect(readFileSync(marker, "utf8")).toBe("reviewed");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -22755,6 +23625,7 @@ test(
       { id: "call_next", url: "https:/example.com/v1?token=SECRET&next=https://other.com", shown: "https:/example.com/v1?token=[redacted]" },
       { id: "call_user", url: "user:SECRET://ss@example.com/v1", shown: "[redacted]@example.com/v1" },
       { id: "call_path", url: "https://example.com/@user/post", shown: "https://example.com/@user/post" },
+      { id: "call_pass", url: "https://user:pass?token=x@host/", shown: "https://user:[redacted]?token=[redacted]" },
     ];
     let step = 0;
     const gateway = startDynamicFakeGateway(() => {

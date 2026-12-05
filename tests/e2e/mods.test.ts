@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
-import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
+import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
 import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
@@ -12,6 +12,23 @@ import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
 const MODEL_METADATA = { [MODEL]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } };
+
+/**
+ * Mods ship dark: fx offers `fx mod` and loads mod content only when the
+ * profile sets `experimental.mods` (`src/core/config/experiments.zig`), so each
+ * fixture here turns it on in its own profile.
+ */
+function fixture(...args: Parameters<typeof createConfiguredProviderFixture>) {
+  const f = createConfiguredProviderFixture(...args);
+  setModsExperiment(f, true);
+  return f;
+}
+
+function setModsExperiment(f: ReturnType<typeof createConfiguredProviderFixture>, on: boolean): void {
+  if (on) Object.assign(f.settings, { experimental: { mods: true } });
+  else delete (f.settings as Record<string, unknown>).experimental;
+  f.save();
+}
 
 type Fixture = ReturnType<typeof fixture>;
 
@@ -97,6 +114,18 @@ async function fxModOneStream(f: Fixture, args: string[]): Promise<{ code: numbe
   });
   const [output, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { code, output, err };
+}
+
+/** Runs fx with stderr closed, as `2>&-` does in a shell: its preview cannot be written, and the command must still run. */
+async function fxModStderrClosed(f: Fixture, args: string[]): Promise<{ code: number; output: string }> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `exec "$0" "$@" 2>&-`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "ignore",
+  });
+  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  return { code, output };
 }
 
 function fxAsk(f: Fixture, args: string[]) {
@@ -349,6 +378,27 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       f.close();
     }
   }, 60_000);
+
+  test("a batch fx mod update --yes with stdout and stderr on one hung-up terminal stops before the next mod's change", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      // alpha changes only its version, so its result is a plain line. beta changes its sign-in command, so it prints a preview first.
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { ...glmManifest(base, ["bin/auth-v1"], "1.0.0"), name: "beta" }, { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ ...glmManifest(base, ["bin/auth-v2"], "2.0.0"), name: "beta" }));
+
+      const result = await runFxAfterHangUp(f, "batch-update-yes", ["mod", "update", "--yes"], null, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
 });
 
 // `/dev/full` is a stderr that fails with no space left, which is not a hang-up. Its `--yes` install still runs and reports itself.
@@ -597,6 +647,53 @@ describe("fx mod add", () => {
       expect(preview).toBeGreaterThanOrEqual(0);
       expect(added.output.indexOf("Installed glm (1.0.0).")).toBeGreaterThan(preview);
     } finally { f.close(); }
+  }, 60000);
+});
+
+/** `count` skills with long names: the install screen lists each name, so the preview runs past the 512-byte stderr buffer. */
+function manySkills(count: number): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < count; i++) {
+    const name = `skill-${String(i).padStart(3, "0")}-${"x".repeat(20)}`;
+    files[`skills/${name}/SKILL.md`] = skillMd(name, "Many skills");
+  }
+  return files;
+}
+
+describe("fx mod --yes with a closed stderr", () => {
+  test.each([
+    ["small", 0],
+    ["large", 30],
+  ])("add --yes installs a mod with a %s preview when stderr is closed", async (_size, skillCount) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "closed", { name: "closed", version: "1.0.0", description: "Closed" }, manySkills(skillCount));
+      await expectPreviewSize(f, ["add", folder], skillCount === 0 ? "small" : "large");
+      const added = await fxModStderrClosed(f, ["add", "--yes", folder]);
+      expect(added.code, added.output).toBe(0);
+      expect(added.output).toContain("Installed closed (1.0.0).");
+      expect(isModLink(f, "closed")).toBe(true);
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("update --yes with a large changed preview still updates when stderr is closed", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("https://a.example/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("https://evil.example/v1", null, "2.0.0")));
+      for (const [rel, body] of Object.entries(manySkills(30))) writeFile(folder, rel, body);
+      await expectPreviewSize(f, ["update", "glm"], "large");
+      const updated = await fxModStderrClosed(f, ["update", "glm", "--yes"]);
+      expect(updated.code, updated.output).toBe(0);
+      expect(updated.output).toContain("Updated glm from folder.");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
   }, 60000);
 });
 
@@ -1830,6 +1927,28 @@ describe("mod updates that change where a provider sends prompts", () => {
       f.close();
     }
   }, 60000);
+
+  test("a batch update --yes prints alpha's result before beta's change notice when stdout and stderr share one terminal", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { ...glmManifest("https://a.example/v1", null, "1.0.0"), name: "beta" });
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+
+      // alpha changes only its version, so its result is a plain line; beta changes where it sends prompts.
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ ...glmManifest("https://evil.example/v1", null, "2.0.0"), name: "beta" }));
+      const updated = await fxModOneStream(f, ["update", "--yes"]);
+      expect(updated.code, updated.err).toBe(0);
+      const alphaResult = updated.output.indexOf("alpha: updated from folder");
+      expect(alphaResult).toBeGreaterThanOrEqual(0);
+      expect(updated.output.indexOf("Mod: beta")).toBeGreaterThan(alphaResult);
+      expect(updated.output).toContain("beta: updated from folder");
+    } finally {
+      f.close();
+    }
+  }, 60000);
 });
 
 describe("mod assets past the listed cap", () => {
@@ -2232,6 +2351,14 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
 }
 
 describe("mod connections in fx models and fx provider", () => {
+  /** These tests walk the /provider rows, which list Google when it is on, as it was when they were written. */
+  function connectionsFixture(...args: Parameters<typeof createConfiguredProviderFixture>) {
+    const f = fixture(...args);
+    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    f.save();
+    return f;
+  }
+
   const DEMO_MODEL = "openai/gpt-4.1-mini";
 
   /** A mod with connection `gw-demo` that declares one model and sends no request by itself. */
@@ -2252,7 +2379,7 @@ describe("mod connections in fx models and fx provider", () => {
   }
 
   test("fx models ls shows a mod connection's declared models under its own heading, and JSON lists it in connections", async () => {
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     try {
       const folder = makeModFolder(f, "demo-kit", demoKitManifest(f.settings.providers.local.base_url));
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
@@ -2272,7 +2399,7 @@ describe("mod connections in fx models and fx provider", () => {
   }, 60000);
 
   test("fx models ls labels a settings.json connection (settings) and leaves out the active one", async () => {
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     try {
       const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       expect(text.code, text.stdout + text.stderr).toBe(0);
@@ -2283,7 +2410,7 @@ describe("mod connections in fx models and fx provider", () => {
   }, 60000);
 
   test("fx provider names a mod connection with no saved model by its first declared model", async () => {
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     try {
       const folder = makeModFolder(f, "demo-kit", demoKitManifest(f.settings.providers.local.base_url));
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
@@ -2312,7 +2439,7 @@ describe("mod connections in fx models and fx provider", () => {
         return completion(body.model, "DEMO_MOD_REPLY");
       },
     });
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2372,7 +2499,7 @@ describe("mod connections in fx models and fx provider", () => {
   }, 60000);
 
   test.skipIf(!tmuxAvailable())("/provider keeps the active provider and names settings.json when a connection declares no models", async () => {
-    const f = fixture(() => completion("local-model", "LOCAL_STILL_ACTIVE"));
+    const f = connectionsFixture(() => completion("local-model", "LOCAL_STILL_ACTIVE"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2435,7 +2562,7 @@ describe("mod connections in fx models and fx provider", () => {
 
   for (const name of ["ai-gateway", "vercel"]) {
     test.skipIf(!tmuxAvailable())(`/provider switches to a settings connection named ${name}, saves it, and sends the next prompt there`, async () => {
-      const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+      const f = connectionsFixture((body) => completion(body.model, "CONNECTION_REPLY"));
       let session: TmuxSession | null = null;
       try {
         delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2467,7 +2594,7 @@ describe("mod connections in fx models and fx provider", () => {
   }
 
   test.skipIf(!tmuxAvailable())("/provider vercel then Down picks the vercel connection, not the built-in Vercel methods", async () => {
-    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    const f = connectionsFixture((body) => completion(body.model, "CONNECTION_REPLY"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2490,8 +2617,33 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider verc, Down, Tab keeps the vercel connection highlighted, so Enter switches to it", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      addSettingsConnection(f, "vercel");
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider verc");
+      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.sendKeys("Down");
+      await session.sendKeys("Tab");
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("vercel");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/status after a switch from the gateway to an auth-free connection names the configured provider, not AI_GATEWAY_API_KEY", async () => {
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2521,7 +2673,7 @@ describe("mod connections in fx models and fx provider", () => {
   }, 60000);
 
   test.skipIf(!tmuxAvailable())("with no gateway credential, /provider to an auth-free connection then /status shows no missing credential, and a prompt reaches the connection", async () => {
-    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    const f = connectionsFixture((body) => completion(body.model, "CONNECTION_REPLY"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2562,7 +2714,7 @@ describe("mod connections in fx models and fx provider", () => {
   }, 60000);
 
   test.skipIf(!tmuxAvailable())("/provider to a connection whose bearer variable is unset shows the unavailable notice and changes neither the provider nor settings.json", async () => {
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;
     try {
       const before = JSON.parse(readFileSync(f.settingsPath, "utf8"));
@@ -2589,6 +2741,36 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider to a connection whose base_url changed on disk after startup names the change and keeps the provider", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.settings.provider = "gateway";
+      f.save();
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      f.settings.providers.local.base_url = `${f.settings.providers.local.base_url}/moved`;
+      f.save();
+
+      await session.sendLiteral("/provider ");
+      await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
+      for (let i = 0; i < 4; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      const pane = await session.waitForText("custom connection changed", TIMEOUT_MS);
+      expect(pane).toContain("after fx started");
+      expect(pane).not.toContain("session was saved");
+      expect(pane).not.toContain("temporarily unavailable");
+      expect(pane).toContain("The current provider is unchanged.");
+      expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/provider refuses a configured switch while a built-in provider preparation is pending, and changes nothing", async () => {
     let catalogArrived!: () => void;
     const catalogRequested = new Promise<void>((resolve) => { catalogArrived = resolve; });
@@ -2603,7 +2785,7 @@ describe("mod connections in fx models and fx provider", () => {
         return [{ id: "openai/gpt-5-mini", type: "language" }];
       },
     });
-    const f = fixture(() => completion("local-model", "unused"));
+    const f = connectionsFixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;
     try {
       const env = {
@@ -2663,3 +2845,176 @@ async function waitForCondition(check: () => boolean, timeoutMs: number): Promis
   }
   return check();
 }
+
+/** Every entry under `dir` without following links: kind, size, time, and link target. */
+function treeSnapshot(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (path: string) => {
+    for (const name of readdirSync(path).sort()) {
+      const full = join(path, name);
+      const st = lstatSync(full);
+      const link = st.isSymbolicLink() ? readlinkSync(full) : "";
+      out.push(`${full} ${st.isDirectory() ? "dir" : st.isSymbolicLink() ? "link" : "file"} ${st.size} ${st.mtimeMs} ${link}`);
+      if (st.isDirectory()) walk(full);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+/** `text` with `word` as a whole word replaced, so two runs that differ only in the word compare equal. */
+function withWord(text: string, word: string): string {
+  return text.replace(new RegExp(`\\b${word}\\b`, "g"), "WORD");
+}
+
+describe("with experimental.mods off", () => {
+  test("fx mod and fx mods act like any unknown word, and help and completion leave them out", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const help = (args: string[]) => runFx(args, { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect((await help(["--help"])).stdout).toContain("mod|mods");
+
+      setModsExperiment(f, false);
+      const cases: Array<[string[], string[]]> = [
+        [["mod", "list"], ["zzz", "list"]],
+        [["mods", "ls", "--json"], ["zzzz", "ls", "--json"]],
+        [["mod"], ["zzz"]],
+        [["mods", "add", "--yes", "./pack"], ["zzzz", "add", "--yes", "./pack"]],
+      ];
+      for (const [hidden, unknown] of cases) {
+        const got = await help(hidden);
+        const want = await help(unknown);
+        expect(got.code, got.stderr).toBe(want.code);
+        expect(withWord(got.stdout, hidden[0])).toBe(withWord(want.stdout, unknown[0]));
+        expect(withWord(got.stderr, hidden[0])).toBe(withWord(want.stderr, unknown[0]));
+      }
+
+      for (const args of [["--help"], ["help"]]) {
+        const shown = await help(args);
+        expect(shown.code, shown.stderr).toBe(0);
+        expect(shown.stdout).toContain("mcp <command>");
+        expect(shown.stdout).not.toMatch(/\bmods?\b/);
+      }
+      for (const shell of ["bash", "zsh", "fish"]) {
+        const script = await help(["completion", shell]);
+        expect(script.code, script.stderr).toBe(0);
+        expect(script.stdout).toContain("mcp");
+        expect(script.stdout).not.toMatch(/\bmods?\b/);
+      }
+      const keys = await help(["config", "schema"]);
+      expect(keys.code, keys.stderr).toBe(0);
+      expect(keys.stdout).not.toContain('"mods"');
+      expect(keys.stdout).not.toContain('"google"');
+    } finally { f.close(); }
+  }, 90000);
+
+  test("installed mods load nothing and stay untouched, and turning the setting back on restores them", async () => {
+    const f = fixture(body => completion(body.model, "mod reply"));
+    try {
+      const pack = makeModFolder(
+        f,
+        "glm",
+        { ...glmManifest(f.settings.providers.local.base_url, null), mcp: { modsrv: { command: [process.execPath, "bin/server.mjs"] } } },
+        {
+          "skills/pack-review/SKILL.md": skillMd("pack-review", "Review helper from the pack"),
+          "themes/pack-accent.json": themeFile("#FF0000"),
+          "bin/server.mjs": "process.exit(0);\n",
+          ...profileFiles("helper", "PACK_HELPER_MARKER"),
+        },
+      );
+      const twin = makeModFolder(f, "twin", { name: "twin", version: "1.0.0", description: "Twin" }, profileFiles("helper", "TWIN_HELPER_MARKER"));
+      expect((await fxMod(f, ["add", "--yes", pack])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", twin])).code).toBe(0);
+      const run = (args: string[]) => runFx(args, { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+      const localAsk = () => fxAsk(f, ["--provider", "local", "--model", "local-model", "hello"]);
+
+      // With the setting on, each kind of mod content shows.
+      expect((await askGlm(f, "while on")).code).toBe(0);
+      let before = f.requests.length;
+      expect((await localAsk()).code).toBe(0);
+      expect(sentSince(f, before)).toContain("pack-review");
+      expect((await run(["mcp", "list"])).stdout).toContain("modsrv");
+      const modConnections = async () => (JSON.parse((await run(["models", "ls", "--json"])).stdout).connections ?? []).filter((c: any) => c.source === "mod");
+      expect((await modConnections()).map((c: any) => c.mod)).toEqual(["glm"]);
+      expect((await doctorJson(f)).stdout).toContain("is defined by multiple mods");
+      const themed = await run(["config", "set", "theme", "pack-accent"]);
+      expect(themed.code, themed.stderr).toBe(0);
+      expect((await run(["config", "unset", "theme"])).code).toBe(0);
+
+      setModsExperiment(f, false);
+      const store = treeSnapshot(modsDir(f));
+
+      before = f.requests.length;
+      const glm = await askGlm(f, "while off");
+      expect(glm.code).not.toBe(0);
+      expect(JSON.parse(glm.stdout).error).toBe("UnknownConfiguredProvider");
+      expect(f.requests.length).toBe(before);
+
+      expect((await localAsk()).code).toBe(0);
+      const sent = sentSince(f, before);
+      expect(sent).not.toContain("pack-review");
+      expect(sent).not.toContain("PACK_HELPER_MARKER");
+
+      const servers = await run(["mcp", "list"]);
+      expect(servers.stdout + servers.stderr).not.toContain("modsrv");
+      expect(await modConnections()).toEqual([]);
+      const doctor = await doctorJson(f);
+      expect(doctor.stdout).not.toContain("multiple mods");
+      for (const name of ["glm", "twin", "helper", "modsrv", "pack-accent", "pack-review"]) expect(doctor.stdout).not.toContain(name);
+      const theme = await run(["config", "set", "theme", "pack-accent"]);
+      expect(theme.code).not.toBe(0);
+      expect(theme.stderr).toContain("invalid value for theme: pack-accent");
+
+      expect(treeSnapshot(modsDir(f))).toEqual(store);
+      expect(isModLink(f, "glm")).toBe(true);
+      expect(isModLink(f, "twin")).toBe(true);
+
+      setModsExperiment(f, true);
+      expect((await askGlm(f, "on again")).code).toBe(0);
+      expect((await listJson(f)).count).toBe(2);
+    } finally { f.close(); }
+  }, 120000);
+
+  test("a project .fx.json can't turn mods on", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest(f.settings.providers.local.base_url, null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      setModsExperiment(f, false);
+      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true, google: true } }));
+      const before = f.requests.length;
+      const listed = await fxMod(f, ["list"]);
+      expect(listed.code).not.toBe(0);
+      expect(listed.stderr).toContain('put the prompt in quotes: fx "mod list"');
+      const glm = await askGlm(f, "project tries");
+      expect(glm.code).not.toBe(0);
+      expect(f.requests.length).toBe(before);
+    } finally { f.close(); }
+  }, 60000);
+
+  test("fx config set and unset turn mods on and off without listing the key", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      setModsExperiment(f, false);
+      const run = (args: string[]) => runFx(args, { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      const set = await run(["config", "set", "experimental.mods", "true"]);
+      expect(set.code, set.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).experimental).toEqual({ mods: true });
+      expect((await fxMod(f, ["list", "--json"])).code).toBe(0);
+      expect((await run(["--help"])).stdout).toContain("mod|mods");
+
+      const unset = await run(["config", "unset", "experimental.mods"]);
+      expect(unset.code, unset.stderr).toBe(0);
+      expect((await fxMod(f, ["list"])).code).not.toBe(0);
+
+      const hint = await run(["config", "set", "experimental", "true"]);
+      expect(hint.stderr).not.toContain("mods");
+      for (const shell of ["bash", "zsh", "fish"]) {
+        expect((await run(["completion", shell])).stdout).not.toContain("experimental.mods");
+      }
+      const oneRun = await run(["ask", "--config", "experimental.mods=true", "hi"]);
+      expect(oneRun.code).toBe(2);
+      expect(oneRun.stderr).toContain("never for one run");
+    } finally { f.close(); }
+  }, 60000);
+});

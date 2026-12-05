@@ -8,6 +8,7 @@ const cli_flags = @import("cli_flags.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
+const experiments = @import("../config/experiments.zig");
 const model_provider = @import("../config/model_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -187,6 +188,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             .value = .{ .string = @tagName(placement) },
         };
     }
+    if (secretExperiment(key)) |experiment| return secretChange(options, experiment, problem);
     const writable = std.meta.stringToEnum(Writable, key) orelse {
         problem.* = .{ .refused = ownerHint(key) };
         return error.RefusedConfigSetting;
@@ -275,7 +277,27 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
 }
 
 const theme_values = settings_keys.find("theme").?.description;
-const resource_name_values = "1 to 100 letters, digits, -, _, or .";
+const resource_name_values = "1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed";
+
+const secret_prefix = "experimental.";
+
+/// The experiment a secret `experimental.<name>` key names, or null. These keys
+/// stay out of `Writable`, which completion, hints, and `settable` read.
+fn secretExperiment(key: []const u8) ?experiments.Experiment {
+    if (!std.mem.startsWith(u8, key, secret_prefix)) return null;
+    return std.meta.stringToEnum(experiments.Experiment, key[secret_prefix.len..]);
+}
+
+fn secretChange(options: Options, experiment: experiments.Experiment, problem: *WriteProblem) error{InvalidConfigValue}!Change {
+    if (options.action == .unset) return .{ .patch = .{ .remove = options.key.? }, .value = null };
+    const enabled = parseSwitch(options.value.?) orelse return invalid(problem, "true or false");
+    var patch: settings_store.UserSettingsPatch = .{};
+    switch (experiment) {
+        .mods => patch.experimental_mods = enabled,
+        .google => patch.experimental_google = enabled,
+    }
+    return .{ .patch = patch, .value = .{ .bool = enabled } };
+}
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {
     problem.* = .{ .invalid_value = expected };
@@ -499,6 +521,8 @@ const one_run_sandbox_reason = "the sandbox destination is saved with fx config 
 
 fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
     if (shortcutKeyOf(key) != null) return "shortcuts are saved with fx config set, never for one run";
+    // fx reads these once from the profile file, so a one-run value would do nothing.
+    if (secretExperiment(key) != null) return "this setting is saved with fx config set, never for one run";
     for (one_run_sandbox_keys) |name| {
         if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
     }
@@ -1327,7 +1351,15 @@ test "a sandbox name that is not a Vercel name is refused with the rule" {
     try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_team", .value = "acme corp" }, &problem));
     const message = try formatWriteProblem(alloc, "sandbox_team", "acme corp", problem, "fx config");
     defer alloc.free(message);
-    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .)", message);
+    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)", message);
+
+    for ([_][]const u8{ ".", ".." }) |dots| {
+        var dots_problem: WriteProblem = .none;
+        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = dots }, &dots_problem));
+        const dots_message = try formatWriteProblem(alloc, "sandbox_project", dots, dots_problem, "fx config");
+        defer alloc.free(dots_message);
+        try std.testing.expect(std.mem.find(u8, dots_message, "the names . and .. are not allowed") != null);
+    }
 }
 
 fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) !void {
@@ -1606,6 +1638,40 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
         const message = try formatOverrideProblem(alloc, problem);
         defer alloc.free(message);
         try std.testing.expect(std.mem.find(u8, message, "the sandbox destination is saved with fx config set, never for one run") != null);
+    }
+}
+
+test "config set and unset change the secret experiments without naming them anywhere" {
+    var problem: WriteProblem = .none;
+    for ([_][:0]const u8{ "experimental.mods", "experimental.google" }) |key| {
+        const options = try parseForTest(&.{ "set", key, "true" });
+        const set = try change(options, &problem);
+        try std.testing.expect(set.value.?.bool);
+        try std.testing.expect(set.patch.experimental_mods orelse set.patch.experimental_google.?);
+
+        const unset = try change(try parseForTest(&.{ "unset", key }), &problem);
+        try std.testing.expectEqualStrings(key, unset.patch.remove.?);
+        try std.testing.expect(unset.value == null);
+
+        try std.testing.expectError(error.InvalidConfigValue, change(try parseForTest(&.{ "set", key, "maybe" }), &problem));
+        // Completion offers only settable keys, and hints name only `Writable`.
+        try std.testing.expect(!settable(key));
+    }
+    const off = try change(try parseForTest(&.{ "set", "experimental.mods", "off" }), &problem);
+    try std.testing.expectEqual(false, off.patch.experimental_mods.?);
+    try std.testing.expect(off.patch.experimental_google == null);
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "mods") == null);
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "google") == null);
+}
+
+test "a run's --config refuses the secret experiments" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "experimental.mods=true", "experimental.google=true" }) |arg| {
+        var problem: OverrideProblem = .none;
+        try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
+        const message = try formatOverrideProblem(alloc, problem);
+        defer alloc.free(message);
+        try std.testing.expect(std.mem.find(u8, message, "saved with fx config set, never for one run") != null);
     }
 }
 

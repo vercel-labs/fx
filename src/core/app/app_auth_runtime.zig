@@ -114,15 +114,18 @@ const TeamCatalogValidation = union(enum) {
 /// Why the person cannot use `team`, and what to do next.
 /// The caller owns the returned text.
 fn teamRefusalText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allocator.Error![]u8 {
-    const prefix = "{s} ({s}) cannot use AI Gateway: ";
+    // The team's name and slug come from Vercel.
+    const prefix = "{f} ({f}) cannot use AI Gateway: ";
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
     return switch (team.state) {
         .refused => |refused| switch (refused.reason) {
-            .no_access => alloc.print(prefix ++ "this login has no access to the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ team.name, team.slug, refused.http_status }),
-            .login_not_accepted_here => alloc.print(prefix ++ "AI Gateway did not accept this login for the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ team.name, team.slug, refused.http_status }),
-            .no_models => alloc.print(prefix ++ "AI Gateway lists no models for the team. Choose another team.", .{ team.name, team.slug }),
-            .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). Choose another team.", .{ team.name, team.slug, refused.http_status }),
+            .no_access => alloc.print(prefix ++ "this login has no access to the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
+            .login_not_accepted_here => alloc.print(prefix ++ "AI Gateway did not accept this login for the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
+            .no_models => alloc.print(prefix ++ "AI Gateway lists no models for the team. Choose another team.", .{ name, slug }),
+            .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). Choose another team.", .{ name, slug, refused.http_status }),
         },
-        .usable, .unchecked, .busy, .needs_team_sign_in => alloc.print(prefix ++ "AI Gateway did not accept the team.", .{ team.name, team.slug }),
+        .usable, .unchecked, .busy, .needs_team_sign_in => alloc.print(prefix ++ "AI Gateway did not accept the team.", .{ name, slug }),
     };
 }
 
@@ -169,6 +172,15 @@ test "a provider switch that stops at the model list says why, with the HTTP sta
     }
 }
 
+/// The notice for a team picked from the list: kept when the login already
+/// uses it, else changed to. The caller owns the returned text.
+fn teamChoiceText(alloc: std.mem.Allocator, team: login_flow.Team, in_use: bool) std.mem.Allocator.Error![]u8 {
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (in_use) return alloc.print("Using Vercel team {f} ({f}).", .{ name, slug });
+    return alloc.print("Changed Vercel team to {f} ({f}).", .{ name, slug });
+}
+
 /// What the person does while a team sign-in waits for the browser.
 /// The caller owns the returned text.
 fn teamSignInStartText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allocator.Error![]u8 {
@@ -176,10 +188,12 @@ fn teamSignInStartText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.
         .needs_team_sign_in => |needs| needs.saml,
         .usable, .unchecked, .refused, .busy => false,
     };
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
     if (saml) {
-        return alloc.print("{s} ({s}) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ team.name, team.slug });
+        return alloc.print("{f} ({f}) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
     }
-    return alloc.print("{s} ({s}) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ team.name, team.slug });
+    return alloc.print("{f} ({f}) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
 }
 
 /// Why a finished team sign-in kept the old login. `with_new_login` is the
@@ -191,13 +205,13 @@ fn teamSignInKeptText(
     with_new_login: ?login_flow.Team,
 ) std.mem.Allocator.Error![]u8 {
     const team = with_new_login orelse return alloc.print(
-        "The sign-in finished, but that Vercel account has no team {s} ({s}). Sign in with the account that belongs to the team. The current team is unchanged.",
-        .{ target.name, target.slug },
+        "The sign-in finished, but that Vercel account has no team {f} ({f}). Sign in with the account that belongs to the team. The current team is unchanged.",
+        .{ text_utils.terminalSafe(target.name), text_utils.terminalSafe(target.slug) },
     );
     switch (team.state) {
         .needs_team_sign_in => |needs| return alloc.print(
-            "The sign-in finished, but Vercel still limits {s} ({s}) for this login. Ask a team owner to check your {s}access. The current team is unchanged.",
-            .{ team.name, team.slug, if (needs.saml) "SAML " else "" },
+            "The sign-in finished, but Vercel still limits {f} ({f}) for this login. Ask a team owner to check your {s}access. The current team is unchanged.",
+            .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug), if (needs.saml) "SAML " else "" },
         ),
         .refused => {
             const refusal = try teamRefusalText(alloc, team);
@@ -223,7 +237,8 @@ fn teamsLostText(
         const now = teamWithId(new_teams, old.id);
         if (!team_readiness.lostWithNewLogin(old.state, if (now) |team| team.state else null)) continue;
         const mark = if (now) |team| team_readiness.rowMark(team.state) else "not in the team list";
-        text.writer.print("{s}{s} ({s}): {s}", .{ if (lost == 0) "" else "; ", old.name, old.slug, mark }) catch return error.OutOfMemory;
+        // The team's name and slug come from Vercel.
+        text.writer.print("{s}{f} ({f}): {s}", .{ if (lost == 0) "" else "; ", text_utils.terminalSafe(old.name), text_utils.terminalSafe(old.slug), mark }) catch return error.OutOfMemory;
         lost += 1;
     }
     if (lost == 0) return null;
@@ -256,7 +271,7 @@ fn noUsableTeamText(alloc: std.mem.Allocator, teams: []const login_flow.Team) st
     text.writer.writeAll("None of your Vercel teams can use AI Gateway with this login.") catch return error.OutOfMemory;
     for (teams) |team| {
         const refused = team.state.refused;
-        text.writer.print("\n{s}: {s}", .{ team.name, team_readiness.rowMark(team.state) }) catch return error.OutOfMemory;
+        text.writer.print("\n{f}: {s}", .{ text_utils.terminalSafe(team.name), team_readiness.rowMark(team.state) }) catch return error.OutOfMemory;
         switch (refused.reason) {
             .no_access, .refused => text.writer.print(" (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
             // The mark already names the status, or there is none to name.
@@ -280,6 +295,49 @@ test "a team sign-in says what to do in the browser, and that the current team s
     const other = try teamSignInStartText(alloc, testTeam("team_m", "mfa", "MFA", .{ .needs_team_sign_in = .{ .saml = false } }));
     defer alloc.free(other);
     try std.testing.expectEqualStrings("MFA (mfa) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", other);
+}
+
+test "team notices draw escapes in a team's name and slug as text" {
+    const alloc = std.testing.allocator;
+    // Vercel sends both; each has ESC, BEL, a C1 CSI, or a BiDi override.
+    const name = "Labs\x1b]0;t\x07\u{009b}31m";
+    const slug = "labs\u{202e}x";
+    const shown_name = "Labs\\x1b]0;t\\x07\\u{009b}31m";
+    const shown_slug = "labs\\u{202e}x";
+    const refusals = [_]team_readiness.State{
+        .{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        .{ .refused = .{ .reason = .no_models, .http_status = 0 } },
+        .{ .refused = .{ .reason = .refused, .http_status = 500 } },
+        .usable,
+    };
+    var texts: std.ArrayList([]u8) = .empty;
+    defer {
+        for (texts.items) |text| alloc.free(text);
+        texts.deinit(alloc);
+    }
+    for (refusals) |state| try texts.append(alloc, try teamRefusalText(alloc, testTeam("team_l", slug, name, state)));
+    try texts.append(alloc, try teamSignInStartText(alloc, testTeam("team_l", slug, name, test_sso)));
+    try texts.append(alloc, try teamSignInStartText(alloc, testTeam("team_l", slug, name, .{ .needs_team_sign_in = .{ .saml = false } })));
+    const target = testTeam("team_l", slug, name, test_sso);
+    try texts.append(alloc, try teamSignInKeptText(alloc, target, null));
+    try texts.append(alloc, try teamSignInKeptText(alloc, target, target));
+    try texts.append(alloc, try teamChoiceText(alloc, target, true));
+    try texts.append(alloc, try teamChoiceText(alloc, target, false));
+    // A team the old login could use and the new one cannot find.
+    try texts.append(alloc, (try teamsLostText(alloc, &.{testTeam("team_l", slug, name, .usable)}, &.{})).?);
+    for (texts.items) |text| {
+        try std.testing.expect(std.mem.find(u8, text, shown_name ++ " (" ++ shown_slug ++ ")") != null);
+        try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, text, "\u{009b}") == null);
+        try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+    }
+    // The list of teams that cannot use AI Gateway names each by its name.
+    const none = (try noUsableTeamText(alloc, &.{testTeam("team_l", slug, name, refusals[0])})).?;
+    defer alloc.free(none);
+    try std.testing.expect(std.mem.find(u8, none, "\n" ++ shown_name ++ ": no access (HTTP 403)") != null);
+    try std.testing.expect(std.mem.findScalar(u8, none, 0x1b) == null);
 }
 
 test "a team sign-in that kept the old login says why, and that the team is unchanged" {
@@ -791,6 +849,8 @@ pub fn Runtime(comptime App: type) type {
         /// Google Account disconnection.
         pub fn collectRemoteRevocationFacts(app: *App) !void {
             while (app.auth.takeRemoteRevocation()) |outcome| {
+                // A cancelled sign-in's revocation; the trace has it.
+                if (outcome.quiet) continue;
                 if (outcome.failed) {
                     try writeRemoteRevocationWarning(app, outcome.source, outcome.retry_kept);
                 } else if (outcome.source == .google_subscription) {
@@ -2073,7 +2133,12 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .failed => |failure| {
                     debug_trace.logf("auth", "configured switch credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
-                    const reason = try credentialFailureText(app.alloc, failure);
+                    // A connection edited or removed after fx loaded the settings is named as such,
+                    // in this switch's words, not a resumed session's.
+                    const reason = if (config_runtime.switchConnectionNotice(failure.err)) |notice|
+                        try app.alloc.print("{s}: {s}", .{ target.label(), notice })
+                    else
+                        try credentialFailureText(app.alloc, failure);
                     defer app.alloc.free(reason);
                     const body = try app.alloc.print("{s} The current provider is unchanged.", .{reason});
                     defer app.alloc.free(body);
@@ -2112,7 +2177,9 @@ pub fn Runtime(comptime App: type) type {
             if (classified.source == .google_subscription and classified.damaged_google_session) {
                 return alloc.dupe(u8, credentials.google_session_damaged_message);
             }
-            const message = if (auth_runtime.preparationError(classified)) |err|
+            const message = if (failure.err == error.ConfiguredProviderChanged or failure.err == error.ConfiguredProviderRemoved)
+                auth_runtime.preparationFailureNotice(failure.err).?
+            else if (auth_runtime.preparationError(classified)) |err|
                 auth_runtime.preparationFailureNotice(err).?
             else
                 "Authentication is unavailable. Run /provider to repair this source.";
@@ -2677,10 +2744,7 @@ pub fn Runtime(comptime App: type) type {
             if (index >= selection.teams.items.len) return false;
             const team = selection.teams.items[index];
             // Read before the choice reloads the credential.
-            const body = if (teamInUse(app, team))
-                try app.alloc.print("Using Vercel team {s} ({s}).", .{ team.name, team.slug })
-            else
-                try app.alloc.print("Changed Vercel team to {s} ({s}).", .{ team.name, team.slug });
+            const body = try teamChoiceText(app.alloc, team, teamInUse(app, team));
             defer app.alloc.free(body);
             // `closePicker` frees the team list, so each text below is built
             // from `team` before the picker closes.
@@ -6057,4 +6121,66 @@ test "a configured connection whose bearer variable is unset is refused and chan
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+const configured_switch_settings_local_moved =
+    "{\"provider\":\"gateway\",\"providers\":{" ++
+    "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:2/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"local-model\":{}}}," ++
+    "\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_VAULT_TOKEN\"},\"model_metadata\":{\"vault-model\":{}}}}," ++
+    "\"models\":{\"local\":\"local-model\"}}";
+
+const configured_switch_settings_local_removed = "{\"provider\":\"gateway\",\"providers\":{},\"models\":{}}";
+
+test "a configured switch after the connection's base_url changed on disk names the change and keeps the provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const local = try bindConfiguredTest(&app, "local");
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings_local_moved,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "local: This custom connection changed in") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "after fx started") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "session was saved") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+}
+
+test "a configured switch after the connection was removed from settings names the removal and keeps the provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const local = try bindConfiguredTest(&app, "local");
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings_local_removed,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "local: This custom connection is no longer in") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Restart fx") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "start a new session") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "temporarily unavailable") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
 }

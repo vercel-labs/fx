@@ -311,6 +311,56 @@ fn oneRow(comptime cost: f64) []const report.ModelRow {
     return &.{.{ .model = "anthropic/claude-opus-5.5", .totals = .{ .request_count = 2, .total_cost = cost } }};
 }
 
+/// The most bytes of a cache file the fuzz test reads. A longer one reads as empty.
+const fuzz_input_buffer_bytes = 8192;
+
+/// A fuzzed cache file: it decodes or reads as absent, and an entry that
+/// decodes encodes, with every text a JSON string, to bytes that decode to
+/// the same entry.
+fn fuzzDecode(_: void, smith: *testing.Smith) !void {
+    var buffer: [fuzz_input_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const id: Identity = @splat('a');
+    var decoded = decode(testing.allocator, id, buffer[0..len]) orelse return;
+    defer decoded.deinit();
+    const saved = try encode(testing.allocator, id, decoded.entry);
+    defer testing.allocator.free(saved);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    _ = try json_decode.text_only.parseFromSliceLeaky(Wire, scratch.allocator(), saved, .{});
+    var again = decode(testing.allocator, id, saved) orelse return error.TestUnexpectedResult;
+    defer again.deinit();
+    try testing.expectEqualDeep(decoded.entry, again.entry);
+    const resaved = try encode(testing.allocator, id, again.entry);
+    defer testing.allocator.free(resaved);
+    try testing.expectEqualStrings(saved, resaved);
+}
+
+test "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same" {
+    const head = "{\"schema_version\":2,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
+    const row = "{\"model\":\"google/gemini-3-pro\",\"totals\":{\"request_count\":2,\"total_cost\":1.5}}";
+    try testing.fuzz({}, fuzzDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            head ++ "}",
+            head ++ ",\"today\":{\"day\":20737,\"at_ms\":9,\"models\":[" ++ row ++ "]},\"budget\":{\"at_ms\":7,\"value\":{\"limit\":100,\"spent\":2.5,\"period\":\"weekly\"}}}",
+            head ++ ",\"finished\":{\"day\":20736,\"at_ms\":8,\"days_7\":[" ++ row ++ "],\"month\":[" ++ row ++ "," ++ row ++ "]}}",
+            // A model's name as an array of its bytes, and one that is not
+            // UTF-8, which `encode` never writes.
+            head ++ ",\"today\":{\"day\":1,\"at_ms\":1,\"models\":[{\"model\":[97],\"totals\":{}}]}}",
+            head ++ ",\"today\":{\"day\":1,\"at_ms\":1,\"models\":[{\"model\":[255],\"totals\":{}}]}}",
+            // Another schema, and a budget that is not a number of dollars.
+            "{\"schema_version\":1,\"identity\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+            head ++ ",\"budget\":{\"at_ms\":7,\"value\":{\"limit\":-1,\"spent\":2.5,\"period\":\"weekly\"}}}",
+        }) ++ @import("fuzz_corpus").usage_cache.*),
+    });
+}
+
+test "every saved input of the usage_cache fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").usage_cache, fuzz_input_buffer_bytes);
+}
+
 test "merge keeps the newer part of each half" {
     const old: Entry = .{
         .today = .{ .day = 10, .at_ms = 200, .models = oneRow(2) },

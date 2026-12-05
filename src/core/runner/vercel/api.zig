@@ -1,9 +1,9 @@
 //! The Vercel calls that setup makes (U5, U6, U8, R5): the account, the teams,
 //! the projects and the sandbox project. Each call returns an `Outcome`, and
 //! the caller maps it to E6, E8 or E9. Every path segment and query value that
-//! comes from user or API text is escaped here, and every value the API returns
-//! is bounded before a caller sees it. The arena a call is given owns everything
-//! it returns.
+//! comes from user or API text is escaped here, every path segment in this folder
+//! passes `pathSegment`, and every value the API returns is bounded before a caller
+//! sees it. The arena a call is given owns everything it returns.
 
 const std = @import("std");
 const transport = @import("transport.zig");
@@ -144,14 +144,46 @@ pub fn getTeam(arena: Allocator, link: Link, slug_or_id: []const u8) Allocator.E
     return getTeamBySlug(arena, link, slug_or_id);
 }
 
+/// The one rule for text that fx puts in a URL path as one segment. Escaping keeps a `/` from
+/// adding a segment, but an empty, `.` or `..` segment still changes the path: the server or a
+/// proxy drops it or goes up one level, so the request reaches another resource.
 fn isSafePathSegment(segment: []const u8) bool {
     return segment.len > 0 and !std.mem.eql(u8, segment, ".") and !std.mem.eql(u8, segment, "..");
 }
 
+pub const PathError = Allocator.Error || error{UnsafePathSegment};
+
+/// What a run says when a path could not be built because a segment broke `isSafePathSegment`.
+pub const unsafe_segment_detail = "a name or id in the request path is empty, . or ..";
+
+/// The detail a run prints for a path it could not build.
+pub fn pathErrorText(err: PathError) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.UnsafePathSegment => unsafe_segment_detail,
+    };
+}
+
+/// `text` as one escaped path segment. Every path builder in this folder puts its segments in
+/// through here, so no request goes out with a segment that `isSafePathSegment` refuses. A query
+/// value uses `escapeComponent`.
+pub fn pathSegment(arena: Allocator, text: []const u8) PathError![]u8 {
+    if (!isSafePathSegment(text)) return error.UnsafePathSegment;
+    return escapeComponent(arena, text);
+}
+
+/// A required id field of a reply that fx later puts in a path: `reply.textField`, and then
+/// `isSafePathSegment`, so the reply is refused by the field's name before the id is used.
+pub fn idField(arena: Allocator, value: ?std.json.Value, field: []const u8, max: usize, problem: *reply.Problem) reply.ParseError![]const u8 {
+    const text = try reply.textField(arena, value, field, max, problem);
+    if (!isSafePathSegment(text)) return problem.fail(field, .dot_segment);
+    return text;
+}
+
 /// One team by its slug. A slug is path text, so it is escaped.
 pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
-    if (!isSafePathSegment(slug)) return failedAs(Team, "team", .bad_reply);
-    const path = try arena.print("/v2/teams/{s}", .{try escapeComponent(arena, slug)});
+    const segment = pathSegment(arena, slug) catch |err| return segmentRefused(Team, "team", err);
+    const path = try arena.print("/v2/teams/{s}", .{segment});
     const fetched = try fetch(arena, link, "team", .GET, path, null);
     return settle(Team, arena, "team", fetched, parseTeamReply);
 }
@@ -166,8 +198,9 @@ pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator
 
 /// One project of a team by its name. A name is path text, so it is escaped.
 pub fn getProjectByName(arena: Allocator, link: Link, team_id: []const u8, name: []const u8) Allocator.Error!Outcome(Project) {
-    if (!isSafePathSegment(team_id) or !isSafePathSegment(name)) return failedAs(Project, "project", .bad_reply);
-    const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ try escapeComponent(arena, name), try escapeComponent(arena, team_id) });
+    if (!isSafePathSegment(team_id)) return failedAs(Project, "project", .bad_reply);
+    const segment = pathSegment(arena, name) catch |err| return segmentRefused(Project, "project", err);
+    const path = try arena.print("/v9/projects/{s}?teamId={s}", .{ segment, try escapeComponent(arena, team_id) });
     const fetched = try fetch(arena, link, "project", .GET, path, null);
     return settle(Project, arena, "project", fetched, parseProjectReply);
 }
@@ -235,6 +268,14 @@ fn failed(step: []const u8, reason: Failure.Reason) Fetched {
 
 fn failedAs(comptime T: type, step: []const u8, reason: Failure.Reason) Outcome(T) {
     return .{ .failed = .{ .step = step, .reason = reason } };
+}
+
+/// A segment `pathSegment` refused is a bad reply of that step, and no request goes out.
+fn segmentRefused(comptime T: type, step: []const u8, err: PathError) Allocator.Error!Outcome(T) {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnsafePathSegment => failedAs(T, step, .bad_reply),
+    };
 }
 
 fn fetch(
@@ -857,6 +898,34 @@ test "escapeComponent escapes every byte outside the unreserved set" {
     try std.testing.expectEqualStrings("a%2Fb%3Fc%23d%25e", try escapeComponent(arena, "a/b?c#d%e"));
     try std.testing.expectEqualStrings("AZaz09-._~", try escapeComponent(arena, "AZaz09-._~"));
     try std.testing.expectEqualStrings("%C3%A9%20x%26y%3Dz", try escapeComponent(arena, "é x&y=z"));
+}
+
+test "a path segment that is empty, . or .. is refused, and any other text is escaped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "", ".", ".." }) |segment| {
+        try std.testing.expectError(error.UnsafePathSegment, pathSegment(arena, segment));
+    }
+    try std.testing.expectEqualStrings("...", try pathSegment(arena, "..."));
+    try std.testing.expectEqualStrings(".a", try pathSegment(arena, ".a"));
+    try std.testing.expectEqualStrings("a%2F..", try pathSegment(arena, "a/.."));
+}
+
+test "an id a reply gives for a path is refused when it is empty, . or .., and the problem names the field" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ ".", ".." }) |text| {
+        var problem: reply.Problem = .{};
+        try std.testing.expectError(error.BadReply, idField(arena, .{ .string = text }, "session.id", max_id_bytes, &problem));
+        try std.testing.expectEqualStrings("session.id is . or ..", try problem.describe(arena));
+    }
+    var empty: reply.Problem = .{};
+    try std.testing.expectError(error.BadReply, idField(arena, .{ .string = "" }, "session.id", max_id_bytes, &empty));
+    try std.testing.expectEqualStrings("session.id is empty", try empty.describe(arena));
+    var fine: reply.Problem = .{};
+    try std.testing.expectEqualStrings("sess_1", try idField(arena, .{ .string = "sess_1" }, "session.id", max_id_bytes, &fine));
 }
 
 test "describe names the step and the reason" {

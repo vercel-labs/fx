@@ -243,6 +243,7 @@ async function withHost(
     options.requests?.push(...gateway.requests);
     return gateway.requests.map((request) => request.body);
   } finally {
+    releaseOpenHolds();
     gateway.stop();
     try {
       if (session) await session.kill();
@@ -472,10 +473,24 @@ interface Gate {
   promise: Promise<void>;
   release: () => void;
 }
+// The releases of every held reply not yet released. `withHost` releases them
+// when its run ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 function held(): Gate {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // What the model does when main works in the turn that started a subagent,
@@ -950,6 +965,33 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
+    async () => {
+      const order = ["openai", "anthropic"];
+      let exit: { dead: boolean; status: number | null } = { dead: false, status: null };
+      const bodies = await withHost(answerByLetter, { settings: { provider_order: order }, remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B launched");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+        // The close frees the launched instance's worker, with its list.
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_C after the close");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_C", 30_000);
+        await quitWith(session, "/quit");
+        exit = session.paneStatus();
+      });
+      expect(exit).toEqual({ dead: true, status: 0 });
+      expect(bodies.map(letterOf)).toEqual(["B", "C"]);
+      for (const body of bodies) expect(JSON.parse(body).providerOptions?.gateway?.order).toEqual(order);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an instance /launch adds records the repository at its turn's start and end with experimental.workspace_capture",
     async () => {
       await withHost(answerByLetter, { settings: { experimental: { workspace_capture: true } } }, async ({ home, workspace, session }) => {
@@ -1133,14 +1175,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "an instance keeps working while another one is on screen",
     async () => {
-      let releaseSlow: () => void = () => {};
-      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slowGate = held();
       const order: string[] = [];
       await withHost(async (body) => {
         const letter = letterOf(body);
         order.push(`request ${letter}`);
         if (letter === "A") {
-          await slowGate;
+          await slowGate.promise;
           order.push("answer A");
         }
         return answerByLetter(body);
@@ -1153,7 +1194,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendText("HOST_B fast");
         await session.waitForText("HOST_ANSWER_B", 30_000);
         order.push("B shown");
-        releaseSlow();
+        slowGate.release();
         await switchAgent(session, "previous");
         const first = await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A"), 30_000);
         expect(shownAnswers(first)).toEqual(["HOST_ANSWER_A"]);
