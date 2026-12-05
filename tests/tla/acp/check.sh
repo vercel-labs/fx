@@ -178,7 +178,7 @@
 #   bun ../drivers/acp/join/check-spec.ts
 #   bun ../drivers/acp/join/driver.ts   # the real fx acp with followers, against AcpJoinTrace
 #   bun ../drivers/acp/session_state/check-spec.ts
-#   bun ../drivers/acp/session_state/driver.ts   # today's fx acp; --model rules fails until the rules land
+#   bun ../drivers/acp/session_state/driver.ts   # the rules; --model state leaves out the list hints
 #   bun ../drivers/acp/shared_session/check-spec.ts
 #   bun ../drivers/acp/subagents/check-spec.ts
 #   bun ../drivers/acp/fork_rewind/check-spec.ts

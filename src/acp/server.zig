@@ -89,6 +89,7 @@ const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identitie
 const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
 const workspace_binding = @import("workspace_binding.zig");
 const process_host = @import("process_host/process_host.zig");
+const session_store_paths = @import("../core/session/session_store_paths.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -109,6 +110,7 @@ const AcpMethod = enum {
     session_close,
     session_list,
     session_delete,
+    session_status,
     session_prompt,
     session_set_config_option,
     session_set_mode,
@@ -136,6 +138,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "session/close")) return .session_close;
         if (std.mem.eql(u8, method, "session/list")) return .session_list;
         if (std.mem.eql(u8, method, "session/delete")) return .session_delete;
+        if (std.mem.eql(u8, method, "session/status")) return .session_status;
         if (std.mem.eql(u8, method, "session/prompt")) return .session_prompt;
         if (std.mem.eql(u8, method, "session/set_config_option")) return .session_set_config_option;
         if (std.mem.eql(u8, method, "session/set_mode")) return .session_set_mode;
@@ -174,6 +177,8 @@ const AcpMethod = enum {
             // the settings (TurnSettings), and the change applies from
             // the next turn, as in the TUI.
             .session_set_config_option,
+            // A snapshot of the session's status, answered at once.
+            .session_status,
             => false,
             .session_list,
             .session_delete,
@@ -420,6 +425,11 @@ pub const ActiveSessionState = struct {
     /// (`keepIfLastHolder`), the last member's close (`leaveWithInput`), or the close's start. A join that
     /// finds it set is refused (`joinSession`), so no client joins a session whose close has begun.
     close_decided: bool = false,
+    /// The state fx reported last for this session: what `session/status` and `session/list`
+    /// give, and what each state update sent. Set in the hold of `audience_mutex` that sends
+    /// the update, before the update goes out, so status never says running for a turn whose
+    /// idle went out (`tests/tla/acp/AcpSessionState.tla` StatusTruthful). Under `audience_mutex`.
+    reported_state: sh_fx.SessionState = .idle,
     /// The turns running in this session, or null when none runs.
     prompt: ?*ActivePrompt = null,
     /// `&own_workspace`, or the launch workspace for the one session of the
@@ -785,6 +795,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        // No hint reaches this connection's writer after this.
+        self.host.list_watchers.forget(self.host.alloc, self.connection_id);
         if (self.pending_member) |member| {
             markMemberGone(member);
             member.drop();
@@ -1460,6 +1472,92 @@ pub const Audience = struct {
         self.session.audience_mutex.unlock(io_mod.getIo());
     }
 };
+
+/// Makes `state` the state that `session/status` and `session/list` give for the audience's
+/// session, and sends it to each member that lists `sh.fx/sessionState`, in this hold, so the
+/// state is set before its update goes out (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+/// An unchanged state without a stop sends nothing. A failed write is traced: the state update is a
+/// hint, and the member's own write path drops a client that left. The caller holds
+/// `audience_mutex`; the audience starts and ends at its first member.
+pub fn reportStateLocked(audience: *Audience, state: sh_fx.SessionState, stop: ?sh_fx.StopInfo) void {
+    const session = audience.session;
+    if (session.reported_state == state and stop == null) return;
+    session.reported_state = state;
+    if (session.members.items.len == 0 or !audience.anyLists(.session_state)) return;
+    const alloc = session.members.items[0].host.alloc;
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    sh_fx.writeStateUpdateParams(&params.writer, session.session_id, state, stop) catch |err| {
+        debug_trace.logf("acp", "event=state_update_not_built session={s} state={s} err={s}", .{ session.session_id, state.jsonString(), @errorName(err) });
+        return;
+    };
+    audience.next_member = 0;
+    defer audience.next_member = 0;
+    audience.writeEach(alloc, sh_fx.method.session_state_update, .{ .extension = .session_state }, params.written(), null) catch |err| {
+        debug_trace.logf("acp", "event=state_update_dropped session={s} state={s} err={s}", .{ session.session_id, state.jsonString(), @errorName(err) });
+    };
+}
+
+/// `reportStateLocked` in its own hold of `audience_mutex`.
+pub fn reportState(session: *ActiveSessionState, state: sh_fx.SessionState) void {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    reportStateLocked(&audience, state, null);
+}
+
+/// Reports the end of `session`'s turn as idle with the turn's stop: its stop reason, by the name
+/// `protocol` gives it, or the error that answers its prompt. A turn that never reported running,
+/// such as one whose prompt was refused before it started, reports nothing.
+/// Returns whether it reported, so the caller knows the turn ran.
+fn reportTurnEnd(session: *ActiveSessionState, outcome: prompt_handler.TerminalOutcome, protocol: acp_types.PromptProtocol) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    if (session.reported_state == .idle) return false;
+    const stop: sh_fx.StopInfo = switch (outcome) {
+        .stop_reason => |reason| .{ .reason = protocol.stopReasonString(reason) },
+        .rpc_error => |rpc_error| .{ .failure = .{ .code = rpc_error.code, .message = rpc_error.message } },
+    };
+    reportStateLocked(&audience, .idle, stop);
+    return true;
+}
+
+/// Tells the connections that listed `session`'s folder that its list changed. The caller has
+/// saved the change, and holds none of the session's locks (`ListWatchers.hint` writes to other
+/// connections). A session the store doesn't keep is in no list.
+pub fn hintListChanged(session: *ActiveSessionState) void {
+    if (session.v2 == null) return;
+    const host = session.host orelse return;
+    host.list_watchers.hint(host.alloc, session_store_paths.normalizeWorkspaceRoot(session.workspace_root));
+}
+
+/// Writes `session`'s reported state to a client that opens it, through `writer`, when its
+/// `extensions` list `sh.fx/sessionState`: after any replay and before the open's answer. The
+/// caller holds `audience_mutex`, so no state change comes between this one and the client's listing.
+pub fn writeStateToOpenerLocked(session: *ActiveSessionState, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) !void {
+    if (!extensions.contains(.session_state)) return;
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    try sh_fx.writeStateUpdateParams(&params.writer, session.session_id, session.reported_state, null);
+    try writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
+}
+
+/// The state `session_id` reports when this process holds it in memory, for any connection, or
+/// null when it holds no such session.
+pub fn openSessionState(state: *ServerState, session_id: []const u8) ?sh_fx.SessionState {
+    if (findSession(state, session_id)) |session| return reportedState(session);
+    if (comptime !follow_supported) return null;
+    const shared = &state.host.shared;
+    shared.mutex.lockUncancelable(io_mod.getIo());
+    defer shared.mutex.unlock(io_mod.getIo());
+    const session = shared.findLocked(session_id) orelse return null;
+    return reportedState(session);
+}
+
+fn reportedState(session: *ActiveSessionState) sh_fx.SessionState {
+    session.audience_mutex.lockUncancelable(io_mod.getIo());
+    defer session.audience_mutex.unlock(io_mod.getIo());
+    return session.reported_state;
+}
 
 /// Sends the list of clients to each member that lists `sh.fx/sessionClients`, while a membership
 /// change is pending. A member whose write fails is dropped, and the list goes out again without
@@ -4160,6 +4258,8 @@ pub fn writePermissionQuestion(
     var audience = lockAudience(session);
     defer audience.unlock();
     try storeOpenQuestion(session, question, sender_params, other_params);
+    // The turn waits for this answer: the state says so before the requests go out.
+    reportStateLocked(&audience, .requires_action, null);
     const sender = promptSender(session);
     for (session.members.items) |member| {
         if (hasQuestionEntry(session, question.id, member.connection_id)) continue;
@@ -4296,6 +4396,8 @@ pub fn awaitPermissionQuestion(session: *ActiveSessionState, question: Permissio
     var cancels: RequestList = .{};
     const winner_or_null = takeQuestionWinner(session, alloc, question.id, &cancels);
     for (cancels.items[0..cancels.len]) |request| publishRequestCancellationLocked(session, &audience, request);
+    // The turn goes on with the answer, or without one.
+    if (session.reported_state == .requires_action) reportStateLocked(&audience, .running, null);
     var winner = winner_or_null orelse return .deny;
     defer winner.deinit(alloc);
     if (winner.cancelled or winner.error_json != null) return .deny;
@@ -4523,6 +4625,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
         .session_resume => sessions.handleResumeSession(state, alloc, msg),
         .session_close => handleCloseSession(state, alloc, msg),
         .session_list => sessions.handleListSessions(state, alloc, msg),
+        .session_status => sessions.handleSessionStatus(state, alloc, msg),
         .session_set_config_option => handleSetConfigOption(state, alloc, msg),
         .session_set_mode => handleSetMode(state, alloc, msg),
         .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
@@ -6203,6 +6306,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             break :next null;
         };
 
+        // The turn's last update went out; its idle comes before its answer. Its save, and a title
+        // the turn installed, changed the session's list: the hint follows, before the answer.
+        if (reportTurnEnd(session, outcome, .of(host.cfg.minimalKernel()))) hintListChanged(session);
         publishTurnOutcome(active, ended_from, ended_msg.id, ended_group, outcome, finished);
         withdrawLeavingInputs(session, cancelled_steers, &.{});
         for (cancelled_steers) |steer| answerCancelled(host, session, steer.from, steer.request_id);
@@ -6224,6 +6330,8 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             }
             var waiting = taken;
             defer waiting.deinit(host.alloc);
+            // The next turn runs from here: its state comes before the steers it starts with.
+            reportState(session, .running);
             switch (waiting) {
                 .steers => |steers| {
                     active.input_id = acceptedInputForNextTurn(active.alloc, session, steers.items);
@@ -7737,6 +7845,8 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
         .mcp_servers = state.host.cfg.allowsAcpMcp(),
         .extensions = agentExtensions(state.host.cfg.minimalKernel()),
         .session_delete = host_target.is_wasm,
+        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
+        .session_status = !host_target.is_wasm,
         .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.
@@ -7757,6 +7867,7 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
     } else if (!host_target.is_wasm) {
         set.insert(.prompt_delivery);
     }
+    if (!host_target.is_wasm) set.setUnion(.initMany(&.{ .session_state, .list_changes }));
     return set;
 }
 

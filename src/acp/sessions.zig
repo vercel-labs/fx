@@ -661,6 +661,12 @@ fn writeNewSessionResponse(
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
     // The opener's list of clients follows its answer.
     server.releaseOpenerListHold(state, session);
+    {
+        // A new session is idle, and its state follows the answer that gives the client its id.
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try server.writeStateToOpenerLocked(session, &state.writer, state.extensions, alloc);
+    }
 
     try sendAvailableCommands(state, alloc, session_id, "[]");
 }
@@ -918,6 +924,8 @@ fn joinSession(
         try sendSessionInfoUpdate(joiner, session, alloc, false);
         try server.replayRunningCopy(joiner, alloc, session);
     }
+    // The current state, after the replay and before an open permission request and the answer.
+    try server.writeStateToOpenerLocked(session, joiner.writer, joiner.extensions, alloc);
     try server.offerOpenPermissionQuestion(session, joiner, alloc);
     errdefer server.dropOpenPermissionCopies(session, joiner.connection_id);
     if (!server.listMemberLocked(session, joiner)) {
@@ -1511,6 +1519,12 @@ fn writeLoadSessionResponse(
     defer alloc.free(answer);
     // A session this request opens lists its opener before the answer.
     server.releaseOpenerListHold(state, session);
+    {
+        // The current state comes after the replay and before the answer, so the client never holds an old one.
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try server.writeStateToOpenerLocked(session, &state.writer, state.extensions, alloc);
+    }
     try state.writer.writeResponse(alloc, msg.id, answer);
 }
 
@@ -1818,7 +1832,40 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
         });
     // No store lists as no sessions.
     const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+    // Watched before the read, so a change saved after the read is hinted.
+    if (state.extensions.contains(.list_changes)) {
+        const folder = if (params.cwd) |cwd| session_store_paths.normalizeWorkspaceRoot(cwd) else null;
+        try state.host.list_watchers.watch(state.host.alloc, state.connection_id, &state.writer, folder);
+    }
     return listV2Sessions(state, alloc, msg, v2_store, params);
+}
+
+/// `session/status`, in ACP's unstable schema: `open` when this process holds the session in memory,
+/// for any connection, and `saved` when only the store holds it, with the state for a client that
+/// lists `sh.fx/sessionState`. It changes nothing and doesn't attach this connection to the session.
+/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw orelse "null", .{}) catch
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    defer parsed.deinit();
+    const session_id = sessionId: {
+        if (parsed.value != .object) break :sessionId null;
+        const value = parsed.value.object.get("sessionId") orelse break :sessionId null;
+        break :sessionId if (value == .string) value.string else null;
+    } orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
+    if (server.openSessionState(state, session_id)) |session_state| {
+        if (!state.extensions.contains(.session_state)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"open\"}");
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"status\":\"open\",\"_meta\":{\"sh.fx/state\":");
+        try writeJsonStr(session_state.jsonString(), &out.writer);
+        try out.writer.writeAll("}}");
+        return state.writer.writeResponse(alloc, msg.id, out.written());
+    }
+    if (server.sessionsStore(state.host)) |store| {
+        if (store.holds(alloc, session_id)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"saved\"}");
+    }
+    return state.writer.writeError(alloc, msg.id, jsonrpc.sessionNotFound("Session not found", session_id));
 }
 
 /// Every v1 root of one listing, read once for all its pages. A connection keeps at most one.
@@ -1954,6 +2001,12 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"updatedAt\":");
             try writeJsonStr(iso, &out.writer);
         }
+        // A session this process holds gives its state; one that is only saved gives none.
+        if (state.extensions.contains(.session_state)) if (server.openSessionState(state, summary.id)) |session_state| {
+            try out.writer.writeAll(",\"_meta\":{\"sh.fx/state\":");
+            try writeJsonStr(session_state.jsonString(), &out.writer);
+            try out.writer.writeAll("}");
+        };
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");
