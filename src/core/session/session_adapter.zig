@@ -47,6 +47,7 @@ pub const validSessionId = sm.validId;
 const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const io_mod = @import("../shared/io.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
@@ -2750,6 +2751,7 @@ pub const Session = struct {
     /// token's written starts, with nothing streamed, is superseded rather
     /// than continued (`othersOpenTurn`, D98).
     pub fn commitTurn(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
+        holdUnfinishedEnd(turn);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.commitTurnLocked(turn, language, 0);
@@ -2767,6 +2769,7 @@ pub const Session = struct {
     /// (`othersOpenTurn`). Any other token commits the turn without
     /// captures (D98).
     pub fn commitTurnWithCaptures(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
+        holdUnfinishedEnd(turn);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const token = @backingInt(capture);
@@ -2777,6 +2780,18 @@ pub const Session = struct {
             self.clearCapturesOf(token);
             if (token == self.capture_turn) self.capture_turn = 0 else self.ended_turn = 0;
         }
+    }
+
+    /// Once a close saved the turns, a turn that did not complete never
+    /// ends: a cancel after the save, from a client's `session/cancel`, Esc,
+    /// or a stopped subagent, and a failure after it, such as an open that
+    /// walked away at its deadline, hold here until the closer ends fx. The
+    /// close left the turn open, and the next launch continues it
+    /// (`tests/tla/recovery/HeadlessClose.tla` CloseResumes,
+    /// NoStepAfterClose). A completed turn still commits. It holds before
+    /// the session's lock, which the close takes to mark the turn.
+    fn holdUnfinishedEnd(turn: types.HistoryTurn) void {
+        if (turn == .interrupted) close_latch.holdWhileClosing("turn_end");
     }
 
     /// `owner` is the capture token whose captures the turn takes, current
@@ -4308,6 +4323,9 @@ pub const Session = struct {
     /// held workspace captures go with it, and a continuation it was does not
     /// mark the next turn as one (D98).
     pub fn dropOpenTurn(self: *Session, reason: []const u8) !void {
+        // A failed turn that a host leaves out after a close's save would
+        // end the turn the close left open (`holdUnfinishedEnd`).
+        close_latch.holdWhileClosing("turn_drop");
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         try self.dropOpenTurnLocked(reason);
@@ -14694,6 +14712,52 @@ fn lineCount(manager: *sm.Manager, id: []const u8) !usize {
     var page = try manager.read(testing.allocator, id, .start, .forward, 1000);
     defer page.deinit();
     return page.entries.len;
+}
+
+test "once a close saved, a turn's cancelled end holds until fx ends, and a completed turn still commits" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPrompt(s, "before");
+    close_latch.close();
+    // `tests/tla/recovery/HeadlessClose.tla` Finish: a turn that completes
+    // after the save is saved as it is.
+    const before_completed = s.last_seq;
+    try commitPrompt(s, "completed after the save");
+    try testing.expect(s.last_seq > before_completed);
+
+    // LateEnd: a cancel after the save ends nothing.
+    const Cancelled = struct {
+        session: *Session,
+        failure: ?anyerror = null,
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.session.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("cancelled after the save") }, .terminal_reason = .cancelled } }, types.ConversationLanguage.default()) catch |err| {
+                self.failure = err;
+            };
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var cancelled = Cancelled{ .session = s };
+    const before_cancelled = s.last_seq;
+    const thread = try std.Thread.spawn(.{}, Cancelled.run, .{&cancelled});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const returned_while_closing = cancelled.returned.load(.seq_cst);
+    const seq_while_closing = s.last_seq;
+    // Ends the hold, as only a test can, so the commit goes on.
+    close_latch.resetForTest();
+    thread.join();
+    try testing.expect(!returned_while_closing);
+    try testing.expectEqual(before_cancelled, seq_while_closing);
+    try testing.expectEqual(@as(?anyerror, null), cancelled.failure);
 }
 
 test "fork points list every turn's prompt, an interrupted one included (D58)" {

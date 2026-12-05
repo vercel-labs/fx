@@ -154,6 +154,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         if (std_builtin.is_test) null else {};
 
     fn handle(_: std.posix.SIG) callconv(.c) void {
+        // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
+        // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+        if (closer.closeTaken()) return;
         // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
@@ -7873,6 +7876,23 @@ test "a headless ask run that ends after fx took a close signal waits for the cl
     thread.join();
     // The run neither ended fx nor gave the signals back.
     try std.testing.expect(held);
+}
+
+test "a SIGINT after fx took a close signal does not cancel the turn the close leaves open" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.handler(.TERM);
+    var scope = try headless_interrupt.Scope.install(true);
+    _ = std.c.raise(std.posix.SIG.INT);
+    const cancelled = headless_interrupt.cancel_requested.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the restore returns.
+    closer.resetForTest();
+    scope.deinit();
+    // `tests/tla/recovery/HeadlessClose.tla` Signal: once the closer took a
+    // close, a later signal changes nothing, so the turn stays open for the
+    // next launch (CloseResumes).
+    try std.testing.expect(!cancelled);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {

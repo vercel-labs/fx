@@ -144,7 +144,7 @@ pub fn closeOnHangup(turn_running: bool) void {
     }
     // SIGHUP is blocked in this thread: end at once, with the status it
     // gives, as a death by SIGHUP would.
-    std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
+    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
 }
 
 /// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
@@ -1581,6 +1581,9 @@ test "installed close handlers cover SIGINT as they cover SIGTERM" {
     var saved_int: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
     defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    // The install starts the closer and the uninstall claims the end of fx,
+    // so a later test starts from neither.
+    defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     defer uninstallAbnormalExitHandlers();
@@ -1595,6 +1598,7 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
     var saved_int: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
     defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    defer closer.resetForTest();
 
     installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
     uninstallAbnormalExitHandlers();
@@ -1684,6 +1688,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
 
     const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
     installAbnormalExitHandlers(null, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;
@@ -1763,6 +1768,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     defer std.posix.sigaction(std.posix.SIG.HUP, &saved_hup, null);
 
     const found = try io_mod.tcgetattr(pty.slave);
+    defer closer.resetForTest();
     installAbnormalExitHandlers(null, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;

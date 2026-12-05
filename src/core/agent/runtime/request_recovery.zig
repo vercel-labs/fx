@@ -40,6 +40,7 @@ const recovery = @import("../../recovery/recovery.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const close_latch = @import("../../shared/close_latch.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_deps = @import("deps.zig");
 
@@ -291,11 +292,12 @@ pub const RequestRecovery = struct {
     /// (`tests/tla/recovery/Resume.tla` NoFalseCrash). Main, its
     /// subagents and other instances can each have a request in flight.
     /// Waits at most `io_mod.close_wait_ms` for each lock. Returns how many records
-    /// were written. From here on every agent's turn holds at its next
-    /// request, send, or tool start (`holdWhileClosing`).
+    /// were written. It sets the close latch first: from then on every
+    /// agent's turn holds at its next request, hook, record, or tool start
+    /// (`close_latch`).
     pub fn closeActive() usize {
         const io = io_mod.getIo();
-        process_closing.store(true, .seq_cst);
+        close_latch.close();
         if (!io_mod.lockWithin(&registry_mutex, io_mod.close_wait_ms)) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
@@ -308,16 +310,6 @@ pub const RequestRecovery = struct {
             if (request.close()) written += 1;
         }
         return written;
-    }
-
-    /// Holds the calling turn once fx is closing. The closer ends the
-    /// process after its save, so outside tests the hold lasts until then,
-    /// and the records the close saved stay the last true state
-    /// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
-    pub fn holdWhileClosing() void {
-        if (!process_closing.load(.seq_cst)) return;
-        if (builtin.is_test) _ = held_turns_for_test.fetchAdd(1, .seq_cst);
-        while (process_closing.load(.seq_cst)) io_mod.sleep(close_hold_poll_ms * std.time.ns_per_ms);
     }
 
     /// Takes this request's lock for a reopen once fx is not closing, and
@@ -333,9 +325,9 @@ pub const RequestRecovery = struct {
         while (true) {
             if (builtin.is_test) _ = reopen_locks_for_test.fetchAdd(1, .seq_cst);
             self.mutex.lockUncancelable(io);
-            if (!process_closing.load(.seq_cst)) return;
+            if (!close_latch.isClosing()) return;
             self.mutex.unlock(io);
-            holdWhileClosing();
+            close_latch.holdWhileClosing("request_reopen");
         }
     }
 
@@ -343,8 +335,7 @@ pub const RequestRecovery = struct {
     /// that called `closeActive`.
     pub fn resetClosingForTest() void {
         if (comptime !builtin.is_test) @compileError("resetClosingForTest is test-only");
-        process_closing.store(false, .seq_cst);
-        held_turns_for_test.store(0, .seq_cst);
+        close_latch.resetForTest();
         reopen_locks_for_test.store(0, .seq_cst);
     }
 
@@ -358,7 +349,7 @@ pub const RequestRecovery = struct {
     /// Test-only: how many turns began to hold since the last reset.
     pub fn heldTurnsForTest() u32 {
         if (comptime !builtin.is_test) @compileError("heldTurnsForTest is test-only");
-        return held_turns_for_test.load(.seq_cst);
+        return close_latch.heldForTest();
     }
 
     /// Closes this request for `closeActive`. Returns whether its clean
@@ -1027,12 +1018,6 @@ pub const RequestRecovery = struct {
     }
 };
 
-/// How often a held turn looks at the latch again; only a test lifts it.
-const close_hold_poll_ms: u64 = 50;
-/// Set by `closeActive` and never cleared outside tests: fx is closing, and
-/// its closer ends the process.
-var process_closing = std.atomic.Value(bool).init(false);
-var held_turns_for_test = std.atomic.Value(u32).init(0);
 var reopen_locks_for_test = std.atomic.Value(u32).init(0);
 
 /// The requests `closeActive` closes: every running request that keeps a
@@ -1048,15 +1033,15 @@ fn register(request: *RequestRecovery) void {
         defer registry_mutex.unlock(io);
         // `closeActive` sets the latch before it takes this lock, so a
         // request either registers in time to be closed or sees the latch
-        // and holds before it writes a record or sends.
-        if (!process_closing.load(.seq_cst)) {
+        // and holds before it writes a record over the close's clean one.
+        if (!close_latch.isClosing()) {
             if (request.registered) return;
             registry.append(&request.registry_node);
             request.registered = true;
             return;
         }
     }
-    RequestRecovery.holdWhileClosing();
+    close_latch.holdWhileClosing("request_record");
 }
 
 /// Removes only `request`, so a request that ends never takes another

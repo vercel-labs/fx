@@ -93,6 +93,9 @@ class ShellScriptTests(unittest.TestCase):
                             names += list(sources)
                         elif isinstance(sources, str):
                             names.append(f"{sources}/plain.zig")
+                    # A scan's allowed places, a file or a folder.
+                    for place in getattr(rule, "allowed", ()):
+                        names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
