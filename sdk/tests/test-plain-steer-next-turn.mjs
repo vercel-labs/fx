@@ -7,7 +7,10 @@
 // a reply is taken), so the core tests cover that case.
 // A journaled session (`journal-cancel-now`) hands the steer back the same way: the journal holds it, and it runs next.
 // `cancel-later` cancels 300 ms after the steer, when its request already carries the steer: it must then run once, not twice.
-// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now|cancel-later|journal-cancel-now]
+// In withdraw-after-cancel mode the host takes the untaken steer back before
+// the next turn: withdraw_steer answers withdrawn, and no turn runs it
+// (sh-fx.md "Host steering").
+// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now|cancel-later|journal-cancel-now|withdraw-after-cancel,...]
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -99,9 +102,12 @@ async function scenario(mode) {
   const turn = agent.prompt("start work");
   let steer = null;
   let steerTwo = null;
+  let steerId = null;
   for await (const event of turn) {
     if (!steer && event.type === "text_delta" && event.delta === "before") {
-      steer = turn.steer(STEER).then(
+      const sent = turn.steer(STEER);
+      steerId = sent.id;
+      steer = sent.then(
         (value) => ({ outcome: "resolved", value }),
         (error) => ({ outcome: "rejected", message: error.message }),
       );
@@ -111,7 +117,7 @@ async function scenario(mode) {
           (error) => ({ outcome: "rejected", message: error.message }),
         );
       }
-      if (mode.endsWith("cancel-now")) turn.cancel();
+      if (mode.endsWith("cancel-now") || mode === "withdraw-after-cancel") turn.cancel();
       else if (mode.endsWith("cancel-later")) setTimeout(() => turn.cancel(), 300);
     }
   }
@@ -119,6 +125,7 @@ async function scenario(mode) {
   const steerOutcome = await steer;
   const secondOutcome = steerTwo ? await steerTwo : null;
   assert.ok(steer, `${mode}: the steer was never sent`);
+  const withdrawResult = mode === "withdraw-after-cancel" ? await turn.withdraw(steerId) : null;
 
   const next = agent.prompt("next please");
   let nextText = "";
@@ -134,12 +141,20 @@ async function scenario(mode) {
     firstStopReason: first.stopReason,
     steerOutcome: steerOutcome.outcome,
     steerMessage: steerOutcome.message ?? null,
+    withdrawResult,
     steerRequests,
     nextRequestHasSteer: lastBody.includes(STEER),
     requests: bodies.length,
   };
   console.log(JSON.stringify(report));
   assert.equal(steerOutcome.outcome, "resolved", `${mode}: the steer settles as accepted`);
+  if (mode === "withdraw-after-cancel") {
+    assert.equal(withdrawResult, "withdrawn", `${mode}: no turn took the steer, so the withdraw takes it back`);
+    assert.equal(steerRequests, 0, `${mode}: a model request carried the withdrawn steer`);
+    await agent.close();
+    server.close();
+    return;
+  }
   // A request carries the whole conversation, so a placed steer stays in the later ones as history: the next
   // request must hold it once, which is one copy when the steer runs once and none when it was lost.
   const copies = lastBody.split(STEER).length - 1;
@@ -156,7 +171,7 @@ async function scenario(mode) {
   server.close();
 }
 
-const modes = (process.argv[3] ?? "cancel-now").split(",");
+const modes = (process.argv[3] ?? "cancel-now,withdraw-after-cancel").split(",");
 for (const mode of modes) await scenario(mode);
 clearTimeout(watchdog);
 console.log(`${backend}: test-plain-steer-next-turn passed`);
