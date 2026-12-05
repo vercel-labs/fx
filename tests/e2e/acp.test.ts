@@ -27389,6 +27389,154 @@ test("ACP answers a step limit of one with max_turn_requests, and a turn that en
   expect(last.stopReasons).toEqual(["end_turn"]);
 }, 90000);
 
+/// Runs one prompt in an `fx acp` session that a client opens in the root's
+/// external folder, while fx runs in the root's workspace, against a gateway
+/// that serves `replies` in order. Returns the stop reason and every request
+/// body the gateway received.
+async function sessionInOtherFolder(root: ReturnType<typeof createIsolatedRoot>, replies: Response[], text: string) {
+  const gateway = startFakeGateway(replies);
+  const client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+  try {
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    sendPrompt(client, 10, text);
+    const { responses } = await readUntilResponses(client, [10]);
+    expect(client.stderr).toBe("");
+    return { stopReason: responses.get(10)!.result.stopReason, requests: gateway.requests.map(request => request.body) };
+  } finally {
+    await client.close();
+    gateway.stop();
+  }
+}
+
+// The TUI and `fx ask` read `max_agent_steps` from the folder they work in: its
+// `.fx.json` and the profile's entry for it. A session of `fx acp` works in the
+// folder its client names, so it reads the same two places for that folder.
+for (const [where, write] of [
+  ["its .fx.json", (root: ReturnType<typeof createIsolatedRoot>) => writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ max_agent_steps: 2 }))],
+  [
+    "the profile's entry for it",
+    (root: ReturnType<typeof createIsolatedRoot>) =>
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ workspaces: { [root.external]: { max_agent_steps: 2 } } })),
+  ],
+] as const) {
+  test(`ACP limits a session in another folder to the steps that ${where} sets`, async () => {
+    const root = createIsolatedRoot("fx-acp-folder-steps-");
+    try {
+      write(root);
+      const run = await sessionInOtherFolder(
+        root,
+        [fakeShellRun("folder_step_1", "echo one"), fakeShellRun("folder_step_2", "echo two"), fakeShellRun("folder_step_3", "echo three"), finalText("Done.")],
+        "Keep running commands.",
+      );
+      expect(run.stopReason).toBe("max_turn_requests");
+      expect(run.requests).toHaveLength(2);
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45000);
+}
+
+test("ACP cuts a tool result in a session in another folder to the size that folder's .fx.json sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-result-bytes-");
+  try {
+    writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
+    const run = await sessionInOtherFolder(
+      root,
+      [fakeShellRun("folder_long_output", "printf 'Z%.0s' $(seq 3000)"), finalText("Done.")],
+      "Print a long line.",
+    );
+    expect(run.stopReason).toBe("end_turn");
+    expect(run.requests).toHaveLength(2);
+    // Compared as booleans, so a failure does not print the whole request.
+    expect(run.requests[1]!.includes("Z".repeat(200))).toBe(true);
+    expect(run.requests[1]!.includes("Z".repeat(2000))).toBe(false);
+  } finally {
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP leaves the project context out of a session in another folder when that folder's .fx.json turns it off", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-context-");
+  try {
+    writeFileSync(join(root.external, "AGENTS.md"), "FOLDER_CONTEXT_MARKER_7Q2\n");
+    // The folder's instructions reach the model while its context is on.
+    const shown = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
+    expect(shown.requests[0]!.includes("FOLDER_CONTEXT_MARKER_7Q2")).toBe(true);
+
+    writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ context: false }));
+    const hidden = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
+    expect(hidden.stopReason).toBe("end_turn");
+    expect(hidden.requests[0]!.includes("FOLDER_CONTEXT_MARKER_7Q2")).toBe(false);
+  } finally {
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+/// Every file under `dir` and its bytes, by path relative to `dir`.
+function folderFiles(dir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+    const path = join(dir, name);
+    if (statSync(path).isFile()) files.set(name, readFileSync(path, "utf8"));
+  }
+  return files;
+}
+
+// The TUI, `fx ask` and `fx acp` started in a folder refuse to start when the
+// profile's entry for that folder does not parse. A session that a client
+// opens in that folder from another launch folder is refused too, and its
+// saved record does not change.
+for (const bad of [-1, "4"] as const) {
+  test(`ACP refuses a session in a folder whose profile entry sets max_agent_steps to ${JSON.stringify(bad)}`, async () => {
+    const root = createIsolatedRoot("fx-acp-folder-bad-entry-");
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    const gateway = startFakeGateway([finalText("Done.")]);
+    let client: AcpClient | undefined;
+    try {
+      writeFileSync(settingsPath, JSON.stringify({ max_agent_steps: 4 }));
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1 }, 1);
+      const created = await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2) as any;
+      expect(created.error).toBeUndefined();
+      const sessionId: string = created.result.sessionId;
+      sendPrompt(client, 10, "Hello.");
+      const { responses } = await readUntilResponses(client, [10]);
+      expect(responses.get(10)!.result.stopReason).toBe("end_turn");
+      await client.close();
+      client = undefined;
+      const savedDir = sessionDir(root.home, sessionId);
+      const saved = folderFiles(savedDir);
+      expect(saved.size).toBeGreaterThan(0);
+
+      writeFileSync(settingsPath, JSON.stringify({ max_agent_steps: 4, workspaces: { [root.external]: { max_agent_steps: bad } } }));
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+      expect(initialized.error).toBeUndefined();
+      const refused = [
+        await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2),
+        await client.request("session/load", { sessionId, cwd: root.external, mcpServers: [] }, 3),
+        await client.request("session/resume", { sessionId, cwd: root.external, mcpServers: [] }, 4),
+      ] as any[];
+      for (const answer of refused) {
+        expect(answer.result).toBeUndefined();
+        expect(answer.error).toEqual({ code: -32602, message: "Workspace settings for cwd could not be loaded" });
+      }
+      // The connection still opens a session in the launch folder.
+      const launch = await client.request("session/new", { mcpServers: [] }, 5) as any;
+      expect(launch.error).toBeUndefined();
+      expect(folderFiles(savedDir)).toEqual(saved);
+      expect(gateway.requests).toHaveLength(1);
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45000);
+}
+
 test("ACP answers a failed first request with refusal and leaves the prompt out of the next request", async () => {
   const run = await stepLimitedSession(
     2,
