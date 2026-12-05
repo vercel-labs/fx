@@ -607,9 +607,14 @@ fn writeNewSessionResponse(
 ) !void {
     setObserverHooks(session, observer_hooks);
     const session_id = session.session_id;
+    // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
+    const mode_id = server.liveSessionModeId(state.host, session);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     {
+        // Another client of the session may change its provider and model meanwhile.
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
         server.lockCatalog(state.host);
         defer server.unlockCatalog(state.host);
         try server.refreshModelCatalogForOptionsLocked(state, session);
@@ -617,7 +622,7 @@ fn writeNewSessionResponse(
         try writeJsonStr(session_id, &out.writer);
         try out.writer.writeAll(",\"configOptions\":[");
         if (comptime !host_target.is_wasm) {
-            try writeProviderConfigOption(&out.writer, session.provider, state.configured_providers.definitions);
+            try writeProviderConfigOption(&out.writer, session.provider, state.configuredProviders().definitions);
             try out.writer.writeAll(",");
         }
         try writeModelConfigOption(
@@ -629,7 +634,7 @@ fn writeNewSessionResponse(
         try writeModeConfigOption(
             &out.writer,
             state.host.cfg.mode_registry,
-            session.mode,
+            mode_id,
             state.extensions.contains(.permission_mode),
         );
         if (effortConfigState(state, session)) |config| {
@@ -646,7 +651,7 @@ fn writeNewSessionResponse(
         }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(session.mode, &out.writer);
+    try writeJsonStr(mode_id, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
@@ -1529,6 +1534,8 @@ fn buildSessionAnswer(
     session: *server.ActiveSessionState,
     folder: ?[]const u8,
 ) ![]u8 {
+    // Read before `settings_mutex` and the catalog lock, so the mode's lock is not taken under the catalog's.
+    const mode_id = server.liveSessionModeId(state.host, session);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     {
@@ -1541,7 +1548,7 @@ fn buildSessionAnswer(
         try server.refreshModelCatalogForOptionsLocked(state, session);
         try out.writer.writeAll("{\"configOptions\":[");
         if (comptime !host_target.is_wasm) {
-            try writeProviderConfigOption(&out.writer, session.provider, state.configured_providers.definitions);
+            try writeProviderConfigOption(&out.writer, session.provider, state.configuredProviders().definitions);
             try out.writer.writeAll(",");
         }
         try writeModelConfigOption(
@@ -1553,7 +1560,7 @@ fn buildSessionAnswer(
         try writeModeConfigOption(
             &out.writer,
             state.host.cfg.mode_registry,
-            session.mode,
+            mode_id,
             state.extensions.contains(.permission_mode),
         );
         if (effortConfigState(state, session)) |config| {
@@ -1570,7 +1577,7 @@ fn buildSessionAnswer(
         }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(session.mode, &out.writer);
+    try writeJsonStr(mode_id, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
@@ -2551,10 +2558,11 @@ fn sessionUsageUpdate(
     active: *server.ActiveSessionState,
     model: []const u8,
     provider: model_provider.ProviderId,
+    providers: provider_set.Set,
 ) !?[]u8 {
     const used = active.context_used.load(.acquire);
     if (used == 0) return null;
-    const provider_bundle = owner.host.cfg.provider_set.select(provider);
+    const provider_bundle = providers.select(provider);
     const capabilities = capabilities: {
         server.lockCatalog(owner.host);
         defer server.unlockCatalog(owner.host);
@@ -2569,18 +2577,19 @@ fn sessionUsageUpdate(
 }
 
 /// The turn's usage update, to every audience member. The turn passes its own
-/// model and provider (TurnSettings), so a session/set_config_option during the
-/// turn doesn't change which context window the update reports. The owner's
-/// catalog builds the bytes, and every member gets the same ones.
+/// model, provider and providers (TurnSettings), so a session/set_config_option
+/// during the turn doesn't change which context window the update reports. The
+/// owner's catalog builds the bytes, and every member gets the same ones.
 pub fn sendTurnSessionUsageUpdate(
     active: *server.ActiveSessionState,
     model: []const u8,
     provider: model_provider.ProviderId,
+    providers: provider_set.Set,
     alloc: Allocator,
 ) !void {
     const main_record = server.holdMain(active);
     defer main_record.drop();
-    const json = (try sessionUsageUpdate(alloc, main_record, active, model, provider)) orelse return;
+    const json = (try sessionUsageUpdate(alloc, main_record, active, model, provider, providers)) orelse return;
     defer alloc.free(json);
     try sendToAudience(active, alloc, json);
 }
@@ -2602,9 +2611,9 @@ pub const EffortConfigState = struct {
 /// Reasoning-effort selector state for a session, or null when its model
 /// advertises no effort options (matching the TUI, which hides
 /// the effort picker for those models).
-/// Call with `catalog_mutex` held.
+/// Call with the session's `settings_mutex` and `catalog_mutex` held.
 pub fn effortConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?EffortConfigState {
-    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const bundle = active.providerSet(state.host).select(active.provider);
     const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
@@ -2615,9 +2624,9 @@ pub fn effortConfigState(state: *server.ServerState, active: *const server.Activ
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
 /// is exposed only when the active model offers a Fast lane.
-/// Call with `catalog_mutex` held.
+/// Call with the session's `settings_mutex` and `catalog_mutex` held.
 pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?bool {
-    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const bundle = active.providerSet(state.host).select(active.provider);
     const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
@@ -2628,9 +2637,9 @@ pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveS
 
 /// Active-session ultrafast selector state. The option is exposed only where
 /// `model_capabilities.ultrafastSupported` allows Ultrafast.
-/// Call with `catalog_mutex` held.
+/// Call with the session's `settings_mutex` and `catalog_mutex` held.
 pub fn ultrafastConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?bool {
-    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const bundle = active.providerSet(state.host).select(active.provider);
     const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
@@ -5743,7 +5752,7 @@ test "a session's info, usage and config options reach each kind of client with 
         const session = server.firstSession(&state).?;
         session.context_used.store(4096, .release);
         try sendTurnSessionInfoUpdate(session, alloc, true);
-        try sendTurnSessionUsageUpdate(session, session.model, session.provider, alloc);
+        try sendTurnSessionUsageUpdate(session, session.model, session.provider, session.providerSet(state.host), alloc);
         try capture.sync(io_mod.getIo());
 
         var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-new.jsonl", .{});

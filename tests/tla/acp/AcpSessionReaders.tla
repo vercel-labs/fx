@@ -58,13 +58,25 @@
 (* and frees the turn before it clears the slot, a follower keeps no use   *)
 (* count, and a close frees the session without waiting for other readers. *)
 (* AcpSessionReadersToday.cfg checks that order. No fx path runs it now.   *)
+(*                                                                         *)
+(* The configured providers (src/acp/configured_providers.zig): each       *)
+(* connection has its own list, from its settings at initialize            *)
+(* (handleInitialize). The connection, the session and each turn hold a    *)
+(* list, and the last holder frees it (List.drop). The session holds its   *)
+(* opener's list from openSession, a provider change swaps it for the      *)
+(* changing connection's (commitActiveSessionProvider), and destroySession *)
+(* drops it. A turn holds the session's list from TurnSettings.capture to  *)
+(* its deinit. A list never changes once made. FreeAtConnEnd = TRUE is the *)
+(* planted bug: a connection frees its list when it ends, as fx did when   *)
+(* every session read the host's copy of the last connection's providers.  *)
 (***************************************************************************)
 EXTENDS Naturals
 
 CONSTANTS
     MaxTurns,   \* the turns the model runs, one after another
     MaxReq,     \* the requests each reader begins
-    Rules       \* TRUE: the design; FALSE: fx today
+    Rules,      \* TRUE: the design; FALSE: fx today
+    FreeAtConnEnd \* TRUE: the planted bug, a connection frees its provider list at its end
 
 Owner == "owner"
 Follower == "follower"
@@ -94,10 +106,17 @@ VARIABLES
     closeBegun, \* ghost: a close has started
     freed,      \* the session's storage has been freed
     joining,    \* design: a taken turn is being joined; claims and reaps wait
-    claimAfterClose \* ghost: a claim ran while closing was TRUE
+    claimAfterClose, \* ghost: a claim ran while closing was TRUE
+    connHolds,  \* per connection: it holds its own provider list (until it ends)
+    sessList,   \* the connection whose list the session holds, or "none"
+    turnList,   \* per turn: the connection whose list it holds, or "none"
+    lfreed,     \* per connection: its provider list has been freed
+    changes     \* the provider changes so far
 
 vars == <<slot, tcount, tstate, joins, tfreed, pc, kind, ptr, reqs, users,
           closing, registered, closeBegun, freed, joining, claimAfterClose>>
+lvars == <<connHolds, sessList, turnList, lfreed, changes>>
+allVars == <<vars, lvars>>
 
 \* The slot's status: none, claimed (spawn pending), spawned (running), or
 \* done (reapable). The design's claim, reap and deliver read it under the
@@ -124,6 +143,11 @@ Init ==
     /\ freed = FALSE
     /\ joining = FALSE
     /\ claimAfterClose = FALSE
+    /\ connHolds = [c \in Readers |-> TRUE]
+    /\ sessList = Owner
+    /\ turnList = [t \in Turns |-> "none"]
+    /\ lfreed = [c \in Readers |-> FALSE]
+    /\ changes = 0
 
 -----------------------------------------------------------------------------
 \* A reader begins a request. The owner's requests stop once its close begins,
@@ -574,21 +598,82 @@ WorkerEnd(t) ==
                    closing, registered, closeBegun, freed, joining, claimAfterClose>>
 
 -----------------------------------------------------------------------------
-Next ==
+\* The provider lists. No holder of list c is left (List.drop's last holder).
+Unheld(c, holds, session, turns) ==
+    /\ ~holds[c]
+    /\ session # c
+    /\ \A t \in Turns : turns[t] # c
+
+\* A connection ends (ServerState.deinit) and drops its list.
+ConnEnd(c) ==
+    /\ connHolds[c]
+    /\ connHolds' = [connHolds EXCEPT ![c] = FALSE]
+    /\ lfreed' = [lfreed EXCEPT ![c] = FreeAtConnEnd \/ Unheld(c, connHolds', sessList, turnList)]
+    /\ UNCHANGED <<sessList, turnList, changes>>
+
+\* A client of the session changes its provider to one of its own
+\* connection's (commitActiveSessionProvider): the session holds that list and
+\* drops the one it held.
+ChangeProvider(c) ==
+    /\ ~freed
+    /\ connHolds[c]
+    /\ sessList \notin {c, "none"}
+    /\ changes < 2
+    /\ changes' = changes + 1
+    /\ sessList' = c
+    /\ lfreed' = [lfreed EXCEPT ![sessList] = @ \/ Unheld(sessList, connHolds, c, turnList)]
+    /\ UNCHANGED <<connHolds, turnList>>
+
+\* The freed session drops its list (destroySession).
+SessionDrops ==
+    /\ freed
+    /\ sessList # "none"
+    /\ sessList' = "none"
+    /\ lfreed' = [lfreed EXCEPT ![sessList] = @ \/ Unheld(sessList, connHolds, "none", turnList)]
+    /\ UNCHANGED <<connHolds, turnList, changes>>
+
+\* A turn copies its session's settings under settings_mutex, and holds the
+\* session's list (TurnSettings.capture).
+TurnTakes(t) ==
+    /\ tstate[t] \in {"claimed", "spawned"}
+    /\ turnList[t] = "none"
+    /\ sessList # "none"
+    /\ turnList' = [turnList EXCEPT ![t] = sessList]
+    /\ UNCHANGED <<connHolds, sessList, lfreed, changes>>
+
+\* A turn that is over drops its list (TurnSettings.deinit).
+TurnDrops(t) ==
+    /\ turnList[t] # "none"
+    /\ tstate[t] \in {"joined", "unclaimed"}
+    /\ turnList' = [turnList EXCEPT ![t] = "none"]
+    /\ lfreed' = [lfreed EXCEPT ![turnList[t]] = @ \/ Unheld(turnList[t], connHolds, sessList, turnList')]
+    /\ UNCHANGED <<connHolds, sessList, changes>>
+
+ListStep ==
+    \/ \E c \in Readers : ConnEnd(c) \/ ChangeProvider(c)
+    \/ SessionDrops
+    \/ \E t \in Turns : TurnTakes(t) \/ TurnDrops(t)
+
+-----------------------------------------------------------------------------
+SessionNext ==
     \/ \E r \in Readers, k \in Requests : BeginRequest(r, k)
     \/ BeginClose
     \/ \E r \in Readers : ReaderStep(r)
     \/ CloseSteps
     \/ \E t \in Turns : WorkerEnd(t)
 
+Next ==
+    \/ SessionNext /\ UNCHANGED lvars
+    \/ ListStep /\ UNCHANGED vars
+
 \* Weak fairness: a started close moves on, every thread ends, and every step
 \* of a reader that is under way is taken.
 Spec ==
     /\ Init
-    /\ [][Next]_vars
-    /\ WF_vars(CloseSteps)
-    /\ \A t \in Turns : WF_vars(WorkerEnd(t))
-    /\ \A r \in Readers : WF_vars(ReaderStep(r))
+    /\ [][Next]_allVars
+    /\ WF_allVars(CloseSteps /\ UNCHANGED lvars)
+    /\ \A t \in Turns : WF_allVars(WorkerEnd(t) /\ UNCHANGED lvars)
+    /\ \A r \in Readers : WF_allVars(ReaderStep(r) /\ UNCHANGED lvars)
 
 -----------------------------------------------------------------------------
 \* Forbids a variable outside its type.
@@ -609,6 +694,11 @@ TypeOK ==
     /\ freed \in BOOLEAN
     /\ joining \in BOOLEAN
     /\ claimAfterClose \in BOOLEAN
+    /\ connHolds \in [Readers -> BOOLEAN]
+    /\ sessList \in Readers \cup {"none"}
+    /\ turnList \in [Turns -> Readers \cup {"none"}]
+    /\ lfreed \in [Readers -> BOOLEAN]
+    /\ changes \in 0..2
 
 \* Forbids two turns alive at once. A turn is alive from its spawn until its join.
 \* The worker sends its last answers after it sets reapable (server.zig 3761,
@@ -646,5 +736,16 @@ RunningTurnStaysInSlot ==
 
 \* A started close reaches the freed session.
 CloseFinishes == closeBegun ~> freed
+
+\* Forbids a freed provider list that a connection, the live session or a turn
+\* still holds: a list is freed only when none of them holds it.
+NoProviderListReadAfterFree ==
+    /\ \A c \in Readers : connHolds[c] => ~lfreed[c]
+    /\ (~freed /\ sessList # "none") => ~lfreed[sessList]
+    /\ \A t \in Turns : (turnList[t] # "none") => ~lfreed[turnList[t]]
+
+\* Forbids a list left unfreed once no holder is left.
+NoProviderListLeak ==
+    \A c \in Readers : Unheld(c, connHolds, sessList, turnList) => lfreed[c]
 
 =============================================================================

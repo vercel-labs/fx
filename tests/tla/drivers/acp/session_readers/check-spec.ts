@@ -184,7 +184,7 @@ const MUTANTS: Mutant[] = [
   },
 ];
 
-const MC_CONSTANTS = ["    MaxTurns = 2", "    MaxReq = 2", "    Rules = TRUE"];
+const MC_CONSTANTS = ["    MaxTurns = 2", "    MaxReq = 2", "    Rules = TRUE", "    FreeAtConnEnd = FALSE"];
 
 /// The config that checks one planted bug alone: the invariants it names.
 function targetCfg(names: string[]): string {
