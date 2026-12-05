@@ -7934,6 +7934,11 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     // The first load's gateway answer must not replace the switched provider's catalog.
     const installed = fixture.host.capability_resolver.catalogEntries() orelse return error.StaleLoadOverwroteSwitchedCatalog;
     if (!std.mem.eql(u8, installed[0].id, "openai/fresh")) return error.StaleLoadOverwroteSwitchedCatalog;
+    // The switch's own answer lists the new provider's models, not the gated load's.
+    if (std.mem.indexOf(u8, reply.buf.items, "openai/fresh") == null) {
+        std.debug.print("switch reply: {s}\n", .{reply.buf.items});
+        return error.SwitchAnswerMissingNewModels;
+    }
 }
 
 test "a provider switch that fetches its catalog does not hold its session's settings through the fetch" {
