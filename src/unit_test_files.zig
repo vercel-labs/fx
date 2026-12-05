@@ -440,6 +440,7 @@ test {
     _ = @import("host/tools/file_mutation.zig");
     _ = @import("host/tools/file_mutation_execution.zig");
     _ = @import("host/tools/host_tool_runtime.zig");
+    _ = @import("host/tools/target_failure_pins.zig");
     _ = @import("host/tools/tool_admission.zig");
     _ = @import("host/tools/tool_runtime.zig");
     _ = @import("host/tools/web_fetch_content_contract.zig");

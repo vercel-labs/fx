@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
-const command_admission = @import("../../../permissions/permissions.zig").command_admission;
+pub const command_admission = @import("../../../permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../../../core/terminal/shell_snapshot.zig");
 const review_verdict = @import("../../../permissions/permissions.zig").review_verdict;
-const review_contract = @import("../review_contract.zig");
+pub const review_contract = @import("../review_contract.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../../route_recovery_status.zig");
 const cache_warmer = @import("../cache_warmer.zig");
@@ -47,7 +47,7 @@ const runtime_lifecycle = @import("../lifecycle.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_request_recovery = @import("../request_recovery.zig");
-const runtime_tool_contracts = @import("../tool_contracts.zig");
+pub const runtime_tool_contracts = @import("../tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
