@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts import zig_text
+from scripts import child_process, zig_text
 from scripts.zig_imports import string_value
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -93,7 +93,7 @@ READ_SECONDS = 300
 def zig_run(command: list[str], seconds: int, **options: object) -> subprocess.CompletedProcess[bytes]:
     """`command` run to its end, or FactsError when it takes more than `seconds`."""
     try:
-        return subprocess.run(command, capture_output=True, timeout=seconds, **options)
+        return child_process.run(command, timeout_s=seconds, **options)
     except subprocess.TimeoutExpired:
         raise FactsError(f"{' '.join(command[:2])} did not finish in {seconds} s") from None
 
@@ -171,7 +171,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
         listing.write_bytes(b"".join(os.fsencode(name) + b"\0" for name in names))
         command = [str(program), str(root), str(listing), str(output)] + (["--code"] if code else [])
         try:
-            result = subprocess.run(command, capture_output=True, timeout=READ_SECONDS)
+            result = child_process.run(command, timeout_s=READ_SECONDS)
         except subprocess.TimeoutExpired:
             raise FactsError(f"{SOURCE.name} did not finish in {READ_SECONDS} s") from None
         if result.returncode != 0:
