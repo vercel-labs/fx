@@ -55,11 +55,12 @@
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
 # and accepted-input models in tests/tla/session/, and drives a built fx along
-# them, which takes a few minutes. It also checks the storage socket model,
+# them, which takes a few minutes. The TLA+ storage socket model and driver
+# job reads the same output: it checks the storage socket model,
 # tests/tla/session_manager/StorageSocket.tla with its planted bugs, and runs
 # the real session format over each planted storage defect
 # (tests/tla/drivers/session_manager/storage-socket.test.ts). A pull request
-# runs it only when it touches src/libfx/session_manager/,
+# runs them only when it touches src/libfx/session_manager/,
 # src/core/session_storage/, that model and its check.sh, that driver and its
 # lab,
 # src/core/subagent/, src/core/session/, src/core/agent/worker_runtime.zig,
