@@ -12155,10 +12155,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
-        std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
-        return err;
-    };
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = blk: {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12240,13 +12237,6 @@ const AnsweringReviewer = struct {
         return result.body;
     }
 
-    fn waitUntilHostQuiet(parent_host: *subagent_tool_host.Runtime) !void {
-        parent_host.waitQuiet(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
-            std.debug.print("the parent's subagent host did not go quiet in time\n", .{});
-            return err;
-        };
-    }
-
     fn id(arena: Allocator, parent_host: *subagent_tool_host.Runtime) ![]const u8 {
         var lock = parent_host.managed.state_store.acquireLock();
         defer lock.release();
@@ -12267,7 +12257,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
 
     var app = App{ .alloc = alloc };
@@ -12300,7 +12290,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
 
     parent_host.endUserWork(child_id, work_id, .completed, "");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
 }
 
@@ -12326,7 +12316,7 @@ test "a message to a persistent subagent not opened in this process is refused w
     });
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
     const child_id = try AnsweringReviewer.id(arena, parent_host);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 
@@ -12336,12 +12326,12 @@ test "a message to a persistent subagent not opened in this process is refused w
     const refused = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
     try std.testing.expect(!parent_host.hasWaitingMessage(child_id));
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
 
     App.AgentsAppRuntime.cancelYields(&app);
     const admitted = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-3");
     try std.testing.expect(std.mem.find(u8, admitted, "child_restarting") == null);
-    try AnsweringReviewer.waitUntilHostQuiet(parent_host);
+    try subagent_tool_host.waitUntilQuiet(parent_host);
 }
 
 test "the hand-off wait waits for a report that can still join the turn, up to its bound" {
