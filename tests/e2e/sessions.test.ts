@@ -6577,6 +6577,75 @@ test("fx session <id>/<agent> reads a subagent by the name its parent gave it", 
   }
 }, TIMEOUT * 3);
 
+/// What the shell call `call` printed, from the request that carries its result.
+function shellOutput(bodies: string[], call: string): string | undefined {
+  for (const body of bodies) {
+    for (const message of JSON.parse(body).prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (part.toolCallId === call) return JSON.parse(part.output.value).output_delta;
+      }
+    }
+  }
+  return undefined;
+}
+
+test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
+  const fixture = createFixture("fx-v2-current-");
+  // Main's command and then its subagent's each read their own session.
+  const readCurrent = (call: string) =>
+    fakeGatewayToolCall(call, "shell", { request: { action: "run", command: `"${FX_BIN}" session current --json` } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) return body.includes('"reviewer-current"') ? fakeGatewayFinalText("REVIEWER_READ") : readCurrent("reviewer-current");
+    if (isReportTurn(body)) return fakeGatewayFinalText("REPORT_SEEN");
+    if (body.includes('"main-message"')) return fakeGatewayFinalText("MAIN_SENT");
+    if (body.includes('"main-current"')) {
+      return fakeGatewayToolCall("main-message", "subagent", { request: { action: "message", agent: "reviewer", message: "Read your own session." } });
+    }
+    return readCurrent("main-current");
+  }, { classifierDecision: "clear" });
+  try {
+    const asked = await ask(fixture, gateway, ["Read this session, then delegate."]);
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const childId: string = childLines(fixture.home, id)[0].child;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+
+    const mainRead = shellOutput(bodies, "main-current");
+    expect(mainRead).toBeDefined();
+    expect(JSON.parse(mainRead!)).toMatchObject({ kind: "session_detail", id });
+    const reviewerRead = shellOutput(bodies, "reviewer-current");
+    expect(reviewerRead).toBeDefined();
+    expect(JSON.parse(reviewerRead!)).toMatchObject({ kind: "session_detail", id: childId, address: `${id}/reviewer` });
+
+    // The same variables set by hand name the same sessions.
+    const byHand = (extra: Record<string, string>) =>
+      runFx(["session", "current", "--json"], { cwd: fixture.workspace, env: { ...env(fixture, gateway), ...extra }, timeoutMs: TIMEOUT });
+    const chat = await byHand({ FX_SESSION_ID: id });
+    expect(chat.code).toBe(0);
+    expect(JSON.parse(chat.stdout)).toMatchObject({ kind: "session_detail", id });
+    const reviewer = await byHand({ FX_SESSION_ID: id, FX_AGENT: "reviewer" });
+    expect(reviewer.code).toBe(0);
+    expect(JSON.parse(reviewer.stdout)).toMatchObject({ id: childId, address: `${id}/reviewer` });
+
+    // Outside fx, no variable names a session.
+    const message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";
+    const outside = await command(fixture, gateway, ["session", "current", "--json"]);
+    expect(outside.code).toBe(1);
+    expect(JSON.parse(outside.stdout)).toMatchObject({ kind: "session", code: "NotInFxSession", error: message });
+    const outsideText = await command(fixture, gateway, ["session", "current"]);
+    expect(outsideText.code).toBe(1);
+    expect(outsideText.stderr).toBe(`fx session: ${message}\n`);
+    // `last` keeps its meaning.
+    const last = await command(fixture, gateway, ["session", "last", "--json"]);
+    expect(last.code).toBe(0);
+    expect(JSON.parse(last.stdout).id).toBe(id);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";
   // The reviewer's line as fx wrote it, and with the user's request and its
