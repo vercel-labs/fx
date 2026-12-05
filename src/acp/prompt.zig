@@ -9658,6 +9658,92 @@ test "three clients of a session get the same bytes for a tool card, and only th
     ++ "\n", owner);
 }
 
+// Pins where a `shell` call saved its whole output: only the client that
+// lists `sh.fx/toolPresentation` gets, in the card's outcome, the saved
+// output's name in the session's store, the same name as
+// `sh.fx/commandResult`'s `outputFile`, and its size, so a reader can check
+// the file as fx's terminal does (`command_replay_store.Reader`). A call
+// whose output fx could not save names none (R-S14c2-draw G2).
+test "three clients of a session get the same bytes for a shell call's end, and only the client that lists sh.fx/toolPresentation gets where its output was saved" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const replays = [_]types.CommandOutputReplay{ .{ .available = .{ .handle = "fx-command-replay-0123abcd-4567.bin", .framed_bytes = 64 } }, .unavailable };
+    for (replays, [_][]const u8{ "call_1", "call_2" }) |replay, call_id| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = call_id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"make\"}",
+            .target = "make",
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = call_id },
+            .outcome = .{ .kind = .completed, .summary = "Ran make" },
+            .result_memory = .{ .command_output_replay = replay },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"make"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","outputFile":"fx-command-replay-0123abcd-4567.bin","outputFramedBytes":64}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"make"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+    ++ "\n", owner);
+}
+
 // Pins the bytes each client of a shared session gets while a call streams
 // and runs: a provisional card for a row that streams, the facts that name
 // its target, the authoritative card that replaces it, a web fetch's
