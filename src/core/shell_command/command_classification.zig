@@ -373,13 +373,13 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     return if (segment.len > 0) segment else last_segment;
 }
 
-pub fn skip_whitespace(input: []const u8, start: usize) usize {
+fn skip_whitespace(input: []const u8, start: usize) usize {
     var cursor = start;
     while (cursor < input.len and is_whitespace(input[cursor])) : (cursor += 1) {}
     return cursor;
 }
 
-pub fn next_token(input: []const u8, start: usize) ?Token {
+fn next_token(input: []const u8, start: usize) ?Token {
     const token_start = skip_whitespace(input, start);
     if (token_start >= input.len) return null;
     var token_end = token_start;

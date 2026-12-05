@@ -5108,12 +5108,14 @@ tmuxTest(
         },
       }),
     );
-    const trustRes = await runFx(["hook", "trust", "model-waiter"], {
+    // The person trusts the folder, which turns on its one hook.
+    const trustRes = await runFx(["hook", "trust", "--json"], {
       cwd: workspace,
       env: { HOME: home, AI_AGENT: undefined },
       timeoutMs: TIMEOUT,
     });
     expect(trustRes.code).toBe(0);
+    expect(JSON.parse(trustRes.stdout).trusted).toEqual(["model-waiter"]);
 
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
@@ -5247,10 +5249,10 @@ async function startRefusedCards(
   mkdirSync(join(workspace, ".fx"), { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
   writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
-  for (const id of ids) {
-    const trusted = await runFx(["hook", "trust", id], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
-    expect(trusted.code).toBe(0);
-  }
+  // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
+  const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+  expect(trusted.code).toBe(0);
+  expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   const tracePath = join(home, "trace.log");
@@ -5504,8 +5506,10 @@ tmuxTest(
         },
       }),
     );
-    const trusted = await runFx(["hook", "trust", "first-close-post"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    // The person trusts the folder, which turns on its one hook.
+    const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
     expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(["first-close-post"]);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     const tracePath = join(home, "trace.log");
@@ -13300,12 +13304,13 @@ tmuxTest("/login opens on a saved team past the first 128 teams and keeps it on 
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
-/** `fx teams` on a saved team that AI Gateway answers 503 for. */
-async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
+/** `fx teams` on a saved team that AI Gateway answers `status` (503 by
+ * default) for. */
+async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503) {
   home = mkdtempSync(join(tmpdir(), "fx-cli-teams-busy-"));
   gateway = startFakeGateway([], {
     models: (request) => new URL(request.url).searchParams.get("teamId") === "team_busy"
-      ? new Response("unavailable", { status: 503 })
+      ? new Response("unavailable", { status })
       : [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
   });
   oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
@@ -13338,8 +13343,9 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
     timeoutMs: TIMEOUT,
   });
   // The pick's own check keeps the HTTP status in the trace.
-  const traced = readFileSync(tracePath, "utf8").includes("team catalog failed category=gateway_unavailable http_status=503");
-  return { result, authPath, beforeAuth, settingsPath, traced };
+  const trace = readFileSync(tracePath, "utf8");
+  const traced = trace.includes("team catalog failed category=gateway_unavailable http_status=503");
+  return { result, authPath, beforeAuth, settingsPath, traced, trace };
 }
 
 test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
@@ -13351,6 +13357,16 @@ test("fx teams switches to a team AI Gateway is only busy for, with a warning", 
   expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
   expect(savedTeamId(authPath)).toBe("team_busy");
   expect(savedCredentialSource(home!)).toBe("fx_login");
+}, 60_000);
+
+test("fx teams writes the list check's refusal to FX_TRACE_LOG", async () => {
+  const { result, authPath, trace } = await runTeamsOnBusyTeam("gateway", 403);
+  // The list refuses the saved team, so Enter takes the team AI Gateway serves.
+  expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(result.stdout).toContain("Busy Team (busy-team) (no access");
+  expect(savedTeamId(authPath)).toBe("team_ok");
+  // The row names the team by its place in the list, never by its id or name.
+  expect(trace).toContain("team check team=1 outcome=refused reason=no_access http_status=403 tries=1");
 }, 60_000);
 
 test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
