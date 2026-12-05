@@ -301,6 +301,16 @@ class Llvm:
         self.AddAttr = f("LLVMAddAttributeAtIndex", None, P, C.c_uint, P)
         self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
+        self.GetStringAttrAt = f("LLVMGetStringAttributeAtIndex", P, P, C.c_uint, C.c_char_p, C.c_uint)
+        self.GetMDKindID = f("LLVMGetMDKindIDInContext", C.c_uint, P, C.c_char_p, C.c_uint)
+        self.GlobalCopyAllMetadata = f("LLVMGlobalCopyAllMetadata", P, P, C.POINTER(C.c_size_t))
+        self.DisposeValueMetadataEntries = f("LLVMDisposeValueMetadataEntries", None, P)
+        self.MDEntryKind = f("LLVMValueMetadataEntriesGetKind", C.c_uint, P, C.c_uint)
+        self.MDEntryMD = f("LLVMValueMetadataEntriesGetMetadata", P, P, C.c_uint)
+        self.MDAsValue = f("LLVMMetadataAsValue", P, P, P)
+        self.MDNumOperands = f("LLVMGetMDNodeNumOperands", C.c_uint, P)
+        self.MDOperands = f("LLVMGetMDNodeOperands", None, P, C.POINTER(P))
+        self.GetMDString = f("LLVMGetMDString", C.c_char_p, P, C.POINTER(C.c_uint))
         self.CallSiteEnumAttr = f("LLVMGetCallSiteEnumAttribute", P, P, C.c_uint, C.c_uint)
         self.EnumAttrValue = f("LLVMGetEnumAttributeValue", C.c_ulonglong, P)
         self.FirstBlock = f("LLVMGetFirstBasicBlock", P, P)
@@ -814,23 +824,61 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
     return blob, offsets
 
 
-def _cold_direct_functions(llvm: Llvm, value, minsize: int, depth: int = 0) -> frozenset | None:
-    """Returns the set of `minsize` functions referencing `value` when every
-    transitive user is an instruction in a `minsize` function, or `None` if
-    any hot function, global initializer, or deep constant expression uses it."""
+def _function_entry_count(llvm: Llvm, ctx, fn, prof_kind: int) -> int | None:
+    """Returns `fn`'s PGO `function_entry_count` from `!prof` metadata if
+    present, else `None`."""
+    count = C.c_size_t()
+    entries = llvm.GlobalCopyAllMetadata(fn, C.byref(count))
+    if not entries:
+        return None
+    try:
+        for i in range(count.value):
+            if llvm.MDEntryKind(entries, i) == prof_kind:
+                md_val = llvm.MDAsValue(ctx, llvm.MDEntryMD(entries, i))
+                nops = llvm.MDNumOperands(md_val)
+                if nops >= 2:
+                    ops = (P * nops)()
+                    llvm.MDOperands(md_val, ops)
+                    slen = C.c_uint()
+                    tag = llvm.GetMDString(ops[0], C.byref(slen))
+                    if tag == b"function_entry_count" and llvm.IsAConstantInt(ops[1]):
+                        return int(llvm.ConstZExt(ops[1]))
+    finally:
+        llvm.DisposeValueMetadataEntries(entries)
+    return None
+
+
+def _is_strictly_cold_for_overlay(llvm: Llvm, ctx, fn, minsize: int, prof_kind: int) -> bool:
+    """True only when `fn` is `minsize`, not marked `"nooutline"` (startup
+    functions), and has zero PGO entry count whenever `!prof` metadata exists."""
+    if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize):
+        return False
+    if llvm.GetStringAttrAt(fn, FUNCTION_INDEX, b"nooutline", 9):
+        return False
+    entry_count = _function_entry_count(llvm, ctx, fn, prof_kind)
+    return entry_count is None or entry_count == 0
+
+
+def _cold_direct_functions(
+    llvm: Llvm, ctx, value, minsize: int, prof_kind: int, depth: int = 0
+) -> frozenset | None:
+    """Returns the set of strictly cold functions referencing `value` when every
+    transitive user is an instruction in a strictly cold function, or `None` if
+    any hot, startup (`nooutline`), nonzero-profile-count function, global
+    initializer, or deep constant expression uses it."""
     funcs = set()
     use = llvm.FirstUse(value)
     while use:
         user = llvm.GetUser(use)
         if llvm.IsAInstruction(user):
             fn = llvm.BlockParent(llvm.InstParent(user))
-            if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize):
+            if not _is_strictly_cold_for_overlay(llvm, ctx, fn, minsize, prof_kind):
                 return None
             funcs.add(fn)
         elif llvm.IsAGlobalValue(user) or depth >= 4:
             return None
         elif llvm.IsConstant(user):
-            nested = _cold_direct_functions(llvm, user, minsize, depth + 1)
+            nested = _cold_direct_functions(llvm, ctx, user, minsize, prof_kind, depth + 1)
             if nested is None:
                 return None
             funcs.update(nested)
@@ -995,8 +1043,9 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
         inflate = _find_inflate_once(llvm, ctx, mod)
         best = None
         if inflate is not None:
+            prof_kind = llvm.GetMDKindID(ctx, b"prof", 4)
             cold_funcs_by_glob = {
-                m[5]: _cold_direct_functions(llvm, m[5], minsize)
+                m[5]: _cold_direct_functions(llvm, ctx, m[5], minsize, prof_kind)
                 for m in members
             }
             best_cost = len(base_blob)

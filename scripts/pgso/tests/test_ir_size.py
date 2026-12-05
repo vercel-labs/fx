@@ -2579,6 +2579,41 @@ class CompressPgsoBlobsTests(LlvmCase):
         table_body = cleaned.split("define ptr @table_reader()")[1].split("}")[0]
         self.assertNotIn("pgso.ensure_overlaid", table_body)
 
+    def test_overlay_constants_never_injects_ensure_into_nooutline_or_nonzero_prof_functions(self) -> None:
+        cold_bytes = "i8 42, " + ", ".join(["i8 0"] * 1023)
+        startup_bytes = "i8 13, " + ", ".join(["i8 0"] * 1023)
+        trained_bytes = "i8 17, " + ", ".join(["i8 0"] * 1023)
+        ir = (
+            self.INFLATE_DEF
+            + f"@zero_cold = internal unnamed_addr constant [1024 x i8] [{cold_bytes}], align 8\n"
+            + f"@startup_const = internal unnamed_addr constant [1024 x i8] [{startup_bytes}], align 8\n"
+            + f"@trained_const = internal unnamed_addr constant [1024 x i8] [{trained_bytes}], align 8\n"
+            + "define i8 @zero_reader() minsize !prof !0 {\n"
+            + "  %v = load i8, ptr @zero_cold, align 1\n"
+            + "  ret i8 %v\n"
+            + "}\n"
+            + 'define i8 @startup_reader() minsize "nooutline" !prof !0 {\n'
+            + "  %v = load i8, ptr @startup_const, align 1\n"
+            + "  ret i8 %v\n"
+            + "}\n"
+            + "define i8 @trained_reader() minsize !prof !1 {\n"
+            + "  %v = load i8, ptr @trained_const, align 1\n"
+            + "  ret i8 %v\n"
+            + "}\n"
+            + '!0 = !{!"function_entry_count", i64 0}\n'
+            + '!1 = !{!"function_entry_count", i64 1}\n'
+        )
+        source = self.assemble("overlay_startup_guard", ir)
+        result, output = self.run_pass("overlay-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary.get("compressed_members"), summary)
+        self.assertEqual(1, summary.get("ensure_call_sites"), summary)
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("call preserve_mostcc void @pgso.ensure_overlaid()", cleaned.split("define i8 @zero_reader()")[1].split("}")[0])
+        self.assertNotIn("pgso.ensure_overlaid", cleaned.split("define i8 @startup_reader()")[1].split("}")[0])
+        self.assertNotIn("pgso.ensure_overlaid", cleaned.split("define i8 @trained_reader()")[1].split("}")[0])
+
     def test_zig_export_alias_for_inflate_once_is_resolved_and_internalized(self) -> None:
         alias_def = (
             "@__pgso_inflate_once = alias void (ptr, ptr, i64, ptr, i64), ptr @core.shared.pgso_inflate.__pgso_inflate_once\n"
