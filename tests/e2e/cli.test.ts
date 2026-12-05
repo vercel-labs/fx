@@ -963,6 +963,7 @@ describe("cli: closed terminal", () => {
     "flags = sys.argv[1].split('+')[1:]",
     "ctty = 'ctty' in flags",
     "devnull_stdin = 'devnull_stdin' in flags",
+    "close_on_stdin = 'close_on_stdin' in flags",
     "mode = sys.argv[1].split('+')[0]",
     "fx_bin = sys.argv[2]",
     "cwd = sys.argv[3]",
@@ -1028,7 +1029,11 @@ describe("cli: closed terminal", () => {
     "    sent_6n = False",
     "    deadline = time.monotonic() + 8.0",
     "    while time.monotonic() < deadline:",
-    "        r, _, _ = select.select([watch_fd], [], [], 0.1)",
+    "        r, _, _ = select.select([watch_fd] + ([0] if close_on_stdin else []), [], [], 0.1)",
+    "        if close_on_stdin and 0 in r:",
+    "            # The test asked to close the terminal now.",
+    "            os.close(master)",
+    "            break",
     "        if r:",
     "            try: chunk = os.read(watch_fd, 4096)",
     "            except OSError: break",
@@ -1083,6 +1088,8 @@ describe("cli: closed terminal", () => {
     controllingTerminal?: boolean;
     /** Gives fx /dev/null as stdin, so only stdout is the terminal that hangs up. */
     stdinDevNull?: boolean;
+    /** Closes the terminal when this settles, instead of at a needle or the 8 s deadline. */
+    closeWhen?: Promise<unknown>;
   }): Promise<{ status: number; stderr: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-pty-")));
     const stderrPath = join(root, "stderr.log");
@@ -1099,6 +1106,7 @@ describe("cli: closed terminal", () => {
           opts.mode,
           ...(opts.controllingTerminal ? ["ctty"] : []),
           ...(opts.stdinDevNull ? ["devnull_stdin"] : []),
+          ...(opts.closeWhen ? ["close_on_stdin"] : []),
         ].join("+"),
         FX_BIN,
         opts.cwd,
@@ -1106,8 +1114,15 @@ describe("cli: closed terminal", () => {
         opts.needle ?? "",
         ...opts.argv,
       ],
-      { cwd: opts.cwd, env, stdout: "pipe", stderr: "pipe" },
+      { cwd: opts.cwd, env, ...(opts.closeWhen ? { stdin: "pipe" as const } : {}), stdout: "pipe", stderr: "pipe" },
     );
+    if (opts.closeWhen) {
+      const helperInput = proc.stdin as Bun.FileSink;
+      opts.closeWhen.then(() => {
+        helperInput.write("close\n");
+        helperInput.flush();
+      }, () => {});
+    }
     const lines: string[] = [];
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
@@ -1705,6 +1720,242 @@ describe("cli: closed terminal", () => {
         expect(after).toEqual(before);
       } finally {
         release();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /** A promise and the call that settles it, so a fake can tell the test a request arrived. */
+  function settleable(): { promise: Promise<void>; settle: () => void } {
+    let settle!: () => void;
+    const promise = new Promise<void>((resolve) => { settle = resolve; });
+    return { promise, settle };
+  }
+
+  /**
+   * Runs `fx <argv>` on a terminal with an fx login that expired, holds the
+   * refresh's first request, closes the terminal, and expects a quiet 129
+   * with no later request and no change to the profile.
+   */
+  async function expectQuietExitWhileLoginRefreshHangs(argv: string[]): Promise<void> {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-pty-refresh-hangup-")));
+    const held = settleable();
+    const discoveryAsked = settleable();
+    const paths: string[] = [];
+    const vercel = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        if (path === "/.well-known/openid-configuration") {
+          // The refresh's first request waits while the terminal closes.
+          discoveryAsked.settle();
+          await held.promise;
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const base = `http://127.0.0.1:${vercel.port}`;
+    try {
+      writeSeededFxAuth(home, "team_old", base, Date.now() - 60_000);
+      const before = profileFiles(home);
+      const run = runInPty({
+        mode: "wait_needle",
+        argv,
+        cwd: home,
+        needle: "NEVER-PRINTED",
+        stdinDevNull: true,
+        closeWhen: discoveryAsked.promise,
+        env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+      });
+      const first = await Promise.race([discoveryAsked.promise.then(() => "refresh"), run.then(() => "exit")]);
+      expect(first).toBe("refresh");
+      expect(await run).toEqual({ status: 129, stderr: "" });
+      // Nothing after the hang-up: no token request and no list or lookup.
+      expect(paths).toEqual(["/.well-known/openid-configuration"]);
+      const { "auth.lock": _lock, ...after } = profileFiles(home);
+      expect(after).toEqual(before);
+    } finally {
+      held.settle();
+      vercel.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx models whose terminal closes while its login refresh hangs exits 129 quietly",
+    () => expectQuietExitWhileLoginRefreshHangs(["models"]),
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx credits whose terminal closes while its login refresh hangs exits 129 quietly",
+    () => expectQuietExitWhileLoginRefreshHangs(["credits"]),
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes while its login refresh hangs exits 129 and keeps the old login",
+    () => expectQuietExitWhileLoginRefreshHangs(["teams"]),
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes while the team list hangs exits 129 and keeps the old team",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-list-hangup-")));
+      const held = settleable();
+      const listAsked = settleable();
+      let modelRequests = 0;
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v2/teams") {
+            // The team list waits while the terminal closes.
+            listAsked.settle();
+            await held.promise;
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          if (url.pathname === "/models") {
+            modelRequests += 1;
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: listAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([listAsked.promise.then(() => "team list"), run.then(() => "exit")]);
+        expect(first).toBe("team list");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // No team was checked after the hang-up.
+        expect(modelRequests).toBe(0);
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes while a team's check hangs exits 129 without the pick's check",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-team-check-hangup-")));
+      const held = settleable();
+      const checkAsked = settleable();
+      let modelRequests = 0;
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v2/teams") {
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          if (url.pathname === "/models") {
+            modelRequests += 1;
+            // The list's check of the team waits while the terminal closes.
+            checkAsked.settle();
+            await held.promise;
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: checkAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([checkAsked.promise.then(() => "team check"), run.then(() => "exit")]);
+        expect(first).toBe("team check");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // fx stopped at the team's check and never sent the pick's check.
+        expect(modelRequests).toBe(1);
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes while the team's credits wait exits 129",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-credits-hangup-")));
+      const held = settleable();
+      const creditsAsked = settleable();
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v2/teams") {
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          if (url.pathname === "/models") {
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          if (url.pathname === "/credits") {
+            // The team's credits never answer, and the terminal closes.
+            creditsAsked.settle();
+            await held.promise;
+            return new Response("not found", { status: 404 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: creditsAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([creditsAsked.promise.then(() => "credits"), run.then(() => "exit")]);
+        expect(first).toBe("credits");
+        // Without the hang-up check, fx waits out its credits budget
+        // (`auth_runtime.default_team_credits_wait_ms`) and reports success.
+        expect(await run).toEqual({ status: 129, stderr: "" });
+      } finally {
+        held.settle();
         vercel.stop(true);
         rmSync(home, { recursive: true, force: true });
       }

@@ -6,8 +6,8 @@ scripts/check-<name>-boundary.sh runs this check for it:
     python3 -B -m scripts.check_boundaries NAME...
 
 Every rule reads Zig source the way Zig does: each fact about a file, its
-imports, tests, container-level variables, std.mem.eql calls, and which of
-its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
+imports, tests, container-level variables, std.mem.eql calls, its calls, and
+which of its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
 rule reads a path as its exact bytes and applies to the file Zig reads: each
 import path is resolved by its rule, from the folder of the importing file
 as written (`import_path`), and as the file it really is when it is a link
@@ -31,16 +31,19 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts import zig_facts, zig_text
+from scripts import child_process, zig_facts, zig_text
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
 UNIT_TEST_LIST = "src/unit_test_files.zig"
+# How long `git ls-files` may take. A git that hangs, such as on a lock or a
+# file system that does not answer, fails the check instead.
+GIT_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,73 @@ class Scan:
     code_only: bool = True
     globals: bool = False
     allowed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CallScan:
+    """No call above the first top-level test of the files of `sources`, a
+    folder or a list of files, is one that `matches` names. Zig's own parser
+    reads the calls, so a call that zig fmt splits over lines, or that holds
+    a comment, is still one call. The files and folders `allowed`, each of
+    which must be in the tree, may hold them, and so may each function that
+    `allowed_in` names with its file."""
+
+    sources: str | tuple[str, ...]
+    matches: Callable[[zig_facts.Call], bool]
+    message: str
+    allowed: tuple[str, ...] = ()
+    allowed_in: tuple[tuple[str, str], ...] = ()
+
+
+# A literal HTTP method, as std.http.Client.request's first argument.
+REQUEST_METHOD = re.compile(r"\.[A-Z]+")
+# A name that ends in uri, such as uri, target_uri, targetUri, or std.Uri.
+NAMES_URI = re.compile(r"(?:\b|_)uri\b|Uri\b")
+# An Io value as a call's argument: io, the_io, self.io, or io_mod.getIo().
+NAMES_IO = re.compile(r"(?:\w+\.)*(?:io|\w+_io|getIo\(\))")
+
+
+def opens_socket(call: zig_facts.Call) -> bool:
+    """Whether `call` opens a connection or looks up a host name:
+    std.http.Client's request, which takes a method and a URI (a literal
+    method, or any method with the URI next), its fetch, which opens
+    through it, its connect on a client (host, port, protocol) and its
+    connectTcp and connectProxied forms, each also called on the type (`std.http.Client.request(
+    client, ...)`); HostName's connect and lookup, on the type or as methods,
+    called on a value with an Io first; a raw connect(2) through posix,
+    system, linux, or std.c; getaddrinfo and getnameinfo; and a DNS lookup of
+    fx's own. A local socket, such as an
+    IpAddress.connect to fx's own listener or a Unix socket to a local
+    helper, sends nothing off the machine and is not one. The check reads
+    names, not types, so a call it cannot tell from its callee and
+    arguments, such as `client.request(method, target, .{})`, passes it."""
+    parts = call.callee.split(".")
+    name = parts[-1]
+    args = call.args
+    if name in ("connectTcp", "connectTcpOptions", "connectProxied"):
+        return True
+    if name in ("request", "fetch", "connect") and "Client" in parts[:-1]:
+        return True
+    if name in ("connect", "lookup") and ("HostName" in parts[:-1] or (len(parts) > 1 and len(args) == 3 and NAMES_IO.fullmatch(args[0]))):
+        return True
+    if name == "connect" and len(parts) > 1 and len(args) == 3 and (args[2] in (".plain", ".tls") or "rotocol" in args[2]):
+        return True
+    if name == "connect" and (parts[-2:-1] in (["posix"], ["system"], ["linux"]) or parts[-3:-1] == ["std", "c"]):
+        return True
+    if name == "lookup" and "HostName" in call.callee.split("."):
+        return True
+    if name in ("getaddrinfo", "getnameinfo"):
+        return True
+    if name == "request" and args:
+        return bool(REQUEST_METHOD.fullmatch(args[0]) or (len(args) > 1 and NAMES_URI.search(args[1])))
+    return name == "fetch" and bool(args) and args[0].startswith(".{")
+
+
+def appends_session_log(call: zig_facts.Call) -> bool:
+    """Whether `call` appends lines to a session's log through a value
+    named `handle`, a session's field or a plain name. The check reads names,
+    not types, so the same call through another name passes it."""
+    return call.callee.split(".")[-2:] in (["handle", "append"], ["handle", "appendAt"])
 
 
 @dataclass(frozen=True)
@@ -268,23 +338,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
     "request-door": (
-        Scan(
+        CallScan(
             "src",
-            (
-                # std.http.Client.request, which takes a method and a URI:
-                # a literal method, or any method with the URI next, and
-                # std.http.Client.fetch, which opens through it.
-                r"\.request\(\s*\.[A-Z]+\s*,",
-                r"\.request\(\s*[^,()]+,\s*[^,]*\b(?:uri|Uri)\b",
-                r"\.fetch\(\.\{",
-                # A raw connect(2) or a DNS lookup of fx's own.
-                r"(?:posix|system|std\.c)\.connect\(",
-                r"HostName\.lookup\(",
-                r"getaddrinfo\(",
-            ),
+            opens_socket,
             "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
             "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
-            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests there, not with std.http.Client or a raw socket:",
+            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests and connections there, not with "
+            "std.http.Client or a raw connect(2):",
             allowed=(
                 "src/core/shared/net_proxy.zig",
                 "src/core/shared/ipv6_loopback.zig",
@@ -296,9 +356,21 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
                 "src/tools/web/http_fetch.zig",
                 # The MCP engine imports only std. Its host hands in how a
                 # request opens, and fx's hands in net_proxy.open; this is
-                # the default for the engine's own lab.
+                # the default for the engine's own lab, and the one place the
+                # engine opens a socket.
                 "src/mcp/host.zig",
             ),
+        ),
+    ),
+    "session-log-writer": (
+        CallScan(
+            "src",
+            appends_session_log,
+            "Only Session.writeHeld appends to a session's log: once a close reached the session, it refuses every "
+            "end of a turn that did not complete, so the turn stays open for the next launch "
+            "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
+            allowed=("src/core/session_manager",),
+            allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
         ),
     ),
     "toolbox": (
@@ -364,11 +436,14 @@ class Tree:
         not ignored, by its exact name."""
         if pathspecs in self.listed:
             return self.listed[pathspecs]
-        result = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
-            cwd=self.root,
-            capture_output=True,
-        )
+        try:
+            result = child_process.run(
+                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
+                timeout_s=GIT_SECONDS,
+                cwd=self.root,
+            )
+        except subprocess.TimeoutExpired:
+            raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}: {reason}")
@@ -376,18 +451,22 @@ class Tree:
         self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
 
-    def is_file(self, path: str) -> bool:
-        """Whether `path` names a file, through any link. A name git lists that
-        is gone, such as a file deleted but not yet staged, and a link to
-        nothing name none; a link loop or a folder that cannot be searched
-        fails the check."""
+    def mode(self, path: str) -> int | None:
+        """The file mode of `path`, through any link, or None when nothing is
+        there: a name git lists that is gone, such as a file deleted but not
+        yet staged, or a link to nothing. A link loop or a folder that cannot
+        be searched fails the check."""
         try:
-            info = os.stat(self.root / path)
+            return os.stat(self.root / path).st_mode
         except (FileNotFoundError, NotADirectoryError):
-            return False
+            return None
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
-        return stat.S_ISREG(info.st_mode)
+
+    def is_file(self, path: str) -> bool:
+        """Whether `path` names a regular file, through any link (`mode`)."""
+        mode = self.mode(path)
+        return mode is not None and stat.S_ISREG(mode)
 
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
@@ -423,20 +502,32 @@ class Tree:
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
-    def load(self, paths: Iterable[str], code: bool = False) -> None:
+    def load(self, paths: Iterable[str], code: bool = False, calls: bool = False) -> None:
         """Reads the facts of each file of `paths` not read yet, all in one run
-        of Zig's parser; with `code`, each file's code view too."""
-        missing = [path for path in dict.fromkeys(paths) if path not in self.facts or (code and self.facts[path].code is None and self.facts[path].error is None)]
+        of Zig's parser; with `code`, each file's code view too, and with
+        `calls`, its calls. A file read again keeps the facts it had."""
+
+        def lacks(path: str) -> bool:
+            facts = self.facts.get(path)
+            if facts is None:
+                return True
+            if facts.error is not None:
+                return False
+            return (code and facts.code is None) or (calls and facts.calls is None)
+
+        missing = [path for path in dict.fromkeys(paths) if lacks(path)]
         if not missing:
             return
+        had_code = any(path in self.facts and self.facts[path].code is not None for path in missing)
+        had_calls = any(path in self.facts and self.facts[path].calls is not None for path in missing)
         try:
-            self.facts.update(zig_facts.read(self.root, missing, code))
+            self.facts.update(zig_facts.read(self.root, missing, code or had_code, calls or had_calls))
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
 
-    def facts_of(self, path: str, code: bool = False) -> zig_facts.Facts:
+    def facts_of(self, path: str, code: bool = False, calls: bool = False) -> zig_facts.Facts:
         """What Zig reads in the file `path`; a file Zig cannot read fails the check."""
-        self.load([path], code)
+        self.load([path], code, calls)
         facts = self.facts[path]
         if facts.error is not None:
             raise CheckError(f"{path}: {facts.error}")
@@ -512,9 +603,16 @@ def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
             # source, leads nowhere. A file reached through a link to a
             # folder, such as agents/sub/x.zig when agents/sub is a link out
             # of the folder, is not one of them: Zig reads it, and its
-            # imports, from agents/sub as written.
-            if imported.real is None or imported.path in own or not tree.is_file(imported.path):
+            # imports, from agents/sub as written. A path that is there but
+            # is not a regular file, such as a folder or a named pipe, fails
+            # the check: its imports cannot be read.
+            if imported.real is None or imported.path in own:
                 continue
+            mode = tree.mode(imported.path)
+            if mode is None:
+                continue
+            if not stat.S_ISREG(mode):
+                raise CheckError(f"{display(imported.file)}:{imported.line} imports {display(imported.path)}, which is not a regular file")
             steps.append(imported)
     tree.load(imported.path for imported in steps)
     one_step = []
@@ -548,6 +646,30 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         if rule.globals:
             hits |= {line for line, start in facts.globals if start < end}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
+def call_scan(tree: Tree, rule: CallScan) -> list[str]:
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    for path, _ in rule.allowed_in:
+        tree.need(path)
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, calls=True)
+    for source in sources:
+        facts = tree.facts_of(source, calls=True)
+        end = facts.tests[0][0] - 1 if facts.tests else None
+        hits = sorted(
+            {
+                call.line
+                for call in facts.calls or ()
+                if (end is None or call.line <= end) and (source, call.function) not in rule.allowed_in and rule.matches(call)
+            }
+        )
+        if hits:
+            lines = tree.text(source).split("\n")
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
     return found
 
 
@@ -615,6 +737,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken += [(rule.message, direct), (rule.step_message, one_step)]
         elif isinstance(rule, NameFrontDoor):
             broken.append((rule.message, name_front_door(tree, rule)))
+        elif isinstance(rule, CallScan):
+            broken.append((rule.message, call_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
         else:

@@ -161,13 +161,27 @@ pub const Status = recovery.Status;
 /// budget covers the whole review. `Reviewer.decide` reports each failed
 /// send to `failed`, and while it waits asks `due` whether to send again.
 /// After each, `takeStatus` gives the status line the module planned, in
-/// its own wording, so the review needs no words of its own.
+/// its own wording and with its own try count, so the review needs no words
+/// or numbers of its own.
 pub const Retry = struct {
     budget_ms: u64 = default_budget_ms,
     state: recovery.State = .{},
     started: bool = false,
     /// The module's newest status that no one has taken yet.
-    pending_status: ?Status = null,
+    pending: ?Planned = null,
+
+    /// A status line the module planned, and the try count a host reports
+    /// beside it.
+    pub const Planned = struct {
+        status: Status,
+        /// Sends of the review so far, as the module counts the tries its
+        /// text names (`recovery.currentTry`): during the wait for try N,
+        /// N - 1; while try N is on the wire, N. This is what a model
+        /// request reports for the same text (`types.RouteRecoveryStatus`
+        /// `attempt`). A send the module did not make, such as a confirming
+        /// review's first or a read round, is not one of them.
+        attempt: u16,
+    };
 
     pub const Next = enum {
         /// Wait, asking `due`, then send again.
@@ -206,14 +220,21 @@ pub const Retry = struct {
     /// The status line the module planned since the last call, or null when
     /// it is unchanged: a wait with its countdown after `failed` and each
     /// second of the wait, and the resend's own line once `due` is true.
-    pub fn takeStatus(self: *Retry) ?Status {
-        const status = self.pending_status;
-        self.pending_status = null;
-        return status;
+    pub fn takeStatus(self: *Retry) ?Planned {
+        const planned = self.pending;
+        self.pending = null;
+        return planned;
+    }
+
+    /// The try the module sends on its own after the wait, as its text names
+    /// it, or null when it sends none.
+    pub fn nextTry(self: *const Retry) ?u16 {
+        return recovery.nextAutomaticTry(&self.state);
     }
 
     fn note(self: *Retry, plan: recovery.Plan) void {
-        if (plan.status) |status| self.pending_status = status;
+        const status = plan.status orelse return;
+        self.pending = .{ .status = status, .attempt = recovery.currentTry(&self.state) };
     }
 };
 
@@ -357,15 +378,18 @@ test "the retry budget reads only test values up to two minutes" {
 
 test "a review's wait counts down to its next try, then names the try it sends, in the main chat's wording" {
     var retry: Retry = .{};
-    try testing.expectEqual(@as(?Status, null), retry.takeStatus());
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
     try testing.expectEqual(Retry.Next.wait, retry.failed(Failure.ofHttpStatus(503, 3), 0));
+    // The wait for try 2 comes after one send.
     const waiting = retry.takeStatus().?;
-    try testing.expectEqual(Status.Kind.waiting, waiting.kind);
-    try testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", waiting.text.slice());
+    try testing.expectEqual(Status.Kind.waiting, waiting.status.kind);
+    try testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", waiting.status.text.slice());
+    try testing.expectEqual(@as(u16, 1), waiting.attempt);
+    try testing.expectEqual(@as(?u16, 2), retry.nextTry());
     // Each second of the wait plans the next count; the same second plans
     // nothing new.
     try testing.expect(!retry.due(500));
-    try testing.expectEqual(@as(?Status, null), retry.takeStatus());
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
     const expected = [_][]const u8{
         "Waiting for safety review · retrying in 2s (try 2)",
         "Waiting for safety review · retrying in 1s (try 2)",
@@ -373,26 +397,32 @@ test "a review's wait counts down to its next try, then names the try it sends, 
     for (expected, 1..) |text, second| {
         try testing.expect(!retry.due(second * 1_000));
         const counted = retry.takeStatus().?;
-        try testing.expectEqual(Status.Kind.waiting, counted.kind);
-        try testing.expectEqualStrings(text, counted.text.slice());
+        try testing.expectEqual(Status.Kind.waiting, counted.status.kind);
+        try testing.expectEqualStrings(text, counted.status.text.slice());
+        try testing.expectEqual(@as(u16, 1), counted.attempt);
     }
-    // The resend is a live line, whose bullet blinks while it is on the wire.
+    // The resend is a live line, whose bullet blinks while it is on the wire,
+    // and it is the review's second send.
     try testing.expect(retry.due(3_000));
     const resending = retry.takeStatus().?;
-    try testing.expectEqual(Status.Kind.retrying, resending.kind);
-    try testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", resending.text.slice());
-    try testing.expectEqual(@as(?Status, null), retry.takeStatus());
+    try testing.expectEqual(Status.Kind.retrying, resending.status.kind);
+    try testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", resending.status.text.slice());
+    try testing.expectEqual(@as(u16, 2), resending.attempt);
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
     // A second failure waits for try 3, under the review's name whatever
     // failed.
     try testing.expectEqual(Retry.Next.wait, retry.failed(.{ .kind = .offline, .error_name = "ConnectionRefused" }, 3_500));
-    try testing.expectEqualStrings("Waiting for safety review · retrying in 1s (try 3)", retry.takeStatus().?.text.slice());
+    const again = retry.takeStatus().?;
+    try testing.expectEqualStrings("Waiting for safety review · retrying in 1s (try 3)", again.status.text.slice());
+    try testing.expectEqual(@as(u16, 2), again.attempt);
+    try testing.expectEqual(@as(?u16, 3), retry.nextTry());
 }
 
 test "a review that stops plans no status line" {
     var retry: Retry = .{};
     try testing.expectEqual(Retry.Next.stop, retry.failed(Failure.ofHttpStatus(401, null), 0));
-    try testing.expectEqual(@as(?Status, null), retry.takeStatus());
+    try testing.expectEqual(@as(?Retry.Planned, null), retry.takeStatus());
     var long: Retry = .{};
     try testing.expectEqual(Retry.Next.stop, long.failed(Failure.ofHttpStatus(429, 600), 0));
-    try testing.expectEqual(@as(?Status, null), long.takeStatus());
+    try testing.expectEqual(@as(?Retry.Planned, null), long.takeStatus());
 }

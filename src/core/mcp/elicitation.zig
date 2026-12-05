@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -397,7 +398,7 @@ fn projectToAcpCreateParamsFallible(
         .request => |request_id| {
             try out.writer.writeAll("\"requestId\":");
             switch (request_id) {
-                .integer => |value| try out.writer.print("{d}", .{value}),
+                .integer => |value| try fmt_rt.print(&out.writer, "{d}", .{value}),
                 .string => |value| {
                     if (value.len == 0 or value.len > limits.max_name_bytes) {
                         return error.InvalidRequest;

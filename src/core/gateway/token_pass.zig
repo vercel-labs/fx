@@ -14,6 +14,7 @@
 //! library and `durable_model.zig`; `token_pass_team.zig` holds what the
 //! process knows of its team.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const durable_model = @import("../shared/durable_model.zig");
 
 /// The model an AI Gateway session starts on when the team has Token Pass
@@ -223,7 +224,7 @@ pub fn formatTeamNotice(
             if (remaining) |raw| {
                 var amount_buf: [32]u8 = undefined;
                 if (formatCreditAmount(&amount_buf, raw)) |formatted| {
-                    break :blk try alloc.print("Vercel Token Pass is active ({s} remaining).", .{formatted});
+                    break :blk try fmt_rt.allocPrint(alloc, "Vercel Token Pass is active ({s} remaining).", .{formatted});
                 }
             }
             break :blk try alloc.dupe(u8, active_line);

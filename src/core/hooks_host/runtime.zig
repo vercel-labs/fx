@@ -2,6 +2,7 @@
 //! they change, and the one call every fx event makes.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const hooks = @import("../../hooks/hooks.zig");
@@ -845,18 +846,18 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"time_ms\":{d},\"event\":", .{io_mod.milliTimestamp()});
+    try fmt_rt.print(w, "{{\"time_ms\":{d},\"event\":", .{io_mod.milliTimestamp()});
     try text_utils.writeJsonCompact(ev.name.fileName(), w);
     try w.writeAll(",\"match\":");
     try writeOptionalJsonText(w, ev.match_value);
-    try w.print(",\"surface\":\"{s}\",\"session_id\":", .{@tagName(ev.scope.surface)});
+    try fmt_rt.print(w, ",\"surface\":\"{s}\",\"session_id\":", .{@tagName(ev.scope.surface)});
     try writeOptionalJsonText(w, ev.scope.session_id);
     // A cancelled run has no decision of its own: fx stopped its hooks, and a block on failure is not a deny.
     const decided = !outcome.cancelled;
     const decision: []const u8 = if (decided) outcome.decisionName() else "cancelled";
     const decider: ?[]const u8 = if (decided) outcome.decided_by else null;
     const reason: ?[]const u8 = if (decided) outcome.reason else null;
-    try w.print(",\"ran\":{d},\"decision\":\"{s}\",\"decided_by\":", .{ outcome.ran, decision });
+    try fmt_rt.print(w, ",\"ran\":{d},\"decision\":\"{s}\",\"decided_by\":", .{ outcome.ran, decision });
     try writeOptionalJsonText(w, decider);
     try w.writeAll(",\"reason\":");
     if (reason) |text| {
@@ -872,7 +873,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
         first_changed = false;
         try text_utils.writeJsonCompact(notice.hook_id, w);
     }
-    try w.print("],\"notices\":{d}}}\n", .{outcome.notices.len});
+    try fmt_rt.print(w, "],\"notices\":{d}}}\n", .{outcome.notices.len});
     return try out.toOwnedSlice();
 }
 

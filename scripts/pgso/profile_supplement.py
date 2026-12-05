@@ -15,6 +15,7 @@ from scripts.pgso.toolchain import Toolchain
 
 
 PROFILE_SUMMARY_CUTOFF_COLD = 600_000
+BENCHMARK_PROFILE_SUMMARY_CUTOFF_COLD = 990_000
 SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER = 2
 
 
@@ -71,15 +72,49 @@ def _ir_function_attributes(ir_text: str) -> dict[str, str]:
 def speed_shaped_functions(
     ir_text: str,
     allowed_prefixes: Sequence[str],
+    *,
+    benchmark_text: str | None = None,
+    source_module: str | None = None,
 ) -> tuple[str, ...]:
     if not allowed_prefixes or any(not prefix for prefix in allowed_prefixes):
         raise PgsoError("profile supplement requires nonempty function prefixes")
+    if (benchmark_text is None) != (source_module is None):
+        raise PgsoError(
+            "benchmark_text and source_module must be provided together"
+        )
+    if source_module is not None and (not source_module or ";" in source_module):
+        raise PgsoError("invalid benchmark profile module name")
+    ir_attributes = _ir_function_attributes(ir_text)
     selected = [
         name
-        for name, attributes in _ir_function_attributes(ir_text).items()
+        for name, attributes in ir_attributes.items()
         if any(name.startswith(prefix) for prefix in allowed_prefixes)
         and "minsize" not in attributes.split()
     ]
+    if benchmark_text is not None and source_module is not None:
+        benchmark_records = _parse_profile(benchmark_text)
+        benchmark_cold_threshold = _cold_counter_threshold(
+            benchmark_records,
+            cutoff=BENCHMARK_PROFILE_SUMMARY_CUTOFF_COLD,
+        )
+        source_prefix = f"{source_module};"
+        seen = set(selected)
+        for record in benchmark_records:
+            if not record.name.startswith(source_prefix):
+                continue
+            function_name = record.name[len(source_prefix) :]
+            if function_name in seen or function_name in ir_attributes:
+                continue
+            if not any(
+                function_name.startswith(prefix) for prefix in allowed_prefixes
+            ):
+                continue
+            max_counter = max(record.counters)
+            # BENCHMARK_USE_FLAGS sets cutoff-cold=990000 matching cutoff-hot=990000,
+            # so LLVM's tie-breaker decrements ColdCountThreshold to MinCount - 1.
+            if max_counter > 0 and max_counter >= benchmark_cold_threshold:
+                selected.append(function_name)
+                seen.add(function_name)
     if not selected:
         raise PgsoError("workload profile produced no speed-shaped functions")
     return tuple(selected)
@@ -154,7 +189,11 @@ def _parse_profile(text: str) -> tuple[ProfileRecord, ...]:
     return records
 
 
-def _cold_counter_threshold(records: Sequence[ProfileRecord]) -> int:
+def _cold_counter_threshold(
+    records: Sequence[ProfileRecord],
+    *,
+    cutoff: int = PROFILE_SUMMARY_CUTOFF_COLD,
+) -> int:
     counters = sorted(
         (value for record in records for value in record.counters),
         reverse=True,
@@ -162,9 +201,7 @@ def _cold_counter_threshold(records: Sequence[ProfileRecord]) -> int:
     total = sum(counters)
     if total <= 0:
         raise PgsoError("production instrumentation profile has no counter data")
-    target = (
-        total * PROFILE_SUMMARY_CUTOFF_COLD + 999_999
-    ) // 1_000_000
+    target = (total * cutoff + 999_999) // 1_000_000
     accumulated = 0
     for value in counters:
         accumulated += value
@@ -393,13 +430,16 @@ def create_profile_supplement(
         )
 
     try:
+        benchmark_profile_text = benchmark_text.read_text(encoding="utf-8")
         speed_functions = speed_shaped_functions(
             benchmark_ir.read_text(encoding="utf-8", errors="replace"),
             allowed_prefixes,
+            benchmark_text=benchmark_profile_text,
+            source_module=source_module,
         )
         supplement = extract_compatible_profile(
             production_text.read_text(encoding="utf-8"),
-            benchmark_text.read_text(encoding="utf-8"),
+            benchmark_profile_text,
             source_module=source_module,
             destination_module=destination_module,
             allowed_prefixes=allowed_prefixes,

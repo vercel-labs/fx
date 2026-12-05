@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -18,14 +18,14 @@ import {
   TITLE_GENERATION_MARKER,
   fakeGatewayFinalText,
   fakeResponsesTitleDefault,
-  startDynamicFakeGateway,
-  startFakeGateway,
+  startDynamicFakeGateway as startSharedDynamicFakeGateway,
+  startFakeGateway as startSharedFakeGateway,
 } from "./tmux-helpers";
 import {
   bearer,
   rotateFxLogin,
   signInFxLoginToTeam,
-  startFakeIssuer,
+  startFakeIssuer as startSharedFakeIssuer,
   storedFxLoginToken,
   unauthorized,
   writeFxLogin as writeSharedFxLogin,
@@ -41,11 +41,37 @@ import {
   sharedAskAnswer,
   sharedRefresh,
   spawnSharedAsk,
-  startSharedLoginWorld,
+  startSharedLoginWorld as startSharedLoginWorldOnce,
   type SharedHoldResult,
   type SharedLoginWorld,
   type SharedProvider,
 } from "./shared-login-fakes";
+
+// What a test here starts or makes is stopped or removed after the test, also
+// when the test throws before its own try reaches its finally or times out,
+// as Bun runs afterEach then too (RULES.md R3.9): each fake server, each temp
+// home, and each stalled listener. A test
+// that cleans up itself still does; stopping or removing twice does nothing.
+const afterTest: Array<() => void> = [];
+afterEach(() => {
+  while (afterTest.length > 0) afterTest.pop()!();
+});
+
+function tempHome(prefix: string): string {
+  const home = mkdtempSync(join(tmpdir(), prefix));
+  afterTest.push(() => rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+
+function stopAfterTest<T extends { stop(): void }>(started: T): T {
+  afterTest.push(() => started.stop());
+  return started;
+}
+
+const startFakeGateway = (...args: Parameters<typeof startSharedFakeGateway>) => stopAfterTest(startSharedFakeGateway(...args));
+const startDynamicFakeGateway = (...args: Parameters<typeof startSharedDynamicFakeGateway>) => stopAfterTest(startSharedDynamicFakeGateway(...args));
+const startSharedLoginWorld = (...args: Parameters<typeof startSharedLoginWorldOnce>) => stopAfterTest(startSharedLoginWorldOnce(...args));
+const startFakeIssuer = (...args: Parameters<typeof startSharedFakeIssuer>) => stopAfterTest(startSharedFakeIssuer(...args));
 
 const TIMEOUT = 30_000;
 const EXPIRED_REFRESH_TOKEN = "expired-refresh-token";
@@ -139,6 +165,7 @@ function startFakeOAuth(
       return new Response("not found", { status: 404 });
     })(), "fake OAuth issuer stopped"),
   });
+  afterTest.push(() => { server.stop(true); endPending(pending); });
   return {
     issuerUrl: `http://127.0.0.1:${server.port}${issuerPath}`,
     // How many replies are still out: held by a test, or not sent yet.
@@ -167,7 +194,7 @@ async function waitForFileText(path: string, text: string): Promise<void> {
 test(
   "a second fx waits for another's slow login refresh and uses its login",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-slow-holder-e2e-"));
+    const home = tempHome("fx-auth-refresh-slow-holder-e2e-");
     let markRefreshStarted = () => {};
     const refreshStarted = new Promise<void>((resolve) => {
       markRefreshStarted = resolve;
@@ -308,6 +335,7 @@ function startFakeSubscription(
       );
     })(), "fake subscription server stopped"),
   });
+  afterTest.push(() => { server.stop(true); endPending(pending); });
   const base = `http://127.0.0.1:${server.port}`;
   const env: Record<string, string> = provider === "codex"
     ? {
@@ -348,7 +376,7 @@ for (const provider of ["codex", "grok"] as const) {
   test(
     `a second fx waits for another's slow ${provider} login refresh and uses its login`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-slow-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-refresh-slow-${provider}-e2e-`);
       let markRefreshStarted = () => {};
       const refreshStarted = new Promise<void>((resolve) => {
         markRefreshStarted = resolve;
@@ -406,7 +434,7 @@ for (const provider of ["codex", "grok"] as const) {
   test(
     `a ${provider} title the subscription rejects is sent once more with the login another fx stored`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-title-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-refresh-title-${provider}-e2e-`);
       const stale = subscriptionAccessToken(provider, "stale");
       const fresh = subscriptionAccessToken(provider, "fresh");
       const titleAuthorizations: string[] = [];
@@ -448,6 +476,7 @@ for (const provider of ["codex", "grok"] as const) {
           return text("SUBSCRIPTION_ASK_DONE");
         },
       });
+      afterTest.push(() => server.stop(true));
       const base = `http://127.0.0.1:${server.port}`;
       writeExpiredSubscriptionLogin(home, provider, stale, Date.now() + 60 * 60 * 1000);
       // Unused: keeps fx away from the real gateway.
@@ -508,7 +537,7 @@ for (const provider of ["codex", "grok"] as const) {
   test(
     `a ${provider} error that quotes the token fx sent shows without the token`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-error-mask-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-error-mask-${provider}-e2e-`);
       const stale = subscriptionAccessToken(provider, "stale");
       const fresh = subscriptionAccessToken(provider, "fresh");
       const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
@@ -551,7 +580,7 @@ for (const provider of ["codex", "grok"] as const) {
 test(
   "logout cannot be undone by an in-flight login refresh",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-logout-race-e2e-"));
+    const home = tempHome("fx-auth-refresh-logout-race-e2e-");
     const contentionPath = join(home, ".fx", "auth-lock-contention");
     let releaseRefresh = () => {};
     const refreshMayFinish = new Promise<void>((resolve) => {
@@ -642,7 +671,7 @@ test(
 test(
   "fx ask refreshes an expired login then forces one refresh and retry after 401",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-e2e-"));
+    const home = tempHome("fx-auth-refresh-e2e-");
     const oauth = startFakeOAuth(
       [EXPIRED_REFRESH_TOKEN, RETRY_REFRESH_TOKEN],
       "",
@@ -724,7 +753,7 @@ test(
 test(
   "fx ask replays a rejected request with the login another fx already renewed, without refreshing",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-renewed-elsewhere-"));
+    const home = tempHome("fx-auth-renewed-elsewhere-");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     writeSharedFxLogin(home, issuer.issuerUrl, "launch-token");
     let mainRequests = 0;
@@ -772,7 +801,7 @@ test(
 test(
   "fx ask does not refresh the login another fx signed in to another team when its request is rejected",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-other-team-"));
+    const home = tempHome("fx-auth-other-team-");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     writeSharedFxLogin(home, issuer.issuerUrl, "launch-token");
     let mainRequests = 0;
@@ -818,7 +847,7 @@ test(
 test(
   "status and doctor report an expired login instead of refreshing it",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-expired-report-e2e-"));
+    const home = tempHome("fx-auth-expired-report-e2e-");
     const oauth = startFakeOAuth([EXPIRED_REFRESH_TOKEN]);
     writeFxLogin(home, oauth.issuerUrl);
     const authPath = join(home, ".fx", "auth.json");
@@ -871,7 +900,7 @@ test(
 test(
   "fx ask keeps a failed API key selected when login also exists",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-source-failure-e2e-"));
+    const home = tempHome("fx-auth-source-failure-e2e-");
     const tracePath = join(home, "trace.log");
     writeFileSync(tracePath, "");
     writeFxLogin(home);
@@ -942,7 +971,7 @@ test(
 test(
   "saved API-key 401 keeps the rejected prompt as a new session, which resume last opens",
   async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-auth-empty-session-e2e-")));
+    const root = realpathSync(tempHome("fx-auth-empty-session-e2e-"));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     mkdirSync(home);
@@ -1050,7 +1079,7 @@ test(
 test(
   "OAuth sessions keep using their saved issuer when configuration changes",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-saved-issuer-e2e-"));
+    const home = tempHome("fx-auth-saved-issuer-e2e-");
     const issuerA = startFakeOAuth([ISSUER_A_ACCESS_TOKEN]);
     const issuerB = startFakeOAuth(["issuer-b-access-token"]);
     const gateway = startFakeGateway([]);
@@ -1140,7 +1169,7 @@ test(
 test(
   "invalid saved OAuth issuers receive no access or refresh token",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-invalid-issuer-e2e-"));
+    const home = tempHome("fx-auth-invalid-issuer-e2e-");
     const invalidIssuer = startFakeOAuth([], "/tenant");
     writeFxLogin(
       home,
@@ -1193,7 +1222,7 @@ async function inSharedLogin(
   run: (world: SharedLoginWorld, hooks: { hold?: SharedHold }) => Promise<void>,
   provider: SharedProvider = "fx",
 ): Promise<void> {
-  const home = mkdtempSync(join(tmpdir(), `fx-shared-login-${name}-`));
+  const home = tempHome(`fx-shared-login-${name}-`);
   const hooks: { hold?: SharedHold } = {};
   let world: SharedLoginWorld | undefined;
   try {
@@ -1684,6 +1713,7 @@ async function startStalledListener(): Promise<{ url: string; port: number; stop
     "sys.stdin.read()",
   ].join("\n");
   const proc = Bun.spawn(["python3", "-c", script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  afterTest.push(() => proc.kill("SIGKILL"));
   const { value } = await proc.stdout.getReader().read();
   const port = Number(new TextDecoder().decode(value).trim());
   return {
@@ -1711,7 +1741,7 @@ async function waitForSynSent(port: number, timeoutMs: number): Promise<void> {
 test.skipIf(!existsSync("/proc/net/tcp"))(
   "Ctrl-C ends an ask whose login refresh is stalled before its send, and leaves the login as it was",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-stalled-connect-e2e-"));
+    const home = tempHome("fx-auth-refresh-stalled-connect-e2e-");
     const issuer = await startStalledListener();
     try {
       writeFxLogin(home, issuer.url);
@@ -1822,7 +1852,7 @@ for (const { provider, env } of PRE_SEND_INTERRUPT_CASES) {
   test.skipIf(!existsSync("/proc/net/tcp"))(
     `Ctrl-C ends a ${provider} ask whose expired login refresh is stalled before its send, leaves the login as it was, and logs no failed source`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-pre-send-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-refresh-pre-send-${provider}-e2e-`);
       const tokenEndpoint = await startStalledListener();
       try {
         const authFile = writeExpiredPlanLogin(home, provider);
@@ -1890,7 +1920,7 @@ const WARM_UP_EXIT_WAIT_MS = 500;
 test.skipIf(!existsSync("/proc/net/tcp"))(
   "Ctrl-C during an fx login refresh whose token request is stalled before its send ends the ask before the gateway warm-up",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-stalled-token-e2e-"));
+    const home = tempHome("fx-auth-refresh-stalled-token-e2e-");
     const tokenEndpoint = await startStalledListener();
     const gateway = await startStalledListener();
     const issuer = Bun.serve({
@@ -1908,6 +1938,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
         });
       },
     });
+    afterTest.push(() => issuer.stop(true));
     const tracePath = join(home, "trace.log");
     try {
       const issuerUrl = `http://127.0.0.1:${issuer.port}`;
@@ -1950,7 +1981,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
 test.skipIf(!existsSync("/proc/net/tcp"))(
   "Ctrl-C ends an ask that resumes a saved Codex session whose expired login refresh is stalled before its send, and leaves the login as it was",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-resume-stalled-e2e-"));
+    const home = tempHome("fx-auth-refresh-resume-stalled-e2e-");
     const tokenEndpoint = await startStalledListener();
     const gateway = await startStalledListener();
     const codex = startFakeSubscription("codex", "unused-refreshed-access-token", async () => {});
@@ -2023,7 +2054,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
 test(
   "Ctrl-C after a Grok refresh starts to send lets it save the rotated login, then ends the ask",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-grok-sent-e2e-"));
+    const home = tempHome("fx-auth-refresh-grok-sent-e2e-");
     const tokenSent = heldUntil();
     const interrupted = heldUntil();
     const fake = startFakeSubscription("grok", subscriptionAccessToken("grok", "fresh"), async () => {
@@ -2064,7 +2095,7 @@ test(
 test(
   "Ctrl-C after an fx login refresh starts to send saves the rotated login and ends the ask before the gateway warm-up",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-fx-login-sent-e2e-"));
+    const home = tempHome("fx-auth-refresh-fx-login-sent-e2e-");
     const tokenSent = heldUntil();
     const interrupted = heldUntil();
     const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", async () => {
@@ -2116,7 +2147,7 @@ for (const provider of ["codex", "grok"] as const) {
   test(
     `status reads an out-of-range saved ${provider} expiry as expired`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-expiry-range-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-expiry-range-${provider}-e2e-`);
       const fake = startFakeSubscription(provider, subscriptionAccessToken(provider, "fresh"), async () => {});
       writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"), "-9223372036854775808");
       const authPath = subscriptionAuthPath(home, provider);
@@ -2160,7 +2191,7 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
   test(
     `a ${provider} refresh that rotates the token with ${lifetime} lifetime retires the login`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-lifetime-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-refresh-lifetime-${provider}-e2e-`);
       const fresh = subscriptionAccessToken(provider, "fresh");
       const reply = `{"access_token":${JSON.stringify(fresh)},"refresh_token":"${provider}-refresh-next"${extra}}`;
       const fake = startFakeSubscription(provider, fresh, async () => {}, undefined, reply);
@@ -2255,7 +2286,7 @@ test("the fake subscription server's stop ends a token reply its hook still hold
 
 test("the shared-login issuer's stop ends a token reply its beforeAnswer hook still holds", async () => {
   const held = holdForever();
-  const home = mkdtempSync(join(tmpdir(), "fx-held-shared-login-"));
+  const home = tempHome("fx-held-shared-login-");
   try {
     const world = startSharedLoginWorld({ home, issuer: { beforeAnswer: held.hook } });
     await expectStopEndsHeldReply(world, `${world.issuerUrl}/oauth/token`, held.reached);
@@ -2266,7 +2297,7 @@ test("the shared-login issuer's stop ends a token reply its beforeAnswer hook st
 
 test("the shared-login world's stop ends an fx login model reply its hold still holds on the gateway", async () => {
   const held = holdForever();
-  const home = mkdtempSync(join(tmpdir(), "fx-held-shared-login-gateway-"));
+  const home = tempHome("fx-held-shared-login-gateway-");
   try {
     const world = startSharedLoginWorld({ home, hold: held.hook });
     await expectStopEndsHeldReply(world, world.gateway.chatUrl, held.reached);
