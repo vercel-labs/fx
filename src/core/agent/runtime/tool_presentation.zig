@@ -1912,6 +1912,87 @@ test "a call's start and a streamed row keep their unmasked arguments for the le
     try std.testing.expectEqualStrings(streamed, provisional.local_arguments_json orelse "");
 }
 
+// The leader TUI shows a call's start target where every other client shows
+// the card's `target`. Core names both with the same function and encoding,
+// from the call as it is and from its masked copy, so they differ only where a
+// secret is masked. The display target comes from engine state no fact carries
+// (a terminal session's command, the subagents the host runs now, a prepared
+// change's path), so the leader cannot name it from its arguments alone.
+const StartTargetCase = struct {
+    name: []const u8,
+    arguments: []const u8,
+    display_target: ?[]const u8 = null,
+    malformed: bool = false,
+};
+
+fn startTargets(capture: *ProvisionalStatusTestCapture, arena: Allocator, case: StartTargetCase) !struct { target: ?[]const u8, local_target: ?[]const u8 } {
+    const hooks = capture.hooks();
+    var call = ToolCall{ .id = "call", .name = case.name, .arguments_json = case.arguments };
+    if (case.malformed) call.argument_integrity = .malformed_json;
+    const before = capture.events.items.len;
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, case.display_target, &.{}));
+    const started = capture.events.items[before].authoritative_started;
+    return .{ .target = started.target, .local_target = started.local_target };
+}
+
+test "the leader's start target equals the card's target for a call with no secret" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const tail: [200]u8 = @splat('x');
+    const cases = [_]StartTargetCase{
+        .{ .name = "read_file", .arguments = "{\"path\":\"notes.md\"}" },
+        .{ .name = "glob_files", .arguments = "{\"pattern\":\"*\\u001b[31m.md\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"printf '\\u001b[31m' && echo " ++ tail ++ "\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .display_target = "npm run dev" },
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "src/a.txt" },
+        .{ .name = "toolbox", .arguments = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}" },
+        .{ .name = "mcp_custom", .arguments = "{}" },
+        .{ .name = "subagent", .arguments = "{\"action\":\"wait\"}", .display_target = "reviewer, builder" },
+        .{ .name = "read_file", .arguments = "{\"path\":", .malformed = true },
+    };
+    for (cases) |case| {
+        const targets = try startTargets(&capture, arena_state.allocator(), case);
+        try std.testing.expectEqual(targets.target == null, targets.local_target == null);
+        try std.testing.expectEqualStrings(targets.target orelse "", targets.local_target orelse "");
+    }
+}
+
+test "the leader's start target differs from the card's target only where a secret is masked" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const cases = [_]StartTargetCase{
+        .{ .name = "read_file", .arguments = "{\"path\":\"keys/" ++ secret ++ ".txt\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"curl -H 'Authorization: Bearer " ++ secret ++ "' x\"}" },
+        .{ .name = "shell", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .display_target = "deploy --token " ++ secret },
+        .{ .name = "write_file", .arguments = "{\"path\":\"a.txt\",\"content\":\"x\"}", .display_target = "keys/" ++ secret ++ ".txt" },
+    };
+    for (cases) |case| {
+        const targets = try startTargets(&capture, arena, case);
+        const local_target = targets.local_target orelse return error.TestExpectedLocalTarget;
+        try std.testing.expect(std.mem.find(u8, local_target, secret) != null);
+        try std.testing.expect(std.mem.find(u8, targets.target orelse "", secret) == null);
+        try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, local_target), targets.target orelse "");
+    }
+
+    // A command past the row's 120-byte cut: the mask is shorter than the
+    // secret, so the card's cut keeps that many more bytes of the command.
+    const tail: [200]u8 = @splat('a');
+    const long = try startTargets(&capture, arena, .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"echo " ++ secret ++ " " ++ tail ++ "\"}" });
+    const masked_local = try text_utils.maskSecrets(arena, long.local_target orelse "");
+    const target = long.target orelse "";
+    try std.testing.expect(std.mem.endsWith(u8, masked_local, "...") and std.mem.endsWith(u8, target, "..."));
+    try std.testing.expect(std.mem.startsWith(u8, target, masked_local[0 .. masked_local.len - 3]));
+    try std.testing.expectEqual(secret.len - "[redacted]".len, target.len - masked_local.len);
+}
+
 // The leader TUI encodes a streamed row's label itself, at each use: the
 // 240-byte cut of the row, and the 4 KiB cut of a row a cancel or a cut ends.
 // Core hands it the label as the call has it, cut only where neither use can
