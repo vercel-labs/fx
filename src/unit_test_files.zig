@@ -477,6 +477,7 @@ test {
     _ = @import("core/session/session_projection.zig");
     _ = @import("core/session/session_relationship_index_codec.zig");
     _ = @import("core/session/session_replay.zig");
+    _ = @import("core/session/session_sink.zig");
     _ = @import("core/session/session_store.zig");
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/session/session_title_generation.zig");

@@ -40,7 +40,6 @@ const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
@@ -821,7 +820,7 @@ const AcpContext = struct {
     fn rememberToolIdentity(self: *AcpContext, name: []const u8, identity: catalog_state.ToolIdentity) void {
         const session = if (self.state.active_session) |*active| active else return;
         // The session keeps the record as a setting (D46).
-        const target: tool_call_identities.Target = if (session.v2) |v2| .{ .v2 = v2 } else .none;
+        const target = session.sink.toolIdentityTarget();
         session.tool_identities.remember(self.state.alloc, target, name, identity) catch |err| {
             debug_trace.logf("acp", "tool identity not recorded for replay tool={s} err={s}", .{ name, @errorName(err) });
         };
@@ -1878,10 +1877,10 @@ pub fn handlePrompt(
 fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
     if (comptime !server.has_v2_session_store) return;
     const id = maybe_id orelse return;
-    const v2 = session.v2 orelse return;
+    if (!session.sink.keeps(.inputs)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    v2.recordInputWithdrawn(id) catch |err| {
+    session.sink.inputWithdrawn(id) catch |err| {
         debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
     };
 }
@@ -2294,7 +2293,7 @@ pub fn handlePromptWithInputId(
     };
     scope.prompt_input = &prompt_input;
     if (prompt_input.pending_images.len > 0) {
-        if (session.wasm_state == null and session.v2 == null) {
+        if (session.wasm_state == null and !session.sink.keeps(.prompt_images)) {
             // libfx kernel session: images stay in memory and ride the kernel
             // checkpoint, so no filesystem snapshot backend is needed.
             if (!fitsLibfxPrompt(prompt_input.pending_images)) {
@@ -2450,10 +2449,9 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
-    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.v2 != null) {
+    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.turns)) {
         // A native session continues the turn its log left open, as the same turn.
-        const v2 = session.v2.?;
-        const found = (try v2.interruptedRequest()) orelse return noInterruptedTurn();
+        const found = (try session.sink.interruptedRequest()) orelse return noInterruptedTurn();
         if (prompt_input.rerun_call_ids.len > 0) {
             // A native log has no journal to answer a rerun from, so the ids are dropped.
             debug_trace.logf("session", "event=acp_resume_rerun_ignored count={d} reason=native_log_has_no_journal", .{prompt_input.rerun_call_ids.len});
@@ -2471,7 +2469,7 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the notice.
-        v2.setContinuesYielded(&entry.execution, found.crashes);
+        try session.sink.store(session.sink.continueTurn(&entry.execution, found.crashes));
         continued_turn = if (found.yielded) .yielded else .interrupted;
         recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
@@ -2509,12 +2507,12 @@ pub fn handlePromptWithInputId(
         }
     }
 
-    // A v2 prompt opens its turn on disk before the model is asked, so a full
-    // or read-only disk fails the prompt without a model call.
-    if (session.v2) |v2| {
+    // A saved prompt opens its turn on disk before the model is asked, so a
+    // full or read-only disk fails the prompt without a model call.
+    if (session.sink.keeps(.turns)) {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        try v2.beginTurn();
+        try session.sink.openTurn();
     }
 
     var tool_projection = try shell_projection.buildModelToolProjection(alloc, state.cfg.mode_registry, activeToolSet(state), captured_mode, .{
@@ -2740,7 +2738,7 @@ fn maybeStartAcpTitleTask(
     if (!state.session_titles or recovery) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
-    const session_id = if (session.v2) |v2| v2.id() else return;
+    const session_id = session.sink.id() orelse return;
     const bundle = state.cfg.provider_set.select(session.provider);
     const provider_title_model = bundle.title_model orelse return;
     // A Token Pass session of a team with Token Pass titles itself with a
@@ -2787,12 +2785,12 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
     defer std.heap.c_allocator.free(title);
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (session.v2) |v2| {
-        if (!std.mem.eql(u8, v2.id(), task.session_id)) {
+    if (session.sink.id()) |stored_id| {
+        if (!std.mem.eql(u8, stored_id, task.session_id)) {
             debug_trace.logf("session", "event=title_generation_apply result=dropped reason=session_changed session={s}", .{task.session_id});
             return;
         }
-        const installed = v2.installGeneratedTitle(session.session_rt.agent.history.items, title) catch |err| {
+        const installed = session.sink.generatedTitle(session.session_rt.agent.history.items, title) catch |err| {
             debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={s}", .{ task.session_id, @errorName(err) });
             return;
         };
@@ -3530,7 +3528,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.v2 != null)
+        .append_turn_piece = if (session.sink.keeps(.turns))
             appendTurnPiece
         else if (session.journal != null)
             appendJournalToolIntent
@@ -3541,11 +3539,11 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
         // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
         .session_log_turns = false,
-        .record_usage = if (session.v2 != null) recordUsage else null,
+        .record_usage = if (session.sink.keeps(.usage)) recordUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.state, session),
-        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
-        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
-        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
+        .save_prompt_images = if (session.sink.keeps(.prompt_images)) savePromptImages else null,
+        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) startWorkspaceCapture else null,
+        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.sink.keeps(.workspace_captures) and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .cancel_intent = &session.cancel_intent,
         .recovery_checkpoint = if (session.journal != null)
@@ -3561,7 +3559,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_reasoning_delta = pushReasoningDelta,
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = saveRouteRecoveryStatus,
-        .save_recovery_record = if (session.v2 != null) saveRecoveryRecord else null,
+        .save_recovery_record = if (session.sink.keeps(.turns)) saveRecoveryRecord else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -4686,18 +4684,20 @@ fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
     }
 }
 
-/// `AgentRuntimeDeps.append_turn_piece` on v2: the pieces finished so far,
-/// and the tool calls about to run, reach the log before the next request.
-/// A failed write only defers them to the turn's commit.
+/// `AgentRuntimeDeps.append_turn_piece` on a saved session: the pieces
+/// finished so far, and the tool calls about to run, reach the store before
+/// the next request. A failed write only defers them to the turn's commit.
 fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return;
-    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
+    const stored_id = session.sink.id() orelse return;
+    const intent = session.sink.turnProgress(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
+        debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ stored_id, @errorName(err) });
+        return;
     };
+    try session.sink.store(intent);
 }
 
 /// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
@@ -4709,8 +4709,9 @@ fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !b
     const session = if (ctx.state.active_session) |*value| value else return false;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return false;
-    return v2.saveRecovery(record);
+    const saved = (try session.sink.requestRecord(record)) orelse return false;
+    try session.sink.store(saved);
+    return true;
 }
 
 /// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
@@ -4720,8 +4721,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return;
-    try v2.recordUsage(usage);
+    try session.sink.replyUsage(usage);
 }
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
@@ -4731,8 +4731,7 @@ fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return;
-    try v2.saveModelRecovery(status);
+    try session.sink.routeRecoveryStatus(status);
 }
 
 /// Where a subagent's captures go: the store's home and the active
@@ -4750,9 +4749,9 @@ fn childCaptureTarget(state: *server.ServerState) ?turn_capture.Target {
 /// capture early; a steer that cuts the reply short does not
 /// (`ActiveSessionState.turn_cancel`).
 fn workspaceCaptureContext(session: *server.ActiveSessionState) ?turn_capture.Context {
-    const v2 = session.v2 orelse return null;
+    const log = session.sink.captureLog() orelse return null;
     const home = session.capture_home orelse return null;
-    return .{ .session = v2, .home = home, .path = session.workspace_root, .alloc = std.heap.c_allocator, .cancel = &session.turn_cancel };
+    return .{ .session = log, .home = home, .path = session.workspace_root, .alloc = std.heap.c_allocator, .cancel = &session.turn_cancel };
 }
 
 test "an ACP session's workspace captures watch its turn cancel, not the flag a steer sets" {
@@ -4773,7 +4772,7 @@ test "an ACP session's workspace captures watch its turn cancel, not the flag a 
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
         // Only its address is taken.
-        .v2 = @ptrFromInt(@alignOf(session_adapter.Session)),
+        .sink = .{ .v2 = @ptrFromInt(@alignOf(session_adapter.Session)) },
         .capture_home = "/tmp/home",
     };
     const context = workspaceCaptureContext(&session).?;
@@ -4808,9 +4807,9 @@ fn savePromptImages(raw_ctx: *anyopaque, alloc: std.mem.Allocator, images: []typ
     const session = if (ctx.state.active_session) |*value| value else return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return;
-    v2.savePromptImages(alloc, images) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ v2.id(), @errorName(err) });
+    const stored_id = session.sink.id() orelse return;
+    session.sink.promptImages(alloc, images) catch |err| {
+        debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ stored_id, @errorName(err) });
     };
 }
 
@@ -5009,10 +5008,10 @@ fn runReportTurns(
             journal.startTurn();
             journal.nameNextTurn(null);
         }
-        if (session.v2) |v2| {
+        if (session.sink.keeps(.turns)) {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            try v2.beginTurn();
+            try session.sink.openTurn();
         }
         const history = try session.session_rt.snapshotHistory(alloc);
         defer types.freeHistoryTurnSlice(alloc, history);
@@ -5086,8 +5085,7 @@ fn dropRefusedV2Turn(state: *server.ServerState, session: *server.ActiveSessionS
     if (stop_reason != .refused or state.cfg.minimalKernel()) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return;
-    v2.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={s}", .{@errorName(err)});
+    session.sink.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={s}", .{@errorName(err)});
 }
 
 fn dropsFailedV2Turn(minimal_kernel: bool, err: anyerror) bool {
@@ -5102,8 +5100,7 @@ fn dropFailedV2Turn(state: *server.ServerState, session: *server.ActiveSessionSt
     if (!dropsFailedV2Turn(state.cfg.minimalKernel(), err)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    const v2 = session.v2 orelse return;
-    v2.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={s}", .{@errorName(drop_err)});
+    session.sink.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={s}", .{@errorName(drop_err)});
 }
 
 test "a failed ACP prompt drops its open turn only on native fx acp, never over a session write failure" {
@@ -5181,7 +5178,7 @@ fn resumeRecord(saved: ?recovery_rules.Record, yielded: bool) ?recovery_rules.Re
 fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionState, taken: session_runtime.SessionRuntime.TakenTurn) void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.v2.?.endFailedContinuation();
+    session.sink.endFailedContinuation();
     session.session_rt.restoreTakenTurn(session_alloc, taken) catch |err| {
         debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={s}", .{@errorName(err)});
         types.freeHistoryTurn(session_alloc, taken.turn);
@@ -5191,8 +5188,7 @@ fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionSta
 }
 
 fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_store.SessionChildCapability {
-    const v2 = session.v2 orelse return null;
-    return v2.childCapability() catch null;
+    return session.sink.childCapability() catch null;
 }
 
 /// With `FX_TEST_ACP_COMMIT_FAIL=<n>`, the first n turn commits of a saved
@@ -5243,14 +5239,14 @@ fn persistAcpHistoryTurn(
         if (session.wasm_state != null) try sessions.commitWasmSessionLocked(alloc, session);
         return;
     }
-    if (session.v2) |v2| {
+    if (session.sink.keeps(.turns)) {
         if (testCommitFails()) return error.NoSpaceLeft;
-        try v2.prepareTurn(&prepared);
+        try session.sink.prepareTurn(&prepared);
         const capture_token = session.turn_capture.token();
         const committed = if (capture_token) |token|
-            v2.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
+            session.sink.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
         else
-            v2.commitTurn(prepared, session.session_rt.languageSnapshot());
+            session.sink.commitTurn(prepared, session.session_rt.languageSnapshot());
         committed catch |err| {
             // A failed write may still have reached the log: keep its images.
             if (session_adapter.writeMayHaveLanded(err)) if (current_prompt_input) |input| input.retainImageSnapshots();
@@ -5291,8 +5287,8 @@ fn commitContextCompaction(
     const prepared = try session_runtime.prepareCompactedHistory(ctx.alloc, session.session_rt.agent.history.items, summary, retained_from orelse .{ .turns = history_range.rawHistoryTurnCount(session.session_rt.agent.history.items) });
     var prepared_owned = true;
     defer if (prepared_owned) types.freeHistoryTurnSlice(ctx.alloc, prepared);
-    if (session.v2) |v2| {
-        v2.commitCompaction(summary, active_prefix != null, retained_from) catch |err| {
+    if (session.sink.keeps(.turns)) {
+        session.sink.commitCompaction(summary, active_prefix != null, retained_from) catch |err| {
             if (session_adapter.writeMayHaveLanded(err) and active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
             }
@@ -9496,11 +9492,11 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
     state.writer = jsonrpc.Writer.initCallback(null, Silent.write);
-    state.active_session.?.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+    state.active_session.?.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
         .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
         .language = types.ConversationLanguage.default(),
         .permission_state = .{},
-    });
+    }) };
     state.active_session.?.journal = .{ .writer = &state.writer };
 
     server.enableSubagentHost(&state);
@@ -9584,11 +9580,11 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
         defer sent.deinit(alloc);
         state.writer = jsonrpc.Writer.initCallback(&sent, Sent.write);
         const session = &state.active_session.?;
-        session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
             .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
             .language = types.ConversationLanguage.default(),
             .permission_state = .{},
-        });
+        }) };
 
         // A native resume took the stopped turn out of the history to continue it.
         try session.session_rt.appendAssistantHistoryTurn(state.alloc, "Stopped prompt", "partial");
