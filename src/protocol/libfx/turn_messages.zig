@@ -342,6 +342,20 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
             },
         } else null,
         .search = if (facts.web_search) |search| .{ .searches = search.searches, .duration_ms = search.duration_ms } else null,
+        .subagent = if (facts.subagent) |subagent| .{
+            .ok = subagent.ok,
+            .roster = subagent.roster,
+            .delivery = if (subagent.delivery) |delivery| try camelName(arena, @tagName(delivery)) else null,
+            .pending = subagent.pending,
+            .status = if (subagent.status) |status| .{
+                .title = status.session_title,
+                .model = status.model,
+                // The effort's name is held in the value itself, so it is copied out of this frame.
+                .effort = try arena.dupe(u8, status.effort.label()),
+                .input_tokens = status.input_tokens,
+                .context_window = status.context_window,
+            } else null,
+        } else null,
     };
 }
 

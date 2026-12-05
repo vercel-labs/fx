@@ -1625,6 +1625,13 @@ pub fn finishExecutedToolStatus(
     } else if (terminal_action_decision != null) {
         terminalActionFacts(&facts, result_memory.terminal_action_presentation.?);
     }
+    if (std.mem.eql(u8, call.name, "subagent")) {
+        var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
+        subagent.status = result.subagent_completion;
+        if (subagent.ok != null or subagent.roster != null or subagent.delivery != null or subagent.pending or subagent.status != null) {
+            facts.subagent = subagent;
+        }
+    }
     const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
         line
     else if (outcome_decision) |decision| blk: {

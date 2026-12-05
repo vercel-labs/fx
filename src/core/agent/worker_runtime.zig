@@ -5934,6 +5934,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (resolved_path) |path| alloc.free(path);
             var facts = terminal.facts;
             facts.message = if (terminal.facts.message) |message| try alloc.dupe(u8, message) else null;
+            errdefer if (facts.message) |message| alloc.free(@constCast(message));
+            facts.subagent = try dupeSubagentFacts(alloc, terminal.facts.subagent);
             break :blk .{ .terminal = .{
                 .id = .{ .turn_id = terminal.id.turn_id, .call_id = call_id },
                 .outcome = .{
@@ -5992,9 +5994,53 @@ pub fn freeToolLifecycleEvent(
             if (terminal.command_artifact_handle) |handle| alloc.free(@constCast(handle));
             if (terminal.resolved_path) |path| alloc.free(@constCast(path));
             if (terminal.facts.message) |message| alloc.free(@constCast(message));
+            freeSubagentFacts(alloc, terminal.facts.subagent);
         },
         .turn_finished => {},
     }
+}
+
+fn dupeSubagentFacts(alloc: std.mem.Allocator, source: ?types.SubagentOutcomeFacts) !?types.SubagentOutcomeFacts {
+    const original = source orelse return null;
+    var facts = original;
+    if (original.roster) |names| {
+        const copy = try alloc.alloc([]const u8, names.len);
+        var copied: usize = 0;
+        errdefer {
+            for (copy[0..copied]) |name| alloc.free(@constCast(name));
+            alloc.free(copy);
+        }
+        for (names, copy) |name, *slot| {
+            slot.* = try alloc.dupe(u8, name);
+            copied += 1;
+        }
+        facts.roster = copy;
+    }
+    errdefer freeSubagentRoster(alloc, facts.roster);
+    if (original.status) |status| {
+        const model = try alloc.dupe(u8, status.model);
+        errdefer alloc.free(model);
+        var copy = status;
+        copy.model = model;
+        copy.session_title = if (status.session_title) |title| try alloc.dupe(u8, title) else null;
+        facts.status = copy;
+    }
+    return facts;
+}
+
+fn freeSubagentFacts(alloc: std.mem.Allocator, facts: ?types.SubagentOutcomeFacts) void {
+    const value = facts orelse return;
+    freeSubagentRoster(alloc, value.roster);
+    if (value.status) |status| {
+        alloc.free(@constCast(status.model));
+        if (status.session_title) |title| alloc.free(@constCast(title));
+    }
+}
+
+fn freeSubagentRoster(alloc: std.mem.Allocator, roster: ?[]const []const u8) void {
+    const names = roster orelse return;
+    for (names) |name| alloc.free(@constCast(name));
+    alloc.free(names);
 }
 
 fn dupeMcpToolName(alloc: std.mem.Allocator, source: ?types.McpToolName) !?types.McpToolName {

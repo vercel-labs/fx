@@ -707,6 +707,38 @@ fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[
     return try std.mem.join(alloc, ", ", names);
 }
 
+/// What a `subagent` call's result says, as the facts its row is worded from,
+/// read with `subagentStatusLine`'s rules: `ok` when it is a bool; the roster
+/// a successful result lists; a delivery fx knows; and `pending` when it is
+/// true and no unknown delivery stops the row. Empty for a result that is no
+/// JSON object. The roster's strings live in `alloc`.
+pub fn subagentResultFacts(alloc: Allocator, output: []const u8) Allocator.Error!types.SubagentOutcomeFacts {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{},
+    };
+    if (result != .object) return .{};
+    var facts: types.SubagentOutcomeFacts = .{};
+    if (result.object.get("ok")) |ok| if (ok == .bool) {
+        facts.ok = ok.bool;
+    };
+    if (result.object.get("pending")) |pending| facts.pending = pending == .bool and pending.bool;
+    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
+        facts.delivery = std.meta.stringToEnum(types.SteeringDelivery, value);
+        if (facts.delivery == null) facts.pending = false;
+    }
+    if (facts.ok == true) if (result.object.get("subagents")) |listed| if (listed == .array and listed.array.items.len > 0) {
+        for (listed.array.items) |name| if (name != .string) return facts;
+        const names = try alloc.alloc([]const u8, listed.array.items.len);
+        for (listed.array.items, names) |name, *slot| slot.* = try alloc.dupe(u8, name.string);
+        facts.roster = names;
+    };
+    return facts;
+}
+
 /// Only structured child terminal failures change the failure label.
 pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";

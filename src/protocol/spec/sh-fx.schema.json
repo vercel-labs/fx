@@ -489,6 +489,28 @@
               },
               "required": ["searches", "durationMs"]
             },
+            "subagent": {
+              "description": "For a subagent call, what its result says, as the facts fx's terminal words the call's row from. Each field is left out when the result does not say it.",
+              "type": "object",
+              "properties": {
+                "ok": { "description": "The result's ok.", "type": "boolean" },
+                "roster": { "description": "The subagents a successful result lists, in order.", "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "delivery": { "description": "Where a message went: queued, applied, or notApplied. Later values may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+                "pending": { "description": "The subagent still runs. Always true when present.", "const": true },
+                "status": {
+                  "description": "The subagent's session title, model, effort and context use when its turn ended.",
+                  "type": "object",
+                  "properties": {
+                    "title": { "description": "The subagent's session title.", "type": "string" },
+                    "model": { "description": "The model the subagent used.", "type": "string" },
+                    "effort": { "description": "The reasoning effort the subagent used: auto or the effort's name.", "type": "string", "minLength": 1 },
+                    "inputTokens": { "description": "How much of its context the subagent used, in tokens.", "type": "integer", "minimum": 0 },
+                    "contextWindow": { "description": "The size of the subagent's context window, in tokens.", "type": "integer", "minimum": 0 }
+                  },
+                  "required": ["model", "effort", "inputTokens"]
+                }
+              }
+            },
             "outputFile": { "description": "For a shell call: the name under which fx saved its whole output in the session's store on the host that runs fx, the same name as sh.fx/commandResult's outputFile. A name, not a path.", "type": "string", "minLength": 1 },
             "outputFramedBytes": { "description": "The size in bytes of the file outputFile names, so a reader can check it.", "type": "integer", "minimum": 0 },
             "resultText": { "description": "The call's result as fx's terminal keeps it for the card's row and its full view, or its first part when resultTextContinues is set. Left out when that result is empty.", "type": "string" }
