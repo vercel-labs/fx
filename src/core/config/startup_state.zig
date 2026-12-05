@@ -906,9 +906,7 @@ pub const FolderSettings = struct {
 /// The folder settings that the merged settings of one workspace give, over
 /// `default_agent_step_limit`, with `FX_MAX_AGENT_STEPS` and
 /// `FX_AUTO_COMPACT_PERCENT` on top. Startup and each `fx acp` session, in the
-/// folder its client names, read them through it. `provider_order` and
-/// `provider_strict` are left out: ACP sessions apply no gateway provider
-/// routing (`src/builtins/commands.zig` agentRunOptions).
+/// folder its client names, read them through it.
 pub fn resolveFolderSettings(default_agent_step_limit: usize, settings: *const config_runtime.Settings) FolderSettings {
     return .{
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
