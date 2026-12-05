@@ -35,6 +35,19 @@ const UnsupportedRuntime = struct {
     }
 
     pub fn publishSettings(_: *UnsupportedRuntime, _: tui_served_session.Settings) void {}
+
+    pub fn holdForCommit(_: *UnsupportedRuntime, _: *libfx.session_adapter.Session) CommitHold {
+        return .{};
+    }
+};
+
+/// The audience hold around a save of the TUI's turn; see `ServedSession.CommitHold`.
+pub const CommitHold = struct {
+    hold: ?ServedSession.CommitHold = null,
+
+    pub fn finish(self: CommitHold, saved: bool) void {
+        if (self.hold) |hold| hold.finish(saved);
+    }
 };
 
 const ServedSession = tui_served_session.ServedSession;
@@ -94,6 +107,12 @@ const LeaderRuntime = struct {
     pub fn retireSession(self: *LeaderRuntime, v2: *libfx.session_adapter.Session) Retire {
         const served = self.served orelse return .close_now;
         return served.session.retireSession(v2);
+    }
+
+    /// Starts the audience hold of a save of `v2`'s turn. The caller holds the session's write lock.
+    pub fn holdForCommit(self: *LeaderRuntime, v2: *libfx.session_adapter.Session) CommitHold {
+        const served = self.served orelse return .{};
+        return .{ .hold = served.session.holdForCommit(v2) };
     }
 
     /// Shows `settings` in the next joiner's answer.

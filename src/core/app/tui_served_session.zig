@@ -361,6 +361,36 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             entry.running_copy.add(self.alloc, method, need, with, without);
         }
 
+        /// The audience hold around the TUI's save of a finished turn: the save, then the release
+        /// of the running copy, in one hold of the lock a join replays under, so a join reads the
+        /// turn from the log or from the copy, never both and never neither (G4;
+        /// `tests/tla/acp/AcpTuiLeader.tla` CopyHoldsUntilCommit, CommitAndReleaseTogether).
+        pub const CommitHold = struct {
+            served: *Self,
+            entry: ?*Entry,
+
+            /// Frees the copy when the save committed the turn, then ends the hold.
+            pub fn finish(self: CommitHold, saved: bool) void {
+                const entry = self.entry orelse return;
+                if (saved) entry.running_copy.release(self.served.alloc, .turn_saved);
+                entry.audience.unlock(io_mod.getIo());
+            }
+        };
+
+        /// Starts the save's hold for `handle`. The caller holds the session's write lock, under
+        /// which a retire runs, so the entry stays until `finish`. A session that is not served
+        /// takes no hold.
+        pub fn holdForCommit(self: *Self, handle: *Handle) CommitHold {
+            const entry = entry: {
+                self.mutex.lockUncancelable(io_mod.getIo());
+                defer self.mutex.unlock(io_mod.getIo());
+                const current = self.current orelse break :entry null;
+                break :entry if (current.handle == handle) current else null;
+            };
+            if (entry) |held| held.audience.lockUncancelable(io_mod.getIo());
+            return .{ .served = self, .entry = entry };
+        }
+
         /// A connection's end: its records leave every served entry under the audience lock, so
         /// nothing writes to its writer after this returns. The `ServedSession` lock keeps each entry
         /// alive while it is visited; an entry already freed dropped its members first.
@@ -657,5 +687,37 @@ test "served session: a delivery reaches the listed joiners and stays in the cop
         try session_join.replayRunningCopy(joiner, alloc, entry.id, &entry.running_copy);
     }
     try std.testing.expectEqual(@as(usize, if (connection.follow_supported) 1 else 0), late.frames);
+    _ = served.retireSession(&handle);
+}
+
+test "served session: a save frees the copy in the hold a join replays under, and only when it committed" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    try served.publishSession(&handle, "s1", "/w");
+    const entry = served.current.?;
+    const per_update: usize = @intFromBool(connection.follow_supported);
+    var kept: usize = 0;
+    for ([_]bool{ false, true }) |saved| {
+        served.deliver(entry, alloc, "session/update", .none, "{}", null);
+        kept += per_update;
+        const hold = served.holdForCommit(&handle);
+        var finished = false;
+        errdefer if (!finished) hold.finish(false);
+        // The save runs in the hold: a join cannot start its replay, and the turn is still in the copy.
+        try std.testing.expect(!entry.audience.tryLock());
+        try std.testing.expectEqual(kept, entry.running_copy.entries.items.len);
+        hold.finish(saved);
+        finished = true;
+        // A failed save keeps the copy: the log does not have the turn.
+        if (saved) kept = 0;
+        try std.testing.expect(entry.audience.tryLock());
+        defer entry.audience.unlock(io_mod.getIo());
+        try std.testing.expectEqual(kept, entry.running_copy.entries.items.len);
+    }
+    // A session that is not served takes no hold.
+    var other: FakeHandle = .{};
+    served.holdForCommit(&other).finish(true);
     _ = served.retireSession(&handle);
 }

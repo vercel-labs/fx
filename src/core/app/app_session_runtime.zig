@@ -3660,12 +3660,20 @@ pub fn Runtime(comptime App: type) type {
                 return null;
             }
             // The turn's end capture was taken on its worker as the turn
-            // finished (`endWorkspaceCapture`); this commit, which may run on
-            // the UI thread, only writes what is held, and a retry reuses it.
+            // finished (`endWorkspaceCapture`); this commit runs on the UI
+            // thread, in the tick that drains the worker's events
+            // (`app_worker_runtime.zig` drainEvents) or in the shutdown settle,
+            // with no lock held before `write_mutex`. It only writes what is
+            // held, and a retry reuses it.
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             if (agent.session_persistence.v2) |v2| {
                 defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+                // Lock order: `write_mutex`, the served session's audience, then the log's own lock.
+                const hold = holdServedCommit(app, agent, v2);
+                var committed = false;
+                defer hold.finish(committed);
                 const save_failure = try commitV2HistoryTurn(app, agent, v2, &prepared, mode, capture_turn, defer_save_notice);
+                committed = save_failure == null;
                 if (comptime @hasDecl(@TypeOf(agent.session), "commitPreparedHistoryEntry")) {
                     agent.session.commitPreparedHistoryEntry(app.alloc, prepared);
                     prepared_owned = false;
@@ -6759,6 +6767,13 @@ pub fn Runtime(comptime App: type) type {
             if (agent != &app.main_agent) return;
             const v2 = agent.session_persistence.v2 orelse return;
             app.session_leader.publishSession(v2, app.workspace_root);
+        }
+
+        /// The audience hold of a save of the first instance's served session (G4).
+        fn holdServedCommit(app: *App, agent: *AppAgent, v2: *session_adapter.Session) app_session_leader_runtime.CommitHold {
+            if (comptime !@hasField(App, "session_leader")) return .{};
+            if (agent != &app.main_agent) return .{};
+            return app.session_leader.holdForCommit(v2);
         }
 
         /// Takes `v2` off the leader socket before it closes. `.kept` when a join holds it: the
