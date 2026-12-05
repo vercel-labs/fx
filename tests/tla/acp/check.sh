@@ -346,8 +346,14 @@ AcpCatalogLoad AcpCatalogLoad -
 AcpCatalogLoad AcpCatalogLoadToday NoWaitUnderLock
 AcpCatalogLoad AcpCatalogLoad-wait-under-lock NoWaitUnderLock
 AcpCatalogLoad AcpCatalogLoad-wait-under-lock-others -
+AcpCatalogLoad AcpCatalogLoad-switch-under-lock NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-switch-under-lock-others -
 AcpCatalogLoad AcpCatalogLoad-install-stale NoStaleInstall
 AcpCatalogLoad AcpCatalogLoad-install-stale-others -
+AcpCatalogLoad AcpCatalogLoad-refresh-waits NoJoinWhenLoaded
+AcpCatalogLoad AcpCatalogLoad-refresh-waits-others -
+AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once NoEarlyCold
+AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once-others -
 AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
 AcpCatalogLoad AcpCatalogLoad-witness-joiner WitnessJoinerWaits
 AcpTakeover AcpTakeover -
