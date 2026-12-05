@@ -49,7 +49,7 @@
 (*                                                                         *)
 (* limit is the step limit (FX_MAX_AGENT_STEPS), 0 for none. fx may start  *)
 (* step n + 1 only when limit = 0 or n < limit                             *)
-(* (src/core/config/agent_steps.zig allowsStep). A note alone starts a     *)
+(* (src/core/model/agent_steps.zig allowsStep). A note alone starts a      *)
 (* step of its own; calls that run do so also when no step is left after   *)
 (* them, as a finished tool reply's do.                                    *)
 (*                                                                         *)

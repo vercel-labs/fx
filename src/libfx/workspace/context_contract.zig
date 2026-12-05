@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const types = @import("shared").types;
-const context_limits = @import("../../core/config/context_limits.zig");
+const context_limits = @import("../../core/model/model.zig").context_limits;
 const access_scope = @import("access_scope.zig");
 
 const Allocator = std.mem.Allocator;

@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const config_runtime = @import("../config/config_runtime.zig");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../model/model.zig").model_provider;
 const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;

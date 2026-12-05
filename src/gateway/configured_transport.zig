@@ -1,5 +1,5 @@
 //! Sends requests to a custom model connection
-//! (`src/core/config/configured_provider.zig`) for every protocol it can
+//! (`src/core/model/configured_provider.zig`) for every protocol it can
 //! speak: the credential and header rules, the connection's own bounds on how
 //! long a request may wait, the masking of secrets in a server's error text,
 //! and the request for the server's model list. Each protocol's adapter
@@ -8,7 +8,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const client_mod = @import("client.zig");
 const chat_codec = @import("chat_completions_protocol.zig");
-const definitions = @import("../core/config/configured_provider.zig");
+const definitions = @import("../core/model/model.zig").configured_provider;
 const streams = @import("../libfx/agent/agent.zig").stream_provider;
 const io = @import("shared").io;
 const secret = @import("../core/auth/secret.zig");

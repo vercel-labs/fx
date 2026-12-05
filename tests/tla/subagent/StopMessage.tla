@@ -271,7 +271,7 @@ Plain(p) == IF p = "gap_idle" THEN "idle" ELSE IF p = "gap_next" THEN "starting"
 MaxConts == 3
 
 \* fx's agent step limit for a turn. 0 is unbounded, the default
-\* (src/core/config/agent_steps.zig:3). A continuation needs a step left:
+\* (src/core/model/agent_steps.zig:3). A continuation needs a step left:
 \* `allowsStep(limit, completed)` is `limit == 0 or completed < limit`
 \* (agent_steps.zig:23-25), with the continuation as the turn's next step.
 TurnStepLimit == 0

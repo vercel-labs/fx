@@ -2,7 +2,7 @@
 // fake gateway, records what each turn did, and has TLC check every turn
 // against ImageRoute (BinaryImageRoute.tla).
 //
-// The harness checks src/core/images/image_route.zig alone. This stage
+// The harness checks src/core/model/image_route.zig alone. This stage
 // checks the shell around it through the real binary: the request flags the
 // orchestrator computes from the session, the projections that attach or
 // withhold images, the vision tool, and the notices. A flag computed from

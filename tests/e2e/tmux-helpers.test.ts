@@ -1496,7 +1496,7 @@ test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting
   });
 });
 
-// Connection names are `[A-Za-z][A-Za-z0-9_-]*`, 1 to 64 bytes (src/core/config/configured_provider.zig).
+// Connection names are `[A-Za-z][A-Za-z0-9_-]*`, 1 to 64 bytes (src/core/model/configured_provider.zig).
 const CAUSE_ROW_CONNECTION_NAMES = [1, 5, 9, 16, 17, 48, 57, 64].map((length) =>
   ("local-ollama_node" + "abcdefghij".repeat(5)).slice(0, length)
 );

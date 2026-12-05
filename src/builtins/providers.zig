@@ -11,7 +11,7 @@ const google_gemini_models = @import("../gateway/google_gemini_models.zig");
 const google_gemini_permission_reviewer = @import("../gateway/google_gemini_permission_reviewer.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const chat_completions = @import("../gateway/chat_completions.zig");
-const configured_provider = @import("../core/config/configured_provider.zig");
+const configured_provider = @import("../core/model/model.zig").configured_provider;
 
 fn configuredBundle(_: ?*anyopaque, definition: *const configured_provider.Definition) provider_set.Bundle {
     return chat_completions.bundle(definition);

@@ -32,7 +32,7 @@ const checkpoint = @import("checkpoint.zig");
 const records = @import("records.zig");
 const settings = @import("settings.zig");
 const trace = @import("trace.zig");
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../../core/model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const types = @import("shared").types;
 const text_utils = @import("shared").text_utils;
@@ -650,7 +650,7 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
 
 test "fx's own summary counts the raw turns it keeps, as a resumed session counts them" {
     const Refusing = struct {
-        fn capabilities(_: *anyopaque, _: []const u8) @import("../../core/config/model_capabilities.zig").Capabilities {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../../core/model/model.zig").model_capabilities.Capabilities {
             return .{};
         }
 
@@ -709,7 +709,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
 
 test "a provider's block counts the raw turns it keeps, as fx's own summary does" {
     const Provider = struct {
-        fn capabilities(_: *anyopaque, _: []const u8) @import("../../core/config/model_capabilities.zig").Capabilities {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../../core/model/model.zig").model_capabilities.Capabilities {
             return .{};
         }
 

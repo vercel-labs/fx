@@ -1,11 +1,11 @@
 const std = @import("std");
 const codec = @import("chat_completions_protocol.zig");
-const definitions = @import("../core/config/configured_provider.zig");
+const definitions = @import("../core/model/model.zig").configured_provider;
 const streams = @import("../libfx/agent/agent.zig").stream_provider;
 const provider_set = @import("../core/gateway/provider_set.zig");
 const catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_capabilities = @import("../core/model/model.zig").model_capabilities;
 const model_catalog_metadata = @import("../core/gateway/model_catalog_metadata.zig");
 const classifier = @import("../host/permissions/auto_classifier.zig");
 const gateway_step = @import("../libfx/agent/agent.zig").runtime_gateway_step;
@@ -13,7 +13,7 @@ const review_messages = @import("vercel_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const io = @import("shared").io;
 const types = @import("shared").types;
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../core/model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const sse = @import("sse.zig");
 const gateway_client = @import("client.zig");
@@ -21,7 +21,7 @@ const transport = @import("configured_transport.zig");
 const responses = @import("configured_responses.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const anthropic_messages = @import("anthropic_messages_protocol.zig");
-const request_fragment = @import("../core/config/request_fragment.zig");
+const request_fragment = @import("../core/model/model.zig").request_fragment;
 const Allocator = std.mem.Allocator;
 
 /// Every callback borrows the immutable definition from the owning profile runtime.

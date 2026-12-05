@@ -5,7 +5,7 @@
 const std = @import("std");
 const types = @import("shared").types;
 const agent_stream_provider = @import("../stream_provider.zig");
-const served_model = @import("../../../core/config/served_model.zig");
+const served_model = @import("../../../core/model/model.zig").served_model;
 
 /// Takes each settled request's record from a caller that makes model
 /// requests outside the turn loop, such as compaction. The record borrows

@@ -33,7 +33,7 @@ test {
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/slash_commands/cli_flags.zig");
-    _ = @import("core/config/configured_provider.zig");
+    _ = @import("core/model/configured_provider.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
@@ -45,7 +45,7 @@ test {
     _ = @import("core/app/trace_report.zig");
     _ = @import("libfx/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/config/tool_placement.zig");
+    _ = @import("core/model/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/subscription_session.zig");
@@ -53,7 +53,7 @@ test {
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_data.zig");
-    _ = @import("core/images/image_route.zig");
+    _ = @import("core/model/image_route.zig");
     _ = @import("libfx/mcp/elicitation.zig");
     _ = @import("libfx/mcp/features/tools.zig");
     _ = @import("libfx/tools/toolbox.zig");

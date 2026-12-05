@@ -42,13 +42,13 @@ const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../core/model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const token_pass = @import("shared").token_pass;
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_capabilities = @import("../core/model/model.zig").model_capabilities;
 const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
@@ -926,7 +926,7 @@ pub const ServerState = struct {
     }
 
     /// This connection's configured providers, borrowed while it lives.
-    pub fn configuredProviders(self: *const ServerState) @import("../core/config/configured_provider.zig").Registry {
+    pub fn configuredProviders(self: *const ServerState) @import("../core/model/model.zig").configured_provider.Registry {
         return configured_providers.registryOf(self.providers);
     }
 
@@ -6539,7 +6539,7 @@ fn loadConfiguredStartupState(state: *ServerState, alloc: Allocator) !startup_st
         );
         errdefer startup.deinit(alloc);
         if (state.host.cfg.configured_providers_json) |json| {
-            startup.configured_providers = try @import("../core/config/configured_provider.zig").Registry.parse_json(alloc, json);
+            startup.configured_providers = try @import("../core/model/model.zig").configured_provider.Registry.parse_json(alloc, json);
         }
         return startup;
     }

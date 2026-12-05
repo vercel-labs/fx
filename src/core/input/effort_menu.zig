@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const fuzzy_match = @import("shared").fuzzy_match;
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../model/model.zig").model_capabilities;
 const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;

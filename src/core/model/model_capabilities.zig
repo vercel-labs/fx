@@ -1,7 +1,7 @@
 const std = @import("std");
 const types = @import("shared").types;
 const model_provider = @import("model_provider.zig");
-const image_route = @import("../images/image_route.zig");
+const image_route = @import("image_route.zig");
 
 /// The provider syntax for the cache markers on messages flagged with
 /// `ChatMessage.cache_breakpoint`.

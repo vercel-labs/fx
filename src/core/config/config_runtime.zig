@@ -1,6 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const agent_steps = @import("agent_steps.zig");
+const agent_steps = @import("../model/model.zig").agent_steps;
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("shared").debug_trace;
@@ -16,13 +16,13 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
 const project_config = @import("../../libfx/mcp/mcp.zig").project_config;
-const model_provider = @import("model_provider.zig");
+const model_provider = @import("../model/model.zig").model_provider;
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const model_preferences = @import("model_preferences.zig");
-const configured_provider = @import("configured_provider.zig");
+const configured_provider = @import("../model/model.zig").configured_provider;
 const update_target = @import("../upgrade/update_target.zig");
-pub const context_limits = @import("context_limits.zig");
-pub const tool_placement = @import("tool_placement.zig");
+pub const context_limits = @import("../model/model.zig").context_limits;
+pub const tool_placement = @import("../model/model.zig").tool_placement;
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 
 const Allocator = std.mem.Allocator;

@@ -44,7 +44,7 @@ pub const Store = session_adapter.Store;
 pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 pub const provider_set = @import("../core/gateway/provider_set.zig");
 pub const stream_provider = @import("agent/agent.zig").stream_provider;
-pub const agent_steps = @import("../core/config/agent_steps.zig");
+pub const agent_steps = model.agent_steps;
 pub const host = @import("host/host.zig");
 /// The workspace socket's types: the folders a session may act in and the
 /// context contract.
@@ -52,6 +52,9 @@ pub const workspace = @import("workspace/workspace.zig");
 /// Agent profiles: a profile's type, its rules and its parse. The host reads
 /// the profile files and gives the engine a loaded profile.
 pub const profiles = @import("profiles/profiles.zig");
+/// The model tables: providers and models, their limits and capabilities,
+/// how images reach them, and custom model connections.
+pub const model = @import("../core/model/model.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
@@ -62,9 +65,9 @@ pub const io_mod = @import("shared").io;
 pub const http_config = @import("mcp/mcp.zig").http_config;
 pub const openai_codex = @import("../gateway/openai_codex.zig");
 pub const google_gemini = @import("../gateway/google_gemini.zig");
-pub const configured_provider = @import("../core/config/configured_provider.zig");
+pub const configured_provider = model.configured_provider;
 pub const provider_catalog = @import("../core/auth/provider_catalog.zig");
-pub const model_provider = @import("../core/config/model_provider.zig");
+pub const model_provider = model.model_provider;
 pub const oauth_transport = @import("../core/auth/oauth_transport.zig");
 pub const model_catalog = @import("../core/gateway/model_catalog.zig");
 pub const output_contracts = @import("../core/output/output_contracts.zig");
@@ -94,7 +97,7 @@ pub const quiesce = @import("quiesce/quiesce.zig");
 pub const session = @import("session/session.zig");
 pub const session_codec = @import("session/session.zig").session_codec;
 pub const session_adapter = @import("session/session.zig").session_adapter;
-pub const context_limits = @import("../core/config/context_limits.zig");
+pub const context_limits = model.context_limits;
 pub const model_tool_schema = @import("tools/tools.zig").model_tool_schema;
 pub const agent_runtime = @import("agent/agent.zig").agent_runtime;
 pub const display_width = @import("shared").display_width;
@@ -105,7 +108,7 @@ pub const activity_status = @import("../core/output/activity_status.zig");
 pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 pub const agent_frame = @import("shared").agent_frame;
 pub const recovery_prompt = @import("shared").recovery_prompt;
-pub const model_capabilities = @import("../core/config/model_capabilities.zig");
+pub const model_capabilities = model.model_capabilities;
 pub const mode_registry = @import("modes/modes.zig").mode_registry;
 
 // The engine areas the host (src/main.zig, src/core/app/, src/core/cli/) reaches through

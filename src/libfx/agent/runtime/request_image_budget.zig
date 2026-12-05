@@ -7,7 +7,7 @@ const std = @import("std");
 const types = @import("shared").types;
 const image_attachments = @import("../../../core/images/image_attachments.zig");
 const image_data = @import("../../../core/images/image_data.zig");
-const utf8PrefixLength = @import("../../../core/config/context_limits.zig").utf8PrefixLength;
+const utf8PrefixLength = @import("../../../core/model/model.zig").context_limits.utf8PrefixLength;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;

@@ -15,10 +15,10 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("shared").json_depth;
-const configured_provider = @import("../core/config/configured_provider.zig");
-const served_model = @import("../core/config/served_model.zig");
-const request_fragment = @import("../core/config/request_fragment.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const configured_provider = @import("../core/model/model.zig").configured_provider;
+const served_model = @import("../core/model/model.zig").served_model;
+const request_fragment = @import("../core/model/model.zig").request_fragment;
+const model_provider = @import("../core/model/model.zig").model_provider;
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
 

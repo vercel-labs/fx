@@ -1,5 +1,5 @@
 const std = @import("std");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_capabilities = @import("../core/model/model.zig").model_capabilities;
 const ascii_case = @import("shared").ascii_case;
 
 pub fn capabilitiesForModel(model: []const u8) model_capabilities.Capabilities {

@@ -9,7 +9,7 @@
 const std = @import("std");
 const types = @import("shared").types;
 const compactor = @import("../../compactor/compactor.zig");
-const model_capabilities = @import("../../../core/config/model_capabilities.zig");
+const model_capabilities = @import("../../../core/model/model.zig").model_capabilities;
 const session = @import("../../session/session.zig");
 
 const Allocator = std.mem.Allocator;

@@ -1,7 +1,7 @@
 ----------------------------- MODULE ImageRoute -----------------------------
 (***************************************************************************)
 (* How images reach the model on one request: the pure core                *)
-(* `step(state, event)` in src/core/images/image_route.zig.                *)
+(* `step(state, event)` in src/core/model/image_route.zig.                 *)
 (*                                                                         *)
 (* Each core event is one action with the same name: TurnStarted,          *)
 (* RequestReady, and CapabilitiesResolved. The environment acts through    *)

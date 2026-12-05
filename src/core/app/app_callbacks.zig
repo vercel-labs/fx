@@ -14,7 +14,7 @@ const permission_targets = @import("../../host/permissions/permission_targets.zi
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../model/model.zig").model_capabilities;
 const model_catalog = @import("../gateway/model_catalog.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const composer_stash = @import("../input/composer_stash.zig");
@@ -3823,7 +3823,7 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     const alloc = std.testing.allocator;
     const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const session_codec = @import("../../libfx/lib.zig").session_codec;
-    const model_provider = @import("../config/model_provider.zig");
+    const model_provider = @import("../model/model.zig").model_provider;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4076,7 +4076,7 @@ test "the TUI's socket is the shared builder's, field for field" {
 test "the TUI's socket with and without a v2 session is the shared builder's" {
     const alloc = std.testing.allocator;
     const session_adapter = @import("../../libfx/lib.zig").session_adapter;
-    const model_provider = @import("../config/model_provider.zig");
+    const model_provider = @import("../model/model.zig").model_provider;
     const B = Bindings(CallbackSessionApp);
 
     var tmp = std.testing.tmpDir(.{});
@@ -4139,7 +4139,7 @@ test "workerBridgeDrainAssistantText blocks while pacer has pending output" {
 const CommitSplitTestApp = struct {
     const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const session_codec = @import("../../libfx/lib.zig").session_codec;
-    const model_provider = @import("../config/model_provider.zig");
+    const model_provider = @import("../model/model.zig").model_provider;
     const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
     const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
     const builtin_tools = @import("../../builtins/tools.zig");

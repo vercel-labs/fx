@@ -24,7 +24,7 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^\.\./\.\./core/config/(model_capabilities|model_provider)\.zig$'
+allowed='^\.\./\.\./core/model/model\.zig$'
 # The shared basics, which the compactor takes from the shared module by name.
 shared_allowed='^shared\.(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)$'
 reaching_out=""

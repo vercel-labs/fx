@@ -1,5 +1,5 @@
 const std = @import("std");
-const context_limits = @import("../../core/config/context_limits.zig");
+const context_limits = @import("../../core/model/model.zig").context_limits;
 const model_context_encoding = @import("shared").model_context_encoding;
 const model_tool_schema = @import("../tools/tools.zig").model_tool_schema;
 const tool_mcp_runtime = @import("../tools/tools.zig").tool_mcp_runtime;
