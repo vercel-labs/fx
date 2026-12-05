@@ -1,5 +1,5 @@
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");

@@ -4,13 +4,13 @@
 //! and it never allocates from the run's arena.
 
 const std = @import("std");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 const api = @import("api.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
-const debug_trace = @import("../../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const stream = @import("stream.zig");
 const test_server = @import("test_server.zig");
 const transport = @import("transport.zig");

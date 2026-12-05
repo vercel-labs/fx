@@ -25,10 +25,10 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const io_mod = @import("../shared/io.zig");
-const local_time = @import("../shared/local_time.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const local_time = @import("shared").local_time;
+const profile_paths = @import("shared").profile_paths;
+const text_utils = @import("shared").text_utils;
 const trace_report = @import("trace_report.zig");
 const writeJsonStr = @import("../../protocol/jsonrpc.zig").writeJsonStr;
 

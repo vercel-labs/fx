@@ -1,13 +1,13 @@
 const std = @import("std");
 const gateway_client = @import("../../gateway/client.zig");
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const types = @import("../../core/shared/types.zig");
-const stream_provider = @import("../../core/agent/stream_provider.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
+const stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
-const token_pass = @import("../../core/gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;

@@ -3,7 +3,7 @@
 //! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
 const command_environment = @import("../execution/command_environment.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 const pathing = @import("../workspace/pathing.zig");
 
 /// Where a command runs. `profile` applies to `.isolated` only. Null means the

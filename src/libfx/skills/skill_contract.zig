@@ -1,6 +1,6 @@
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 pub const max_frontmatter_bytes: usize = 64 * 1024;
 pub const max_name_bytes: usize = 256;

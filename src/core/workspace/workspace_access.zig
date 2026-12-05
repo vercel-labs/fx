@@ -1,6 +1,6 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const io_mod = @import("../shared/io.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const io_mod = @import("shared").io;
 const pathing = @import("pathing.zig");
 
 const Allocator = std.mem.Allocator;
@@ -88,7 +88,7 @@ pub const AccessScope = struct {
         self: AccessScope,
         arena: Allocator,
         input_path: []const u8,
-        mode: @import("../shared/types.zig").ResolveMode,
+        mode: @import("shared").types.ResolveMode,
     ) ![]const u8 {
         const trimmed = std.mem.trim(u8, input_path, " \t\r\n");
         if (!std.Io.Dir.path.isAbsolute(trimmed) and !std.mem.startsWith(u8, trimmed, "~")) {

@@ -6,10 +6,10 @@ const std = @import("std");
 const agent_steps = @import("agent_steps.zig");
 const compactor = @import("../../libfx/compactor/compactor.zig");
 const config_runtime = @import("config_runtime.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const model_provider = @import("model_provider.zig");
 const settings_store = @import("settings_store.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

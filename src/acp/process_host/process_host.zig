@@ -7,17 +7,17 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const acp_config = @import("../config.zig");
-const host_target = @import("../../core/hosts/target.zig");
-const session_adapter = @import("../../core/session/session_adapter.zig");
+const host_target = @import("shared").target;
+const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 const gateway_provider = @import("../../core/gateway/gateway_provider.zig");
 const hooks = @import("../../libfx/hooks/hooks.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const web_fetch_runtime = @import("../../host/tools/web_fetch_runtime.zig");
 const mcp_host = @import("../../core/mcp_host/host.zig");
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const leader_mod = @import("../leader.zig");
 const session_table = @import("session_table.zig");
 const list_watchers = @import("list_watchers.zig");
@@ -34,12 +34,7 @@ pub const leader_supported = !host_target.is_wasm and (builtin.target.os.tag == 
 pub const SessionTable = session_table.SessionTable;
 pub const ListWatchers = list_watchers.ListWatchers;
 
-/// What a socket connection answers `initialize` with beyond the stdio answer:
-/// this process's pid and the sessions it leads.
-pub const LeaderInfo = struct {
-    pid: i64,
-    sessions: leader_mod.SessionList,
-};
+pub const LeaderInfo = @import("../leader_start.zig").LeaderInfo;
 
 /// The host for sessions of type `Session`. The server owns that type, so the
 /// host is built for it at comptime, and the server names the result.

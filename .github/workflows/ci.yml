@@ -144,6 +144,9 @@ jobs:
           python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list
           python3 -m unittest scripts.pgso.tests.test_corpus
 
+      - name: Check that the PGSO qualify prefixes name source files
+        run: python3 -m unittest scripts.pgso.tests.test_qualify_prefixes
+
       - name: Audit public surface
         run: ./scripts/check-public-surface.sh
 
@@ -174,8 +177,8 @@ jobs:
       - name: Check the libfx folder boundary
         run: ./scripts/check-libfx-folder-boundary.sh
 
-      - name: Test the libfx folder check and the engine move tool
-        run: python3 -m unittest scripts.tests.test_check_libfx_folder scripts.tests.test_move_engine_folder
+      - name: Test the libfx folder check, the engine move tool and the shared module rewrite
+        run: python3 -m unittest scripts.tests.test_check_libfx_folder scripts.tests.test_move_engine_folder scripts.tests.test_shared_module_imports
 
       - name: Check the session format boundary
         run: ./scripts/check-session-format-boundary.sh
@@ -1420,7 +1423,7 @@ jobs:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.managed_execution == 'true'
       # walk.ts compiles tests/tla/drivers/managed_execution/lab.zig against
-      # src/core/execution/quiet_notice.zig.
+      # src/core/shared/quiet_notice.zig.
       - name: Setup Zig
         id: zig
         if: needs.ci-need.outputs.managed_execution == 'true'

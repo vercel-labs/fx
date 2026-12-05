@@ -20,12 +20,18 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # tests/tla/import_rules/ImportRules.tla sees only the modules the reader
 # reports, so a change to the reader's list must change this one too.
 FRONT_DOORS = {
+    "src/libfx/agent": "agent.zig",
     "src/core/agents": "agents.zig",
+    "src/libfx/session": "session.zig",
+    "src/libfx/host": "host.zig",
     "src/libfx/hooks": "hooks.zig",
     "src/libfx/permissions": "permissions.zig",
     "src/libfx/compactor": "compactor.zig",
     "src/libfx/continuation": "continuation.zig",
     "src/core/indexer": "indexer.zig",
+    "src/libfx/subagent": "subagent.zig",
+    "src/libfx/modes": "modes.zig",
+    "src/libfx/tools": "tools.zig",
     "src/libfx/mcp": "mcp.zig",
     "src/libfx/mcp/core": "core.zig",
     "src/libfx/mcp/protocol": "protocol.zig",
@@ -128,7 +134,8 @@ class ImportGraphTests(unittest.TestCase):
         self.assertEqual("src/core/agents", module_of("src/core/agents/agent.zig"))
         self.assertEqual("src/libfx/session_manager", module_of("src/libfx/session_manager/log/reader.zig"))
         self.assertIsNone(module_of("src/core/agents_menu.zig"))
-        self.assertIsNone(module_of("src/core/agent/worker_runtime.zig"))
+        self.assertEqual("src/libfx/agent", module_of("src/libfx/agent/worker_runtime.zig"))
+        self.assertIsNone(module_of("src/core/agent_menu.zig"))
 
     def test_a_module_inside_another_module_owns_its_files(self) -> None:
         # L17 moves modules with their own doors under src/libfx/, whose door is lib.zig.
@@ -184,6 +191,21 @@ class ImportGraphTests(unittest.TestCase):
         )
         data = graph(self.root)
         self.assertNotIn("src/unit_test_files.zig", data["files"])
+        self.assertEqual([], data["doors"]["src/core/agents"]["violations"])
+
+    def test_the_fuzz_root_is_not_read(self) -> None:
+        # src/fuzz_targets.zig lists test roots for the fuzz binary, as the
+        # unit test list does, so it may import a fuzz target's own file (X147).
+        write_tree(
+            self.root,
+            {
+                "src/fuzz_targets.zig": imports("core/agents/agent.zig"),
+                "src/core/agents/agents.zig": imports("agent.zig"),
+                "src/core/agents/agent.zig": "",
+            },
+        )
+        data = graph(self.root)
+        self.assertNotIn("src/fuzz_targets.zig", data["files"])
         self.assertEqual([], data["doors"]["src/core/agents"]["violations"])
 
     def test_door_violations_are_listed(self) -> None:

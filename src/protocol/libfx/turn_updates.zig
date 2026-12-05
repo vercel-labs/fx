@@ -8,6 +8,7 @@ const std_builtin = @import("builtin");
 const io_mod = @import("../../libfx/lib.zig").io_mod;
 const debug_trace = @import("../../libfx/lib.zig").debug_trace;
 const types = @import("../../libfx/lib.zig").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const display_width = @import("../../libfx/lib.zig").display_width;
 const compaction_activity = @import("../../libfx/lib.zig").compaction_activity;
@@ -424,7 +425,7 @@ pub const TurnUpdates = struct {
 
     pub fn sendModelRecoveryStatus(
         self: *TurnUpdates,
-        status: types.RouteRecoveryStatus,
+        status: route_recovery_status.RouteRecoveryStatus,
     ) !void {
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();

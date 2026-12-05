@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../core/shared/io.zig");
-const local_time = @import("../core/shared/local_time.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const agent_frame = @import("../core/shared/agent_frame.zig");
-const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+const io_mod = @import("shared").io;
+const local_time = @import("shared").local_time;
+const debug_trace = @import("shared").debug_trace;
+const agent_frame = @import("shared").agent_frame;
+const recovery_prompt = @import("shared").recovery_prompt;
 const turn_continuation = @import("../libfx/continuation/continuation.zig");
-const mem_utils = @import("../core/shared/mem_utils.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const mem_utils = @import("shared").mem_utils;
+const text_utils = @import("shared").text_utils;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
@@ -16,6 +16,7 @@ const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const session_info = @import("../protocol/libfx/session_info.zig");
+const session_join = @import("session_join.zig");
 const sessionInfoParams = session_info.sessionInfoParams;
 const usageUpdateParams = session_info.usageUpdateParams;
 const writeModelConfigOption = session_info.writeModelConfigOption;
@@ -40,19 +41,19 @@ const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
-const session_codec = @import("../core/session/session_codec.zig");
-const session_display_metadata = @import("../core/session/session_display_metadata.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
-const session_store_paths = @import("../core/session/session_store_paths.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
-const js_host_session_store = @import("../core/session/js_host_session_store.zig");
-const session_runtime = @import("../core/session/session.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_display_metadata = @import("../libfx/session/session.zig").session_display_metadata;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+const session_store_paths = @import("../libfx/session/session.zig").session_store_paths;
+const session_child_store = @import("../libfx/session/session.zig").session_child_store;
+const js_host_session_store = @import("../libfx/session/session.zig").js_host_session_store;
+const session_runtime = @import("../libfx/session/session.zig");
+const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+const runtime_tool_presentation = @import("../libfx/agent/agent.zig").runtime_tool_presentation;
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const project_config = @import("../libfx/mcp/mcp.zig").project_config;
@@ -63,14 +64,14 @@ const permissions = @import("../libfx/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const host = @import("../core/hosts/host.zig");
-const host_target = @import("../core/hosts/target.zig");
+const host = @import("../libfx/lib.zig").host;
+const host_target = @import("shared").target;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
-const types = @import("../core/shared/types.zig");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
+const types = @import("shared").types;
+const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const builtin_tools = @import("../builtins/tools.zig");
@@ -872,14 +873,7 @@ pub fn handleDeleteWasmSession(state: *server.ServerState, alloc: Allocator, msg
     try state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
-const RestoreKind = enum {
-    load,
-    reconnect,
-
-    fn replaysHistory(self: RestoreKind) bool {
-        return self == .load;
-    }
-};
+const RestoreKind = session_join.RestoreKind;
 
 pub fn handleLoadSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     return handleRestoreSession(state, alloc, msg, .load);
@@ -941,7 +935,8 @@ fn followSharedSession(
     // Built before the join takes `session_write_mutex`: building takes `settings_mutex`, which comes first in the lock order.
     const answer = try buildSessionAnswer(state, alloc, session, session.workspace_root);
     defer alloc.free(answer);
-    try joinSession(state, alloc, msg, session, kind, answer);
+    var join_context = JoinContext{ .state = state, .session = session };
+    try session_join.joinSession(joinViewFor(&join_context), alloc, msg.id, kind, answer);
     return true;
 }
 
@@ -951,65 +946,128 @@ fn traceIgnoredFollowerHooks(session: *server.ActiveSessionState, observer_hooks
     if (observer_hooks != null) debug_trace.logf("acp", "event=follower_change_ignored session={s} field=hooks", .{session.session_id});
 }
 
-/// Joins `session` for `state`. The caller holds `shared.mutex`. A load replays
-/// what it needs first: the saved turns, the saved title, then the running copy.
-/// A resume replays nothing. Then the answer is written, and only then is `state`
-/// listed as a follower, so no live update reaches it before its answer. The
-/// session's `audience_mutex` is held from the replay to the listing, so no
-/// update is sent in between. A load also holds `session_write_mutex`, so the
-/// saved turns and the copy do not change during the replay.
-fn joinSession(
+/// What a join reads of the server's state. `join_ops` acts on it through the view that `joinViewFor`
+/// builds, so the join's order stays in `session_join.zig`.
+const JoinContext = struct {
     state: *server.ServerState,
-    alloc: Allocator,
-    msg: *jsonrpc.Message,
     session: *server.ActiveSessionState,
-    kind: RestoreKind,
-    answer: []const u8,
-) !void {
-    // A join exists only where `server.follow_supported` holds.
-    if (comptime !server.follow_supported) return;
-    if (kind.replaysHistory()) session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer if (kind.replaysHistory()) session.session_write_mutex.unlock(io_mod.getIo());
-    session.audience_mutex.lockUncancelable(io_mod.getIo());
-    defer session.audience_mutex.unlock(io_mod.getIo());
-    // The decision to close is made in a hold of this lock, so a join either comes before it, and the
-    // closer sees this member, or sees the mark (`close_decided`) and is refused.
-    if (session.close_decided) return state.writer.writeError(alloc, msg.id, server.closingSessionRefused(session.session_id));
-    // The joiner's record is made first: the replay writes through it while the audience lock is held.
-    try server.reserveMemberLocked(session, state.host.alloc);
-    try state.memberships.ensureUnusedCapacity(state.alloc, 1);
-    const joiner = try server.newMember(state.host.alloc, state);
-    var listed = false;
-    errdefer if (!listed) joiner.destroy();
-    if (kind.replaysHistory()) {
-        var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-        defer sources.deinit(alloc);
-        try sendActiveHistoryUpdates(joiner, session, alloc, &sources);
-        // The running turn owns the history a title may be derived from, so only a saved title goes out here.
-        try sendSessionInfoUpdate(joiner, session, alloc, false);
-        try server.replayRunningCopy(joiner, alloc, session);
-    }
-    // The current state, after the replay and before an open permission request and the answer.
-    try server.writeStateToOpenerLocked(session, joiner.writer, joiner.extensions, alloc);
-    try server.offerOpenPermissionQuestion(session, joiner, alloc);
-    errdefer server.dropOpenPermissionCopies(session, joiner.connection_id);
-    if (!server.listMemberLocked(session, joiner)) {
-        // A connection that is already listed gets its answer and no second membership.
-        server.dropOpenPermissionCopies(session, joiner.connection_id);
-        try state.writer.writeResponse(alloc, msg.id, answer);
-        joiner.destroy();
-        return;
-    }
-    listed = true;
-    errdefer {
-        _ = server.removeMemberLocked(session, joiner.connection_id);
-        server.flushClientsListLocked(session);
-    }
-    // The joiner is listed before its answer, so the list that names it goes out first.
-    server.flushClientsListLocked(session);
-    try state.writer.writeResponse(alloc, msg.id, answer);
-    server.addMembershipLocked(state, session, joiner);
+};
+
+fn joinContextOf(ctx: *anyopaque) *JoinContext {
+    return @ptrCast(@alignCast(ctx));
 }
+
+fn joinerMember(joiner: session_join.Joiner) *server.Member {
+    return @ptrCast(@alignCast(joiner.handle.?));
+}
+
+fn joinViewFor(join_context: *JoinContext) session_join.View {
+    return .{
+        .context = join_context,
+        .ops = &join_ops,
+        .session_id = join_context.session.session_id,
+        .running_copy = &join_context.session.turn.running_copy,
+        .writer = &join_context.state.writer,
+        .member_alloc = join_context.state.host.alloc,
+    };
+}
+
+fn joinLockWrite(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.session_write_mutex.lockUncancelable(io_mod.getIo());
+}
+
+fn joinUnlockWrite(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.session_write_mutex.unlock(io_mod.getIo());
+}
+
+fn joinLockAudience(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.audience_mutex.lockUncancelable(io_mod.getIo());
+}
+
+fn joinUnlockAudience(ctx: *anyopaque) void {
+    joinContextOf(ctx).session.audience_mutex.unlock(io_mod.getIo());
+}
+
+fn joinCloseDecided(ctx: *anyopaque) bool {
+    return joinContextOf(ctx).session.close_decided;
+}
+
+fn joinReserveMember(ctx: *anyopaque) Allocator.Error!void {
+    const jc = joinContextOf(ctx);
+    return server.reserveMemberLocked(jc.session, jc.state.host.alloc);
+}
+
+fn joinMakeJoiner(ctx: *anyopaque, alloc: Allocator) anyerror!session_join.Joiner {
+    const jc = joinContextOf(ctx);
+    try jc.state.memberships.ensureUnusedCapacity(jc.state.alloc, 1);
+    const member = try server.newMember(alloc, jc.state);
+    var joiner = member.joiner();
+    joiner.handle = member;
+    return joiner;
+}
+
+fn joinDestroyJoiner(_: *anyopaque, joiner: session_join.Joiner) void {
+    joinerMember(joiner).destroy();
+}
+
+fn joinListJoiner(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+    return server.listMemberLocked(joinContextOf(ctx).session, joinerMember(joiner));
+}
+
+fn joinUnlistJoiner(ctx: *anyopaque, connection_id: server.ConnectionId) void {
+    _ = server.removeMemberLocked(joinContextOf(ctx).session, connection_id);
+}
+
+fn joinAddMembership(ctx: *anyopaque, joiner: session_join.Joiner) void {
+    const jc = joinContextOf(ctx);
+    server.addMembershipLocked(jc.state, jc.session, joinerMember(joiner));
+}
+
+fn joinDropOpenPermission(ctx: *anyopaque, connection_id: server.ConnectionId) void {
+    server.dropOpenPermissionCopies(joinContextOf(ctx).session, connection_id);
+}
+
+fn joinOfferOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    try server.offerOpenPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc);
+}
+
+fn joinWriteState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
+    try server.writeStateToOpenerLocked(joinContextOf(ctx).session, writer, extensions, alloc);
+}
+
+fn joinFlushClientsList(ctx: *anyopaque) void {
+    server.flushClientsListLocked(joinContextOf(ctx).session);
+}
+
+fn joinSendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    try sendActiveHistoryUpdates(joinerMember(joiner), joinContextOf(ctx).session, alloc, &sources);
+}
+
+fn joinSendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+    try sendSessionInfoUpdate(joinerMember(joiner), joinContextOf(ctx).session, alloc, false);
+}
+
+const join_ops: session_join.View.Ops = .{
+    .lock_write = joinLockWrite,
+    .unlock_write = joinUnlockWrite,
+    .lock_audience = joinLockAudience,
+    .unlock_audience = joinUnlockAudience,
+    .close_decided = joinCloseDecided,
+    .reserve_member = joinReserveMember,
+    .make_joiner = joinMakeJoiner,
+    .destroy_joiner = joinDestroyJoiner,
+    .list_joiner = joinListJoiner,
+    .unlist_joiner = joinUnlistJoiner,
+    .add_membership = joinAddMembership,
+    .drop_open_permission = joinDropOpenPermission,
+    .offer_open_permission = joinOfferOpenPermission,
+    .write_state = joinWriteState,
+    .flush_clients_list = joinFlushClientsList,
+    .send_saved_history = joinSendSavedHistory,
+    .send_session_info = joinSendSessionInfo,
+};
 
 fn handleRestoreSession(
     state: *server.ServerState,
@@ -1604,58 +1662,24 @@ fn buildSessionAnswer(
 ) ![]u8 {
     // Read before `settings_mutex` and the catalog lock, so the mode's lock is not taken under the catalog's.
     const mode_id = server.liveSessionModeId(state.host, session);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    {
-        // A running turn may pick or renew its credential; settings_mutex
-        // orders this read against those writes.
-        session.settings_mutex.lockUncancelable(io_mod.getIo());
-        defer session.settings_mutex.unlock(io_mod.getIo());
-        server.lockCatalog(state.host);
-        defer server.unlockCatalog(state.host);
-        try server.refreshModelCatalogForOptionsLocked(state, session);
-        try out.writer.writeAll("{\"configOptions\":[");
-        if (comptime !host_target.is_wasm) {
-            try writeProviderConfigOption(&out.writer, session.provider, state.configuredProviders().definitions);
-            try out.writer.writeAll(",");
-        }
-        try writeModelConfigOption(
-            &out.writer,
-            session.model,
-            state.host.capability_resolver.catalogEntries(),
-        );
-        try out.writer.writeAll(",");
-        try writeModeConfigOption(
-            &out.writer,
-            state.host.cfg.mode_registry,
-            mode_id,
-            state.extensions.contains(.permission_mode),
-        );
-        if (effortConfigState(state, session)) |config| {
-            try out.writer.writeAll(",");
-            try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-        }
-        if (fastConfigState(state, session)) |current| {
-            try out.writer.writeAll(",");
-            try writeFastConfigOption(&out.writer, current);
-        }
-        if (ultrafastConfigState(state, session)) |current| {
-            try out.writer.writeAll(",");
-            try writeUltrafastConfigOption(&out.writer, current);
-        }
-    }
-    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(mode_id, &out.writer);
-    try out.writer.writeAll(",\"availableModes\":");
-    try writeModesArray(&out.writer, state.host.cfg.mode_registry);
-    try out.writer.writeByte('}');
-    if (folder) |path| {
-        try out.writer.writeAll(",\"_meta\":{\"sh.fx/cwd\":");
-        try writeJsonStr(path, &out.writer);
-        try out.writer.writeByte('}');
-    }
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+    // A running turn may pick or renew its credential; settings_mutex orders this read against those writes.
+    session.settings_mutex.lockUncancelable(io_mod.getIo());
+    defer session.settings_mutex.unlock(io_mod.getIo());
+    server.lockCatalog(state.host);
+    defer server.unlockCatalog(state.host);
+    try server.refreshModelCatalogForOptionsLocked(state, session);
+    return session_join.writeAnswer(alloc, .{
+        .mode_id = mode_id,
+        .provider = session.provider,
+        .provider_definitions = if (comptime host_target.is_wasm) null else state.configuredProviders().definitions,
+        .model = session.model,
+        .model_catalog = state.host.capability_resolver.catalogEntries(),
+        .mode_registry = state.host.cfg.mode_registry,
+        .permission_mode = state.extensions.contains(.permission_mode),
+        .effort = effortConfigState(state, session),
+        .fast = fastConfigState(state, session),
+        .ultrafast = ultrafastConfigState(state, session),
+    }, folder);
 }
 
 fn freshAcpState(
@@ -2671,10 +2695,7 @@ fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []
 
 const formatIso8601 = fx_messages.formatIso8601;
 
-pub const EffortConfigState = struct {
-    efforts: model_capabilities.ReasoningEffortOptions,
-    current: types.ReasoningEffort,
-};
+pub const EffortConfigState = session_join.EffortConfigState;
 
 /// Reasoning-effort selector state for a session, or null when its model
 /// advertises no effort options (matching the TUI, which hides
@@ -4320,7 +4341,7 @@ fn listOnePage(
 test "a paged session/list reads v1's sessions once for the whole listing" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
-    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const profile_paths = @import("shared").profile_paths;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5066,6 +5087,196 @@ test "a joiner's answer comes before an owner update sent right after the join" 
     try expectOccurrences(owner_frames.bytes.items, "right after the join", 1);
 }
 
+/// The bytes of a joiner's frames, with the session id as `<sid>` and each random id as `<id>`.
+fn joinStreamForTest(alloc: Allocator, bytes: []const u8) ![]u8 {
+    const named = try std.mem.replaceOwned(u8, alloc, bytes, "session_joined", "<sid>");
+    defer alloc.free(named);
+    return hideRandomIdsForTest(alloc, named);
+}
+
+/// A joiner's frames on `session/load` of the pinned session: a saved turn, a prompt that starts a
+/// turn, a kept thought, an oversized thought that the copy drops, and one more thought after the
+/// drop. A rich joiner lists `sh.fx/sessionClients` with `sh.fx/promptDelivery`, and shows notices
+/// and compactions; a plain one does none of those.
+fn pinnedJoinStream(alloc: Allocator, rich: bool) ![]u8 {
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    owner.extensions = .initMany(&.{.session_clients});
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try server.announcePromptTurn(session, owner.connection_id, alloc, "joined-prompt", "JOINED_PROMPT", &.{});
+    try deliverOwnerThought(alloc, session, "kept start");
+
+    const prefix = "{\"sessionId\":\"session_joined\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}}}";
+    const body_len = server.RunningCopy.limit_bytes + 1;
+    const oversized = try alloc.alloc(u8, prefix.len + body_len + suffix.len);
+    defer alloc.free(oversized);
+    @memcpy(oversized[0..prefix.len], prefix);
+    @memset(oversized[prefix.len..][0..body_len], 'x');
+    @memcpy(oversized[prefix.len + body_len ..], suffix);
+    {
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try audience.deliver(alloc, "session/update", .none, oversized, null);
+    }
+    try deliverOwnerThought(alloc, session, "after the drop");
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    if (rich) {
+        joiner.extensions = .initMany(&.{ .session_clients, .prompt_delivery });
+        joiner.client_notices = true;
+        joiner.client_compaction = true;
+    }
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    return joinStreamForTest(alloc, joiner_frames.bytes.items);
+}
+
+// P1 and P2 pin the joiner's whole load stream and its answer. P4 pins the clients list. Each
+// expected string is what `pinnedJoinStream` sends, reviewed by hand.
+
+test "pin: a joiner's load stream has these exact bytes for a rich client" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, true);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"question one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"answer one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"joined-prompt","content":{"type":"text","text":"JOINED_PROMPT"},"_meta":{"sh.fx/client":"c1"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"kept start"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"notice","severity":"info","title":"fx kept only the start of this turn's output, so part of it isn't shown."}}}
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/clients_update","params":{"sessionId":"<sid>","clients":[{"clientId":"c1","main":true},{"clientId":"c2","main":false}]}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
+test "pin: a joiner's load stream has these exact bytes for a plain client" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, false);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"question one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"answer one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"joined-prompt","content":{"type":"text","text":"JOINED_PROMPT"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"kept start"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"fx kept only the start of this turn's output, so part of it isn't shown."}}}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
+test "pin: a joiner's session/load answer has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, true);
+    defer alloc.free(actual);
+    const marker = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":";
+    const start = std.mem.find(u8, actual, marker) orelse return error.TestExpectedEqual;
+    const end = (std.mem.findScalarPos(u8, actual, start, '\n') orelse return error.TestExpectedEqual) + 1;
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual[start..end]);
+}
+
+test "pin: a joiner's clients list has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, true);
+    defer alloc.free(actual);
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(alloc);
+    var rest = actual;
+    while (std.mem.findScalar(u8, rest, '\n')) |end| {
+        const line = rest[0..end];
+        if (std.mem.find(u8, line, "_sh.fx/session/clients_update") != null) {
+            try lines.appendSlice(alloc, line);
+            try lines.append(alloc, '\n');
+        }
+        rest = rest[end + 1 ..];
+    }
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/clients_update","params":{"sessionId":"<sid>","clients":[{"clientId":"c1","main":true},{"clientId":"c2","main":false}]}}
+        \\
+    , lines.items);
+}
+
+/// A joiner's frames on `session/load` after the owner's steer, which sits in the running copy:
+/// a plain client, or a listing one with `sh.fx/promptDelivery`.
+fn steerReplayStream(alloc: Allocator, listing: bool) ![]u8 {
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    owner.extensions = .initMany(&.{.session_clients});
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    {
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        _ = try server.deliverUserChunk(&audience, alloc, "session_joined", .{
+            .sender = owner.connection_id,
+            .message_id = "steer-1",
+            .content = .{ .steer = .{ .text = "STEER_COPY", .request_id = null, .input_id = "input-1" } },
+        });
+    }
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    if (listing) {
+        joiner.extensions = .initMany(&.{ .session_clients, .prompt_delivery });
+        joiner.client_notices = true;
+    }
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    return joinStreamForTest(alloc, joiner_frames.bytes.items);
+}
+
+test "pin: a plain joiner's replay of a steer in the running copy has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try steerReplayStream(alloc, false);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"steer-1","content":{"type":"text","text":"STEER_COPY"}}}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
+test "pin: a listing joiner's replay of a steer in the running copy has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try steerReplayStream(alloc, true);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"steer-1","content":{"type":"text","text":"STEER_COPY"},"_meta":{"sh.fx/steerInput":{"requestId":null,"inputId":"input-1"},"sh.fx/client":"c1"}}}}
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/clients_update","params":{"sessionId":"<sid>","clients":[{"clientId":"c1","main":true},{"clientId":"c2","main":false}]}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
 test "a repeat session/load of a followed session replays again and adds no second follower" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
@@ -5548,18 +5759,23 @@ fn replayLinesForTest(alloc: Allocator, out: []const u8, sid: []const u8) ![]u8 
     }
     const named = try std.mem.replaceOwned(u8, alloc, kept.items, sid, "<sid>");
     defer alloc.free(named);
+    return hideRandomIdsForTest(alloc, named);
+}
+
+/// `text` with each random 32-digit id shown as `<id>`. The caller frees the result.
+fn hideRandomIdsForTest(alloc: Allocator, text: []const u8) ![]u8 {
     var hidden: std.ArrayList(u8) = .empty;
     errdefer hidden.deinit(alloc);
     var index: usize = 0;
-    while (index < named.len) {
+    while (index < text.len) {
         var end = index;
-        while (end < named.len and std.ascii.isHex(named[end]) and !std.ascii.isUpper(named[end])) end += 1;
+        while (end < text.len and std.ascii.isHex(text[end]) and !std.ascii.isUpper(text[end])) end += 1;
         if (end - index == 32) {
             try hidden.appendSlice(alloc, "<id>");
         } else if (end > index) {
-            try hidden.appendSlice(alloc, named[index..end]);
+            try hidden.appendSlice(alloc, text[index..end]);
         } else {
-            try hidden.append(alloc, named[index]);
+            try hidden.append(alloc, text[index]);
             end = index + 1;
         }
         index = end;

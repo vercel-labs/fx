@@ -5,8 +5,8 @@
 //! and made terminal-safe before any record, notice, or JSON field keeps it.
 
 const std = @import("std");
-const types = @import("../shared/types.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

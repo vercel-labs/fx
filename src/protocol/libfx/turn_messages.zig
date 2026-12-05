@@ -12,6 +12,7 @@
 const std = @import("std");
 const debug_trace = @import("../../libfx/lib.zig").debug_trace;
 const types = @import("../../libfx/lib.zig").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
@@ -159,7 +160,7 @@ pub fn beginCompaction(updates: *TurnUpdates, host: Host) compaction_activity.Op
     return updates.beginCompaction(host.vtable.next_compaction_number(host.context));
 }
 
-fn pushRouteRecoveryStatus(updates: *TurnUpdates, host: Host, status: types.RouteRecoveryStatus) !void {
+fn pushRouteRecoveryStatus(updates: *TurnUpdates, host: Host, status: route_recovery_status.RouteRecoveryStatus) !void {
     if (status.kind == .content_filter) host.vtable.note_content_filter(host.context);
     try updates.sendModelRecoveryStatus(status);
 }

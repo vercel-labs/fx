@@ -10,8 +10,8 @@
 // This module owns transcript writes plus scroll coordination during writes.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const types = @import("../../core/shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const render_engine = @import("../render_engine.zig");
 const transcript_store = @import("store.zig");
 

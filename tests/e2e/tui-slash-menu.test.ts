@@ -606,7 +606,7 @@ function tokenPassCredits(hasPass: () => boolean, hold?: Promise<void>, onReques
 }
 
 /// The name fx saves an API key's Token Pass answer under, as
-/// `token_pass.identity` in src/core/gateway/token_pass.zig writes it.
+/// `token_pass.identity` in src/core/shared/token_pass.zig writes it.
 function tokenPassIdentity(apiKey: string): string {
   return createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
 }

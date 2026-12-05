@@ -5,8 +5,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const command_lex = @import("../shell_command/command_lex.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
 
 const Allocator = std.mem.Allocator;

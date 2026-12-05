@@ -7,13 +7,13 @@
 const std = @import("std");
 const runtime_mod = @import("runtime.zig");
 const config = @import("config.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 const context_limits = @import("../config/context_limits.zig");
 const permissions = @import("../../libfx/permissions/permissions.zig");
-const tool_dispatch = @import("../tooling/tooling.zig").tool_dispatch;
-const tool_mcp_runtime = @import("../tooling/tooling.zig").tool_mcp_runtime;
-const tool_result_limits = @import("../tooling/tooling.zig").tool_result_limits;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const tool_runtime = @import("../../host/tools/tool_runtime.zig");
 const access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 const catalog_state = @import("../../libfx/mcp/mcp.zig").catalog_state;
@@ -1114,11 +1114,11 @@ fn Operations(comptime Source: type) type {
 }
 
 const testing = std.testing;
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const Fixture = @import("fake_server.zig").Fixture;
 const login_words = @import("login_words.zig");
 const tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
-const lexical_relevance = @import("../shared/lexical_relevance.zig");
+const lexical_relevance = @import("shared").lexical_relevance;
 const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
 
 test "a subagent made before its parent's server starts may use the server's tools" {
@@ -1236,7 +1236,7 @@ test "an MCP server's tools reach the model under fx's names" {
     try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", .unrestricted)).valid);
     try testing.expect((try c.validateTool(a, "mcp_fake_echo", "[", .unrestricted)) == .invalid);
 
-    var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "mcp-call" };
+    var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "mcp-call" };
     var observer = capture.observer();
     const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding, .observer = &observer, .call_id = "mcp-call" })).?;
     try testing.expectEqual(@as(usize, 1), capture.count(.mcp_start));
@@ -1594,7 +1594,7 @@ test "what the model got before stays the same: an error without data, a -32042,
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
 }
 
-/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+/// The bridge's limit on one result (`src/libfx/tools/mcp_call_capability.zig` `max_result_bytes`).
 const command_result_bytes: usize = 16 * 1024 * 1024;
 
 const CommandCase = struct {

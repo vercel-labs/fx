@@ -1,5 +1,5 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
+const display_width = @import("shared").display_width;
 const editor_state = @import("editor_state.zig");
 const input_action = @import("input_action.zig");
 const registered_entities = @import("registered_entities.zig");

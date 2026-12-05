@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");

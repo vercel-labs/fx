@@ -6,7 +6,12 @@ a rerun after a merge repairs what the merge brought back.
 
 A move of OLD to NEW, both folders under src/:
 
-0. refuses, and changes nothing, when it would split a named module: a
+0. refuses, and changes nothing, when a Zig string literal outside an
+   import names a moved folder or file by its path relative to src/, such as
+   "core/x/y.zig" in a test that walks src/: the tool cannot know what the
+   string means, so it lists each one, and --allow-src-relative-strings goes
+   on and lists them for a fix by hand. It also refuses, and changes
+   nothing, when it would split a named module: a
    module that build.zig roots at a file imports only files under that
    file's folder, so a move takes all of the folder or none of it. It also
    refuses when a file would change the module that owns it: the import
@@ -93,7 +98,11 @@ PATH_TEXT_FILES = (
 
 Edge = tuple[str, str]
 IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
+# A file read into another at build time, by a path from the reading file, as
+# an import names one. It can name any file, not only Zig.
+EMBED = re.compile(r'@embedFile\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
 MODULE_ROOT = re.compile(r'"(src/[^"\s]+\.zig)"')
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
 @dataclass(frozen=True)
@@ -105,7 +114,8 @@ class Move:
 @dataclass
 class Mapping:
     """Where each path goes: under a moved folder to the same place under its
-    new folder, unless the host keeps it."""
+    new folder, unless the host keeps it. A ! line keeps a file while its
+    folder moves; a move that names the file itself moves it."""
 
     moves: list[Move]
     kept: tuple[str, ...] = ()
@@ -119,7 +129,7 @@ class Mapping:
     def moved(self, path: str) -> str:
         for move in self.moves:
             if path == move.old or path.startswith(move.old + "/"):
-                if self.is_kept(path):
+                if path != move.old and self.is_kept(path):
                     return path
                 return move.new + path[len(move.old) :]
         return path
@@ -174,10 +184,11 @@ def resolve(source: str, name: str) -> str:
 
 def rewrite_imports(text: str, source_old: str, source_new: str, mapping: Mapping) -> str:
     """`text` of the file that moves from `source_old` to `source_new`, with
-    each import that the move touches written from the importer's new place:
-    an import of a moved file, an import a moved file makes, and an import of
-    an old path under a moved folder. Any other import stays as it is."""
-    if "@import" not in text:
+    each import and @embedFile path that the move touches written from the
+    importer's new place: one that names a moved file, one a moved file makes,
+    and one that names an old path under a moved folder. Any other stays as
+    it is."""
+    if "@import" not in text and "@embedFile" not in text:
         return text
     lines = text.split("\n")
     # code_of keeps the start of each line, so a column in `code` is the
@@ -188,9 +199,12 @@ def rewrite_imports(text: str, source_old: str, source_new: str, mapping: Mappin
     for line in code_lines[:-1]:
         starts.append(starts[-1] + len(line) + 1)
     edits = []
-    for match in IMPORT.finditer(code):
+    paths = [(match, True) for match in IMPORT.finditer(code)] + [(match, False) for match in EMBED.finditer(code)]
+    for match, is_import in sorted(paths, key=lambda found: found[0].start()):
         name = string_value(match.group(1))
-        if not name.endswith(".zig"):
+        # An import of a name without .zig is a module, such as std; a read
+        # file can be of any kind.
+        if is_import and not name.endswith(".zig"):
             continue
         resolved = resolve(source_old, name)
         target = mapping.moved(resolved)
@@ -250,7 +264,8 @@ def rewrite_path_text(text: str, mapping: Mapping) -> str:
 
         def slash(match: re.Match[str], move: Move = move) -> str:
             rest = match.group(1)
-            if mapping.is_kept((move.old + rest).rstrip("/.")):
+            named = (move.old + rest).rstrip("/.")
+            if named != move.old and mapping.is_kept(named):
                 return match.group(0)
             return move.new + rest
 
@@ -283,12 +298,22 @@ def kept_prefixes(lines: list[str] | None) -> tuple[str, ...]:
     return tuple(line.strip()[1:].strip() for line in lines or () if line.strip().startswith("!"))
 
 
-def shrink_pending(lines: list[str], moves: list[Move]) -> list[str]:
-    """`lines` without each moved folder's line and its ! lines."""
+def shrink_pending(lines: list[str], moves: list[Move], files: Iterable[str]) -> list[str]:
+    """`lines` without each moved folder's line and its ! lines, and without
+    each ! line that names the start of a moved path, such as a prefix that
+    keeps two files of one name stem, once no file it keeps is left among
+    `files`, the files after the move."""
+    left = list(files)
     kept = []
     for line in lines:
         entry = line.strip().removeprefix("!").strip().rstrip("/")
         if any(entry == move.old or entry.startswith(move.old + "/") for move in moves):
+            continue
+        if (
+            line.strip().startswith("!")
+            and any(move.old.startswith(entry) for move in moves)
+            and not any(path.startswith(entry) for path in left)
+        ):
             continue
         kept.append(line)
     return kept
@@ -308,6 +333,13 @@ def moved_unit_test_list(text: str, mapping: Mapping) -> str:
 
 def zig_sources(files: Iterable[str]) -> list[str]:
     return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path not in NOT_READ)
+
+
+def rewritten_sources(files: Iterable[str]) -> list[str]:
+    """The Zig files whose imports a move rewrites: every one under src/, the
+    fuzz root too, which the import graph does not read, but not the unit test
+    list, which `moved_unit_test_list` renames."""
+    return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path != UNIT_TEST_FILES)
 
 
 def graph_of(repo: pathlib.Path, files: Iterable[str], mapping: Mapping | None = None) -> tuple[set[str], set[Edge]]:
@@ -376,7 +408,8 @@ def names_folder(line: str, item: Move, mapping: Mapping, rewritten: bool, zig: 
     Zig file, where an import path looks the same."""
     if not rewritten:
         for match in slash_form(item.old).finditer(line):
-            if not mapping.is_kept((item.old + match.group(1)).rstrip("/.")):
+            named = (item.old + match.group(1)).rstrip("/.")
+            if named == item.old or not mapping.is_kept(named):
                 return True
         if parts_form(item.old).search(line):
             return True
@@ -464,8 +497,40 @@ def module_splits(moves: list[Move], roots: list[str], kept: tuple[str, ...]) ->
     return found
 
 
-def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
+def src_relative_strings(repo: pathlib.Path, files: Iterable[str], moves: list[Move]) -> list[str]:
+    """Each Zig string literal, outside an @import or an @embedFile, that names
+    a moved folder or file by its path relative to src/, as `path:line: "text"`."""
+    names = [item.old.removeprefix("src/") for item in moves]
+    hits = []
+    for path in zig_sources(files):
+        text = read_text(repo, path)
+        if text is None:
+            continue
+        code = "\n".join(code_of(line) for line in text.splitlines())
+        calls = [match.span() for match in IMPORT.finditer(code)] + [match.span() for match in EMBED.finditer(code)]
+        for match in STRING.finditer(code):
+            if any(start <= match.start() < end for start, end in calls):
+                continue
+            value = string_value(match.group(1))
+            if any(value == name or value.startswith(name + "/") for name in names):
+                line = code.count("\n", 0, match.start()) + 1
+                hits.append(f'{path}:{line}: "{value}"')
+    return hits
+
+
+def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True, allow_src_relative_strings: bool = False) -> int:
     repo = repo.resolve()
+    strings = src_relative_strings(repo, listed_files(repo), moves)
+    if strings and not allow_src_relative_strings:
+        print(
+            "These Zig strings name a moved folder by its path relative to src/; the tool cannot tell what "
+            "they mean. Fix them with the move, or run again with --allow-src-relative-strings to go on and "
+            "fix them by hand. Nothing changed:",
+            file=sys.stderr,
+        )
+        for line in strings:
+            print(f"  {line}", file=sys.stderr)
+        return 1
     pending = read_pending(repo)
     mapping = Mapping(moves, kept_prefixes(pending))
     splits = module_splits(moves, module_roots(repo), mapping.kept)
@@ -498,7 +563,7 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     kept = [path for path in before_files if any(path.startswith(m.old + "/") for m in moves) and mapping.is_kept(path)]
 
     import_texts = {}
-    for source in zig_sources(before_files):
+    for source in rewritten_sources(before_files):
         text = read_text(repo, source)
         if text is None:
             continue
@@ -533,7 +598,7 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
             text_changed.append(path)
 
     if pending is not None:
-        shrunk = shrink_pending(pending, moves)
+        shrunk = shrink_pending(pending, moves, after_files)
         if shrunk != pending:
             write_text(repo, PENDING, "".join(shrunk))
     unit_tests = repo / UNIT_TEST_FILES
@@ -558,6 +623,9 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     if not to_move and not import_texts and not text_changed:
         print("nothing to move: every file is in place and every path already names it")
     for item in moves:
+        if item.old in to_move:
+            print(f"moved 1 file from {item.old} to {item.new}")
+            continue
         count = sum(1 for path in to_move if path.startswith(item.old + "/"))
         if count:
             print(f"moved {count} {'file' if count == 1 else 'files'} from {item.old}/ to {item.new}/")
@@ -568,6 +636,10 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     if text_changed:
         print(f"rewrote path text in {len(text_changed)} files")
     print(f"graph check: the same graph under the move ({len(after_graph[1])} import edges)")
+    if strings:
+        print("Zig strings that name a moved folder by its path relative to src/; fix them by hand:")
+        for line in strings:
+            print(f"  {line}")
     hits = other_hits(repo, listed_files(repo), moves, mapping)
     if hits:
         print("Other lines that name a moved folder; fix them by hand:")
@@ -630,6 +702,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=pathlib.Path, default=pathlib.Path("."), help="repository root (default: .)")
     parser.add_argument("--no-fmt", action="store_true", help="do not run zig fmt on the changed files")
     parser.add_argument("--verify-graph", metavar="BASE", help="check the working tree against commit BASE, moved")
+    parser.add_argument(
+        "--allow-src-relative-strings",
+        action="store_true",
+        help="go on when a Zig string names a moved folder by its path relative to src/, and list it",
+    )
     parser.add_argument("moves", nargs="*", metavar="OLD=NEW")
     try:
         args = parser.parse_args(argv)
@@ -640,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
         return usage(moves)
     if args.verify_graph:
         return verify_graph(args.repo, args.verify_graph, moves)
-    return move(args.repo, moves, fmt=not args.no_fmt)
+    return move(args.repo, moves, fmt=not args.no_fmt, allow_src_relative_strings=args.allow_src_relative_strings)
 
 
 if __name__ == "__main__":

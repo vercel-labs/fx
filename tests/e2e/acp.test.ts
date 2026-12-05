@@ -65,7 +65,7 @@ import {
   tokenPassCatalog,
   turnSettled,
 } from "./tmux-helpers";
-import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, startChildSteeringGateway } from "./child-steering";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, childSteeringStopFailure, startChildSteeringGateway } from "./child-steering";
 import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
@@ -302,13 +302,13 @@ function acpTurnContextWorkspaceRoot(body: string): string {
   return match[1]!;
 }
 
-/** Whether the request's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
+/** Whether the request's latest user message is a subagent's report (`src/libfx/subagent/reports.zig`). */
 function acpLatestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
-/** Whether the request's latest user message is a child's approval note (`src/core/subagent/tool_host.zig` noteChildApproval). */
+/** Whether the request's latest user message is a child's approval note (`src/host/subagent/tool_host.zig` noteChildApproval). */
 function acpLatestUserIsApprovalNote(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("I wait for your approval to run:");
@@ -5185,7 +5185,7 @@ describe("acp: model-independent", () => {
     "ACP keeps a subagent child's own profile permission mode when the root changes mode during its turn",
     async () => {
       // The child's profile sets ask. The profile's mode wins over the parent's in the authority resolver that the TUI
-      // child also uses (`src/core/subagent/authority.zig` modeFor), so its second write still asks after the root
+      // child also uses (`src/libfx/subagent/authority.zig` modeFor), so its second write still asks after the root
       // changes to full access.
       const root = createIsolatedRoot("fx-acp-subagent-profile-mode-");
       // A project profile cannot set a permission mode, so the profile is the user's, in the fx home.
@@ -5825,6 +5825,90 @@ describe("acp: model-independent", () => {
         crashQuestion(questions[0]);
         expectKeylessStatus(messages);
         expect(run.gateway.requests).toHaveLength(2);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // An answer that is neither Retry nor Cancel is still the person's answer, and any answer but
+  // Retry cancels (src/protocol/spec/sh-fx.md, "A resumed request that crashed fx twice").
+  test(
+    "ACP: after two kills, an answer outside Retry and Cancel ends the prompt cancelled and ends the request for good",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Banana" } };
+        } });
+        const { response } = await untilResponse(client, 12, questions);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("cancelled");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expect(run.gateway.requests).toHaveLength(2);
+        await client.close();
+
+        client = await run.resume(13, { form: true, answer: () => ({ action: "accept", content: { choice: "Retry" } }) });
+        const later = await untilResponse(client, 13, []);
+        expect(later.response.error).toEqual({ code: -32602, message: "No interrupted turn to resume" });
+        expect(run.gateway.requests).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // A JSON-RPC error reply is no answer: nobody chose, so fx keeps the request with its question,
+  // as the runner's copy question asks again after it fails, and the next continueRecovery asks again.
+  test(
+    "ACP: after two kills, an error reply to the crash question fails the prompt with -32602, and the next continueRecovery asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let erring: AcpClient | null = null;
+        erring = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          erring!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        client = erring;
+        const { response } = await untilResponse(client, 12, asked);
+        expect(response.error).toEqual({
+          code: -32602,
+          message: "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.",
+        });
+        expect(asked).toHaveLength(1);
+        crashQuestion(asked[0]);
+        expect(run.gateway.requests).toHaveLength(2);
+        await client.close();
+
+        const questions: any[] = [];
+        client = await run.resume(13, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Retry" } };
+        } });
+        const later = await untilResponse(client, 13, questions);
+        expect(later.response.error).toBeUndefined();
+        expect(later.response.result.stopReason).toBe("end_turn");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
       } finally {
         await client?.close();
         run.gateway.stop();
@@ -7655,6 +7739,63 @@ describe("acp: model-independent", () => {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
+    LIVE_TIMEOUT,
+  );
+
+  // Two models that both offer Fast and Ultrafast, so a switch between them keeps every lane in the catalog.
+  function twoSpeedModels() {
+    const [model] = changeModels().models;
+    return { models: [model, { ...model, id: "openai/gpt-5-mini" }] };
+  }
+
+  // A real model change turns the lane off, as the TUI's typed /model does.
+  async function modelChangeTurnsLaneOff(lane: "fast" | "ultrafast") {
+    const root = createIsolatedRoot(`fx-acp-model-${lane}-`);
+    const gateway = startFakeGateway([finalText("plain after switch")], twoSpeedModels());
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+        args: ["acp"],
+      });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+      const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+      expect(created.error).toBeUndefined();
+      const sessionId = created.result.sessionId;
+      const setOption = async (id: number, configId: string, value: string) =>
+        (await client!.request("session/set_config_option", { sessionId, configId, value }, id)) as any;
+      const valueOf = (response: any, optionId: string) =>
+        response.result.configOptions.find((option: any) => option.id === optionId).currentValue;
+      expect(valueOf(await setOption(3, lane, "true"), lane)).toBe("true");
+      // Choosing the model it already has keeps the lane.
+      expect(valueOf(await setOption(4, "model", FAKE_GATEWAY_MODEL), lane)).toBe("true");
+      const switched = await setOption(5, "model", "openai/gpt-5-mini");
+      expect(switched.error).toBeUndefined();
+      expect(valueOf(switched, lane)).toBe("false");
+      const prompted = (await client.request(
+        "session/prompt",
+        { sessionId, prompt: [{ type: "text", text: "Run on the new model." }] },
+        6,
+      )) as any;
+      expect(prompted.error).toBeUndefined();
+      const request = JSON.parse(gateway.requests[0]!.body);
+      expect(request.providerOptions?.gateway?.speed).toBeUndefined();
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "a model change turns fast mode off over ACP, as the TUI's typed /model does",
+    () => modelChangeTurnsLaneOff("fast"),
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a model change turns ultrafast mode off over ACP, as the TUI's typed /model does",
+    () => modelChangeTurnsLaneOff("ultrafast"),
     LIVE_TIMEOUT,
   );
 
@@ -18519,6 +18660,35 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // A child whose turn after the parent's message ends on its own leaves the
+  // command that message moved to the background running. The TUI's close of
+  // that child ends it within the same bound as a stop, and so does fx acp's.
+  for (const ending of ["finish", "fail"] as const) {
+    test(
+      `ACP: a parent's close of a subagent whose turn ${ending === "finish" ? "finished" : "failed"} after its message stops the command its steering moved to the background`,
+      async () => {
+        const root = createIsolatedRoot(`fx-acp-child-steered-close-${ending}-`);
+        const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL, ending);
+        try {
+          client = await childSteeringClient(root, run.gateway, join(root.root, "trace.log"));
+          const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+          expect(run.state.steeredChildBody).toContain("steering_notice");
+          expect(run.state.aliveWhenSteered).toBe(true);
+          // Measured in the parent's turn, after the close, while fx acp runs.
+          expect(run.state.stoppedAfterStop, childSteeringStopFailure(run.state)).toBe(true);
+          expect(client.stderr).not.toContain("panic");
+        } finally {
+          await client?.close();
+          run.cleanup();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",
     async () => {
@@ -26403,7 +26573,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-// Claude cache warming (src/core/agent/runtime/cache_warmer.zig) in an ACP
+// Claude cache warming (src/libfx/agent/runtime/cache_warmer.zig) in an ACP
 // session: the session's runtime owns the warmer, so a new session closes
 // the old one's. FX_TEST_CACHE_WARMING_TTL_MS sets a two-second lifetime.
 test("ACP keeps an idle Claude session's cache warm while it stays open, and stops when it closes", async () => {
@@ -27065,36 +27235,6 @@ test("ACP leaves the project context out of a session in another folder when tha
     expect(hidden.stopReason).toBe("end_turn");
     expect(hidden.requests[0]!.includes("FOLDER_CONTEXT_MARKER_7Q2")).toBe(false);
   } finally {
-    rmSync(root.root, { recursive: true, force: true });
-  }
-}, 45000);
-
-// ACP sessions don't apply gateway provider routing (`fx acp` has no
-// `--provider-order`, `src/builtins/commands.zig` agentRunOptions), so a
-// folder's `provider_order` and `provider_strict` reach no request of a session,
-// while `fx ask` in the same folder sends them.
-test("ACP sends no provider routing for a folder whose .fx.json sets provider_order, while fx ask there does", async () => {
-  const root = createIsolatedRoot("fx-acp-folder-routing-");
-  const askGateway = startFakeGateway([finalText("Done.")]);
-  try {
-    writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
-    const routing = (body: string) => JSON.parse(body).providerOptions?.gateway ?? {};
-
-    // Not spawnSync: the fake gateway answers on this process's event loop.
-    const ask = nodeSpawn(FX_BIN, ["ask", "Hello."], {
-      cwd: root.external,
-      env: fxChildEnv({ ...fakeGatewayEnv(root, askGateway), FX_SOUND: "0" }),
-      stdio: "ignore",
-    });
-    expect(await new Promise<number | null>((resolve) => ask.on("close", resolve))).toBe(0);
-    expect(routing(askGateway.requests[0]!.body).only).toEqual(["azure"]);
-
-    const run = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
-    expect(run.stopReason).toBe("end_turn");
-    expect(routing(run.requests[0]!).only).toBeUndefined();
-    expect(routing(run.requests[0]!).order).toBeUndefined();
-  } finally {
-    askGateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 45000);

@@ -25,13 +25,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const profile_paths = @import("shared").profile_paths;
 const native_keychain = @import("../hosts/native_keychain.zig");
-const leased_lock = @import("../shared/leased_lock.zig");
+const leased_lock = @import("shared").leased_lock;
 const secret = @import("../auth/secret.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 

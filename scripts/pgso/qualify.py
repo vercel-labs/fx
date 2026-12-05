@@ -126,17 +126,19 @@ BENCHMARK_PLANS = (
         selector="approval_review",
         profile_module="approval-review-bench",
         function_prefixes=(
-            "core.output.diff.",
-            "core.permissions.approval_prompt.",
+            # The shared module's functions are named from its root folder,
+            # src/core/shared/, without the module's name.
+            "diff.",
+            "ui.permissions.approval_prompt.",
             # The review rows spend most of their time measuring and encoding
             # text, so the shared text helpers carry this workload's counts.
-            "core.shared.display_width.",
-            "core.shared.text_utils.",
+            "display_width.",
+            "text_utils.",
             "ui.approval_screen.",
             "ui.footer.approval_ui.",
             "ui.render_engine.transcript_blocks.",
             "ui.render_engine.transcript_measure.",
-            "core.terminal.vt_emulator.",
+            "core.terminal.engine.",
         ),
         training_argvs=(
             ("transcript", "3", "1"),

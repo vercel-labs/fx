@@ -163,5 +163,30 @@ class ZigImportsTests(unittest.TestCase):
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertIn("cannot read", result.stderr)
 
+    def test_module_members_lists_each_name_a_file_takes_from_a_module(self) -> None:
+        self.write(
+            "src/app.zig",
+            'const types = @import("shared").types;\n'
+            'const io = @import ( "shared" ) // note\n    .io;\n'
+            'const shared = @import("shared");\n'
+            'const other = @import("other").types;\n',
+        )
+        result = self.imports("shared", "src/app.zig", function="zig_module_members_in")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("src/app.zig:1:shared.types\nsrc/app.zig:2:shared.io\nsrc/app.zig:4:shared.*\n", result.stdout)
+
+    def test_the_compactor_check_allows_only_its_shared_basics(self) -> None:
+        self.add_compactor_check()
+        self.write("src/libfx/compactor/compactor.zig", 'const types = @import("shared").types;\npub fn run() void {}\n')
+        git(self.repo, "add", "-A")
+        self.assertEqual(0, self.compactor_check().returncode)
+        for line in ('const proxy = @import("shared").net_proxy;\n', 'const shared = @import("shared");\n'):
+            with self.subTest(line=line):
+                self.write("src/libfx/compactor/extra.zig", line)
+                git(self.repo, "add", "-A")
+                result = self.compactor_check()
+                self.assertEqual(1, result.returncode, result.stdout)
+                self.assertIn("src/libfx/compactor/extra.zig:1:shared.", result.stderr)
+
 if __name__ == "__main__":
     unittest.main()
