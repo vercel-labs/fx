@@ -122,6 +122,27 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.native_clear!.key_shown).toBe(true);
   }, TIMEOUT * 6);
 
+  test("progress reports a stopped terminal cannot take for a minute: fx keeps running, owes only the newest, and sends it once", async () => {
+    // A running turn reports its progress (OSC 9;4) again every 5 s. The
+    // terminal needs only the newest, so a report that waits whole gives way
+    // to the next one, and the queue of bytes fx owes stays small however
+    // long the stall (`tests/tla/flow_ledger/OwedQueue.tla` ProgressBounded).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      stopReader: "after_turn_starts",
+      progressWhileStopped: { reports: 11 },
+    });
+    expect(result.progress!.owed_reports).toBeGreaterThanOrEqual(11);
+    expect(result.progress!.most_owed_progress).toBe(1);
+    expect(result.progress!.most_owed_bytes).toBeLessThan(1024);
+    expect(result.progress!.sent_after_resume).toBe(1);
+    expect(result.stop!.cpu_seconds).toBeLessThan(2);
+    expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.key_shown).toBe(true);
+  }, TIMEOUT * 10);
+
   test("a busy terminal stopped while fx resizes: fx ends, saying the terminal could not take the redraw", async () => {
     // A resize redraws the whole flow in one frame. A busy terminal takes only
     // part of it, and the next frame would redraw it all again from the start,

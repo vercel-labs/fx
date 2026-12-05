@@ -1225,7 +1225,12 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
         else => return notSignedOut(c, arena, name, store, err),
     };
     defer if (saved) |v| secret.zeroAndFree(arena, v);
-    const done: runtime_mod.Logout = host.runtime.logout(name) catch |err| switch (err) {
+    // A logout with its own retry after it holds the lease on a sign-out its
+    // server refused, so that retry leaves it. One without, as `/mcp logout`
+    // in the shell, gives it back, so another fx's retry sends it while the
+    // shell stays open.
+    const failed_lease: kept_sign_outs.FailedLease = if (c.kept_sign_outs == null) .release else .hold;
+    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease) catch |err| switch (err) {
         // A held server isn't in the engine; its saved login still goes, and
         // when it can't, nothing changed.
         error.UnknownServer => held: {

@@ -1853,7 +1853,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
-  test("ask runs an effort the gateway catalog does not list at the level it fits to, with no notice", async () => {
+  test("ask refuses an --effort the gateway catalog does not list, and runs a saved one at the level it fits to, with no notice", async () => {
     const root = createFixtureRoot("ask-unlisted-effort");
     const tracePath = join(root.root, "trace.log");
     const gateway = startDynamicFakeGateway(
@@ -1869,22 +1869,27 @@ describe("gateway stream lifecycle", () => {
     );
 
     try {
+      const env = {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_MODEL: undefined,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      };
+      // A level the person names for this run is sent as named or refused.
+      const flagged = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "--model", MODEL, "--effort", "xhigh", "Use the unlisted effort."],
+        { cwd: root.workspace, env, timeoutMs: 30_000 },
+      );
+      expect(flagged.code).toBe(2);
+      expect(flagged.stdout).toContain("UnavailableReasoningEffort");
+      expect(gateway.requests).toHaveLength(0);
+
+      // A saved level, such as one from before a model change, runs at the
+      // listed level it fits to.
+      mkdirSync(join(root.home, ".fx"), { recursive: true });
+      writeFileSync(join(root.home, ".fx", "settings.json"), `${JSON.stringify({ effort: "xhigh" })}\n`);
       const result = await runFx(
-        [
-          "ask", "--json", "--auto", "--no-save",
-          "--model", MODEL,
-          "--effort", "xhigh",
-          "Use the unlisted effort.",
-        ],
-        {
-          cwd: root.workspace,
-          env: {
-            ...fixtureEnv(root, gateway, tracePath),
-            FX_MODEL: undefined,
-            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-          },
-          timeoutMs: 30_000,
-        },
+        ["ask", "--json", "--auto", "--no-save", "--model", MODEL, "Use the unlisted effort."],
+        { cwd: root.workspace, env, timeoutMs: 30_000 },
       );
 
       expect(result.code).toBe(0);
@@ -2046,7 +2051,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
-  test("ask flag overrides win over resumed session preferences without persisting", async () => {
+  test("ask flag overrides win over resumed session preferences and stay the session's choices", async () => {
     const root = createFixtureRoot("ask-flag-resume");
     const tracePath = join(root.root, "trace.log");
     const gateway = startDynamicFakeGateway(
@@ -2110,11 +2115,13 @@ describe("gateway stream lifecycle", () => {
       );
       expect(restored.code).toBe(0);
       expect(restored.stderr).toBe("");
+      // The resume's flags are the session's choices now, so a resume with
+      // no flags goes on with them.
       expect(gateway.requests[2]!.headers.get("ai-language-model-id")).toBe(
-        DEFAULT_MODEL,
+        MODEL,
       );
       const restoredRequest = JSON.parse(gateway.requests[2]!.body);
-      expect(restoredRequest).not.toHaveProperty("reasoning");
+      expect(restoredRequest).toMatchObject({ reasoning: "high" });
       expect(restoredRequest).not.toHaveProperty("providerOptions.gateway.speed");
       expect(restoredRequest).toMatchObject({
         providerOptions: { gateway: { caching: "auto" } },

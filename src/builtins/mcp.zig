@@ -72,7 +72,7 @@ pub fn loadModServersForProfile(
     var pinned = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("mcp", "mod MCP pins unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "mod MCP pins unavailable err={t}", .{err});
             alloc.free(mods_dir);
             return .empty;
         },

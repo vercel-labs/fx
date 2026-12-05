@@ -5122,6 +5122,80 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP reports a resumed request's attempt as the try its status names",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-resumed-try-");
+      const prompt = "ACP resumed-try prompt";
+      const notice = "Resuming from unexpected session interruption.";
+      let resumedSends = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(notice)) {
+          resumedSends += 1;
+          return resumedSends === 1 ? retryAfterUnavailable(1) : finalText("ACP_RESUMED_TRY_OK");
+        }
+        if (body.includes(prompt)) return new Promise<Response>(() => {});
+        return finalText("UNRELATED");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const proc = nodeSpawn(FX_BIN, ["acp"], {
+          cwd: root.workspace,
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        client = new AcpClient(proc);
+        const sessionId = await startAutoSession(client);
+        sendPrompt(client, 40, prompt);
+        await waitForCondition("the first request", () => gateway.requests.length === 1, TIMEOUT);
+        const exited = client.waitForExit();
+        proc.kill("SIGKILL");
+        await exited;
+
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 10);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+        expect(loaded.error).toBeUndefined();
+        client.send({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "session/prompt",
+          params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+        });
+        const reports: any[] = [];
+        let resumed: any = null;
+        while (resumed === null) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 12) resumed = message;
+          const report = message.params?.update?._meta?.fx?.modelResponseRecovery;
+          if (report) reports.push(report);
+        }
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        expect(resumedSends).toBe(2);
+        // A wait for try N reports N - 1, the sends so far, and try N on the
+        // wire reports N, counted across both processes as the text counts.
+        const named = reports.map((report) => {
+          const tryNumber = /\(try (\d+)\)$/.exec(report.message ?? "")?.[1];
+          return { state: report.state, attempt: report.attempt, tryNumber: tryNumber === undefined ? null : Number(tryNumber) };
+        });
+        expect(named[0]).toEqual({ state: "retrying", attempt: 2, tryNumber: 2 });
+        expect(named).toContainEqual({ state: "waiting", attempt: 2, tryNumber: 3 });
+        expect(named).toContainEqual({ state: "retrying", attempt: 3, tryNumber: 3 });
+        for (const report of named.filter((each) => each.tryNumber !== null)) {
+          expect(report.attempt).toBe(report.state === "waiting" ? report.tryNumber! - 1 : report.tryNumber);
+        }
+        expect(reports.at(-1)).toEqual({ state: "recovered", attempt: 3, cause: "server" });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-save-fails-");
@@ -19217,6 +19291,71 @@ describe("acp: model-independent", () => {
         });
         expect(readFileSync(target, "utf8")).toBe("ACP_UNANSWERED_ALLOWED\n");
         expect(childBodies).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A subagent's safety review that gives no decision goes to main as an
+  // approval request, never a silent hold. Main's turn leaves it unanswered,
+  // so fx runs the call through main's own check, whose review gives no
+  // decision either, and the client sees one prompt
+  // (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
+  test(
+    "ACP asks the client once when a subagent's safety review gives no decision",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-review-unavailable-");
+      const marker = join(root.workspace, "child-review-unavailable.txt");
+      writeAcpProfile(root.workspace, "worker", { description: "Runs one command", tools: ["shell"] });
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "unauthorized" } }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) return fakeShellRun("child_command", `printf ran > ${JSON.stringify(marker)}`);
+          return finalText("CHILD_DONE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "worker", message: "Run the command." },
+        });
+      }, { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        client.setPermissionOption("allow_once");
+
+        const run = await runPrompt(client, "Delegate the command.", TIMEOUT);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:worker:child_command");
+        expect(permissions[0]!.params.toolCall.content).toEqual([{
+          type: "content",
+          content: {
+            type: "text",
+            text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+          },
+        }]);
+        // The child's review and main's check each asked the reviewer once.
+        expect(gateway.classifierRequests).toHaveLength(2);
+        expect(readFileSync(marker, "utf8")).toBe("ran");
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).not.toContain("review_unavailable");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

@@ -328,7 +328,7 @@ const KeychainObservation = union(enum) {
 
 fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "session load failed source=file step=open err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed source=file step=open err={t}", .{err});
         return .unusable;
     }) orelse return .absent;
     defer current.file.close(io_mod.getIo());
@@ -344,7 +344,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("auth", "session load failed source=file step=read err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session load failed source=file step=read err={t}", .{err});
             return .unusable;
         },
     };
@@ -352,7 +352,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     const session = parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("auth", "session load failed source=file step=parse err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session load failed source=file step=parse err={t}", .{err});
             return .unusable;
         },
     };
@@ -738,7 +738,7 @@ pub fn load(alloc: Allocator) !?Session {
         return loadKeychainWithoutProfile(alloc);
     }
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("auth", "session load failed step=open_home err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed step=open_home err={t}", .{err});
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);
     };
@@ -748,7 +748,7 @@ pub fn load(alloc: Allocator) !?Session {
         .iterate = true,
         .follow_symlinks = false,
     }) catch |err| {
-        debug_trace.logf("auth", "session load failed step=open_profile err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed step=open_profile err={t}", .{err});
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);
     };
@@ -765,7 +765,7 @@ fn loadFromHost(alloc: Allocator, store: js_host_auth.SessionStore) !?Session {
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "session load failed step=open_file err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "session load failed step=open_file err={t}", .{err});
         return session_presence.storageError(auth_file_name, err);
     }) orelse return null;
     defer current.file.close(io_mod.getIo());
@@ -786,7 +786,7 @@ fn parseStoredSession(alloc: Allocator, bytes: []const u8) !Session {
     return parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("auth", "session load failed step=parse err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session load failed step=parse err={t}", .{err});
             return error.InvalidAuthSession;
         },
     };

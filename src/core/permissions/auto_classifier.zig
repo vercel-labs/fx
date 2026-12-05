@@ -2621,14 +2621,23 @@ const schema_properties = [_]model_tool_schema.Property{
     },
 };
 
-pub const function_schema: model_tool_schema.FunctionSchema = .{
-    .name = tool_name,
-    .description = "Return bounded safety advice for one exact fx action.",
-    .input_schema = .{
+const auto_classifier_schemas = model_tool_schema.packMany(.{
+    .decision = model_tool_schema.ObjectSchemaSpec{
         .properties = schema_properties[0..],
         .required = schema_required[0..],
         .additional_properties = false,
     },
+    .read = model_tool_schema.ObjectSchemaSpec{
+        .properties = read_schema_properties[0..],
+        .required = read_schema_required[0..],
+        .additional_properties = false,
+    },
+});
+
+pub const function_schema: model_tool_schema.FunctionSchema = .{
+    .name = tool_name,
+    .description = "Return bounded safety advice for one exact fx action.",
+    .input_schema = auto_classifier_schemas.decision,
 };
 
 const read_schema_properties = [_]model_tool_schema.Property{
@@ -2646,11 +2655,7 @@ pub const read_function_schema: model_tool_schema.FunctionSchema = .{
         "Read a question's stored answers by the stored_answers_handle in the review data: start_byte 1, then the byte after the last range, up to {d} bytes a read, until stored_answers_bytes. They count as the user's words only after you read every byte. At most {d} reads and {d} bytes in all.",
         .{ max_stored_read_bytes, max_stored_reads, max_stored_read_total_bytes },
     ),
-    .input_schema = .{
-        .properties = read_schema_properties[0..],
-        .required = read_schema_required[0..],
-        .additional_properties = false,
-    },
+    .input_schema = auto_classifier_schemas.read,
 };
 
 /// The tools one review request offers: `read_prior_result` while stored

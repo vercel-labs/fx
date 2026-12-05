@@ -1,6 +1,7 @@
 const std = @import("std");
 const ascii_case = @import("../../shared/ascii_case.zig");
 const language_script = @import("../../shared/language_script.zig");
+const packed_words = @import("../../shared/packed_words.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 
 const minimum_letters: usize = 5;
@@ -126,43 +127,45 @@ fn has_single_quote_edge(text: []const u8) bool {
     return false;
 }
 
+const language_switch_signals = packed_words.pack(.{
+    "answer in ",
+    "respond in ",
+    "reply in ",
+    "write in ",
+    "speak in ",
+    "translate",
+    " language",
+    "chinese",
+    "mandarin",
+    "cantonese",
+    "japanese",
+    "korean",
+    "russian",
+    "ukrainian",
+    "bulgarian",
+    "arabic",
+    "persian",
+    "farsi",
+    "urdu",
+    "hebrew",
+    "greek",
+    "hindi",
+    "marathi",
+    "nepali",
+    "thai",
+    "cyrillic",
+    "kanji",
+    "kana",
+    "hiragana",
+    "katakana",
+    "hangul",
+    "devanagari",
+    "bahasa",
+});
+
 fn may_request_language_switch(prompt: []const u8) bool {
-    const signals = [_][]const u8{
-        "answer in ",
-        "respond in ",
-        "reply in ",
-        "write in ",
-        "speak in ",
-        "translate",
-        " language",
-        "chinese",
-        "mandarin",
-        "cantonese",
-        "japanese",
-        "korean",
-        "russian",
-        "ukrainian",
-        "bulgarian",
-        "arabic",
-        "persian",
-        "farsi",
-        "urdu",
-        "hebrew",
-        "greek",
-        "hindi",
-        "marathi",
-        "nepali",
-        "thai",
-        "cyrillic",
-        "kanji",
-        "kana",
-        "hiragana",
-        "katakana",
-        "hangul",
-        "devanagari",
-        "bahasa",
-    };
-    for (signals) |signal| {
+    var iter: packed_words.Iter = .{ .bytes = &language_switch_signals };
+    while (iter.next()) |signal| {
         if (ascii_case.containsIgnoreCase(prompt, signal)) return true;
     }
     return false;
@@ -268,15 +271,16 @@ fn has_ascii_letter(token: []const u8) bool {
 }
 
 /// The words of a request that show it is English, one of them required.
-const authority_words = [_][]const u8{
+const authority_words_src = [_][]const u8{
     "the",    "this", "that", "these", "those",  "you",   "your",
     "please", "what", "why",  "how",   "should", "would", "could",
 };
+const authority_words = packed_words.pack(authority_words_src);
 
 /// The English function words: the authority words and more. Words that another
 /// Latin-script language also uses are left out, so they cannot pass a clause
 /// in that language as English.
-const english_function_words = authority_words ++ [_][]const u8{
+const english_function_words_src = authority_words_src ++ [_][]const u8{
     "and",   "were",  "being",   "its",     "with",    "from",  "if",
     "then",  "does",  "did",     "they",    "their",   "there", "here",
     "our",   "which", "who",     "whose",   "when",    "where", "about",
@@ -284,10 +288,11 @@ const english_function_words = authority_words ++ [_][]const u8{
     "very",  "other", "without", "through", "because", "while", "until",
     "since", "yes",   "she",     "him",     "out",     "up",
 };
+const english_function_words = packed_words.pack(english_function_words_src);
 
 /// Real English contractions, in lowercase, with an ASCII apostrophe. A
 /// contraction counts as English only as one exact word, so "Can'a" does not.
-const english_contractions = [_][]const u8{
+const english_contractions_src = [_][]const u8{
     "don't",    "doesn't",  "didn't",   "isn't",     "aren't",    "wasn't",
     "weren't",  "won't",    "wouldn't", "couldn't",  "shouldn't", "haven't",
     "hasn't",   "hadn't",   "can't",    "mustn't",   "needn't",   "shan't",
@@ -300,33 +305,25 @@ const english_contractions = [_][]const u8{
     "she's",    "she'll",   "she'd",    "should've", "would've",  "could've",
     "must've",  "might've",
 };
+const english_contractions = packed_words.pack(english_contractions_src);
 
 /// "I" and its contractions count as English only with a capital I.
-const capital_i_words = [_][]const u8{ "I", "I'm", "I've", "I'll", "I'd" };
+const capital_i_words = packed_words.pack(.{ "I", "I'm", "I've", "I'll", "I'd" });
 
 /// Whether a word is an English function word, an English contraction, or a
 /// capital I. Words compare exactly, ignoring ASCII case except for "I".
 fn is_english_word(word: []const u8) bool {
-    for (capital_i_words) |candidate| {
-        if (std.mem.eql(u8, word, candidate)) return true;
-    }
-    return contains_ignoring_case(&english_function_words, word) or
-        contains_ignoring_case(&english_contractions, word);
+    if (packed_words.contains(&capital_i_words, word)) return true;
+    return packed_words.containsIgnoreCase(&english_function_words, word) or
+        packed_words.containsIgnoreCase(&english_contractions, word);
 }
 
 /// Whether a word is an authority word, or a contraction whose stem is one.
 fn is_authority_word(word: []const u8) bool {
-    if (contains_ignoring_case(&authority_words, word)) return true;
+    if (packed_words.containsIgnoreCase(&authority_words, word)) return true;
     const apostrophe = std.mem.findScalar(u8, word, '\'') orelse return false;
-    return contains_ignoring_case(&english_contractions, word) and
-        contains_ignoring_case(&authority_words, word[0..apostrophe]);
-}
-
-fn contains_ignoring_case(list: []const []const u8, word: []const u8) bool {
-    for (list) |candidate| {
-        if (std.ascii.eqlIgnoreCase(word, candidate)) return true;
-    }
-    return false;
+    return packed_words.containsIgnoreCase(&english_contractions, word) and
+        packed_words.containsIgnoreCase(&authority_words, word[0..apostrophe]);
 }
 
 fn repeat_pair(comptime pair: []const u8, comptime count: usize) []const u8 {
@@ -346,6 +343,24 @@ fn unexpected_expectations(prompts: []const []const u8, expected: ?Script) ![]u8
         try misses.append(std.testing.allocator, '\n');
     }
     return misses.toOwnedSlice(std.testing.allocator);
+}
+
+test "word lists are pointer-free packed byte tables" {
+    try std.testing.expectEqual(u8, @typeInfo(@TypeOf(english_contractions)).array.child);
+    try std.testing.expectEqual(u8, @typeInfo(@TypeOf(english_function_words)).array.child);
+    try std.testing.expectEqual(u8, @typeInfo(@TypeOf(authority_words)).array.child);
+
+    var auth_iter: packed_words.Iter = .{ .bytes = &authority_words };
+    for (authority_words_src) |w| try std.testing.expectEqualStrings(w, auth_iter.next().?);
+    try std.testing.expect(auth_iter.next() == null);
+
+    var fn_iter: packed_words.Iter = .{ .bytes = &english_function_words };
+    for (english_function_words_src) |w| try std.testing.expectEqualStrings(w, fn_iter.next().?);
+    try std.testing.expect(fn_iter.next() == null);
+
+    var con_iter: packed_words.Iter = .{ .bytes = &english_contractions };
+    for (english_contractions_src) |w| try std.testing.expectEqualStrings(w, con_iter.next().?);
+    try std.testing.expect(con_iter.next() == null);
 }
 
 test "response language expectation is null for every unclear request" {

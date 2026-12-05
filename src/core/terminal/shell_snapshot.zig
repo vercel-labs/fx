@@ -21,6 +21,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shell_resolver = @import("shell_resolver.zig");
@@ -45,13 +46,13 @@ const nonce_bytes = 16;
 /// ZDOTDIR, HOME, and a ZDOTDIR the startup files set.
 const max_user_dirs = 3;
 const max_stamps = @max(
-    zsh_system_files.len + max_user_dirs * zsh_user_files.len,
-    bash_system_files.len + max_user_dirs * bash_user_files.len,
+    zsh_system_files_src.len + max_user_dirs * zsh_user_files_src.len,
+    bash_system_files_src.len + max_user_dirs * bash_user_files_src.len,
 );
 
 /// Environment entries a clean shell must set for itself instead of
 /// inheriting them from the capture shell.
-const shell_owned_variables = [_][]const u8{ "PWD", "OLDPWD", "SHLVL", "_" };
+const shell_owned_variables = packed_words.pack(.{ "PWD", "OLDPWD", "SHLVL", "_" });
 
 pub fn isSupported() bool {
     return comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi;
@@ -102,28 +103,34 @@ fn stampFile(path: []const u8) Stamp {
     };
 }
 
-const zsh_user_files = [_][]const u8{ ".zshenv", ".zprofile", ".zshrc", ".zlogin" };
-const zsh_system_files = [_][]const u8{
+const zsh_user_files_src = [_][]const u8{ ".zshenv", ".zprofile", ".zshrc", ".zlogin" };
+const zsh_system_files_src = [_][]const u8{
     "/etc/zshenv",     "/etc/zprofile",     "/etc/zshrc",     "/etc/zlogin",
     "/etc/zsh/zshenv", "/etc/zsh/zprofile", "/etc/zsh/zshrc", "/etc/zsh/zlogin",
 };
-const bash_user_files = [_][]const u8{ ".bash_profile", ".bash_login", ".profile", ".bashrc" };
-const bash_system_files = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
+const bash_user_files_src = [_][]const u8{ ".bash_profile", ".bash_login", ".profile", ".bashrc" };
+const bash_system_files_src = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
+
+const zsh_user_files = packed_words.pack(zsh_user_files_src);
+const zsh_system_files = packed_words.pack(zsh_system_files_src);
+const bash_user_files = packed_words.pack(bash_user_files_src);
+const bash_system_files = packed_words.pack(bash_system_files_src);
 
 /// Stamps the startup files `kind` reads. User files come from each distinct
 /// directory in `user_dirs` (HOME and any ZDOTDIR), in order.
 fn fingerprintFor(kind: shell_resolver.ShellKind, user_dirs: []const ?[]const u8) Fingerprint {
     std.debug.assert(user_dirs.len <= max_user_dirs);
     var result: Fingerprint = .{};
-    const system_files: []const []const u8 = switch (kind) {
+    const system_files: []const u8 = switch (kind) {
         .zsh => &zsh_system_files,
         .bash => &bash_system_files,
     };
-    const user_files: []const []const u8 = switch (kind) {
+    const user_files: []const u8 = switch (kind) {
         .zsh => &zsh_user_files,
         .bash => &bash_user_files,
     };
-    for (system_files) |path| result.add(path);
+    var sys_iter: packed_words.Iter = .{ .bytes = system_files };
+    while (sys_iter.next()) |path| result.add(path);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     for (user_dirs, 0..) |maybe_dir, index| {
         const dir = maybe_dir orelse continue;
@@ -134,7 +141,8 @@ fn fingerprintFor(kind: shell_resolver.ShellKind, user_dirs: []const ?[]const u8
             if (std.mem.eql(u8, value, dir)) repeated = true;
         }
         if (repeated) continue;
-        for (user_files) |name| {
+        var user_iter: packed_words.Iter = .{ .bytes = user_files };
+        while (user_iter.next()) |name| {
             const path = std.mem.print(&path_buffer, "{s}/{s}", .{ dir, name }) catch continue;
             result.add(path);
         }
@@ -194,7 +202,7 @@ pub const Generation = struct {
 /// Command names an agent's shell commands often use. `/trace` names the ones
 /// a user's startup files redefine, since an alias or function there changes
 /// what those commands run and print, as `ls` running eza does.
-pub const traced_command_names = [_][]const u8{
+const traced_command_names_src = [_][]const u8{
     "awk",    "bash", "cat",    "cd",     "cp",      "curl", "diff", "echo",
     "env",    "find", "git",    "grep",   "head",    "kill", "less", "ln",
     "ls",     "make", "mkdir",  "mv",     "node",    "npm",  "npx",  "open",
@@ -202,6 +210,7 @@ pub const traced_command_names = [_][]const u8{
     "sh",     "sort", "source", "sudo",   "tail",    "tar",  "test", "time",
     "touch",  "uniq", "wc",     "which",  "xargs",   "zsh",
 };
+const traced_command_names = packed_words.pack(traced_command_names_src);
 
 pub const max_alias_target_len: usize = 64;
 
@@ -228,7 +237,7 @@ pub const TraceView = struct {
     failure: ?[]const u8 = null,
     /// Every alias and function name the snapshot holds.
     names_total: usize = 0,
-    redefined_buf: [traced_command_names.len]RedefinedCommand = undefined,
+    redefined_buf: [traced_command_names_src.len]RedefinedCommand = undefined,
     redefined_len: usize = 0,
 
     pub fn redefined(self: *const TraceView) []const RedefinedCommand {
@@ -238,15 +247,19 @@ pub const TraceView = struct {
     /// Lists each traced name the snapshot defines, reading every alias
     /// line of the replay once.
     fn collectRedefined(self: *TraceView, generation: *const Generation) void {
-        var targets: [traced_command_names.len]?[]const u8 = @splat(null);
+        var targets: [traced_command_names_src.len]?[]const u8 = @splat(null);
         var lines = std.mem.splitScalar(u8, generation.replay, '\n');
         while (lines.next()) |line| {
             const alias = parseAliasLine(line) orelse continue;
-            for (traced_command_names, 0..) |name, index| {
+            var name_iter: packed_words.Iter = .{ .bytes = &traced_command_names };
+            var index: usize = 0;
+            while (name_iter.next()) |name| : (index += 1) {
                 if (targets[index] == null and std.mem.eql(u8, name, alias.name)) targets[index] = alias.target;
             }
         }
-        for (traced_command_names, 0..) |name, index| {
+        var name_iter: packed_words.Iter = .{ .bytes = &traced_command_names };
+        var index: usize = 0;
+        while (name_iter.next()) |name| : (index += 1) {
             if (!generation.defines(name)) continue;
             var entry: RedefinedCommand = .{ .name = name, .kind = .function };
             if (targets[index]) |target| {
@@ -835,10 +848,7 @@ fn markerText(
 }
 
 fn isShellOwned(key: []const u8) bool {
-    for (shell_owned_variables) |name| {
-        if (std.mem.eql(u8, key, name)) return true;
-    }
-    return false;
+    return packed_words.contains(&shell_owned_variables, key);
 }
 
 /// Runs the login shell once and captures its state. Never logs payload
@@ -1396,7 +1406,22 @@ test "snapshot fingerprint changes when a startup file changes" {
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".zshrc", .data = "alias ll='ls -l'\n" });
     const after = fingerprintFor(.zsh, &dirs);
     try testing.expect(!before.eql(&after));
-    try testing.expectEqual(zsh_system_files.len + zsh_user_files.len, after.len);
+    try testing.expectEqual(zsh_system_files_src.len + zsh_user_files_src.len, after.len);
+}
+
+test "packed startup and traced command word tables match source lists" {
+    const cases = .{
+        .{ zsh_user_files_src, &zsh_user_files },
+        .{ zsh_system_files_src, &zsh_system_files },
+        .{ bash_user_files_src, &bash_user_files },
+        .{ bash_system_files_src, &bash_system_files },
+        .{ traced_command_names_src, &traced_command_names },
+    };
+    inline for (cases) |case| {
+        var iter: packed_words.Iter = .{ .bytes = case[1] };
+        for (case[0]) |expected| try testing.expectEqualStrings(expected, iter.next().?);
+        try testing.expect(iter.next() == null);
+    }
 }
 
 test "snapshot fingerprint stamps every startup directory zsh can read" {
@@ -1413,7 +1438,7 @@ test "snapshot fingerprint stamps every startup directory zsh can read" {
     };
 
     const before = fingerprintFor(.zsh, &dirs);
-    try testing.expectEqual(zsh_system_files.len + max_user_dirs * zsh_user_files.len, before.len);
+    try testing.expectEqual(zsh_system_files_src.len + max_user_dirs * zsh_user_files_src.len, before.len);
     // The last directory's files are watched like the first's.
     try writeTestFile(tmp.dir, "moved/.zshrc", "alias ll='ls -l'\n");
     try testing.expect(!before.eql(&fingerprintFor(.zsh, &dirs)));
@@ -1434,7 +1459,7 @@ test "a moved ZDOTDIR keeps the stamps taken before the capture" {
     // An edit while the capture runs, then the capture reports the move.
     try writeTestFile(tmp.dir, "home/.zshrc", "export ZDOTDIR=moved\n");
     const merged = withMovedZdotdir(before_capture, fingerprintFor(.zsh, &now));
-    try testing.expectEqual(before_capture.len + zsh_user_files.len, merged.len);
+    try testing.expectEqual(before_capture.len + zsh_user_files_src.len, merged.len);
     try testing.expect(!merged.eql(&fingerprintFor(.zsh, &now)));
 
     // Without an edit during the capture, the merged stamps match.

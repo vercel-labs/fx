@@ -834,6 +834,12 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return;
             }
 
+            // A launch `--effort` the model does not list keeps the text in
+            // the composer, so no request goes out with it.
+            if (comptime @hasDecl(App, "checkLaunchEffort")) {
+                if (try app.checkLaunchEffort(agents.screenAgentOf(app)) == .keep) return;
+            }
+
             // On a subagent's screen the text is that subagent's own turn, as
             // on main, readied first so its profile limits it. Its work opens
             // only once the text is queued.
