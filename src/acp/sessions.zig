@@ -1438,6 +1438,9 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
+    // The session lives in `state.active_session` until the next switch,
+    // which closes its v2 session first (`releaseActiveSession`).
+    if (state.active_session.?.v2) |v2| v2.watchCancel(&state.active_session.?.cancel_intent);
     server.enableSubagentHostResuming(state, activation.owed_reports);
 }
 

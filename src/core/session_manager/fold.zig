@@ -71,6 +71,9 @@ pub const max_open_inputs = 256;
 pub const State = struct {
     /// Number of the open turn, if one is open.
     open_turn: ?u64 = null,
+    /// The open turn carries a `turn_cancelling` line: the person cancelled
+    /// it, so a reopen or a close ends it as cancelled (D108).
+    open_turn_cancelling: bool = false,
     /// Highest turn number started; the next turn is this plus one.
     last_turn: u64 = 0,
     committed: u64 = 0,
@@ -236,6 +239,7 @@ pub const State = struct {
     /// `eql` but for the open inputs, for a state that doesn't know them.
     pub fn eqlBesideInputs(a: *const State, b: *const State) bool {
         if (a.open_turn != b.open_turn or a.last_turn != b.last_turn) return false;
+        if (a.open_turn_cancelling != b.open_turn_cancelling) return false;
         if (a.committed != b.committed or a.interrupted != b.interrupted) return false;
         if (!std.meta.eql(a.last_interrupted, b.last_interrupted)) return false;
         inline for (setting_fields) |name| {
@@ -283,18 +287,22 @@ pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) e
         .input_delivered, .input_withdrawn => |settled| state.settleInput(gpa, settled.id),
         .turn_started => |t| {
             state.open_turn = t.turn;
+            state.open_turn_cancelling = false;
             state.last_turn = @max(state.last_turn, t.turn);
         },
+        .turn_cancelling => state.open_turn_cancelling = true,
         .compacted => {
             state.last_compaction_seq = line.seq;
             state.compaction_offset = line.offset;
         },
         .turn_committed => {
             state.open_turn = null;
+            state.open_turn_cancelling = false;
             state.committed += 1;
         },
         .turn_interrupted => |i| {
             state.open_turn = null;
+            state.open_turn_cancelling = false;
             state.interrupted += 1;
             state.last_interrupted = .{ .turn = i.turn, .reason = i.reason };
         },
@@ -322,6 +330,8 @@ pub const Event = union(enum) {
     compacted: []const u8,
     turn_committed,
     turn_interrupted: schema.Reason,
+    /// The person's cancel of the open turn, once per turn (D108).
+    turn_cancelling,
     set: schema.Body.Setting,
     child_spawned: schema.Body.WorkItem,
     child_finished: schema.Body.Finished,
@@ -346,6 +356,7 @@ const TransitionError = error{InvalidTransition};
 pub fn plan(state: *const State, events: []const Event, out: []schema.Body) TransitionError!void {
     std.debug.assert(out.len == events.len);
     var open_turn = state.open_turn;
+    var cancelling = state.open_turn_cancelling;
     var last_turn = state.last_turn;
     for (events, 0..) |event, i| {
         out[i] = switch (event) {
@@ -353,7 +364,14 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
                 if (open_turn != null) return error.InvalidTransition;
                 last_turn += 1;
                 open_turn = last_turn;
+                cancelling = false;
                 break :blk .{ .turn_started = .{ .turn = last_turn } };
+            },
+            .turn_cancelling => blk: {
+                const turn = open_turn orelse return error.InvalidTransition;
+                if (cancelling) return error.InvalidTransition;
+                cancelling = true;
+                break :blk .{ .turn_cancelling = .{ .turn = turn } };
             },
             .item => |piece| .{ .item = .{
                 .turn = open_turn orelse return error.InvalidTransition,
@@ -365,11 +383,13 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
             .turn_committed => blk: {
                 const turn = open_turn orelse return error.InvalidTransition;
                 open_turn = null;
+                cancelling = false;
                 break :blk .{ .turn_committed = .{ .turn = turn } };
             },
             .turn_interrupted => |reason| blk: {
                 const turn = open_turn orelse return error.InvalidTransition;
                 open_turn = null;
+                cancelling = false;
                 break :blk .{ .turn_interrupted = .{ .turn = turn, .reason = reason } };
             },
             .set => |s| .{ .set = s },
@@ -415,6 +435,9 @@ fn openWorkAt(state: *const State, earlier: []const Event, child: []const u8) ?[
 pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *const State) error{OutOfMemory}!void {
     try out.print(gpa, "{{\"open_turn\":", .{});
     try printOptional(gpa, out, state.open_turn);
+    // Written only when set, so a snapshot an older fx wrote, without the
+    // field, reads the same (D108).
+    if (state.open_turn_cancelling) try out.appendSlice(gpa, ",\"open_turn_cancelling\":true");
     try out.print(gpa, ",\"last_turn\":{d},\"committed\":{d},\"interrupted\":{d},\"last_interrupted\":", .{
         state.last_turn, state.committed, state.interrupted,
     });
@@ -471,6 +494,7 @@ pub fn decodeState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []cons
     const f = try schema.Fields.parseObject(arena, raw);
     var state: State = .{
         .open_turn = try f.opt(u64, "open_turn"),
+        .open_turn_cancelling = try f.opt(bool, "open_turn_cancelling") orelse false,
         .last_turn = try f.req(u64, "last_turn"),
         .committed = try f.req(u64, "committed"),
         .interrupted = try f.req(u64, "interrupted"),
@@ -571,7 +595,7 @@ fn randomEvent(random: std.Random) Event {
     const values = [_][]const u8{ "\"v1\"", "{\"m\":\"v2\"}", "[1, 2]", "null" };
     const data = [_]?[]const u8{ null, "{\"name\":\"n\"}", "null" };
     const outcomes = [_]schema.Outcome{ .ok, .failed, .cancelled, .interrupted };
-    return switch (random.uintLessThan(u8, 12)) {
+    return switch (random.uintLessThan(u8, 13)) {
         0 => .turn_started,
         1 => .{ .item = .{ .type = "assistant", .data = "{\"text\":\"piece\"}" } },
         2 => .{ .compacted = "{\"summary\":\"s\"}" },
@@ -592,15 +616,17 @@ fn randomEvent(random: std.Random) Event {
         8 => .{ .input_accepted = .{ .id = 1, .text = "queued" } },
         9 => .{ .input_delivered = .{ .id = 1 } },
         10 => .{ .input_withdrawn = .{ .id = 1 } },
+        11 => .turn_cancelling,
         else => .turn_started,
     };
 }
 
 /// `TurnLifecycle.tla` `Valid(l, k)` for one event, from the spec's view.
-fn specValid(open: bool, event: Event) ?bool {
+fn specValid(open: bool, cancelling: bool, event: Event) ?bool {
     return switch (event) {
         .turn_started => !open,
         .item, .turn_committed, .turn_interrupted => open,
+        .turn_cancelling => open and !cancelling,
         .compacted, .set, .input_accepted, .input_delivered, .input_withdrawn => true,
         .child_spawned, .child_finished => null, // not in TurnLifecycle
     };
@@ -618,25 +644,34 @@ test "plan accepts exactly the transitions TurnLifecycle allows" {
             const event = randomEvent(random);
             var out: [1]schema.Body = undefined;
             const accepted = if (plan(&state, &.{event}, &out)) true else |_| false;
-            if (specValid(state.open_turn != null, event)) |valid| try testing.expectEqual(valid, accepted);
+            if (specValid(state.open_turn != null, state.open_turn_cancelling, event)) |valid| try testing.expectEqual(valid, accepted);
             if (!accepted) continue;
             try apply(testing.allocator, &state, 0, .{ .seq = step + 1, .offset = 0, .body = out[0] });
             try kinds.append(testing.allocator, std.meta.activeTag(out[0]));
         }
-        // AtMostOneOpenTurn, ItemsInsideTurns, EndsCloseATurn over the written kinds.
+        // AtMostOneOpenTurn, ItemsInsideTurns, EndsCloseATurn, and
+        // OneMarkInsideATurn over the written kinds.
         var open = false;
+        var marked = false;
         for (kinds.items) |kind| switch (kind) {
             .turn_started => {
                 try testing.expect(!open);
                 open = true;
+                marked = false;
             },
             .item => try testing.expect(open),
+            .turn_cancelling => {
+                try testing.expect(open and !marked);
+                marked = true;
+            },
             .turn_committed, .turn_interrupted => {
                 try testing.expect(open);
                 open = false;
+                marked = false;
             },
             else => {},
         };
+        try testing.expectEqual(marked, state.open_turn_cancelling);
         try testing.expectEqual(open, state.open_turn != null);
     }
 }
@@ -757,7 +792,7 @@ test "resume from the newest snapshot equals a full fold, and snapshots are igno
 test "snapshot state round trips" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var state: State = .{ .open_turn = 3, .last_turn = 3, .committed = 2, .last_interrupted = .{ .turn = 1, .reason = .crash } };
+    var state: State = .{ .open_turn = 3, .open_turn_cancelling = true, .last_turn = 3, .committed = 2, .last_interrupted = .{ .turn = 1, .reason = .crash } };
     defer state.deinit(testing.allocator);
     state.title = try testing.allocator.dupe(u8, "\"a \\\"title\\\"\"");
     state.language = try testing.allocator.dupe(u8, "\"und-Latn\"");
@@ -784,6 +819,67 @@ test "snapshot state round trips" {
     try testing.expect(decoded.eql(&state));
     try testing.expectEqualStrings("null", decoded.usage.?);
     try testing.expectEqual(@as(?[]u8, null), decoded.prefs);
+}
+
+test "a snapshot an older fx wrote, without open_turn_cancelling, reads as unmarked" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var decoded = try decodeState(testing.allocator, arena.allocator(), "{\"open_turn\":2,\"last_turn\":2,\"committed\":1,\"interrupted\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}");
+    defer decoded.deinit(testing.allocator);
+    try testing.expectEqual(@as(?u64, 2), decoded.open_turn);
+    try testing.expect(!decoded.open_turn_cancelling);
+}
+
+test "turn_cancelling marks the open turn once, and the next turn starts unmarked (D108)" {
+    var state: State = .{};
+    defer state.deinit(testing.allocator);
+    var one: [1]schema.Body = undefined;
+    var two: [2]schema.Body = undefined;
+    // No turn is open: nothing to cancel.
+    try testing.expectError(error.InvalidTransition, plan(&state, &.{.turn_cancelling}, &one));
+    try plan(&state, &.{.turn_started}, &one);
+    try apply(testing.allocator, &state, 0, .{ .seq = 1, .offset = 0, .body = one[0] });
+    // One mark per turn, in one batch or across two.
+    try testing.expectError(error.InvalidTransition, plan(&state, &.{ .turn_cancelling, .turn_cancelling }, &two));
+    try plan(&state, &.{.turn_cancelling}, &one);
+    try testing.expectEqual(@as(u64, 1), one[0].turn_cancelling.turn);
+    try apply(testing.allocator, &state, 0, .{ .seq = 2, .offset = 0, .body = one[0] });
+    try testing.expect(state.open_turn_cancelling);
+    try testing.expectError(error.InvalidTransition, plan(&state, &.{.turn_cancelling}, &one));
+    // The turn keeps taking its pieces until its own end.
+    try plan(&state, &.{ .{ .item = .{ .type = "assistant", .data = "{}" } }, .{ .turn_interrupted = .cancel } }, &two);
+    try apply(testing.allocator, &state, 0, .{ .seq = 3, .offset = 0, .body = two[0] });
+    try apply(testing.allocator, &state, 0, .{ .seq = 4, .offset = 0, .body = two[1] });
+    try testing.expect(!state.open_turn_cancelling);
+    try plan(&state, &.{ .turn_started, .turn_cancelling }, &two);
+    try testing.expectEqual(@as(u64, 2), two[1].turn_cancelling.turn);
+}
+
+test "older reader: a log with turn_cancelling folds to the same turn, still open (D108)" {
+    const lines = [_][]const u8{
+        "{\"v\":1,\"seq\":2,\"ts\":10,\"kind\":\"turn_started\",\"turn\":1",
+        "{\"v\":1,\"seq\":3,\"ts\":11,\"kind\":\"turn_cancelling\",\"turn\":1",
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var current: State = .{};
+    defer current.deinit(testing.allocator);
+    var older: State = .{};
+    defer older.deinit(testing.allocator);
+    for (lines) |raw| {
+        const h = try schema.parseHeader(raw);
+        const kind = h.kind.?;
+        const body = try schema.parseBody(arena.allocator(), kind, raw[h.len..]);
+        try apply(testing.allocator, &current, 0, .{ .seq = h.seq, .offset = 0, .body = body });
+        // An fx without the kind parses it with a null kind and skips it.
+        if (kind == .turn_cancelling) continue;
+        try apply(testing.allocator, &older, 0, .{ .seq = h.seq, .offset = 0, .body = body });
+    }
+    try testing.expectEqual(@as(?u64, 1), current.open_turn);
+    try testing.expect(current.open_turn_cancelling);
+    // The downgrade limit: an older fx sees an open turn with no mark.
+    try testing.expectEqual(current.open_turn, older.open_turn);
+    try testing.expect(!older.open_turn_cancelling);
 }
 
 test "item outside a turn is still refused" {

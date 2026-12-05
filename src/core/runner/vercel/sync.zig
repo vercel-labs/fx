@@ -4,6 +4,7 @@
 //! the push succeeds. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const io_mod = @import("../../shared/io.zig");
 const indexer = @import("../../indexer/indexer.zig");
@@ -142,7 +143,7 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
     const io = io_mod.getIo();
     var root = io_mod.openDirAbsoluteNoFollow(ctx.repo_root, .{ .iterate = true }) catch |err| return sandbox.refuseError(ctx, "scan", err);
     defer root.close(io);
-    const chunk = if (mode == .isolated) try ctx.alloc.print(".fx-chunk-{s}", .{options.run_id}) else chunk_name;
+    const chunk = if (mode == .isolated) try fmt_rt.allocPrint(ctx.alloc, ".fx-chunk-{s}", .{options.run_id}) else chunk_name;
     const repo: Repo = .{ .ctx = ctx, .root = root, .chunk = chunk };
     var manifest = if (mode == .isolated) sandbox.emptyManifest() else try sandbox.readManifest(ctx);
     const listing = try listTree(repo, options);
@@ -159,7 +160,7 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
     var total: u64 = 0;
     for (candidates.items) |candidate| total += candidate.node.size;
     if (total > options.push_cap_bytes) {
-        const detail = try ctx.alloc.print("more than {d} bytes in one push", .{options.push_cap_bytes});
+        const detail = try fmt_rt.allocPrint(ctx.alloc, "more than {d} bytes in one push", .{options.push_cap_bytes});
         return sandbox.refuse(ctx, "push", 0, detail);
     }
 
@@ -169,7 +170,7 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
     var metadata = try metadataFor(ctx, options.run_id, deletions, &next, list_changed, generation, excludes.write, roots.write);
     metadata.pending_back = pending.write;
     metadata.sent = sent;
-    metadata.sent_name = try ctx.alloc.print(".git/fx-sent-{s}", .{options.run_id});
+    metadata.sent_name = try fmt_rt.allocPrint(ctx.alloc, ".git/fx-sent-{s}", .{options.run_id});
 
     if (mode == .remote) try refuseUnreadableRecord(ctx, &manifest, next, excludes.hex, roots.hex, generation orelse manifest.generation orelse "");
 
@@ -531,7 +532,7 @@ fn sentNames(alloc: Allocator, candidates: []const Candidate) Allocator.Error![]
 
 fn metadataFor(ctx: *sandbox.Context, run_id: []const u8, deletions: []const []const u8, next: *const sandbox.FileMap, list_changed: bool, generation: ?[]const u8, excludes: ?[]const u8, roots: ?[]const u8) Allocator.Error!Metadata {
     return .{
-        .delete_name = try ctx.alloc.print(".git/fx-delete-{s}", .{run_id}),
+        .delete_name = try fmt_rt.allocPrint(ctx.alloc, ".git/fx-delete-{s}", .{run_id}),
         .deletions = if (deletions.len > 0) try nulTerminated(ctx.alloc, deletions) else "",
         .pushed = if (list_changed) try nulTerminatedKeys(ctx.alloc, next) else null,
         .generation = generation,
@@ -831,7 +832,7 @@ const exit_zero = "{\"command\":{\"id\":\"cmd_2\",\"exitCode\":0}}\n";
 const cannot_open_body = "{\"error\":{\"code\":\"bad_request\",\"message\":\"The submitted tarball could not be extracted\",\"stderr\":\"tar: /x: Cannot open: No such file or directory\\n\"}}";
 
 fn baseFor(buffer: []u8, port: u16) !transport.BaseUrl {
-    return transport.resolveBaseUrl(try std.mem.print(buffer, "http://127.0.0.1:{d}", .{port}));
+    return transport.resolveBaseUrl(try fmt_rt.bufPrint(buffer, "http://127.0.0.1:{d}", .{port}));
 }
 
 fn contextFor(

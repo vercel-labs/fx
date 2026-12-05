@@ -22,6 +22,7 @@
 //! core has one writer. `tests/tla/mcp_call/` checks the core against its
 //! model.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -403,9 +404,9 @@ fn startLocked(io: std.Io) !void {
     const tmp = std.mem.trimEnd(u8, io_mod.getenv("TMPDIR") orelse "/tmp", "/");
     // A Unix socket path is at most 104 bytes on macOS.
     const base = if (tmp.len + 40 < 100) tmp else "/tmp";
-    const dir_path = try gpa.print("{s}/fx-mcp-{s}", .{ base, &hex });
+    const dir_path = try fmt_rt.allocPrint(gpa, "{s}/fx-mcp-{s}", .{ base, &hex });
     errdefer gpa.free(dir_path);
-    const socket_path = try gpa.print("{s}/s", .{dir_path});
+    const socket_path = try fmt_rt.allocPrint(gpa, "{s}/s", .{dir_path});
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
@@ -963,7 +964,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         closeWake(watch.wake);
     };
 
-    const request_id = arena.print("fx-mcp-call-{d}", .{@backingInt(work.id)}) catch "fx-mcp-call";
+    const request_id = fmt_rt.allocPrint(arena, "fx-mcp-call-{d}", .{@backingInt(work.id)}) catch "fx-mcp-call";
     var kept: ?KeptOutcome = null;
     defer if (kept) |outcome| outcome.deinit();
     const wait_ms = roomWaitMs();
@@ -1090,7 +1091,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
 /// What a request that waited its full time in the queue is told.
 fn queueFullText(arena: Allocator, wait_ms: u32) []const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
-    text.writer.print("fx already runs {d} fx mcp call requests at once in this process, and this one waited ", .{mcp_call.default_capacity}) catch return queue_full_fallback;
+    fmt_rt.print(&text.writer, "fx already runs {d} fx mcp call requests at once in this process, and this one waited ", .{mcp_call.default_capacity}) catch return queue_full_fallback;
     capability_mod.formatWait(wait_ms, &text.writer) catch return queue_full_fallback;
     text.writer.writeAll(" for one to finish. Nothing ran; run it again when they finish.") catch return queue_full_fallback;
     return text.written();
@@ -1150,7 +1151,7 @@ const Check = struct {
             .authorization = .{ .deny = if (err == error.AgentEnded)
                 agent_ended_text
             else
-                arena.print("fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
+                fmt_rt.allocPrint(arena, "fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
         };
         return .{ .capability = capability, .authorization = switch (operation) {
             .call => |value| blk: {
@@ -1199,7 +1200,7 @@ fn runKeepingOutcome(
     defer work_state.deinit();
     const work = work_state.allocator();
     const outcome = runOperation(work, capability, request_id, operation, allowed, cancel) catch |err|
-        capability_mod.CallOutcome{ .status = .failed, .bytes = work.print("The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
+        capability_mod.CallOutcome{ .status = .failed, .bytes = fmt_rt.allocPrint(work, "The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
     const bytes = bridge.request_allocator.dupe(u8, outcome.bytes) catch {
         debug_trace.logf("mcp-call", "request={s} dropped=result bytes={d} reason=no memory to keep it for the reply", .{ request_id, outcome.bytes.len });
         return .{ .status = .failed, .bytes = "fx could not keep the result: out of memory.", .owned = false };
@@ -1273,7 +1274,7 @@ const FakeTool = struct {
     fn lookup(raw: *anyopaque, arena: Allocator, question: capability_mod.Lookup, cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
         _ = .{ raw, cancel };
         return switch (question) {
-            .list, .search, .help => |text| .{ .status = .ok, .bytes = try arena.print("{s} {s}\n", .{ @tagName(question), text }) },
+            .list, .search, .help => |text| .{ .status = .ok, .bytes = try fmt_rt.allocPrint(arena, "{s} {s}\n", .{ @tagName(question), text }) },
         };
     }
 
@@ -1328,7 +1329,7 @@ const FakeTool = struct {
             @memset(result, 'r');
             return .{ .status = .ok, .bytes = result };
         }
-        return .{ .status = .ok, .bytes = try arena.print("{s} {s}\n", .{ tool, arguments_json }) };
+        return .{ .status = .ok, .bytes = try fmt_rt.allocPrint(arena, "{s} {s}\n", .{ tool, arguments_json }) };
     }
 };
 

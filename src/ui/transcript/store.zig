@@ -3036,6 +3036,8 @@ test "rewrite publication compatible append and same geometry status retain fast
         var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
         defer source.deinit(alloc);
         runtime.transcript_commit_state = .{ .stable = .{
+            .history_catchup_pending = false,
+            .normal_buffer_recovery_pending = false,
             .flow = try alloc.dupe(u8, source.bytes),
             .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
             .visual_offset = 50,
@@ -3105,6 +3107,8 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
     var before = try source_preparation.prepareRetentionSource(&runtime, alloc);
     defer before.deinit(alloc);
     runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
         .flow = try alloc.dupe(u8, before.bytes),
         .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &before),
         .visual_offset = 0,

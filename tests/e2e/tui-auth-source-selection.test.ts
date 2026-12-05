@@ -723,6 +723,8 @@ function startFakeChatGptOAuth(
     modelsResponse?: () => Promise<Response | void>;
     revokeStatus?: number;
     revokeDelayMs?: number;
+    /** Holds each revocation's answer until the test settles it. */
+    revokeHold?: Promise<void>;
   } = {},
 ) {
   const accessToken = chatgptAccessToken();
@@ -762,6 +764,7 @@ function startFakeChatGptOAuth(
       });
       if (url.pathname === "/oauth/revoke") {
         if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
+        if (options.revokeHold) await options.revokeHold;
         // OpenAI answers a revocation with an empty 200, also for a token it no longer knows.
         return new Response(null, { status: options.revokeStatus ?? 200 });
       }
@@ -1026,16 +1029,18 @@ function startFakeGrokOAuth(options: {
   };
 }
 
+/** Runs `args`, `fx login grok` by default, and approves its sign-in page as a browser would, or pastes `authorizationCode`. */
 async function runGrokLoginWithBrowser(
   env: Record<string, string | undefined>,
   authorizationCode?: string,
+  args = ["login", "grok"],
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "grok"], {
+  const proc = nodeSpawn(FX_BIN, args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [authorizationCode ? "pipe" : "ignore", "pipe", "pipe"],
@@ -1157,15 +1162,17 @@ async function completeDisplayedSubscriptionLogin(
   expect(response.status).toBe(expectedStatus);
 }
 
+/** Runs `args`, `fx login codex` by default, and approves its sign-in page as a browser would. */
 async function runCodexLoginWithBrowser(
   env: Record<string, string | undefined>,
+  args = ["login", "codex"],
 ) {
   const childEnv: NodeJS.ProcessEnv = fxChildEnv();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, ["login", "codex"], {
+  const proc = nodeSpawn(FX_BIN, args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
@@ -1838,12 +1845,17 @@ async function waitForRemoval(path: string): Promise<void> {
 }
 
 /** Writes a record of kept sign-outs, as `pending_revocation.zig` keeps it. */
-function writeKeptSignOuts(testHome: string, file: string, entries: Array<Record<string, string | number>>): string {
+function writeKeptSignOuts(
+  testHome: string,
+  file: string,
+  entries: Array<Record<string, string | number>>,
+  extra: Record<string, number> = {},
+): string {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
   const path = join(fxDir, file);
-  writeFileSync(path, JSON.stringify({ version: 1, entries }) + "\n", { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({ version: 1, entries, ...extra }) + "\n", { mode: 0o600 });
   chmodSync(path, 0o600);
   return path;
 }
@@ -1957,8 +1969,11 @@ tmuxTest("a TUI that quits during the start retry leaves a record it did not rea
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   gateway = startFakeGateway([]);
-  // The Codex revocation holds the start retry, so the quit comes before it reaches Grok.
-  const options = { revokeDelayMs: 8_000 };
+  // The Codex revocation holds the start retry until the quit, so the retry never reaches Grok.
+  let releaseRevoke!: () => void;
+  const options: { revokeHold?: Promise<void> } = {
+    revokeHold: new Promise<void>((resolve) => { releaseRevoke = resolve; }),
+  };
   chatgptOauth = startFakeChatGptOAuth(options);
   writeKeptSignOuts(home, CODEX_PENDING_FILE, [
     { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
@@ -1974,11 +1989,50 @@ tmuxTest("a TUI that quits during the start retry leaves a record it did not rea
   // The retry did not reach Grok, so its record is still there to report.
   expect(existsSync(grokPending)).toBe(true);
 
-  options.revokeDelayMs = 0;
+  options.revokeHold = undefined;
+  releaseRevoke();
   session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
   await session.waitForComposer(TIMEOUT);
   await session.waitForText("1 earlier sign-out was dropped", TIMEOUT);
   await waitForRemoval(grokPending);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+tmuxTest("a TUI that quits during the start retry puts back the counts it took, and the next start tells their sum once", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-kept-sign-out-restore-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  // The Codex revocation holds the start retry, after it took the record's count of 2, until the quit.
+  let releaseRevoke!: () => void;
+  const options: { revokeHold?: Promise<void> } = {
+    revokeHold: new Promise<void>((resolve) => { releaseRevoke = resolve; }),
+  };
+  chatgptOauth = startFakeChatGptOAuth(options);
+  const codexPending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ], { dropped: 2 });
+  const grokPending = join(home, ".fx", "grok-revocations.json");
+  writeFileSync(grokPending, "{invalid-json", { mode: 0o600 });
+  const env = { ...chatgptOauth.env, FX_MODEL: undefined };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  await waitForCodexRevocations(1);
+  await session.sendText("/quit");
+  await session.waitForSessionEnd(TIMEOUT);
+  // The quit came before the TUI told the count, so `stop` put it back.
+  expect(JSON.parse(readFileSync(codexPending, "utf8")).dropped).toBe(2);
+  expect(existsSync(grokPending)).toBe(true);
+
+  options.revokeHold = undefined;
+  releaseRevoke();
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, env);
+  await session.waitForComposer(TIMEOUT);
+  // Codex's 2 and Grok's unreadable record, told together once.
+  await session.waitForText("3 earlier sign-outs were dropped", TIMEOUT);
+  await waitForRemoval(grokPending);
+  const pane = (await session.capturePane()).replace(/\s+/g, " ");
+  expect(pane.split("dropped before fx could revoke").length - 1).toBe(1);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
@@ -3194,6 +3248,13 @@ tmuxTest(
     expect(notice).toContain("The current credential is unchanged.");
     expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
     expect(existsSync(authPath)).toBe(false);
+    // Vercel granted the login before its team list failed: fx revokes it quietly.
+    await waitForRevocations(oauth, 2);
+    expect(completedRevocations(oauth)).toEqual([
+      { tokenTypeHint: "refresh_token", validForm: true },
+      { tokenTypeHint: "access_token", validForm: true },
+    ]);
+    await waitForRemoval(join(home, ".fx", "auth-revocations.json"));
     expect(await session.captureFullScrollback()).not.toContain("Signed in to Vercel.");
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -7985,6 +8046,154 @@ test("fx login codex revokes the Codex sign-outs that earlier logouts kept", asy
   expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
 });
 
+test("fx provider codex sends the Codex sign-outs that earlier logouts kept before it signs in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-provider-retry-"));
+  gateway = startFakeGateway([]);
+  chatgptOauth = startFakeChatGptOAuth();
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const selected = await runCodexLoginWithBrowser({
+    HOME: home,
+    AI_GATEWAY_API_KEY: ENV_TOKEN,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_NO_OPEN_BROWSER: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    ...chatgptOauth.env,
+  }, ["provider", "codex"]);
+  expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+  expect(selected.stderr).toBe("");
+  expect(chatgptOauth.revocations().map((revocation) => revocation.form.token)).toEqual(["earlier-codex-refresh"]);
+  // The revocation went before the sign-in page was opened.
+  const paths = chatgptOauth.requests.map((request) => request.path);
+  expect(paths).toContain("/oauth/authorize");
+  expect(paths.indexOf("/oauth/revoke")).toBeLessThan(paths.indexOf("/oauth/authorize"));
+  expect(existsSync(pending)).toBe(false);
+  expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+});
+
+test("fx provider grok sends the Grok sign-outs that earlier logouts kept before it signs in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-grok-provider-retry-"));
+  gateway = startFakeGateway([]);
+  const grok = startFakeGrokOAuth();
+  try {
+    const pending = writeKeptSignOuts(home, "grok-revocations.json", [
+      // The fake xAI confirms only the refresh tokens it issued; the new login gets "grok-refresh".
+      { saved_at_ms: Date.now() - 60_000, refresh_token: "grok-refresh-next" },
+    ]);
+    const selected = await runGrokLoginWithBrowser({
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      ...grok.env,
+    }, undefined, ["provider", "grok"]);
+    expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+    expect(selected.stderr).toBe("");
+    const revoked = grok.requests.filter((request) => request.path === "/oauth2/revoke");
+    expect(revoked.map((request) => new URLSearchParams(request.body ?? "").get("token"))).toEqual(["grok-refresh-next"]);
+    // The revocation went before the sign-in page was opened.
+    const paths = grok.requests.map((request) => request.path);
+    expect(paths).toContain("/oauth2/authorize");
+    expect(paths.indexOf("/oauth2/revoke")).toBeLessThan(paths.indexOf("/oauth2/authorize"));
+    expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+    expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+  } finally {
+    grok.stop();
+  }
+});
+
+// Before, `fx provider codex|grok` sent the kept sign-outs only before it
+// signed in: one refused then stayed kept after a sign-in that worked, while
+// `fx login` sends them again once it signed in.
+test("fx provider codex sends a kept sign-out refused before the sign-in again once it signed in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-codex-provider-retry-after-"));
+  gateway = startFakeGateway([]);
+  // OpenAI refuses revocations until the sign-in page opens.
+  const codex: ReturnType<typeof startFakeChatGptOAuth> = startFakeChatGptOAuth({
+    get revokeStatus() {
+      return codex.requests.some((request) => request.path === "/oauth/authorize") ? 200 : 503;
+    },
+  });
+  chatgptOauth = codex;
+  const pending = writeKeptSignOuts(home, CODEX_PENDING_FILE, [
+    { saved_at_ms: Date.now() - 60_000, refresh_token: "earlier-codex-refresh" },
+  ]);
+  const selected = await runCodexLoginWithBrowser({
+    HOME: home,
+    AI_GATEWAY_API_KEY: ENV_TOKEN,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_NO_OPEN_BROWSER: "1",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    ...codex.env,
+  }, ["provider", "codex"]);
+  expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+  expect(selected.stdout).toContain("Signed in with Codex.");
+  expect(selected.stderr).toBe("");
+  expect(codex.revocations().map((revocation) => revocation.form.token)).toEqual(["earlier-codex-refresh", "earlier-codex-refresh"]);
+  // Refused before the sign-in page, and sent again after it.
+  const paths = codex.requests.map((request) => request.path);
+  expect(paths.indexOf("/oauth/revoke")).toBeLessThan(paths.indexOf("/oauth/authorize"));
+  expect(paths.lastIndexOf("/oauth/revoke")).toBeGreaterThan(paths.indexOf("/oauth/authorize"));
+  expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+  expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
+});
+
+test("fx provider grok sends a kept sign-out refused before the sign-in again once it signed in", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-grok-provider-retry-after-"));
+  gateway = startFakeGateway([]);
+  // xAI refuses revocations until the sign-in page opens.
+  const grok: ReturnType<typeof startFakeGrokOAuth> = startFakeGrokOAuth({
+    get revokeStatus() {
+      return grok.requests.some((request) => request.path === "/oauth2/authorize") ? 200 : 503;
+    },
+  });
+  try {
+    const pending = writeKeptSignOuts(home, "grok-revocations.json", [
+      // The fake xAI confirms only the refresh tokens it issued; the new login gets "grok-refresh".
+      { saved_at_ms: Date.now() - 60_000, refresh_token: "grok-refresh-next" },
+    ]);
+    const selected = await runGrokLoginWithBrowser({
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      ...grok.env,
+    }, undefined, ["provider", "grok"]);
+    expect(selected.code, `stdout: ${selected.stdout}\nstderr: ${selected.stderr}`).toBe(0);
+    expect(selected.stdout).toContain("Signed in with Grok.");
+    expect(selected.stderr).toBe("");
+    const revoked = grok.requests.filter((request) => request.path === "/oauth2/revoke");
+    expect(revoked.map((request) => new URLSearchParams(request.body ?? "").get("token"))).toEqual(["grok-refresh-next", "grok-refresh-next"]);
+    // Refused before the sign-in page, and sent again after it.
+    const paths = grok.requests.map((request) => request.path);
+    expect(paths.indexOf("/oauth2/revoke")).toBeLessThan(paths.indexOf("/oauth2/authorize"));
+    expect(paths.lastIndexOf("/oauth2/revoke")).toBeGreaterThan(paths.indexOf("/oauth2/authorize"));
+    expect(existsSync(pending) ? readFileSync(pending, "utf8") : null).toBeNull();
+    expect(existsSync(join(home, ".fx", "grok-auth.json"))).toBe(true);
+  } finally {
+    grok.stop();
+  }
+});
+
 test("a kept sign-out older than 30 days is dropped without a request", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-kept-expired-"));
   const codex = startFakeChatGptOAuth();
@@ -11427,6 +11636,71 @@ tmuxTest(
       TIMEOUT,
     );
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "a /provider picker opened while the setup hub's team list loads redraws its rows when that list drops, with no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-hub-team-redraw-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    let teamCalls = 0;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      // Call 1 answers the sign-in's team list; call 2 is the hub's Change team
+      // list, which waits until the test releases it.
+      teamsFor: async () => {
+        teamCalls += 1;
+        if (teamCalls === 2) await held;
+        return [
+          { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+          { id: "team_456", slug: "other-team", name: "Other Team" },
+        ];
+      },
+    });
+
+    try {
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+      await openProviderPicker(session);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => pane.includes("Vercel team · Search:") && pane.includes("Other Team"),
+        TIMEOUT,
+      );
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => /^› Vercel team/m.test(pane) && pane.includes("Connections"), TIMEOUT);
+
+      // Enter on the hub's Vercel team starts the Change team list, which is held.
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => teamCalls === 2 && pane.includes("loading teams..."), TIMEOUT);
+
+      // Esc closes the hub. The picker is opened while its list still loads.
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("Connections"), TIMEOUT);
+      await session.sendLiteral("/provider ");
+      await session.waitForText("loading teams...", TIMEOUT);
+
+      // Release the list. No key is sent: the drop alone must redraw the rows.
+      release();
+      await session.waitForPane(
+        (pane) =>
+          pane.includes("vercel") &&
+          pane.includes("codex") &&
+          pane.includes("grok") &&
+          !pane.includes("loading teams..."),
+        TIMEOUT,
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      release();
+    }
   },
   60_000,
 );

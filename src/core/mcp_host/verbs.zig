@@ -394,9 +394,11 @@ pub const Context = struct {
     agent_is_fx: bool,
     /// Ends a `show` still connecting, such as when fx quits.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// How a `login` that signs in and every `logout` send the sign-outs that
-    /// earlier logouts kept (`kept_sign_outs.zig`). Null: they wait for the
-    /// next TUI start, or for an `fx mcp` command that has this.
+    /// How a `login` or an `add` sends the sign-outs that earlier logouts
+    /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
+    /// and again once it signed in, and how every `logout` sends them. Null:
+    /// they wait for the next TUI start, or for an `fx mcp` command that has
+    /// this.
     kept_sign_outs: ?KeptSignOutRetry = null,
 };
 
@@ -1055,6 +1057,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     }
     // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try c.out.print("{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1222,7 +1225,12 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
         else => return notSignedOut(c, arena, name, store, err),
     };
     defer if (saved) |v| secret.zeroAndFree(arena, v);
-    const done: runtime_mod.Logout = host.runtime.logout(name) catch |err| switch (err) {
+    // A logout with its own retry after it holds the lease on a sign-out its
+    // server refused, so that retry leaves it. One without, as `/mcp logout`
+    // in the shell, gives it back, so another fx's retry sends it while the
+    // shell stays open.
+    const failed_lease: kept_sign_outs.FailedLease = if (c.kept_sign_outs == null) .release else .hold;
+    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease) catch |err| switch (err) {
         // A held server isn't in the engine; its saved login still goes, and
         // when it can't, nothing changed.
         error.UnknownServer => held: {
@@ -1338,6 +1346,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
     }
     // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;

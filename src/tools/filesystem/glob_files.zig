@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin = @import("builtin");
@@ -131,7 +132,7 @@ fn callWithList(
     const root_relative = try pathing.workspaceRelativePath(arena, ctx.workspace_root, root.absolute);
     var compiled_pattern = glob_pattern.Pattern.compile(arena, static_base.pattern) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.PatternTooLong => return .{ .failure = try ctx.allocator.print("glob_files field \"pattern\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
+        error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "glob_files field \"pattern\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
     };
     defer compiled_pattern.deinit(arena);
 
@@ -190,7 +191,7 @@ fn formatCount(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    out.writer.print("[glob] count {d} matches for {s}\n", .{ match_count, pattern }) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "[glob] count {d} matches for {s}\n", .{ match_count, pattern }) catch return error.OutOfMemory;
     try completeness.writeNotes(&out.writer);
     return try out.toOwnedSlice();
 }
@@ -207,17 +208,17 @@ fn formatMatches(
     defer out.deinit();
 
     if (matches.len == 0) {
-        out.writer.print("[glob] no matches for {s}\n", .{pattern}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "[glob] no matches for {s}\n", .{pattern}) catch return error.OutOfMemory;
         try completeness.writeNotes(&out.writer);
         return try out.toOwnedSlice();
     }
 
-    out.writer.print("[glob] {d} matches for {s}\n", .{ matches.len, pattern }) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "[glob] {d} matches for {s}\n", .{ matches.len, pattern }) catch return error.OutOfMemory;
     for (matches) |match| {
         out.writer.print(" - {s}\n", .{match}) catch return error.OutOfMemory;
     }
     if (output_truncated) {
-        out.writer.print("... truncated to first {d} matches\n", .{max_list_entries}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... truncated to first {d} matches\n", .{max_list_entries}) catch return error.OutOfMemory;
     }
     try completeness.writeNotes(&out.writer);
 

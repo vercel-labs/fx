@@ -3,6 +3,7 @@
 //! nothing, and `warningText` allocates only the text it returns.
 
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 const url_authority = @import("url_authority.zig");
 
@@ -81,7 +82,8 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     // `shown` is valid UTF-8, because `terminalSafeTextLine` escapes every invalid byte.
     const cut = text_utils.utf8BackwardBoundary(shown, max_shown_bytes);
     const ellipsis: []const u8 = if (cut < shown.len) "…" else "";
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}={s}{s} is ignored: {s}. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         .{ env_name, shown[0..cut], ellipsis, refusal.reason() },
     );

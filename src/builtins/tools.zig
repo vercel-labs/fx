@@ -82,7 +82,7 @@ const shell_description = shell_base_description ++
     " For an interactive program, run it with tty=true, then type into it with action=interact and chars." ++
     shell_file_tools_sentence;
 
-const shell_executable_schema = model_tool_schema.ObjectSchema{
+const shell_executable_schema = model_tool_schema.ObjectSchemaSpec{
     .properties = &.{
         .{ .name = "kind", .json_type = .string, .shape = &.{ .enum_values = &.{"executable"} } },
         .{ .name = "path", .json_type = .string, .description = "Absolute path to Bash or zsh." },
@@ -125,6 +125,154 @@ const shell_process_properties = [_]model_tool_schema.Property{
     shell_properties[11],
 };
 
+const packed_schemas = model_tool_schema.packMany(.{
+    .toolbox = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "open", .json_type = .string, .description = "A skill, MCP server, or tool from the toolbox list, to read its instructions, tools, or arguments." },
+            .{ .name = "kind", .json_type = .string, .shape = &.{ .enum_values = &.{ "skill", "mcp_server", "tool" } }, .description = "With open, for a name listed under more than one heading: which one to open." },
+            .{ .name = "resource", .json_type = .string, .description = "A file inside the skill you open, such as template.md." },
+            .{ .name = "offset", .json_type = .integer, .description = "Where to continue a skill file whose last result gave next_offset." },
+            .{ .name = "run", .json_type = .string, .description = "A tool's exact name, to run it." },
+            .{ .name = "arguments", .json_type = .object, .description = "The tool's arguments, for run." },
+            .{ .name = "search", .json_type = .string, .description = "What you need, to find skills and tools, with each tool's arguments. With server, leave it empty to list that server's tools." },
+            .{ .name = "server", .json_type = .string, .description = "With search, an MCP server from the list to search alone." },
+            .{ .name = "limit", .json_type = .integer, .description = std.fmt.comptimePrint("With search, how many matches to return, 1 to {d}. The default is {d}.", .{ capability_retrieval.max_limit, capability_retrieval.default_limit }) },
+            .{ .name = "cursor", .json_type = .string, .description = "With search and server, an earlier result's next_cursor, for its next page." },
+        },
+        .additional_properties = false,
+    },
+    .glob_files = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "pattern", .json_type = .string, .description = "Such as **/*.py or docs/*.md." },
+            .{ .name = "path", .json_type = .string, .description = "Directory to search. Defaults to the workspace." },
+            .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "count" } } },
+        },
+        .required = &.{"pattern"},
+    },
+    .grep_files = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "pattern", .json_type = .string, .description = "Literal text to find." },
+            .{ .name = "path", .json_type = .string, .description = "File or directory to search. Defaults to the workspace." },
+            .{ .name = "include", .json_type = .string, .description = "Only search files matching this glob, such as *.py." },
+            .{ .name = "case_insensitive", .json_type = .boolean },
+            .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "files_with_matches", "count" } }, .description = "matches lists lines (default), files_with_matches lists paths, count gives totals." },
+            .{ .name = "context_lines", .json_type = .integer, .description = "Lines to show before and after each match." },
+            .{ .name = "head_limit", .json_type = .integer, .description = "Maximum results." },
+            .{ .name = "offset", .json_type = .integer, .description = "Results to skip, for paging." },
+        },
+        .required = &.{"pattern"},
+    },
+    .read_file = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = path_description },
+            .{ .name = "start_line", .json_type = .integer, .description = "1-based first line." },
+            .{ .name = "line_count", .json_type = .integer },
+        },
+        .required = &.{"path"},
+    },
+    .write_file = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = path_description },
+            .{ .name = "content", .json_type = .string },
+        },
+        .required = &.{ "path", "content" },
+    },
+    .edit_file = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = path_description },
+            .{ .name = "old_string", .json_type = .string },
+            .{ .name = "new_string", .json_type = .string },
+        },
+        .required = &.{ "path", "old_string", "new_string" },
+    },
+    .web_fetch = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "url", .json_type = .string },
+        },
+        .required = &.{"url"},
+        .additional_properties = false,
+    },
+    .web_search = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "query", .json_type = .string, .bounds = &.{ .min_length = 2 } },
+            .{ .name = "allowed_domains", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } } },
+            .{ .name = "blocked_domains", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } } },
+        },
+        .required = &.{"query"},
+        .additional_properties = false,
+    },
+    // Pack the runner supersets first so the plain variants deduplicate into their prefix.
+    .shell_runner = model_tool_schema.ObjectSchemaSpec{
+        .properties = &shell_runner_properties,
+        .required = &.{"action"},
+        .additional_properties = false,
+    },
+    .shell = model_tool_schema.ObjectSchemaSpec{
+        .properties = shell_runner_properties[0..shell_properties.len],
+        .required = &.{"action"},
+        .additional_properties = false,
+    },
+    .shell_process_only_runner = model_tool_schema.ObjectSchemaSpec{
+        .properties = &shell_process_runner_properties,
+        .required = &.{"action"},
+        .additional_properties = false,
+    },
+    .shell_process_only = model_tool_schema.ObjectSchemaSpec{
+        .properties = shell_process_runner_properties[0..shell_process_properties.len],
+        .required = &.{"action"},
+        .additional_properties = false,
+    },
+    .monitor = model_tool_schema.ObjectSchemaSpec{
+        .properties = &monitor_properties,
+        .required = &.{"action"},
+        .additional_properties = false,
+    },
+    .install_skill = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "source", .json_type = .string, .description = "GitHub repo, local path, skills.sh URL, owner/repo@skill, or an `npx skills add` command." },
+            .{ .name = "skill", .json_type = .string, .description = "Which skill to install from a source that has several." },
+        },
+        .required = &.{"source"},
+    },
+    .subagent = model_tool_schema.ObjectSchemaSpec{
+        .properties = &subagent_properties,
+        .required = &.{"action"},
+        .additional_properties = false,
+    },
+    .ask_user_question = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "questions", .json_type = .array, .bounds = &.{ .min_items = 1, .max_items = question_answer.max_questions }, .shape = &.{ .array_objects = &ask_user_question_question_schema } },
+        },
+        .required = &.{"questions"},
+    },
+    .vision = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{
+                .name = "image_ids",
+                .json_type = .array,
+                .bounds = &.{ .min_items = 1 },
+                .shape = &.{ .array_values = .{ .json_type = .integer } },
+            },
+            .{
+                .name = "paths",
+                .json_type = .array,
+                .description = "Relative to the workspace, or ~/...",
+                .bounds = &.{ .min_items = 1 },
+                .shape = &.{ .array_values = .{ .json_type = .string } },
+            },
+            .{ .name = "focus", .json_type = .string, .description = "What to look for." },
+        },
+        .required = &.{"focus"},
+        .additional_properties = false,
+        .min_properties = 2,
+        .max_properties = 2,
+    },
+    .read_tool_result = model_tool_schema.ObjectSchemaSpec{
+        .properties = &read_tool_result_properties,
+        .additional_properties = false,
+    },
+});
+
 pub const toolbox = ToolSpec{
     .name = "toolbox",
     // Opening and searching are fx's own work; a run shows as the tool it
@@ -134,21 +282,7 @@ pub const toolbox = ToolSpec{
     .model_schema = .{
         .name = "toolbox",
         .description = toolbox_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "open", .json_type = .string, .description = "A skill, MCP server, or tool from the toolbox list, to read its instructions, tools, or arguments." },
-                .{ .name = "kind", .json_type = .string, .shape = &.{ .enum_values = &.{ "skill", "mcp_server", "tool" } }, .description = "With open, for a name listed under more than one heading: which one to open." },
-                .{ .name = "resource", .json_type = .string, .description = "A file inside the skill you open, such as template.md." },
-                .{ .name = "offset", .json_type = .integer, .description = "Where to continue a skill file whose last result gave next_offset." },
-                .{ .name = "run", .json_type = .string, .description = "A tool's exact name, to run it." },
-                .{ .name = "arguments", .json_type = .object, .description = "The tool's arguments, for run." },
-                .{ .name = "search", .json_type = .string, .description = "What you need, to find skills and tools, with each tool's arguments. With server, leave it empty to list that server's tools." },
-                .{ .name = "server", .json_type = .string, .description = "With search, an MCP server from the list to search alone." },
-                .{ .name = "limit", .json_type = .integer, .description = std.fmt.comptimePrint("With search, how many matches to return, 1 to {d}. The default is {d}.", .{ capability_retrieval.max_limit, capability_retrieval.default_limit }) },
-                .{ .name = "cursor", .json_type = .string, .description = "With search and server, an earlier result's next_cursor, for its next page." },
-            },
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.toolbox,
     },
     .executor_kind = .toolbox,
     .activity_kind = .read,
@@ -174,14 +308,14 @@ const ask_user_question_description = std.fmt.comptimePrint(
     "Ask the user 1-{d} multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an \"Other\" option.",
     .{question_answer.max_questions},
 );
-const ask_user_question_option_schema = model_tool_schema.ObjectSchema{
+const ask_user_question_option_schema = model_tool_schema.ObjectSchemaSpec{
     .properties = &.{
         .{ .name = "label", .json_type = .string, .description = "1-5 words of plain text." },
         .{ .name = "description", .json_type = .string, .description = "Markdown, on one or more lines." },
     },
     .required = &.{"label"},
 };
-const ask_user_question_question_schema = model_tool_schema.ObjectSchema{
+const ask_user_question_question_schema = model_tool_schema.ObjectSchemaSpec{
     .properties = &.{
         .{ .name = "question", .json_type = .string, .description = "Markdown, on one or more lines." },
         .{ .name = "options", .json_type = .array, .bounds = &.{ .min_items = 2, .max_items = 6 }, .shape = &.{ .array_objects = &ask_user_question_option_schema } },
@@ -218,14 +352,7 @@ pub const glob_files = ToolSpec{
     .model_schema = .{
         .name = "glob_files",
         .description = glob_files_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "pattern", .json_type = .string, .description = "Such as **/*.py or docs/*.md." },
-                .{ .name = "path", .json_type = .string, .description = "Directory to search. Defaults to the workspace." },
-                .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "count" } } },
-            },
-            .required = &.{"pattern"},
-        },
+        .input_schema = packed_schemas.glob_files,
     },
     .executor_kind = .glob_files,
     .activity_kind = .list,
@@ -248,19 +375,7 @@ pub const grep_files = ToolSpec{
     .model_schema = .{
         .name = "grep_files",
         .description = grep_files_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "pattern", .json_type = .string, .description = "Literal text to find." },
-                .{ .name = "path", .json_type = .string, .description = "File or directory to search. Defaults to the workspace." },
-                .{ .name = "include", .json_type = .string, .description = "Only search files matching this glob, such as *.py." },
-                .{ .name = "case_insensitive", .json_type = .boolean },
-                .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "files_with_matches", "count" } }, .description = "matches lists lines (default), files_with_matches lists paths, count gives totals." },
-                .{ .name = "context_lines", .json_type = .integer, .description = "Lines to show before and after each match." },
-                .{ .name = "head_limit", .json_type = .integer, .description = "Maximum results." },
-                .{ .name = "offset", .json_type = .integer, .description = "Results to skip, for paging." },
-            },
-            .required = &.{"pattern"},
-        },
+        .input_schema = packed_schemas.grep_files,
     },
     .executor_kind = .grep_files,
     .activity_kind = .read,
@@ -283,14 +398,7 @@ pub const read_file = ToolSpec{
     .model_schema = .{
         .name = "read_file",
         .description = read_file_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "path", .json_type = .string, .description = path_description },
-                .{ .name = "start_line", .json_type = .integer, .description = "1-based first line." },
-                .{ .name = "line_count", .json_type = .integer },
-            },
-            .required = &.{"path"},
-        },
+        .input_schema = packed_schemas.read_file,
     },
     .executor_kind = .read_file,
     .activity_kind = .read,
@@ -313,13 +421,7 @@ pub const write_file = ToolSpec{
     .model_schema = .{
         .name = "write_file",
         .description = write_file_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "path", .json_type = .string, .description = path_description },
-                .{ .name = "content", .json_type = .string },
-            },
-            .required = &.{ "path", "content" },
-        },
+        .input_schema = packed_schemas.write_file,
     },
     .executor_kind = .write_file,
     .activity_kind = .write,
@@ -343,14 +445,7 @@ pub const edit_file = ToolSpec{
     .model_schema = .{
         .name = "edit_file",
         .description = edit_file_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "path", .json_type = .string, .description = path_description },
-                .{ .name = "old_string", .json_type = .string },
-                .{ .name = "new_string", .json_type = .string },
-            },
-            .required = &.{ "path", "old_string", "new_string" },
-        },
+        .input_schema = packed_schemas.edit_file,
     },
     .executor_kind = .edit_file,
     .activity_kind = .edit,
@@ -374,13 +469,7 @@ pub const web_fetch = ToolSpec{
     .model_schema = .{
         .name = "web_fetch",
         .description = web_fetch_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "url", .json_type = .string },
-            },
-            .required = &.{"url"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.web_fetch,
     },
     .executor_kind = .web_fetch,
     .activity_kind = .read,
@@ -421,15 +510,7 @@ pub const web_search = ToolSpec{
     .model_schema = .{
         .name = "web_search",
         .description = web_search_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "query", .json_type = .string, .bounds = &.{ .min_length = 2 } },
-                .{ .name = "allowed_domains", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } } },
-                .{ .name = "blocked_domains", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } } },
-            },
-            .required = &.{"query"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.web_search,
     },
     .write_provider_advertisement_fn = writeWebSearchGatewayAdvertisement,
     .provider_executed = true,
@@ -454,11 +535,7 @@ pub const shell = ToolSpec{
     .model_schema = .{
         .name = "shell",
         .description = shell_description,
-        .input_schema = .{
-            .properties = shell_runner_properties[0..shell_properties.len],
-            .required = &.{"action"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.shell,
     },
     .executor_kind = .terminal,
     .activity_kind = .command,
@@ -487,11 +564,7 @@ const shell_process_only = blk: {
     spec.model_schema = .{
         .name = "shell",
         .description = shell_process_description,
-        .input_schema = .{
-            .properties = shell_process_runner_properties[0..shell_process_properties.len],
-            .required = &.{"action"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.shell_process_only,
     };
     break :blk spec;
 };
@@ -520,11 +593,7 @@ pub const monitor = blk: {
     spec.model_schema = .{
         .name = "monitor",
         .description = monitor_description,
-        .input_schema = .{
-            .properties = &monitor_properties,
-            .required = &.{"action"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.monitor,
     };
     spec.action_label = "Monitoring";
     spec.completed_action_label = "Monitored";
@@ -564,11 +633,7 @@ const shell_runner = blk: {
     spec.model_schema = .{
         .name = "shell",
         .description = shell_description,
-        .input_schema = .{
-            .properties = &shell_runner_properties,
-            .required = &.{"action"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.shell_runner,
     };
     break :blk spec;
 };
@@ -578,11 +643,7 @@ const shell_process_only_runner = blk: {
     spec.model_schema = .{
         .name = "shell",
         .description = shell_process_description,
-        .input_schema = .{
-            .properties = &shell_process_runner_properties,
-            .required = &.{"action"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.shell_process_only_runner,
     };
     break :blk spec;
 };
@@ -608,13 +669,7 @@ pub const install_skill = ToolSpec{
     .model_schema = .{
         .name = "install_skill",
         .description = install_skill_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "source", .json_type = .string, .description = "GitHub repo, local path, skills.sh URL, owner/repo@skill, or an `npx skills add` command." },
-                .{ .name = "skill", .json_type = .string, .description = "Which skill to install from a source that has several." },
-            },
-            .required = &.{"source"},
-        },
+        .input_schema = packed_schemas.install_skill,
     },
     .executor_kind = .install_skill,
     .activity_kind = .write,
@@ -641,11 +696,7 @@ pub const subagent = ToolSpec{
     .model_schema = .{
         .name = "subagent",
         .description = subagent_description,
-        .input_schema = .{
-            .properties = &subagent_properties,
-            .required = &.{"action"},
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.subagent,
     },
     .executor_kind = .subagent,
     .activity_kind = .subagent,
@@ -669,12 +720,7 @@ pub const ask_user_question = ToolSpec{
     .model_schema = .{
         .name = "ask_user_question",
         .description = ask_user_question_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "questions", .json_type = .array, .bounds = &.{ .min_items = 1, .max_items = question_answer.max_questions }, .shape = &.{ .array_objects = &ask_user_question_question_schema } },
-            },
-            .required = &.{"questions"},
-        },
+        .input_schema = packed_schemas.ask_user_question,
     },
     .executor_kind = .ask_user_question,
     .activity_kind = .ask,
@@ -700,28 +746,7 @@ pub const vision = ToolSpec{
     .model_schema = .{
         .name = "vision",
         .description = vision_description,
-        .input_schema = .{
-            .properties = &.{
-                .{
-                    .name = "image_ids",
-                    .json_type = .array,
-                    .bounds = &.{ .min_items = 1 },
-                    .shape = &.{ .array_values = .{ .json_type = .integer } },
-                },
-                .{
-                    .name = "paths",
-                    .json_type = .array,
-                    .description = "Relative to the workspace, or ~/...",
-                    .bounds = &.{ .min_items = 1 },
-                    .shape = &.{ .array_values = .{ .json_type = .string } },
-                },
-                .{ .name = "focus", .json_type = .string, .description = "What to look for." },
-            },
-            .required = &.{"focus"},
-            .additional_properties = false,
-            .min_properties = 2,
-            .max_properties = 2,
-        },
+        .input_schema = packed_schemas.vision,
     },
     .executor_kind = .vision,
     .activity_kind = .read,
@@ -761,10 +786,7 @@ pub const read_tool_result = ToolSpec{
     .model_schema = .{
         .name = "read_tool_result",
         .description = read_tool_result_description,
-        .input_schema = .{
-            .properties = &read_tool_result_properties,
-            .additional_properties = false,
-        },
+        .input_schema = packed_schemas.read_tool_result,
     },
     .executor_kind = .read_tool_result,
     .activity_kind = .read,
@@ -1004,25 +1026,25 @@ test "shell runner variants list the runner field in the run contract only" {
     }
 
     const actions = std.enums.values(shell_impl.Action);
-    const full = model_tool_schema.ObjectSchema{ .properties = &shell_runner_properties };
+    const full = packed_schemas.shell_runner;
     for (actions) |action| {
         for (shell_impl.actionFieldContractFor(action, true).allowed) |name| {
-            try std.testing.expect(schemaProperty(full, name) != null);
+            try std.testing.expect(full.hasProperty(name));
         }
     }
     // The process-only form has a subset of the fields, and none of the terminal ones.
-    const process = model_tool_schema.ObjectSchema{ .properties = &shell_process_runner_properties };
+    const process = packed_schemas.shell_process_only_runner;
     for (shell_process_runner_properties) |property| {
         var named = false;
         for (actions) |action| named = named or nameInSet(shell_impl.actionFieldContractFor(action, true).allowed, property.name);
         try std.testing.expect(named);
     }
     for ([_][]const u8{ "shell", "tty", "reload", "chars" }) |name| {
-        try std.testing.expect(schemaProperty(process, name) == null);
+        try std.testing.expect(!process.hasProperty(name));
     }
     for ([_]model_tool_schema.ObjectSchema{ full, process }) |schema| {
-        const runner = schemaProperty(schema, "runner") orelse return error.TestExpectedEqual;
-        try std.testing.expect(std.mem.startsWith(u8, runner.description, "For run:"));
+        const runner_idx = schema.propertyIndex("runner") orelse return error.TestExpectedEqual;
+        try std.testing.expect(std.mem.startsWith(u8, schema.propertyDescription(runner_idx), "For run:"));
     }
 }
 
@@ -1031,8 +1053,9 @@ test "built-in tool descriptions fit the model-facing description cap" {
     // would silently lose the end of the text.
     inline for (all) |tool| {
         try std.testing.expect(tool.description.len <= model_tool_schema.description_max_bytes);
-        for (tool.model_schema.input_schema.properties) |property| {
-            try std.testing.expect(property.description.len <= model_tool_schema.description_max_bytes);
+        const count = tool.model_schema.input_schema.propertyCount();
+        for (0..count) |i| {
+            try std.testing.expect(tool.model_schema.input_schema.propertyDescription(i).len <= model_tool_schema.description_max_bytes);
         }
     }
 }
@@ -1053,13 +1076,6 @@ test "registry classifies every built-in progress label" {
             tool_dispatch.classifyProgressLabel(registry, completed),
         );
     }
-}
-
-fn schemaProperty(schema: model_tool_schema.ObjectSchema, name: []const u8) ?model_tool_schema.Property {
-    for (schema.properties) |property| {
-        if (std.mem.eql(u8, property.name, name)) return property;
-    }
-    return null;
 }
 
 fn nameInSet(names: []const []const u8, wanted: []const u8) bool {
@@ -1163,10 +1179,10 @@ test "shell schema fields match the runtime action contract" {
         try std.testing.expectEqualStrings(@tagName(action), advertised);
     }
 
-    const schema = model_tool_schema.ObjectSchema{ .properties = &shell_properties };
+    const schema = packed_schemas.shell;
     for (actions) |action| {
         for (shell_impl.actionFieldContract(action).allowed) |name| {
-            try std.testing.expect(schemaProperty(schema, name) != null);
+            try std.testing.expect(schema.hasProperty(name));
         }
     }
     // Each field's description opens with "For <action>" naming an action
@@ -1180,12 +1196,12 @@ test "shell schema fields match the runtime action contract" {
         try std.testing.expect(nameInSet(shell_impl.actionFieldContract(owner).allowed, property.name));
     }
 
-    const process_schema = model_tool_schema.ObjectSchema{ .properties = &shell_process_properties };
+    const process_schema = packed_schemas.shell_process_only;
     for (shell_process_properties) |property| {
-        try std.testing.expect(schemaProperty(schema, property.name) != null);
+        try std.testing.expect(schema.hasProperty(property.name));
     }
     for ([_][]const u8{ "shell", "tty", "reload", "chars" }) |name| {
-        try std.testing.expect(schemaProperty(process_schema, name) == null);
+        try std.testing.expect(!process_schema.hasProperty(name));
     }
 }
 

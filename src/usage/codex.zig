@@ -6,6 +6,7 @@
 //! billed, so its usage is tokens, shares of usage and limit windows.
 
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 
@@ -347,7 +348,7 @@ pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     if (root != .object) return error.InvalidResponse;
     const plan = try text(root.object.get("plan_type") orelse return error.InvalidResponse);
 
-    var limits: std.ArrayList(Limit) = .empty;
+    var limits: collections.List(Limit) = .empty;
     if (try limitOf(root.object.get("rate_limit"), "codex", now_ms)) |limit| try limits.append(alloc, limit);
     if (try limitOf(root.object.get("code_review_rate_limit"), "code review", now_ms)) |limit| try limits.append(alloc, limit);
     if (root.object.get("additional_rate_limits")) |extra| switch (extra) {
@@ -474,7 +475,7 @@ pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     if (stats.get("daily_usage_buckets")) |buckets| switch (buckets) {
         .null => {},
         .array => |items| {
-            var days: std.ArrayList(Day) = .empty;
+            var days: collections.List(Day) = .empty;
             for (items.items) |item| {
                 if (item != .object) return error.InvalidResponse;
                 const date = item.object.get("start_date") orelse return error.InvalidResponse;
@@ -522,7 +523,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
     const data = root.object.get("data") orelse return error.InvalidResponse;
     if (data != .array) return error.InvalidResponse;
 
-    var days: std.ArrayList(BreakdownDay) = .empty;
+    var days: collections.List(BreakdownDay) = .empty;
     for (data.array.items) |item| {
         if (item != .object) return error.InvalidResponse;
         const o = item.object;
@@ -533,7 +534,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
         if (o.get("models")) |list| switch (list) {
             .null => {},
             .array => |entries| {
-                var models: std.ArrayList(ModelValue) = .empty;
+                var models: collections.List(ModelValue) = .empty;
                 for (entries.items) |entry| {
                     if (entry != .object) return error.InvalidResponse;
                     const model = try optionalText(entry.object.get("model")) orelse continue;
@@ -550,7 +551,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
         if (o.get("product_surface_usage_values")) |values| switch (values) {
             .null => {},
             .object => |map| {
-                var surfaces: std.ArrayList(SurfaceValue) = .empty;
+                var surfaces: collections.List(SurfaceValue) = .empty;
                 var it = map.iterator();
                 while (it.next()) |entry| {
                     const value = try number(entry.value_ptr.*);

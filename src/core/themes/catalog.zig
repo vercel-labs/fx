@@ -4,6 +4,7 @@
 //! the files that changed since the scan it starts from.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -206,7 +207,7 @@ const FolderScanner = struct {
     /// matches; otherwise reads it.
     fn inspect(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8, links: io_mod.FinalSymlinkPolicy) !source.Inspection {
         const io = io_mod.getIo();
-        const file_name = try self.arena.print("{s}.json", .{stem});
+        const file_name = try fmt_rt.allocPrint(self.arena, "{s}.json", .{stem});
         const path = try std.Io.Dir.path.join(self.arena, &.{ dir_path, file_name });
         const stat = dir.statFile(io, file_name, .{ .follow_symlinks = true }) catch
             return source.inspectFile(self.gpa, dir_path, stem, links);
@@ -311,10 +312,10 @@ pub fn describe(alloc: Allocator, entry: *const Entry) ![]const u8 {
     };
     if (entry.problem) |problem| {
         if (problem == .in_two_mods) return "more than one mod has it";
-        return alloc.print("{s}{s} {s}", .{ owner, if (entry.kind == .mod) "'s file" else "", problem.text() });
+        return fmt_rt.allocPrint(alloc, "{s}{s} {s}", .{ owner, if (entry.kind == .mod) "'s file" else "", problem.text() });
     }
     const mode = if (entry.light) |light| (if (light) ", light" else ", dark") else "";
-    return alloc.print("{s}{s}", .{ owner, mode });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ owner, mode });
 }
 
 /// The catalog a running fx shows. It starts with the themes that need no
@@ -445,11 +446,11 @@ fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]c
             if ((entry.problem != null) != broken) continue;
             const description = try describe(alloc, entry);
             rows[next] = .{
-                .full = try alloc.print("/theme {s}", .{entry.name}),
+                .full = try fmt_rt.allocPrint(alloc, "/theme {s}", .{entry.name}),
                 // A file that does not load is never the theme showing,
                 // even when its name is the one in effect.
                 .description = if (entry.problem == null and std.mem.eql(u8, entry.name, current))
-                    try alloc.print("{s} · current", .{description})
+                    try fmt_rt.allocPrint(alloc, "{s} · current", .{description})
                 else
                     description,
             };

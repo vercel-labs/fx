@@ -511,8 +511,10 @@ pub const TurnContext = struct {
         return .{ .context = self, .record_fn = recordToolActivity };
     }
 
+    /// The parent answers, and its approval only runs the exact call through
+    /// its own permission check (`tests/tla/subagent/ParentApproval.tla`).
     pub fn permissionPrompter(self: *TurnContext) permission_prompter.Prompter {
-        return .{ .context = self, .request_fn = requestChildPermission };
+        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true };
     }
 
     fn requestChildPermission(

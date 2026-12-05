@@ -29,6 +29,8 @@ const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
+const hold_marker = @import("../../shared/hold_marker.zig");
+const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
 const runtime_profile = @import("../../hosts/runtime_profile.zig");
@@ -5869,13 +5871,15 @@ fn noteSettledCall(
 ///   carries on (`RequestRecovery.tryNumber`).
 /// - A call that answered, after earlier tries, says `recovered on try N`.
 ///   A reply that did not answer is a failed try (`settledCallRecord`).
-/// - A failed call says `retrying (try N)` when the next send of its request
-///   is try N, made by the module on its own; otherwise it is an error.
+/// - A failed call says `<cause> · retrying (try N)` when the next send of
+///   its request is try N, made by the module on its own, with the status
+///   row's cause (`recovery.automaticRetryCause`); otherwise it is an error.
 ///
 /// The session log never rewrites a record, and fx saves a failed call
 /// before it knows what comes next. So the write before the send that
-/// retries it keeps N beside the module's record (an `own_resend` item),
-/// and that send's first record keeps it too (`resent_as_try`), for hosts
+/// retries it keeps N and the cause beside the module's record (an
+/// `own_resend` item), and that send's first record keeps them too
+/// (`resent_as_try`, `resent_cause`), for hosts
 /// that save no module record, such as ACP; a replay reads it from either
 /// (`full_transcript_metadata.savedNextTry`). Live, the failed call waits
 /// until that write lands, or until the module says it sends nothing on its
@@ -5891,9 +5895,12 @@ const CallRows = struct {
     waiting: ?types.ModelCallRecord = null,
     /// The failed call is the one in `held`.
     in_held: bool = false,
-    /// The try the send on the wire is, when the module made it on its own
-    /// after a failure. Its first record takes it.
-    resent_as_try: ?u16 = null,
+    /// The try and cause of the send on the wire, when the module made it
+    /// on its own after a failure. Its first record takes them.
+    resent: ?types.OwnResend = null,
+    /// The resend `withTries` last gave a record. That record borrows its
+    /// cause until the caller copies it, so it lives here, not on the stack.
+    marked: types.OwnResend = .{ .try_number = 0 },
     /// Calls of the step that settled while the failed call waits, such as
     /// a compaction's, owned with `std.heap.c_allocator`. They show after
     /// it, in the order the turn saved them.
@@ -5915,19 +5922,33 @@ const CallRows = struct {
     }
 
     /// Marks the failed call with the try that sends its request again, if
-    /// fx made it on its own, and shows it unless `held` still keeps it.
-    fn settle(self: *CallRows, next_try: ?u16) void {
-        const marked: ?u32 = if (next_try) |try_number| try_number else null;
-        if (self.in_held) if (self.held.*) |*held| {
-            held.next_try = marked;
-        };
+    /// fx made it on its own, and the status row's cause for it, and shows
+    /// it unless `held` still keeps it.
+    fn settle(self: *CallRows, next: ?types.OwnResend) void {
+        if (self.in_held) if (self.held.*) |*held| markRetry(held, next);
         if (self.waiting) |record| {
             var shown = record;
-            shown.next_try = marked;
+            markRetry(&shown, next);
             publishHeldModelCall(self.deps, shown);
         }
         self.waiting = null;
         self.in_held = false;
+    }
+
+    /// Sets `next_try` and `retry_cause` on a failed call's record owned
+    /// with `std.heap.c_allocator`. A cause that can't be copied is traced
+    /// and left out, so the line names the failure instead.
+    fn markRetry(record: *types.ModelCallRecord, next: ?types.OwnResend) void {
+        if (record.retry_cause) |old| std.heap.c_allocator.free(old);
+        record.retry_cause = null;
+        record.next_try = null;
+        const resend = next orelse return;
+        record.next_try = resend.try_number;
+        const cause = resend.recordCause() orelse return;
+        record.retry_cause = std.heap.c_allocator.dupe(u8, cause) catch |err| {
+            debug_trace.logf("agent", "model call retry cause dropped err={s} dropped=retry_cause", .{@errorName(err)});
+            return;
+        };
     }
 
     /// Shows `held`, then the calls that waited behind the failed one.
@@ -5969,20 +5990,25 @@ const CallRows = struct {
     /// send the module made on its own (`SavedRecoveryRecord`): the failed
     /// call before it shows with that try.
     fn beginSend(self: *CallRows, request: *runtime_request_recovery.RequestRecovery) void {
-        self.resent_as_try = request.takeOwnResendTry();
-        self.settle(self.resent_as_try);
+        self.resent = request.takeOwnResend();
+        self.settle(self.resent);
         self.showHeld();
     }
 
     /// A turn call's record with its request's tries: the try that worked
     /// for a call that answered after earlier tries, and, on the send's
-    /// first record, the try the module resent the request as.
+    /// first record, the try the module resent the request as and its
+    /// cause. The record borrows that cause from `self` until the next call.
     fn withTries(self: *CallRows, record: types.ModelCallRecord, request: *runtime_request_recovery.RequestRecovery) types.ModelCallRecord {
         var marked = record;
         const try_number = request.tryNumber();
         if (marked.outcome == .completed and try_number > 1) marked.recovered_on_try = try_number;
-        if (self.resent_as_try) |try_number_sent| marked.resent_as_try = try_number_sent;
-        self.resent_as_try = null;
+        if (self.resent) |sent| {
+            self.marked = sent;
+            marked.resent_as_try = sent.try_number;
+            marked.resent_cause = self.marked.recordCause();
+        }
+        self.resent = null;
         return marked;
     }
 
@@ -7529,6 +7555,7 @@ fn persistCancelledTurn(
         clearRecoveryCheckpoint(deps, "cancel");
         return;
     }
+    holdBeforeCancelEnd();
     runtime_interruption.persistCancelledTurnOnce(
         deps,
         finalization,
@@ -7552,6 +7579,22 @@ fn persistCancelledTurn(
         );
         return err;
     };
+}
+
+/// Test-only, from the environment: with `FX_TEST_CANCEL_END_HELD` and
+/// `FX_TEST_CANCEL_END_RELEASE` set, a cancelled turn writes the held marker
+/// before it saves its own end and waits until the release file exists, for
+/// at most a minute. A test then ends fx after the turn's cancel mark and
+/// before its end (`tests/tla/drivers/acp_eof/cancel_mark.test.ts`). libfx
+/// and the unit tests leave it out, and a build without the controls reads
+/// one variable.
+fn holdBeforeCancelEnd() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const held = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_HELD") orelse return;
+    const release = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_RELEASE") orelse return;
+    hold_marker.write(held, "cancel_end_held") catch return;
+    const deadline = io_mod.milliTimestamp() + 60 * std.time.ms_per_s;
+    while (!test_markers.pathExists(release) and io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
 }
 
 fn prepareExternalFailureDiagnostic(

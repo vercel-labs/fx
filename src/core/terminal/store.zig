@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
@@ -1399,7 +1400,7 @@ pub fn formatOwnerIdentity(
     token: process_identity.ProcessInstanceToken,
 ) error{ NoSpaceLeft, InvalidOwnerIdentity }![]const u8 {
     if (instance_hex.len != owner_instance_hex_len) return error.InvalidOwnerIdentity;
-    return std.mem.print(buffer, "{s}{s}/{d}/{s}", .{
+    return fmt_rt.bufPrint(buffer, "{s}{s}/{d}/{s}", .{
         owner_identity_prefix,
         instance_hex,
         pid,
@@ -1483,7 +1484,7 @@ fn takeover_owner_matches(
     const pid = record.takeover_owner_pid orelse return false;
     const process_token = record.takeover_owner_process_token orelse return false;
     var pid_buffer: [32]u8 = undefined;
-    const owner_pid = std.mem.print(&pid_buffer, "{d}", .{owner.pid}) catch
+    const owner_pid = fmt_rt.bufPrint(&pid_buffer, "{d}", .{owner.pid}) catch
         return false;
     return std.mem.eql(u8, pid, owner_pid) and
         std.mem.eql(u8, process_token, owner.token());
@@ -1941,7 +1942,7 @@ fn make_name(
     session_id: []const u8,
     suffix: []const u8,
 ) Allocator.Error![]u8 {
-    return alloc.print("{s}-{s}{s}", .{
+    return fmt_rt.allocPrint(alloc, "{s}-{s}{s}", .{
         prefix,
         session_id,
         suffix,
@@ -1965,7 +1966,8 @@ fn checkpoint_name(
     session_id: []const u8,
     generation: u64,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "checkpoint-{s}-{d}.bin",
         .{ session_id, generation },
     );
@@ -1983,7 +1985,8 @@ fn journal_name(
     session_id: []const u8,
     segment: u64,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "journal-{s}-{d}.bin",
         .{ session_id, segment },
     );
@@ -2015,7 +2018,8 @@ fn event_name(
     session_id: []const u8,
     event_id: u64,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "event-{s}-{d}.json",
         .{ session_id, event_id },
     );
@@ -2181,7 +2185,7 @@ fn verify_owner_catalog_claim(
     defer capability.deinit();
     const key = owner_catalog_key(claim.principal, claim.actor);
     var name_buffer: [96]u8 = undefined;
-    const name = try std.mem.print(
+    const name = try fmt_rt.bufPrint(
         &name_buffer,
         "catalog-authority-{s}.json",
         .{&key},
@@ -2345,19 +2349,19 @@ pub fn loadOrCreateOwnerCatalogClaim(
     try principal.validate();
     const key = owner_catalog_key(principal, input.actor);
     var authority_name_buffer: [96]u8 = undefined;
-    const catalog_authority_name = try std.mem.print(
+    const catalog_authority_name = try fmt_rt.bufPrint(
         &authority_name_buffer,
         "catalog-authority-{s}.json",
         .{&key},
     );
     var proof_name_buffer: [96]u8 = undefined;
-    const catalog_proof_name = try std.mem.print(
+    const catalog_proof_name = try fmt_rt.bufPrint(
         &proof_name_buffer,
         "catalog-proof-{s}",
         .{&key},
     );
     var lock_name_buffer: [96]u8 = undefined;
-    const lock_name = try std.mem.print(
+    const lock_name = try fmt_rt.bufPrint(
         &lock_name_buffer,
         "catalog-{s}.lock",
         .{&key},

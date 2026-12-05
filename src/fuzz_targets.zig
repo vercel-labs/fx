@@ -146,4 +146,5 @@ test {
     _ = @import("core/runner/vercel/sandbox.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/shared/base64_decode.zig");
+    _ = @import("core/shared/zstd_decompress.zig");
 }
