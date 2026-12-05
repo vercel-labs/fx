@@ -9761,8 +9761,137 @@ test "three clients of a session get the same bytes for a shell call's end, and 
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"make"}}}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","outputFile":"fx-command-replay-0123abcd-4567.bin","outputFramedBytes":64}}}}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"make"}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","outputUnavailable":true}}}}}}
     ++ "\n", owner);
+}
+
+// Pins what a call's row reads beyond its result, from fx's store and its
+// records (R-S14c2-draw G8 to G12): only the client that lists
+// `sh.fx/toolPresentation` gets, in the card's outcome, the name of a large
+// result fx saved (`resultFile`), the name of a denied or cancelled command's
+// saved output (`artifactFile`), that a subagent call started its subagent
+// (`subagent.started`), the saved call a `read_tool_result` call reopened
+// (`openedRecord`, its target masked as `content.text` is), and that fx could
+// not save a shell call's output (`outputUnavailable`). A name is a name in
+// the store, never a path, so one that holds a path separator is left out.
+// The other clients get no outcome.
+test "only the client that lists sh.fx/toolPresentation gets the saved names and records a call's row reads" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // A reopened command whose arguments hold a secret.
+    const token = "sk-" ++ "abcdefghijklmnopqrstuvwxyz0123456789";
+    const raw_target = "deploy --token " ++ token;
+    const masked_target = try text_utils.maskSecrets(arena, raw_target);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, masked_target, token));
+    const make = "{\"action\":\"run\",\"command\":\"make\"}";
+    const Ending = struct {
+        id: []const u8,
+        tool: []const u8,
+        activity: types.ToolActivityKind,
+        arguments: []const u8,
+        kind: types.ToolOutcomeKind = .completed,
+        facts: types.ToolOutcomeFacts = .{},
+        memory: ?types.ToolResultMemory = null,
+        artifact: ?[]const u8 = null,
+    };
+    const endings = [_]Ending{
+        .{ .id = "call_1", .tool = "read_file", .activity = .read, .arguments = "{\"path\":\"big.log\"}", .memory = .{ .output_handle = "result-read_file-0123abcd-4567.txt" } },
+        .{ .id = "call_2", .tool = "shell", .activity = .command, .arguments = make, .kind = .denied, .facts = .{ .reason = .user_denied }, .artifact = "fx-command-0123abcd.log" },
+        .{ .id = "call_3", .tool = "shell", .activity = .command, .arguments = make, .kind = .cancelled, .artifact = "fx-command-89ef4567.log" },
+        .{ .id = "call_4", .tool = "subagent", .activity = .subagent, .arguments = "{\"request\":{\"action\":\"message\",\"agent\":\"helper\",\"message\":\"go\"}}", .memory = .{ .subagent_started = true } },
+        .{ .id = "call_5", .tool = "read_tool_result", .activity = .read, .arguments = "{\"handle\":\"call-7\"}", .memory = .{ .opened_record = .{ .kind = .run, .target = raw_target } } },
+        .{ .id = "call_6", .tool = "shell", .activity = .command, .arguments = make, .memory = .{ .command_output_replay = .unavailable } },
+        // Names that hold a path separator, which no store gives.
+        .{ .id = "call_7", .tool = "read_file", .activity = .read, .arguments = "{\"path\":\"big.log\"}", .memory = .{ .output_handle = "notes/result-read_file-1.txt" } },
+        .{ .id = "call_8", .tool = "shell", .activity = .command, .arguments = make, .kind = .denied, .facts = .{ .reason = .user_denied }, .artifact = "/tmp/fx-command-1.log" },
+    };
+    for (endings) |ending| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = ending.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = ending.tool,
+            .activity_kind = ending.activity,
+            .arguments_json = ending.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = ending.id },
+            .outcome = .{ .kind = ending.kind, .summary = "row" },
+            .facts = ending.facts,
+            .result_memory = ending.memory,
+            .command_artifact_handle = ending.artifact,
+        } } } });
+    }
+
+    // The clients that do not list sh.fx/toolPresentation get no outcome.
+    for (&wires) |*wire| {
+        for ([_][]const u8{ "\"outcome\"", "resultFile", "artifactFile", "openedRecord", "outputUnavailable", "\"started\"" }) |key| {
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, wire.bytes.items, key));
+        }
+    }
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, owner, token));
+    var outcomes: std.ArrayList(u8) = .empty;
+    defer outcomes.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, owner, '\n');
+    while (lines.next()) |line| if (std.mem.find(u8, line, "\"outcome\"") != null) {
+        try outcomes.appendSlice(alloc, line);
+        try outcomes.append(alloc, '\n');
+    };
+    const update = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"session_1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":";
+    const expected = try std.mem.concat(arena, u8, &.{
+        update ++ "\"call_1\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"resultFile\":\"result-read_file-0123abcd-4567.txt\"}}}}}}\n",
+        update ++ "\"call_2\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"denied\",\"reason\":\"userDenied\",\"artifactFile\":\"fx-command-0123abcd.log\"}}}}}}\n",
+        update ++ "\"call_3\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"cancelled\",\"artifactFile\":\"fx-command-89ef4567.log\"}}}}}}\n",
+        update ++ "\"call_4\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"subagent\":{\"started\":true}}}}}}}\n",
+        update ++ "\"call_5\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"openedRecord\":{\"kind\":\"run\",\"target\":\"",
+        masked_target,
+        "\"}}}}}}}\n",
+        update ++ "\"call_6\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"outputUnavailable\":true}}}}}}\n",
+        update ++ "\"call_7\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\"}}}}}}\n",
+        update ++ "\"call_8\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"denied\",\"reason\":\"userDenied\"}}}}}}\n",
+    });
+    try std.testing.expectEqualStrings(expected, outcomes.items);
 }
 
 // Pins the result text a card's outcome carries: only the client that lists

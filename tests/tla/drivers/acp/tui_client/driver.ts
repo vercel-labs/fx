@@ -316,6 +316,26 @@ function normalizer() {
   return walk;
 }
 
+/// The two stop calls of one step run together, so each host sends their updates in the order
+/// the calls happen to end. Each list gets them in the order of GHOST_IDS: in the places the two
+/// calls' messages took, all of the first call's messages and then all of the second's, each in
+/// its own order. Every other message keeps its place.
+function parallelCallsInOrder(list: any[]): any[] {
+  const callOf = (message: any) => {
+    const id = message.params?.update?.toolCallId;
+    return typeof id === "string" ? GHOST_IDS.indexOf(id) : -1;
+  };
+  const places = list.flatMap((message, index) => (callOf(message) >= 0 ? [index] : []));
+  const ordered = places
+    .map((index, order) => ({ message: list[index], order }))
+    .sort((a, b) => callOf(a.message) - callOf(b.message) || a.order - b.order);
+  const out = [...list];
+  places.forEach((index, n) => {
+    out[index] = ordered[n].message;
+  });
+  return out;
+}
+
 /// Messages that fx acp's session code sends around a turn (the session's
 /// state, its commands, its title, its context use), not one of the turn's
 /// hook points. The TUI's shadow builds none of them; the driver lists them
@@ -416,9 +436,18 @@ try {
   const session = sent.filter(fromSessionCode);
   const acpWalk = normalizer();
   const tuiWalk = normalizer();
-  const acp = sent.filter((message) => !fromSessionCode(message)).map((message) => acpWalk(message));
+  const acp = parallelCallsInOrder(sent.filter((message) => !fromSessionCode(message))).map((message) => acpWalk(message));
   const built = await tuiMessages(folder);
-  const tui = built.messages.map((message) => tuiWalk(message));
+  const tui = parallelCallsInOrder(built.messages).map((message) => tuiWalk(message));
+  // Both lists name the two stop calls by their own ids, which the order above needs.
+  for (const [side, list] of [["fx acp", sent], ["the TUI", built.messages]] as const) {
+    for (const id of GHOST_IDS) {
+      if (!list.some((message) => message.params?.update?.toolCallId === id)) {
+        failed = true;
+        console.log(`${side}: no message names the stop call ${id}`);
+      }
+    }
+  }
   // The subagent calls' outcomes say what their results say, and the status call's card names
   // lander as its display target, on both sides, so the lists compare them.
   for (const [side, list] of [["fx acp", acp], ["the TUI", tui]] as const) {
