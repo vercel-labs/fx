@@ -38,7 +38,7 @@ pub const Problem = struct {
     field: []const u8 = "",
     reason: Reason = .shape,
 
-    pub const Reason = enum { not_json, not_object, missing, not_integer, not_text, empty, too_long, out_of_range, shape };
+    pub const Reason = enum { not_json, not_object, missing, not_integer, not_text, empty, too_long, out_of_range, dot_segment, shape };
 
     /// Records the failure, and returns the error a parser returns.
     pub fn fail(self: *Problem, field: []const u8, reason: Reason) ParseError {
@@ -57,6 +57,7 @@ pub const Problem = struct {
             .empty => alloc.print("{s} is empty", .{self.field}),
             .too_long => alloc.print("{s} is too long", .{self.field}),
             .out_of_range => alloc.print("{s} is out of range", .{self.field}),
+            .dot_segment => alloc.print("{s} is . or ..", .{self.field}),
             .shape => alloc.dupe(u8, "the body does not have the expected shape"),
         };
     }

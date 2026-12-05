@@ -424,7 +424,9 @@ describe("cli: help", () => {
       expect(outputs[2]).toBe(outputs[0]);
       const stdout = outputs[0]!;
       expect(stdout).not.toContain("\x1b[");
+      expect(stdout).not.toContain("\x1b]0;");
       expect(stdout).not.toContain("\x1b]2;");
+      expect(stdout).not.toContain("\x1b]9;4;");
       expect(stdout).toStartWith(
         `𝒇x v${sourceVersion()}\nFast, native coding agent for the terminal.\n`,
       );
@@ -10391,6 +10393,7 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
+      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });

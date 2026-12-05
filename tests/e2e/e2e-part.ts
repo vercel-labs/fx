@@ -25,7 +25,10 @@ export function parsePart(raw: string | undefined): { part: number; parts: numbe
   const match = /^([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(raw);
   const part = match ? Number(match[1]) : NaN;
   const parts = match ? Number(match[2]) : NaN;
-  if (!(part <= parts)) throw new Error(`FX_E2E_PART must be <part>/<parts>, such as 1/2: ${raw}`);
+  // Past Number.MAX_SAFE_INTEGER, digits read as another number or as Infinity.
+  if (!Number.isSafeInteger(part) || !Number.isSafeInteger(parts) || part > parts) {
+    throw new Error(`FX_E2E_PART must be <part>/<parts>, such as 1/2: ${raw}`);
+  }
   return { part, parts };
 }
 
@@ -36,8 +39,7 @@ const selected = parsePart(process.env.FX_E2E_PART);
 // tests/e2e/ci-shards.test.ts can check that the parts split the tests exactly.
 const listPath = process.env.FX_E2E_PART_LIST || undefined;
 
-// Neither name reaches fx. Tests build fx's environment from process.env, and
-// TmuxSession writes each name into the tmux command, which tmux caps at 16 KiB.
+// Neither name reaches fx, whose environment tests build from process.env.
 delete process.env.FX_E2E_PART;
 delete process.env.FX_E2E_PART_LIST;
 

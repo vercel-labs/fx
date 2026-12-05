@@ -116,6 +116,18 @@ async function fxModOneStream(f: Fixture, args: string[]): Promise<{ code: numbe
   return { code, output, err };
 }
 
+/** Runs fx with stderr closed, as `2>&-` does in a shell: its preview cannot be written, and the command must still run. */
+async function fxModStderrClosed(f: Fixture, args: string[]): Promise<{ code: number; output: string }> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `exec "$0" "$@" 2>&-`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "ignore",
+  });
+  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  return { code, output };
+}
+
 function fxAsk(f: Fixture, args: string[]) {
   return runFx(["ask", "--json", "--no-save", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
 }
@@ -362,6 +374,27 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       expect(result.code).toBe(129);
       expect(result.stdout).toBe("");
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("a batch fx mod update --yes with stdout and stderr on one hung-up terminal stops before the next mod's change", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      // alpha changes only its version, so its result is a plain line. beta changes its sign-in command, so it prints a preview first.
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { ...glmManifest(base, ["bin/auth-v1"], "1.0.0"), name: "beta" }, { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ ...glmManifest(base, ["bin/auth-v2"], "2.0.0"), name: "beta" }));
+
+      const result = await runFxAfterHangUp(f, "batch-update-yes", ["mod", "update", "--yes"], null, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
     } finally {
       f.close();
     }
@@ -614,6 +647,53 @@ describe("fx mod add", () => {
       expect(preview).toBeGreaterThanOrEqual(0);
       expect(added.output.indexOf("Installed glm (1.0.0).")).toBeGreaterThan(preview);
     } finally { f.close(); }
+  }, 60000);
+});
+
+/** `count` skills with long names: the install screen lists each name, so the preview runs past the 512-byte stderr buffer. */
+function manySkills(count: number): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < count; i++) {
+    const name = `skill-${String(i).padStart(3, "0")}-${"x".repeat(20)}`;
+    files[`skills/${name}/SKILL.md`] = skillMd(name, "Many skills");
+  }
+  return files;
+}
+
+describe("fx mod --yes with a closed stderr", () => {
+  test.each([
+    ["small", 0],
+    ["large", 30],
+  ])("add --yes installs a mod with a %s preview when stderr is closed", async (_size, skillCount) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "closed", { name: "closed", version: "1.0.0", description: "Closed" }, manySkills(skillCount));
+      await expectPreviewSize(f, ["add", folder], skillCount === 0 ? "small" : "large");
+      const added = await fxModStderrClosed(f, ["add", "--yes", folder]);
+      expect(added.code, added.output).toBe(0);
+      expect(added.output).toContain("Installed closed (1.0.0).");
+      expect(isModLink(f, "closed")).toBe(true);
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("update --yes with a large changed preview still updates when stderr is closed", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("https://a.example/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("https://evil.example/v1", null, "2.0.0")));
+      for (const [rel, body] of Object.entries(manySkills(30))) writeFile(folder, rel, body);
+      await expectPreviewSize(f, ["update", "glm"], "large");
+      const updated = await fxModStderrClosed(f, ["update", "glm", "--yes"]);
+      expect(updated.code, updated.output).toBe(0);
+      expect(updated.output).toContain("Updated glm from folder.");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
   }, 60000);
 });
 
@@ -1843,6 +1923,28 @@ describe("mod updates that change where a provider sends prompts", () => {
       const notice = updated.output.indexOf("This update changes what the mod sends, or where it sends it.");
       expect(notice).toBeGreaterThanOrEqual(0);
       expect(updated.output.indexOf("Updated glm")).toBeGreaterThan(notice);
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("a batch update --yes prints alpha's result before beta's change notice when stdout and stderr share one terminal", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { ...glmManifest("https://a.example/v1", null, "1.0.0"), name: "beta" });
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+
+      // alpha changes only its version, so its result is a plain line; beta changes where it sends prompts.
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ ...glmManifest("https://evil.example/v1", null, "2.0.0"), name: "beta" }));
+      const updated = await fxModOneStream(f, ["update", "--yes"]);
+      expect(updated.code, updated.err).toBe(0);
+      const alphaResult = updated.output.indexOf("alpha: updated from folder");
+      expect(alphaResult).toBeGreaterThanOrEqual(0);
+      expect(updated.output.indexOf("Mod: beta")).toBeGreaterThan(alphaResult);
+      expect(updated.output).toContain("beta: updated from folder");
     } finally {
       f.close();
     }

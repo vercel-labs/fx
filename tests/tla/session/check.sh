@@ -63,7 +63,11 @@
 # number alone fixes nothing. readback-design-a-rewrite adds a write that
 # reads back changed and writes the continuation's log turn again; it must
 # pass, and readback-mutant-a-one-turn, which looks for the give-up only in
-# the compaction line's own turn, must fail. readback-restated shows a give-up written as a
+# the compaction line's own turn, must fail. readback-design-a-summaries and
+# readback-design-a-summaries-rewrite also check DetailInLogOrder, the
+# listing of every turn and summary in log order, and must pass;
+# readback-mutant-a-hold-unflushed and readback-mutant-a-inner-sinks plant
+# fx's two old summary rules and must fail it. readback-restated shows a give-up written as a
 # new compaction line fails under the old replay. Each other
 # readback-mutant-* plants one bug its property must catch, and each
 # readback-witness-* must be violated. Pass `readback` to run only these.
@@ -82,7 +86,7 @@ if [ "$#" -gt 0 ]; then
     expanded=""
     for arg in "$@"; do
         if [ "$arg" = "readback" ]; then
-            expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-simulate-ideal readback-simulate-nonideal"
+            expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-design-a-summaries readback-design-a-summaries-rewrite readback-mutant-a-hold-unflushed readback-mutant-a-inner-sinks readback-simulate-ideal readback-simulate-nonideal"
         elif [ "$arg" = "accepted" ]; then
             expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-simulate-ideal accepted-simulate-nonideal"
         else
@@ -193,6 +197,10 @@ HistoryReadBack readback-mutant-a-pieces-only LiveIsReload
 HistoryReadBack readback-mutant-a-number-only LiveIsReload
 HistoryReadBack readback-design-a-rewrite -
 HistoryReadBack readback-mutant-a-one-turn LiveIsReload
+HistoryReadBack readback-design-a-summaries -
+HistoryReadBack readback-design-a-summaries-rewrite -
+HistoryReadBack readback-mutant-a-hold-unflushed DetailInLogOrder
+HistoryReadBack readback-mutant-a-inner-sinks DetailInLogOrder
 HistoryReadBack readback-witness-failed-request NeverContinuedAfterDrop
 HistoryReadBack readback-witness-multi-hop-cut NeverGiveUpMultiHopCut
 HistoryReadBack readback-witness-pre-cut NeverGiveUpPreCut

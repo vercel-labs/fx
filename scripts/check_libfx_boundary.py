@@ -6,16 +6,15 @@ screen, or src/core/app/, which runs the terminal app, even through other
 files: libfx has no terminal, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
-Zig reads the source: it finds them with the reader every repository script
-uses (scripts/zig_imports.py), so an @import inside a comment or a string never
-counts, and one in a test block, in a comptime branch, or with string escapes
-in its path does. Like Zig, it follows a path from the folder of the file as it
+Zig reads the source: Zig's own parser finds them (scripts/zig_facts.py), so
+an @import inside a comment or a string never counts, and one in a test
+block, in a comptime branch, or with string escapes in its path does. Like Zig, it follows a path from the folder of the file as it
 was imported, even when that file is a link, and a file counts as banned when
 that path or the file it really is lies in a banned folder.
 
 It prints each import that crosses into a banned folder, with the chain of
 imports that reaches it from an entry point. A file it cannot follow, such as
-one outside the repository or one that is not UTF-8, fails the check with the
+one outside the repository or one Zig cannot parse, fails the check with the
 reason.
 
 Run from the repository root: python3 -m scripts.check_libfx_boundary
@@ -28,11 +27,11 @@ import os
 import posixpath
 import stat
 import sys
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import ImportPathError, display, import_path, import_paths, real_path
+from scripts import zig_facts
+from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
@@ -54,21 +53,22 @@ class CheckError(Exception):
     """A file the check cannot follow, with the reason."""
 
 
-def read_source(repo: Path, source: str) -> str:
-    """The text of `source`, with its line breaks as written."""
+def facts_of(repo: Path, sources: list[str]) -> dict[str, zig_facts.Facts]:
+    """What Zig reads in each file of `sources`, all in one run of its parser."""
     try:
-        with open(repo / source, encoding="utf-8", newline="") as file:
-            return file.read()
-    except UnicodeDecodeError:
-        raise CheckError(f"{source} is not UTF-8") from None
-    except OSError as error:
-        raise CheckError(f"{source} cannot be read: {error.strerror}") from None
+        found = zig_facts.read(repo, sources)
+    except zig_facts.FactsError as error:
+        raise CheckError(str(error)) from None
+    for source in sources:
+        if found[source].error is not None:
+            raise CheckError(f"{source}: {found[source].error}")
+    return found
 
 
-def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
+def imports_of(repo: Path, source: str, facts: zig_facts.Facts) -> list[tuple[int, str]]:
     """Each (line, repository path as written) that `source` imports and that exists."""
     found = []
-    for line, name in import_paths(read_source(repo, source)):
+    for line, name in facts.imports:
         try:
             target = import_path(source, name)
         except ImportPathError as error:
@@ -93,22 +93,26 @@ def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
 def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...] = BANNED) -> list[Crossing]:
     """Every import into a banned folder from the files the roots reach without one."""
     parent: dict[str, str | None] = {root: None for root in roots}
-    queue = deque(roots)
+    level = list(roots)
     found = []
     resolved = repo.resolve()
-    while queue:
-        source = queue.popleft()
-        for line, target in imports_of(repo, source):
-            try:
-                real = real_path(resolved, target)
-            except ImportPathError as error:
-                raise CheckError(f"{source}:{line}: {error}") from None
-            if target.startswith(banned) or (real is not None and real.startswith(banned)):
-                links_to = real if real != target else None
-                found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
-            elif target not in parent:
-                parent[target] = source
-                queue.append(target)
+    # Breadth first, one level of files in each run of Zig's parser.
+    while level:
+        facts = facts_of(repo, level)
+        following = []
+        for source in level:
+            for line, target in imports_of(repo, source, facts[source]):
+                try:
+                    real = real_path(resolved, target)
+                except ImportPathError as error:
+                    raise CheckError(f"{source}:{line}: {error}") from None
+                if target.startswith(banned) or (real is not None and real.startswith(banned)):
+                    links_to = real if real != target else None
+                    found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
+                elif target not in parent:
+                    parent[target] = source
+                    following.append(target)
+        level = following
     return found
 
 

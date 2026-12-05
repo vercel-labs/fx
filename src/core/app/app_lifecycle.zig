@@ -23,6 +23,7 @@ const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 
@@ -37,13 +38,16 @@ pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
 /// Resets terminal modes and the default text color a theme may have set,
-/// clears fx's program status, and ends with a newline before the next shell
+/// clears fx's terminal title and program status (plus OSC 9;4 progress when
+/// the terminal supports it), and ends with a newline before the next shell
 /// prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ program_status.clear_sequence;
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
 const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
@@ -99,6 +103,10 @@ fn abnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
 }
 
+fn progressAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
+    abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, sig);
+}
+
 fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
 }
@@ -129,6 +137,8 @@ pub fn closeOnHangup(turn_running: bool) void {
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     if (io_mod.getenv("TMUX") != null) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
+    } else if (terminal_progress.supported()) {
+        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, std.posix.SIG.HUP);
     } else {
         abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
     }
@@ -143,13 +153,26 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup.
 pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+    installAbnormalExitHandlersWithProgress(tmux, false, found);
+}
+
+fn installAbnormalExitHandlersWithProgress(
+    tmux: ?[]const u8,
+    progress_enabled: bool,
+    found: std.posix.termios,
+) void {
     if (!shell_runtime.supports_resize_signal) return;
     found_termios = found;
 
     // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
     // every request in flight marked clean, then this restore re-raises
     // (`closer.zig`). Without the closer, the restore runs as the handler.
-    const finish: closer.Finish = if (tmux == null) abnormalExitHandler else tmuxAbnormalExitHandler;
+    const finish: closer.Finish = if (tmux != null)
+        tmuxAbnormalExitHandler
+    else if (progress_enabled)
+        progressAbnormalExitHandler
+    else
+        abnormalExitHandler;
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
@@ -243,7 +266,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         cfg.terminal_title,
     );
 
-    installAbnormalExitHandlers(io_mod.getenv("TMUX"), cfg.terminal.original_termios);
+    installAbnormalExitHandlersWithProgress(
+        io_mod.getenv("TMUX"),
+        terminal_progress.supported(),
+        cfg.terminal.original_termios,
+    );
     try cfg.terminal.enableRawMode();
     cfg.terminal.installResizeSignal(cfg.resize_handler);
     cfg.shell.layout = try cfg.terminal.queryLayout(cfg.footer_rows);
@@ -476,7 +503,11 @@ fn shutdownInteractiveShellWithOptions(
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
-    _ = writeLifecycleTerminalBytes(shell, metrics, normalExitRestoreSequence(io_mod.getenv("TMUX"))) catch {};
+    _ = writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+    ) catch {};
     terminal_title.clear();
     record_tape.shutdown();
     holdBeforeDisableRawMode();
@@ -644,7 +675,11 @@ fn suspendTerminalForJobControl(
     metrics: *Metrics,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
-    _ = writeLifecycleTerminalBytes(shell, metrics, normalExitRestoreSequence(io_mod.getenv("TMUX"))) catch {};
+    _ = writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+    ) catch {};
     finishLeavingInteractiveMode(terminal, shell, metrics);
 }
 
@@ -707,10 +742,15 @@ fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, 
 }
 
 fn normalExitRestoreSequence(tmux: ?[]const u8) []const u8 {
-    return if (tmux == null)
-        normal_exit_restore
+    return normalExitRestoreSequenceWithProgress(tmux, false);
+}
+
+fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bool) []const u8 {
+    if (tmux != null) return tmux_normal_exit_restore;
+    return if (progress_enabled)
+        progress_normal_exit_restore
     else
-        tmux_normal_exit_restore;
+        normal_exit_restore;
 }
 
 /// Full transcript steady state is `active`: the terminal owns the
@@ -1768,11 +1808,31 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
 test "exit and suspend restoration clear the program status record" {
     for ([_][]const u8{
         normal_exit_restore,
+        progress_normal_exit_restore,
         tmux_normal_exit_restore,
         abnormal_exit_restore,
+        progress_abnormal_exit_restore,
         tmux_abnormal_exit_restore,
     }) |restore| {
         try std.testing.expect(std.mem.find(u8, restore, program_status.clear_sequence) != null);
+    }
+}
+
+test "exit restoration clears OSC 9;4 only when progress reporting is enabled outside tmux and abnormal exits clear OSC 0 title" {
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, true), terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, false), terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress("tmux", true), terminal_progress.clear_sequence) == null);
+
+    try std.testing.expect(std.mem.find(u8, progress_abnormal_exit_restore, terminal_progress.clear_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, terminal_progress.clear_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, terminal_progress.clear_sequence) == null);
+
+    for ([_][]const u8{
+        abnormal_exit_restore,
+        progress_abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, ui_render.terminal_title_clear_sequence) != null);
     }
 }
 

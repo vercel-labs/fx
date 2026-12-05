@@ -12990,28 +12990,27 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "interactive /resume keeps shared-prefix titles distinguishable at narrow widths",
+  "interactive /resume caps long URL titles at 60 columns with trailing ellipsis on wide terminals",
   async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-session-picker-narrow-")));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-session-picker-long-url-")));
     const home = join(root, "home");
-    const workspace = join(root, "workspace");
+    const workspace = join(root, "research");
     const stderrPath = join(root, "stderr.log");
     mkdirSync(home);
     mkdirSync(workspace);
     const workspaceRoot = realpathSync(workspace);
-    const titles = ["alpha", "beta", "gamma"].map(
-      (suffix) =>
-        `Shared production composer regression investigation session ${suffix}`,
-    );
+    const longUrl =
+      "https://x.com/i/oauth2/authorize?client_id=dGp1WjlNSEx6VUM0TGUwZHZmdkY&redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fcallback&response_type=code&scope=tweet.read";
+    const prompts = ["Short session", longUrl];
     const gateways: Array<ReturnType<typeof startFakeGateway>> = [];
     let active: TmuxSession | null = null;
 
     try {
       const sessionGateway = startFakeGateway(
-        titles.map((_, index) => fakeGatewayFinalText(`SESSION_TITLE_${index}`)),
+        prompts.map((_, index) => fakeGatewayFinalText(`SESSION_TITLE_${index}`)),
       );
       gateways.push(sessionGateway);
-      for (let index = 0; index < titles.length; index += 1) {
+      for (let index = 0; index < prompts.length; index += 1) {
         writeFileSync(stderrPath, "");
         active = await TmuxSession.create({
           cmd: shellQuote(FX_BIN),
@@ -13022,7 +13021,7 @@ test.skipIf(!tmuxAvailable())(
           height: 24,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.sendText(titles[index]!);
+        await active.sendText(prompts[index]!);
         await active.waitForText(`SESSION_TITLE_${index}`, TIMEOUT);
         await active.sendText("/quit");
         expect(await active.waitForSessionEnd()).toBe(true);
@@ -13035,25 +13034,38 @@ test.skipIf(!tmuxAvailable())(
       gateways.push(pickerGateway);
       writeFileSync(stderrPath, "");
       active = await TmuxSession.create({
-        cmd: shellQuote(FX_BIN),
+        cmd: `${shellQuote(FX_BIN)} -r`,
         cwd: workspaceRoot,
         env: gatewayEnv(home, pickerGateway),
         stderrPath,
-        width: 40,
+        width: 180,
         height: 24,
       });
-      await active.waitForComposer(TIMEOUT);
-      await active.sendText("/resume");
-      const pane = stripAnsi(await waitForSessionPicker(active));
-      expect(pane).toContain("Sessions 3");
-      for (const suffix of ["alpha", "beta", "gamma"]) {
-        expect(pane).toContain(suffix);
-      }
-      const rows = pane
-        .split("\n")
-        .filter((line) => /(?:alpha|beta|gamma)\b/.test(line))
-        .map((line) => line.trim());
-      expect(new Set(rows).size).toBe(titles.length);
+      const widePane = stripAnsi(await waitForSessionPicker(active));
+      expect(widePane).toContain("Sessions 2");
+      const lines = widePane.split("\n");
+      const urlRow = lines.find((line) => line.includes("https://x.com/i/oauth2/authorize"));
+      const shortRow = lines.find((line) => line.includes("Short session"));
+      expect(urlRow).toBeDefined();
+      expect(shortRow).toBeDefined();
+      expect(urlRow).toContain(`${longUrl.slice(0, 59)}…`);
+      expect(urlRow).not.toContain("response_type");
+      // 2-cell indent + 60-cell capped title + 4-cell gap = column 66.
+      expect(urlRow!.indexOf("research ·")).toBe(66);
+      expect(shortRow!.indexOf("research ·")).toBe(66);
+
+      await active.resizeWindow(40, 24);
+      const narrowPane = stripAnsi(
+        await active.waitForPane((pane) => {
+          const plain = stripAnsi(pane);
+          const row = plain.split("\n").find((line) => line.includes("https://x.com/"));
+          return row !== undefined && !row.includes("research ·") && row.trimEnd().length <= 40;
+        }, TIMEOUT),
+      );
+      const narrowUrlRow = narrowPane.split("\n").find((line) => line.includes("https://x.com/"));
+      expect(narrowUrlRow).toBeDefined();
+      expect(narrowUrlRow).toContain("…");
+      expect(narrowUrlRow!.trimEnd().length).toBeLessThanOrEqual(40);
       expect(active.isPaneAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
@@ -17628,8 +17640,7 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
 }
 
 // The variables these tests give fx. TmuxSession adds the rest of the
-// environment itself, and it writes each variable it is given into the tmux
-// command, which tmux caps at 16 KiB, so it gets only these.
+// environment itself, so it gets only these.
 function geminiVars(home: string, baseUrl: string): Record<string, string> {
   return {
     HOME: home,

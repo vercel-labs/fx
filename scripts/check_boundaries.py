@@ -5,8 +5,10 @@ scripts/check-<name>-boundary.sh runs this check for it:
 
     python3 -B -m scripts.check_boundaries NAME...
 
-Every rule reads a path as its exact bytes and applies to the file Zig reads:
-the imports come from the one reader (scripts/zig_imports.py), and each
+Every rule reads Zig source the way Zig does: each fact about a file, its
+imports, tests, container-level variables, std.mem.eql calls, and which of
+its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
+rule reads a path as its exact bytes and applies to the file Zig reads: each
 import path is resolved by its rule, from the folder of the importing file
 as written (`import_path`), and as the file it really is when it is a link
 (`real_path`). A rule matches folders and files, never the text of a path,
@@ -17,22 +19,24 @@ The check reads every Zig file git lists for a rule, tracked or untracked but
 not ignored: for a front door, every one in the repository outside the
 module. It prints each finding with every byte that could drive a terminal
 written as \\xNN, and exits 1 when a rule finds any, or 2 when it cannot read
-a file or git, when a folder or a file a rule names is not in the tree, or
-when an import path holds a NUL byte.
+a file or git, when Zig cannot parse a file or rejects one of its import
+paths, when a folder or a file a rule names is not in the tree, or when an
+import path holds a NUL byte.
 """
 
 from __future__ import annotations
 
-import bisect
 import os
 import re
 import stat
 import subprocess
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import OPEN_CHAR, OPEN_STRING, WHITESPACE, ImportPathError, display, import_path, import_paths, real_path, string_value
+from scripts import zig_facts
+from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
@@ -76,20 +80,21 @@ class NoReach:
 @dataclass(frozen=True)
 class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
-    one of `patterns`: above each file's first test when `until_test` is set,
-    and outside line comments when `skip_comments` is set. The files and
-    folders `allowed`, each of which must be in the tree, may hold them."""
+    one of `patterns`, and none declares a container-level variable, mutable
+    global state, when `globals` is set: above each file's first top-level
+    test when `until_test` is set, and in its code only, outside comments and
+    strings, when `code_only` is set. The files and folders `allowed`, each
+    of which must be in the tree, may hold them."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
     message: str
     until_test: bool = True
-    skip_comments: bool = True
+    code_only: bool = True
+    globals: bool = False
     allowed: tuple[str, ...] = ()
 
 
-# A container-level variable: mutable global state, per thread or not.
-MUTABLE_GLOBAL = r"^(?:pub )?(?:export |extern )?(?:threadlocal )?var "
 @dataclass(frozen=True)
 class NameFrontDoor:
     """Production code outside `module`, everything outside its files'
@@ -104,12 +109,11 @@ class NameFrontDoor:
 
 
 # What a module that decides and never acts may not hold in its production
-# code: I/O, clocks, threads, allocation, or mutable globals.
+# code: I/O, clocks, threads, allocation, or mutable globals (`globals`).
 ACTS = (
     r"std\.(?:Io|fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
     r"std\.debug\.print",
     r"Allocator",
-    MUTABLE_GLOBAL,
 )
 
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, ...]] = {
@@ -136,7 +140,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
     "continuation": (
         FrontDoor("src/core/continuation", "continuation.zig", "Only src/core/continuation/continuation.zig may be imported from outside the continuation module:"),
         OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),
-        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:"),
+        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
@@ -144,7 +148,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
         Scan(
             "src/hooks",
             (
-                MUTABLE_GLOBAL,
                 # The engine writes through a writer its host hands in.
                 r"std\.Io(?!\.Writer)",
                 r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
@@ -153,6 +156,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
             "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            globals=True,
         ),
     ),
     "indexer": (
@@ -168,7 +172,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
             (r"std\.process", r"posix_spawn", r"execv[pe]*\(", r"fork\(", r"popen\("),
             "The indexer must never start a process:",
             until_test=False,
-            skip_comments=False,
+            code_only=False,
         ),
         Scan(
             (
@@ -180,7 +184,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
             ),
             (r"std\.process\.(?:run|spawn|Child)", r"safe_git"),
             "@-completion, glob_files and grep_files must list files through the indexer and never start a process:",
-            skip_comments=False,
+            code_only=False,
         ),
     ),
     "mods-store": (
@@ -195,18 +199,20 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
     "recovery": (
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
-        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:"),
+        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
     "request-door": (
         Scan(
             "src",
             (
-                # std.http.Client.request and std.http.Client.fetch, which
-                # opens through it.
-                r"\.request\((?:\.[A-Z]+|[A-Za-z_.]*method)\s*,",
+                # std.http.Client.request, which takes a method and a URI:
+                # a literal method, or any method with the URI next, and
+                # std.http.Client.fetch, which opens through it.
+                r"\.request\(\s*\.[A-Z]+\s*,",
+                r"\.request\(\s*[^,()]+,\s*[^,]*\b(?:uri|Uri)\b",
                 r"\.fetch\(\.\{",
                 # A raw connect(2) or a DNS lookup of fx's own.
-                r"(?:system|std\.c)\.connect\(",
+                r"(?:posix|system|std\.c)\.connect\(",
                 r"HostName\.lookup\(",
                 r"getaddrinfo\(",
             ),
@@ -240,12 +246,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
-        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:"),
+        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
 }
-
-TEST_START = re.compile(r"test(?![A-Za-z0-9_])")
-COMMENT_LINE = re.compile(rf"{WHITESPACE}*//")
 
 
 class CheckError(Exception):
@@ -285,6 +288,7 @@ class Tree:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.resolved = root.resolve()
+        self.facts: dict[str, zig_facts.Facts] = {}
         self.parsed: dict[str, list[Import]] = {}
         self.reals: dict[str, str | None] = {}
         self.listed: dict[tuple[str, ...], list[str]] = {}
@@ -353,12 +357,31 @@ class Tree:
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
+    def load(self, paths: Iterable[str], code: bool = False) -> None:
+        """Reads the facts of each file of `paths` not read yet, all in one run
+        of Zig's parser; with `code`, each file's code view too."""
+        missing = [path for path in dict.fromkeys(paths) if path not in self.facts or (code and self.facts[path].code is None and self.facts[path].error is None)]
+        if not missing:
+            return
+        try:
+            self.facts.update(zig_facts.read(self.root, missing, code))
+        except zig_facts.FactsError as error:
+            raise CheckError(str(error)) from None
+
+    def facts_of(self, path: str, code: bool = False) -> zig_facts.Facts:
+        """What Zig reads in the file `path`; a file Zig cannot read fails the check."""
+        self.load([path], code)
+        facts = self.facts[path]
+        if facts.error is not None:
+            raise CheckError(f"{path}: {facts.error}")
+        return facts
+
     def imports(self, path: str) -> list[Import]:
         """Each @import of the file `path`, read once."""
         if path in self.parsed:
             return self.parsed[path]
         found = []
-        for line, target in import_paths(self.text(path)):
+        for line, target in self.facts_of(path).imports:
             try:
                 named = import_path(path, target)
                 real = None if named is None else self.real(named)
@@ -374,6 +397,7 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
+    tree.load(sources)
     found = []
     for source in sources:
         for imported in tree.imports(source):
@@ -386,7 +410,9 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
 
 def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     found = []
-    for source in tree.sources(rule.sources):
+    sources = tree.sources(rule.sources)
+    tree.load(sources)
+    for source in sources:
         home = source.rsplit("/", 1)[0] if isinstance(rule.sources, tuple) else rule.sources
 
         def allowed(path: str) -> bool:
@@ -405,22 +431,31 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
 
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
-    direct, one_step = [], []
-    for source in tree.sources(rule.folder):
+    sources = tree.sources(rule.folder)
+    own = set(sources)
+    tree.load(sources)
+    direct, steps = [], []
+    for source in sources:
         for imported in tree.imports(source):
             paths = imported.paths()
             if any(inside(p, place) for p in paths for place in rule.banned):
                 direct.append(imported.shown())
                 continue
             # A module, a path out of the repository, a file that is not
-            # there, or a file of the folder itself leads nowhere. A link
-            # into the folder is still read from its own folder, as Zig
-            # reads it, so only the path as written counts here.
-            if imported.real is None or inside(imported.path, rule.folder) or not tree.is_file(imported.path):
+            # there, or one of the folder's own files, which is checked as a
+            # source, leads nowhere. A file reached through a link to a
+            # folder, such as agents/sub/x.zig when agents/sub is a link out
+            # of the folder, is not one of them: Zig reads it, and its
+            # imports, from agents/sub as written.
+            if imported.real is None or imported.path in own or not tree.is_file(imported.path):
                 continue
-            for step in tree.imports(imported.path):
-                if any(inside(p, place) for p in step.paths() for place in rule.step_banned):
-                    one_step.append(f"{imported.shown()} leads to {step.shown()}")
+            steps.append(imported)
+    tree.load(imported.path for imported in steps)
+    one_step = []
+    for imported in steps:
+        for step in tree.imports(imported.path):
+            if any(inside(p, place) for p in step.paths() for place in rule.step_banned):
+                one_step.append(f"{imported.shown()} leads to {step.shown()}")
     return direct, one_step
 
 
@@ -430,183 +465,48 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     sources = tree.sources(rule.sources)
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
+    sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, code=rule.code_only)
     for source in sources:
-        if any(inside(source, place) for place in rule.allowed):
-            continue
-        for number, line in enumerate(tree.text(source).split("\n"), start=1):
-            if rule.until_test and TEST_START.match(line):
-                break
-            if rule.skip_comments and COMMENT_LINE.match(line):
-                continue
-            if any(pattern.search(line) for pattern in patterns):
-                found.append(f"{display(source)}:{number}: {display(line)}")
+        facts = tree.facts_of(source, code=rule.code_only)
+        lines = tree.text(source).split("\n")
+        # The code view keeps every line break, so its lines are the file's.
+        searched = facts.code.split("\n") if rule.code_only and facts.code is not None else lines
+        end = facts.tests[0][0] - 1 if rule.until_test and facts.tests else len(lines)
+        hits = {number for number, line in enumerate(searched[:end], start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.globals:
+            hits |= {number for number in facts.globals if number <= end}
+        found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
 
 
-class Code:
-    """A Zig file's text read as Zig's tokenizer reads it, with the same
-    string, char literal, and comment rules as the reader. `code` is the text
-    with every string, char literal, comment, and multiline string line
-    blanked, offsets and line breaks kept, so brackets and names in it are
-    code; a quoted name such as @"tb" stays. `strings` holds each string's
-    offset and decoded value. `tests` holds each top-level test block's span."""
-
-    TOKEN = re.compile(
-        rf"(?P<name>@{OPEN_STRING})|(?P<string>{OPEN_STRING})|{OPEN_CHAR}|//[^\n]*|\\\\[^\n]*",
-        re.MULTILINE,
-    )
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-        parts = []
-        self.strings: list[tuple[int, str]] = []
-        written = 0
-        for token in self.TOKEN.finditer(text):
-            if token.group("name") is not None:
-                continue
-            if token.group("string") is not None:
-                literal = token.group("string")
-                closed = len(literal) > 1 and literal.endswith('"')
-                self.strings.append((token.start(), string_value(literal[1:-1] if closed else literal[1:])))
-            parts.append(text[written : token.start()])
-            parts.append(" " * (token.end() - token.start()))
-            written = token.end()
-        parts.append(text[written:])
-        self.code = "".join(parts)
-        self.tests: list[tuple[int, int]] = []
-        for test in re.finditer(r"(?m)^test(?![A-Za-z0-9_])", self.code):
-            if self.tests and test.start() < self.tests[-1][1]:
-                continue
-            brace = self.code.find("{", test.end())
-            self.tests.append((test.start(), len(self.code) if brace < 0 else self.closing(brace, "{", "}")))
-
-    BRACKETS = {"(": re.compile(r"[()]"), "{": re.compile(r"[{}]")}
-
-    def closing(self, opening_at: int, opening: str, closer: str) -> int:
-        """Where the bracket that closes the one at `opening_at` ends."""
-        depth = 0
-        for bracket in self.BRACKETS[opening].finditer(self.code, opening_at):
-            depth += 1 if bracket.group() == opening else -1
-            if depth == 0:
-                return bracket.end()
-        return len(self.code)
-
-    def block(self, offset: int) -> tuple[int, int]:
-        """The span of the innermost block that holds `offset`: the braces of a
-        function, a struct, or any other block, or the whole file."""
-        opened: list[int] = []
-        for brace in self.BRACKETS["{"].finditer(self.code, 0, offset):
-            if brace.group() == "{":
-                opened.append(brace.start())
-            elif opened:
-                opened.pop()
-        if not opened:
-            return (0, len(self.code))
-        return (opened[-1], self.closing(opened[-1], "{", "}"))
-
-    def in_test(self, offset: int) -> bool:
-        index = bisect.bisect_right(self.tests, (offset, len(self.code))) - 1
-        return index >= 0 and self.tests[index][0] <= offset < self.tests[index][1]
-
-    def line(self, offset: int) -> int:
-        return self.text.count("\n", 0, offset) + 1
-
-
-IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_]*|@"[^"\n]*")'
-# The start of a declaration: `const` or `var` where a statement starts, at
-# the start of the file or after `;`, `{`, or `}`, as in `pub const x = ...`
-# or `comptime var i = ...`. In `[]const u8` or `*const T`, const qualifies a
-# pointer and declares nothing.
-DECLARES = rf"(?:\A|(?<=[;{{}}])){WHITESPACE}*(?:(?:pub|export|threadlocal|comptime){WHITESPACE}+)*(?:const|var){WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*"
-# A declaration `const name = value;` whose value is a short path such as
-# std.mem or toolbox.tool_name.
-DECLARATION = re.compile(rf"{DECLARES}([A-Za-z0-9_@\"{WHITESPACE[1:-1]}.]{{1,200}}?){WHITESPACE}*;")
-
-
-def declarations(code: str) -> dict[str, list[tuple[str, int]]]:
-    """Each short value a file declares a constant as, with no white space,
-    and the names it declares as it, with each declaration's offset."""
-    found: dict[str, list[tuple[str, int]]] = {}
-    for declaration in DECLARATION.finditer(code):
-        found.setdefault(re.sub(WHITESPACE, "", declaration.group(2)), []).append((declaration.group(1), declaration.start()))
-    return found
-
-
-def spells(text: str, value: str) -> bool:
-    """Whether a string in `text` may hold `value`, written as it is or with
-    escapes. Only a string made of escapes and the letters of `value` can, so
-    only those are decoded."""
-    if f'"{value}"' in text:
-        return True
-    letters = re.escape("".join(sorted(set(value))))
-    candidates = re.finditer(rf'"((?:\\(?:x[0-9a-fA-F]{{2}}|u\{{[0-9a-fA-F]*\}}|.)|[{letters}])*)"', text)
-    return any("\\" in match.group(1) and string_value(match.group(1)) == value for match in candidates)
+def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFrontDoor) -> bool:
+    """Whether `value`, one value an argument of a std.mem.eql call in
+    `source` names, is the module's constant or its text."""
+    if value[0] == "str":
+        return value[1] == rule.value
+    if value[0] != "import" or value[2:] != (rule.constant,):
+        return False
+    try:
+        named = import_path(source, value[1])
+    except ImportPathError:
+        return False
+    return named is not None and rule.module in (named, tree.real(named))
 
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     sources = tree.files(".", f":(exclude){rule.module}")
     tree.need(rule.module)
+    tree.load(sources)
     found = []
     for source in sources:
-        imports = [i for i in tree.imports(source) if rule.module in i.paths()]
-        text = tree.text(source)
-        if not imports and not spells(text, rule.value):
+        # An import path that names no file fails the check here too.
+        tree.imports(source)
+        calls = [call for call in tree.facts_of(source).eql if not call.in_test and any(names_constant(tree, source, value, rule) for value in call.values)]
+        if not calls:
             continue
-        code = Code(text)
-        declared = declarations(code.code)
-        line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
-        # Each name the file gives the module or its constant, with the block
-        # it holds in: a name declared in a function holds only there.
-        aliases: list[tuple[str, tuple[int, int]]] = []
-        constants: list[tuple[str, tuple[int, int]]] = []
-        spans: list[tuple[int, int]] = []
-        for imported in imports:
-            at = code.code.find("@import", line_starts[imported.line - 1])
-            if at < 0:
-                continue
-            after = code.closing(code.code.find("(", at), "(", ")")
-            field = re.compile(rf"{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])").match(code.code, after)
-            statement = max(code.code.rfind(mark, 0, at) for mark in ";{}") + 1
-            bound = re.match(rf"{DECLARES}$", code.code[statement:at])
-            if field is None:
-                if bound is not None:
-                    aliases.append((bound.group(1), code.block(at)))
-            elif bound is not None:
-                constants.append((bound.group(1), code.block(at)))
-            else:
-                spans.append((at, field.end()))
-        for alias, _ in aliases:
-            constants += [(name, code.block(offset)) for name, offset in declared.get(f"{alias}.{rule.constant}", [])]
-        # A constant bound to one of those constants, as in `const b = a;`.
-        known = {name for name, _ in constants}
-        while True:
-            more = [(name, code.block(offset)) for value in known for name, offset in declared.get(value, []) if name not in known]
-            if not more:
-                break
-            constants += more
-            known |= {name for name, _ in more}
-        names = [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(alias)}{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])"), block) for alias, block in aliases]
-        names += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(constant)}(?![A-Za-z0-9_])"), block) for constant, block in constants]
-        named = [at for at, value in code.strings if value == rule.value]
-        # std.mem.eql, and the names the file gives std.mem or std.mem.eql,
-        # each in its block. std.mem.eql has a dot before mem; a name the file
-        # gives it has none.
-        callees = [(re.compile(rf"(?<![A-Za-z0-9_@])mem{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("), (0, len(code.code)))]
-        callees += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(m)}{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("), code.block(offset)) for m, offset in declared.get("std.mem", [])]
-        callees += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(e)}{WHITESPACE}*\("), code.block(offset)) for e, offset in declared.get("std.mem.eql", [])]
-        calls = sorted({call.end() - 1: call.start() for callee, (low, high) in callees for call in callee.finditer(code.code, low, high)}.items())
-        for opening, start in calls:
-            if code.in_test(start):
-                continue
-            closing = code.closing(opening, "(", ")")
-            hit = (
-                any(low <= start < high and pattern.search(code.code, opening, closing) for pattern, (low, high) in names)
-                or any(opening <= at < closing for at, _ in spans)
-                or any(opening <= at < closing for at in named)
-            )
-            if hit:
-                number = code.line(start)
-                found.append(f"{display(source)}:{number}: {display(text[line_starts[number - 1] :].split(chr(10), 1)[0].strip())}")
+        lines = tree.text(source).split("\n")
+        found += [f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}" for call in calls]
     return found
 
 
@@ -630,7 +530,7 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
 
 def say(line: str) -> None:
     """Writes one line to stderr as UTF-8, whatever the locale's encoding."""
-    sys.stderr.buffer.write(line.encode("utf-8") + b"\n")
+    sys.stderr.buffer.write(line.encode("utf-8", "surrogateescape") + b"\n")
     sys.stderr.buffer.flush()
 
 

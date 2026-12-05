@@ -849,6 +849,8 @@ pub fn Runtime(comptime App: type) type {
         /// Google Account disconnection.
         pub fn collectRemoteRevocationFacts(app: *App) !void {
             while (app.auth.takeRemoteRevocation()) |outcome| {
+                // A cancelled sign-in's revocation; the trace has it.
+                if (outcome.quiet) continue;
                 if (outcome.failed) {
                     try writeRemoteRevocationWarning(app, outcome.source, outcome.retry_kept);
                 } else if (outcome.source == .google_subscription) {

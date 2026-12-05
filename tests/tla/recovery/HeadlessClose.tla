@@ -32,7 +32,7 @@
 (*   thread; that thread saves every request in flight marked clean        *)
 (*   (RequestRecovery.closeActive); then, after it stops fx's process      *)
 (*   groups, it ends fx by the signal. Between the steps the turn's thread *)
-(*   still runs: a request can start, a reply can arrive, and a killed     *)
+(*   still runs: a request can start, a reply can arrive, and a running    *)
 (*   tool can end. Once the save is done, the turn holds at its next send, *)
 (*   hook, or tool start, so the saved records stay the last true state.   *)
 (* - Kill: SIGKILL or a crash. The log stays as it was.                    *)
@@ -288,8 +288,10 @@ LateEnd ==
     /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing,
                    ended, endedIn, beside>>
 
-\* The tools end, or the closer's `stopAll` kills them, and their results
-\* are saved.
+\* The tools end, and their results are saved. A tool that started before
+\* the close's save runs to its end: the closer's `stopAll` stops only the
+\* process groups fx lists, such as a sign-in helper or git, not a running
+\* shell command.
 ToolsEnd ==
     /\ ended = "no"
     /\ phase = "tool"
