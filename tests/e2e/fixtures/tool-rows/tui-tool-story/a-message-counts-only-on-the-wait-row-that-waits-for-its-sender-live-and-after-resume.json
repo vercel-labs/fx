@@ -1,0 +1,29 @@
+[
+  {
+    "start_lander": [
+      "progress ● lander working\u001b[0m \u001b[38;5;245m· LANDER_JOB Land block B.\u001b[0m",
+      "end completed ● sent to lander\u001b[0m \u001b[38;5;245m· LANDER_JOB Land block B.\u001b[0m"
+    ],
+    "start_scout": [
+      "progress ● scout working\u001b[0m \u001b[38;5;245m· SCOUT_JOB Map the tray.\u001b[0m",
+      "end completed ● sent to scout\u001b[0m \u001b[38;5;245m· SCOUT_JOB Map the tray.\u001b[0m"
+    ],
+    "wait_+0": [
+      "progress ● waiting for lander, scout\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for lander, scout"
+    ],
+    "wait_+1": [
+      "progress ● waiting for lander, scout\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for lander, scout"
+    ],
+    "wait_+2": [
+      "progress ● waiting for lander, scout\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for lander, scout"
+    ],
+    "wait_+3": [
+      "progress ● waiting for scout\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for scout"
+    ]
+  },
+  {}
+]

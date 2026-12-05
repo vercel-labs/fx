@@ -10,8 +10,11 @@
 //!
 //! With `FX_TEST_TUI_MESSAGES` set to an absolute path, each message is also
 //! written to that file as one JSON line, `{"method":...,"params":...}`, for
-//! `tests/tla/drivers/acp/tui_client/driver.ts`. The libfx artifacts and the
-//! unit tests build none of it.
+//! `tests/tla/drivers/acp/tui_client/driver.ts`. With `FX_TEST_TUI_ROWS` set
+//! to an absolute path, each row and progress text the main agent's cards
+//! show is written there with its bytes, for the row pins of
+//! `tests/e2e/tool-rows.ts`. The libfx artifacts and the unit tests build
+//! none of it.
 //!
 //! The client the messages are for lists every `sh.fx` extension that
 //! changes only what a client is shown, shows notices and takes compaction
@@ -62,6 +65,9 @@ const TurnEnd = struct {
 const State = struct {
     /// The test file each message is written to, when `FX_TEST_TUI_MESSAGES` names one.
     file: ?std.Io.File = null,
+    /// The test file each card row and progress text is written to, when `FX_TEST_TUI_ROWS`
+    /// names one. Only the screen thread writes it.
+    rows_file: ?std.Io.File = null,
     write_mutex: std.Io.Mutex = .init,
     turn_mutex: std.Io.Mutex = .init,
     /// The running turn's messages, made at its first hook.
@@ -91,14 +97,15 @@ fn active() ?*State {
     defer state_mutex.unlock(io_mod.getIo());
     if (!checked) {
         checked = true;
-        state.file = testFile();
+        state.file = testFile("FX_TEST_TUI_MESSAGES");
+        state.rows_file = testFile("FX_TEST_TUI_ROWS");
     }
     return &state;
 }
 
-/// The file `FX_TEST_TUI_MESSAGES` names, made empty, or null.
-fn testFile() ?std.Io.File {
-    const path = io_mod.getenvAbsolutePath("FX_TEST_TUI_MESSAGES") orelse return null;
+/// The file the test variable `name` names, made empty, or null.
+fn testFile(comptime name: []const u8) ?std.Io.File {
+    const path = io_mod.getenvAbsolutePath(name) orelse return null;
     return std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true }) catch |err| {
         debug_trace.logf("tui_messages", "event=open_failed err={s}", .{@errorName(err)});
         return null;
@@ -321,6 +328,24 @@ fn nextCompactionNumber(context: *anyopaque) usize {
         else => {},
     };
     return latest + 1;
+}
+
+/// Writes a row or progress text the main agent's card shows, with its bytes, to the file
+/// `FX_TEST_TUI_ROWS` names: one JSON line, `{"call":...,"progress":...}` or
+/// `{"call":...,"end":...,"row":...}`. The screen thread calls it as it draws the card.
+pub fn testRow(event: types.ToolLifecycleEvent) void {
+    const self = active() orelse return;
+    const file = self.rows_file orelse return;
+    var line: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer line.deinit();
+    const written = switch (event) {
+        .progress => |progress| std.json.Stringify.value(.{ .call = progress.id.call_id, .progress = progress.text }, .{}, &line.writer),
+        .terminal => |terminal| std.json.Stringify.value(.{ .call = terminal.id.call_id, .end = @tagName(terminal.outcome.kind), .row = terminal.outcome.summary }, .{}, &line.writer),
+        .provisional, .authoritative_started, .turn_finished => return,
+    };
+    written catch |err| return traced("test_row", err);
+    line.writer.writeByte('\n') catch |err| return traced("test_row", err);
+    file.writeStreamingAll(io_mod.getIo(), line.written()) catch |err| traced("test_row", err);
 }
 
 fn traced(what: []const u8, err: anyerror) void {

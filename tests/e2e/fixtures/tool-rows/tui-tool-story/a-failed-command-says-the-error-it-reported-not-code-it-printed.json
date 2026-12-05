@@ -1,0 +1,8 @@
+[
+  {
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mprintf\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'const error_code = 1;\\nroot.get(\"error\")\\n'\u001b[39m\u001b[38;5;245m\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mls\u001b[39m\u001b[38;5;245m missing-file\u001b[0m",
+      "end failed ● Exited 2\u001b[0m \u001b[38;5;245m\u001b[38;5;252mprintf\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'const error_code = 1;\\nroot.get(\"error\")\\n'\u001b[39m\u001b[38;5;245m\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mls\u001b[39m\u001b[38;5;245m missing-file\u001b[0m"
+    ]
+  }
+]

@@ -1,0 +1,30 @@
+[
+  {
+    "check_ws": [
+      "progress ● Reading\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m",
+      "end completed ● Read\u001b[0m \u001b[38;5;245mdesktop/src/main.ts\u001b[0m"
+    ],
+    "close_both": [
+      "progress ● closing alpha, beta\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed ● closed alpha, beta\u001b[0m \u001b[38;5;245m\u001b[0m"
+    ],
+    "reopen_alpha": [
+      "progress ● Managing\u001b[0m",
+      "progress ● Managing\u001b[0m \u001b[38;5;245malpha\u001b[0m",
+      "progress ● alpha working\u001b[0m \u001b[38;5;245m· [story-child] Second run.\u001b[0m",
+      "end completed ● sent to alpha\u001b[0m \u001b[38;5;245m· [story-child] Second run.\u001b[0m"
+    ],
+    "start_a": [
+      "progress ● alpha working\u001b[0m \u001b[38;5;245m· [story-child] Task A.\u001b[0m",
+      "end completed ● sent to alpha\u001b[0m \u001b[38;5;245m· [story-child] Task A.\u001b[0m"
+    ],
+    "start_b": [
+      "progress ● beta working\u001b[0m \u001b[38;5;245m· [story-child] Task B.\u001b[0m",
+      "end completed ● sent to beta\u001b[0m \u001b[38;5;245m· [story-child] Task B.\u001b[0m"
+    ],
+    "wait_both": [
+      "progress ● waiting for alpha, beta\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for alpha, beta"
+    ]
+  }
+]

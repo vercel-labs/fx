@@ -17,6 +17,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { ToolRows } from "./tool-rows";
 
 const TIMEOUT = 90_000;
 const GOLDEN_DIR = join(import.meta.dir, "fixtures", "tui-turn-screen");
@@ -117,8 +118,25 @@ function startPinGateway() {
   });
 }
 
+/** The running test's card rows (`tool-rows.ts`), which it compares with its golden once it passes. */
+let toolRows = new ToolRows();
+
+/** A terminal test whose sessions' card rows are pinned too. */
+function pinnedTest(name: string, body: () => Promise<void>, timeout?: number) {
+  test.skipIf(!tmuxAvailable())(
+    name,
+    async () => {
+      toolRows = new ToolRows();
+      await body();
+      toolRows.expectGolden("tui-turn-screen", name);
+    },
+    timeout,
+  );
+}
+
 function pinEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }) {
   return {
+    FX_TEST_TUI_ROWS: toolRows.file(root.root),
     HOME: root.home,
     AI_GATEWAY_API_KEY: "fake-turn-screen-key",
     VERCEL_OIDC_TOKEN: undefined,
@@ -188,7 +206,7 @@ async function fullTranscript(session: TmuxSession): Promise<string> {
   return pages.join("\n");
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "the TUI draws a turn's text, tools, diff, output limit and failure the same way",
   async () => {
     const root = createStoryRoot();
@@ -218,7 +236,7 @@ test.skipIf(!tmuxAvailable())(
 const SEED_DONE = "PIN_SEED_DONE";
 const HANDOFF = "Facts:\nF1: PIN_HANDOFF: the desktop build passes; follow the latest user request.";
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "the TUI draws a manual compaction the same way",
   async () => {
     const root = createStoryRoot();
