@@ -4,6 +4,7 @@
 //! terminal light/dark flip reads the same files.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -34,7 +35,7 @@ pub fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool)
             (if (want_light) "Light" else "Dark")
         else
             (if (want_light) "light" else "dark");
-        return try alloc.print("{s}{s}{s}", .{ base, suffix[0..1], replacement });
+        return try fmt_rt.allocPrint(alloc, "{s}{s}{s}", .{ base, suffix[0..1], replacement });
     }
     return null;
 }
@@ -257,7 +258,7 @@ pub const PinnedSource = if (build_options.libfx) struct {
         for (candidates) |candidate| {
             const stem = candidate orelse continue;
             var file_buf: [max_file_name_bytes + ".json".len + 1]u8 = undefined;
-            const file_name = std.mem.print(&file_buf, "{s}.json", .{stem}) catch continue;
+            const file_name = fmt_rt.bufPrint(&file_buf, "{s}.json", .{stem}) catch continue;
             hasher.update(file_name);
             const stat = dir.statFile(io, file_name, .{ .follow_symlinks = true }) catch |err| {
                 hasher.update(@errorName(err));
@@ -348,7 +349,7 @@ fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []con
         return false;
     };
     defer dir.close(io_mod.getIo());
-    const file_name = try alloc.print("{s}.json", .{name});
+    const file_name = try fmt_rt.allocPrint(alloc, "{s}.json", .{name});
     defer alloc.free(file_name);
     _ = dir.statFile(io_mod.getIo(), file_name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound, error.NotDir => false,

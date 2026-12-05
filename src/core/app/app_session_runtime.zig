@@ -670,6 +670,7 @@ pub fn Runtime(comptime App: type) type {
                     try app.alloc.dupe(u8, selected_model);
             }
             agent.session_persistence.process_effort_override = effort_process_override;
+            agent.session_persistence.process_effort_checked = false;
             agent.session_persistence.process_fast_override = fast_process_override;
             agent.session_persistence.process_ultrafast_override = ultrafast_process_override;
             agent.session_persistence.process_provider_override = provider_process_override;
@@ -738,6 +739,27 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
         }
 
+        /// Says once at start, in a notice, that this chat will not be saved
+        /// because the sessions store did not open (D67), so a chat that can't
+        /// be resumed is never a surprise later. The folder name is
+        /// `profile_paths.displayRoot()` and the error name is fixed text.
+        pub fn writeSessionsUnsavedNotice(app: *App, agent: *AppAgent) !void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            const err = agent.session_persistence.open_failure orelse return;
+            // With no HOME and no FX_HOME there is no folder to name, so the
+            // notice says why in words.
+            const body = if (err == error.HomeNotSet)
+                try app.alloc.dupe(u8, "Sessions are not saved: HOME is not set, so fx has no folder to keep them in. This chat cannot be resumed.")
+            else
+                try app.alloc.print(
+                    "Sessions are not saved: fx could not open {s}/sessions ({s}). This chat cannot be resumed.",
+                    .{ profile_paths.displayRoot(), @errorName(err) },
+                );
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
+        }
+
         pub fn initializePersistence(
             app: *App,
             agent: *AppAgent,
@@ -746,6 +768,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const opened = session_adapter.Store.openFromEnv(app.alloc) catch |err| {
                 if (required) return err;
+                debug_trace.logf("session", "event=sessions_v2_unavailable err={s}", .{@errorName(err)});
+                agent.session_persistence.open_failure = err;
                 return;
             };
             const store = try agent.session_persistence.adoptStore(app.alloc, opened);
@@ -3303,6 +3327,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
+            // A close held the turn's end back (`Session.writeHeld`): the turn
+            // stays open for the next launch, so nothing failed to save.
+            if (failure == error.TurnEndHeld) return;
             const entry_id_before = nextTranscriptEntryId(app);
             defer rememberWrittenSaveFailure(app, entry_id_before, failure);
             if (comptime @hasDecl(App, "writeDomainNotice")) {
@@ -4461,6 +4488,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn recordShutdownFailure(agent: *AppAgent, err: anyerror) void {
+            // As in `writeSaveFailureNotice`: a held end is no failure.
+            if (err == error.TurnEndHeld) return;
             if (agent.session_persistence.shutdown_failure == null) {
                 agent.session_persistence.shutdown_failure = err;
             }
@@ -5914,7 +5943,10 @@ pub fn Runtime(comptime App: type) type {
             const first = if (part == .before) 0 else calls.before.len;
             for (records, first..) |saved, index| {
                 var record = saved;
-                if (record.next_try == null) record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
+                if (record.next_try == null) {
+                    record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
+                    record.retry_cause = full_transcript_metadata.savedRetryCause(calls.all, index);
+                }
                 var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
                 defer body.deinit();
                 try full_transcript_metadata.writeModelCallText(&body.writer, record);
@@ -8846,6 +8878,27 @@ test "initializePersistence silently skips optional missing home and errors when
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), false);
     try std.testing.expect(app.agent().session_persistence.v2_store == null);
     try std.testing.expectError(error.HomeNotSet, Runtime(TestApp).initializePersistence(&app, (&app).agent(), true));
+}
+
+test "initializePersistence keeps why an optional store did not open, for the start notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, null);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), false);
+    try std.testing.expectEqual(error.HomeNotSet, app.agent().session_persistence.open_failure.?);
 }
 
 test "a fresh session clears usage counters without a durable store" {

@@ -1,6 +1,10 @@
 {
   "_about": "Registry for scripts/check_cli_shape.py. env lists every FX_* environment variable fx reads, with its job and stability (Env vars in .fx/skills/fx-cli-shape/references/rules.md). external_env lists the non-fx variables fx reads by name. not_env lists FX_* string literals that are not environment variables. exceptions maps known shape violations to the reason and the finding that removes them; delete an entry when its finding lands. hand_parsed_flags and hand_parsed_files list the flag comparisons that stay hand-written, by flag and by file, with the reason.",
   "env": {
+    "FX_AGENT": {
+      "job": "integration",
+      "stability": "stable"
+    },
     "FX_AUTH_MODE": {
       "job": "internal",
       "stability": "internal"
@@ -113,6 +117,10 @@
       "job": "setting-override",
       "stability": "stable"
     },
+    "FX_SESSION_ID": {
+      "job": "integration",
+      "stability": "stable"
+    },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
       "stability": "internal"
@@ -166,6 +174,22 @@
       "stability": "internal"
     },
     "FX_TEST_CHATGPT_ORIGIN": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_END_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_END_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_MARK_DEFERRED": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CANCEL_MARK_SYNCED": {
       "job": "test",
       "stability": "internal"
     },
@@ -273,11 +297,11 @@
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS": {
+    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
+    "FX_TEST_MCP_CALL_TURN_WAIT_MS": {
       "job": "test",
       "stability": "internal"
     },
@@ -535,7 +559,6 @@
     }
   },
   "not_env": {
-    "FX_AGENT": "Set for a subagent's commands and terminals; fx never reads it",
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Ultra plan sessions, not an env var",
@@ -546,7 +569,6 @@
     "FX_OAUTH_SESSION_V1": "Keychain service name for the fx OAuth session, not an env var",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
     "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
-    "FX_SESSION_ID": "Set for agent commands, terminals, and hook processes; fx never reads it",
     "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var"
   },
   "external_env": [

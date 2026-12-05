@@ -24,9 +24,10 @@ pub const LocalLogout = struct {
     result: LogoutResult,
     /// Owned by the caller; release it with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
-    /// Whether `refresh_token` is kept to revoke later (`pending_revocation`).
-    /// Forget it once its revocation is confirmed.
-    kept: bool = false,
+    /// The lease this fx holds on `refresh_token`, kept to revoke later
+    /// (`pending_revocation`), while it sends the revocation; null when it was
+    /// not kept. Forget it once its revocation is confirmed.
+    kept: ?pending_revocation.Lease = null,
 };
 
 /// `store` is the provider's session module, `revoke` its `revokeToken`, and
@@ -79,11 +80,11 @@ pub fn Provider(
                 revoke(alloc, transport, token) catch |err| {
                     debug_trace.logf("auth", "{s} logout revocation failed err={s}", .{ trace_label, @errorName(err) });
                     result.revocation_failed = true;
-                    result.retry_kept = local.kept and pending_revocation.retryable(err);
-                    if (local.kept and !result.retry_kept) pending_revocation.forgetIn(alloc, place, token);
+                    result.retry_kept = local.kept != null and pending_revocation.retryable(err);
+                    if (local.kept != null and !result.retry_kept) pending_revocation.forgetIn(alloc, place, token);
                     return result;
                 };
-                if (local.kept) pending_revocation.forgetIn(alloc, place, token);
+                if (local.kept != null) pending_revocation.forgetIn(alloc, place, token);
             }
             return result;
         }
@@ -98,7 +99,7 @@ pub fn Provider(
             var revocation_failed = false;
             var refresh_token: ?[]u8 = null;
             errdefer if (refresh_token) |token| secret.zeroAndFree(alloc, token);
-            var kept = false;
+            var kept: ?pending_revocation.Lease = null;
             const loaded_session = mutation.load(alloc) catch |err| blk: {
                 debug_trace.logf("auth", "{s} logout could not load the saved credential err={s}", .{ trace_label, @errorName(err) });
                 revocation_failed = true;
@@ -114,7 +115,7 @@ pub fn Provider(
             }
             const deletion = mutation.delete() catch |err| {
                 // The login is still saved, so its token must not be revoked later.
-                if (kept) pending_revocation.forgetIn(alloc, place, refresh_token.?);
+                if (kept != null) pending_revocation.forgetIn(alloc, place, refresh_token.?);
                 return err;
             };
             return .{

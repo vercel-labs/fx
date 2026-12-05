@@ -49,6 +49,7 @@ pub const Plan = union(enum) {
 
 pub fn plan(send: Send) Plan {
     if (!send.method.safe()) return .done;
+    if (send.request_deadline_ms <= 0) return .done;
     if (send.sends >= max_sends) return .done;
     if (!mayPass(send.result)) return .done;
     const left_ms = budget_ms - send.elapsed_ms - retry_wait_ms;
@@ -130,6 +131,14 @@ test "a send deadline shorter than the floor still gets its full deadline on the
     try testing.expectEqual(Plan{ .send_again = .{ .wait_ms = retry_wait_ms, .deadline_ms = 300 } }, plan(send));
 }
 
+test "a send deadline of zero or less never gives a second send" {
+    for ([_]i64{ 0, -1, std.math.minInt(i64) / 2 }) |bad_deadline_ms| {
+        var send = firstGet(.no_answer);
+        send.request_deadline_ms = bad_deadline_ms;
+        try testing.expectEqual(Plan.done, plan(send));
+    }
+}
+
 test "laws: a second send is safe, capped, and ends within the budget, and more time used never adds one" {
     var prng = std.Random.DefaultPrng.init(0x5e7);
     const random = prng.random();
@@ -145,7 +154,7 @@ test "laws: a second send is safe, capped, and ends within the budget, and more 
             .result = result,
             .sends = random.intRangeAtMost(u8, 1, 4),
             .elapsed_ms = random.intRangeAtMost(i64, 0, budget_ms + 1_000),
-            .request_deadline_ms = random.intRangeAtMost(i64, 1, 30_000),
+            .request_deadline_ms = random.intRangeAtMost(i64, -100, 30_000),
         };
         switch (plan(send)) {
             .done => {
@@ -159,6 +168,7 @@ test "laws: a second send is safe, capped, and ends within the budget, and more 
                 try testing.expect(send.result != .stopped);
                 if (send.result == .status) try testing.expect(send.result.status != 401 and send.result.status != 403);
                 try testing.expect(again.deadline_ms >= @min(min_retry_deadline_ms, send.request_deadline_ms));
+                try testing.expect(again.deadline_ms > 0);
                 try testing.expect(again.deadline_ms <= send.request_deadline_ms);
                 try testing.expect(send.elapsed_ms + again.wait_ms + again.deadline_ms <= budget_ms);
             },

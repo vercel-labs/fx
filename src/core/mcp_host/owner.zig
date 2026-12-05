@@ -16,6 +16,7 @@
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_decode = @import("../shared/json_decode.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
@@ -28,6 +29,7 @@ const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
 const idle_control = @import("idle_control.zig");
 const dropped_tools = @import("dropped_tools.zig");
+const process_door = @import("process_door.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -968,7 +970,7 @@ fn ownerLoop(owner: *Owner) void {
     const gpa = owner.gpa;
     var engine_value: engine.Engine = undefined;
     const proxies = net_proxy.proxies();
-    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open } }, .{
+    engine_value.init(io, gpa, .{ .context = owner, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allowAll, .log = logStderr, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
         .client = .{ .info = .{ .name = "fx", .version = owner.client_version }, .capabilities = "{\"elicitation\":{\"form\":{},\"url\":{}}}" },
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),
@@ -1171,7 +1173,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             };
         },
         .respond => |respond| {
-            const values = std.json.parseFromSliceLeaky([]const []const u8, a, respond.values, .{}) catch |err| {
+            const values = json_decode.parseFromSliceLeaky([]const []const u8, a, respond.values, .{}) catch |err| {
                 // The session's answer to a 2026 input request can't be read:
                 // end the call instead of leaving it waiting for input it will
                 // never get.

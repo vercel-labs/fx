@@ -4,11 +4,13 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
+    _ = @import("acp/command_output_text.zig");
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("acp/libfx_steering.zig");
+    _ = @import("acp/mcp_call_lease.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
@@ -33,6 +35,7 @@ test {
     _ = @import("builtins/tools.zig");
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
+    _ = @import("core/agent/presentation/block_render.zig");
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
@@ -44,7 +47,10 @@ test {
     _ = @import("core/agent/runtime/cache_warmer.zig");
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
+    _ = @import("core/agent/runtime/closer.zig");
     _ = @import("core/agent/runtime/compaction_note.zig");
+    _ = @import("core/agent/runtime/config.zig");
+    _ = @import("core/agent/runtime/credential_renewal.zig");
     _ = @import("core/agent/runtime/deps.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
@@ -85,6 +91,7 @@ test {
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
+    _ = @import("core/agents/mcp_call_agent.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
@@ -92,9 +99,9 @@ test {
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/app_entry_runtime.zig");
+    _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
-    _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_host_config_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
@@ -107,9 +114,11 @@ test {
     _ = @import("core/app/app_profile_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/app/app_theme_runtime.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
+    _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/app/input_approval_runtime.zig");
@@ -118,6 +127,7 @@ test {
     _ = @import("core/app/input_paste_runtime.zig");
     _ = @import("core/app/input_selection_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
+    _ = @import("core/app/launch_effort_runtime.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
@@ -204,6 +214,7 @@ test {
     _ = @import("core/config/settings_store.zig");
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
+    _ = @import("core/continuation/continuation.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
@@ -245,6 +256,7 @@ test {
     _ = @import("core/hooks/runtime.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
+    _ = @import("core/hooks_host/folder_trust.zig");
     _ = @import("core/hooks_host/live_groups.zig");
     _ = @import("core/hooks_host/loader.zig");
     _ = @import("core/hooks_host/process.zig");
@@ -312,6 +324,7 @@ test {
     _ = @import("core/input/vertical_navigation.zig");
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
+    _ = @import("core/mcp/catalog_state.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/elicitation_interaction.zig");
     _ = @import("core/mcp/features/tools.zig");
@@ -366,6 +379,10 @@ test {
     _ = @import("core/mods/source.zig");
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
+    _ = @import("core/monitor/event.zig");
+    _ = @import("core/monitor/monitor.zig");
+    _ = @import("core/monitor/output_log.zig");
+    _ = @import("core/monitor/saved.zig");
     _ = @import("core/notifications/sound.zig");
     _ = @import("core/output/activity_runtime.zig");
     _ = @import("core/output/activity_status.zig");
@@ -435,8 +452,10 @@ test {
     _ = @import("core/runner/vercel/sync.zig");
     _ = @import("core/runner/vercel/transport.zig");
     _ = @import("core/session/artifact_digest.zig");
+    _ = @import("core/session/cancel_marker.zig");
     _ = @import("core/session/command_replay_store.zig");
     _ = @import("core/session/history_snapshot.zig");
+    _ = @import("core/session/js_host_prompt_history.zig");
     _ = @import("core/session/js_host_session_store.zig");
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/session/result_store.zig");
@@ -469,20 +488,26 @@ test {
     _ = @import("core/session/write_test_controls.zig");
     _ = @import("core/shared/agent_frame.zig");
     _ = @import("core/shared/ascii_case.zig");
+    _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/bounded_process.zig");
+    _ = @import("core/shared/cert_der_check.zig");
     _ = @import("core/shared/child_wait.zig");
+    _ = @import("core/shared/close_latch.zig");
     _ = @import("core/shared/collections.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");
+    _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
+    _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/gateway_error_format.zig");
     _ = @import("core/shared/history_range.zig");
     _ = @import("core/shared/hold_marker.zig");
     _ = @import("core/shared/http_pool.zig");
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
+    _ = @import("core/shared/ipv6_loopback.zig");
     _ = @import("core/shared/json_comparison.zig");
     _ = @import("core/shared/json_decode.zig");
     _ = @import("core/shared/json_depth.zig");
@@ -497,8 +522,10 @@ test {
     _ = @import("core/shared/mod_program.zig");
     _ = @import("core/shared/model_context_encoding.zig");
     _ = @import("core/shared/net_connect.zig");
+    _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
+    _ = @import("core/shared/packed_words.zig");
     _ = @import("core/shared/pgso_inflate.zig");
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
@@ -513,6 +540,8 @@ test {
     _ = @import("core/shared/testing_allocator.zig");
     _ = @import("core/shared/testing_event.zig");
     _ = @import("core/shared/testing_listener.zig");
+    _ = @import("core/shared/testing_pid.zig");
+    _ = @import("core/shared/testing_signal_storm.zig");
     _ = @import("core/shared/testing_threads.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/theme.zig");
@@ -522,6 +551,7 @@ test {
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/wildcard.zig");
+    _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
@@ -554,6 +584,7 @@ test {
     _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/subagent/tool_provider.zig");
     _ = @import("core/subagent/usage_ledger.zig");
+    _ = @import("core/team_readiness/team_readiness.zig");
     _ = @import("core/terminal/action_executor.zig");
     _ = @import("core/terminal/client.zig");
     _ = @import("core/terminal/contracts.zig");
@@ -567,6 +598,9 @@ test {
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/terminal/store.zig");
     _ = @import("core/terminal/ui_projection.zig");
+    _ = @import("core/themes/catalog.zig");
+    _ = @import("core/themes/source.zig");
+    _ = @import("core/themes/themes.zig");
     _ = @import("core/tooling/capability_retrieval.zig");
     _ = @import("core/tooling/captured_command.zig");
     _ = @import("core/tooling/command_output_content.zig");
@@ -576,6 +610,7 @@ test {
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");
     _ = @import("core/tooling/host_tool_runtime.zig");
+    _ = @import("core/tooling/mcp_call_capability.zig");
     _ = @import("core/tooling/model_request_budget.zig");
     _ = @import("core/tooling/model_tool_schema.zig");
     _ = @import("core/tooling/read_tool_result_presentation.zig");
@@ -718,6 +753,7 @@ test {
     _ = @import("tools/filesystem/grep_files.zig");
     _ = @import("tools/filesystem/read_file.zig");
     _ = @import("tools/filesystem/write_file.zig");
+    _ = @import("tools/monitor/monitor.zig");
     _ = @import("tools/session/read_tool_result.zig");
     _ = @import("tools/shell/browser_shell.zig");
     _ = @import("tools/shell/process_provider.zig");
@@ -741,11 +777,14 @@ test {
     _ = @import("ui/footer/agents_menu_presentation.zig");
     _ = @import("ui/footer/approval_ui.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
+    _ = @import("ui/footer/effort_menu_presentation.zig");
     _ = @import("ui/footer/fork_menu_presentation.zig");
     _ = @import("ui/footer/help_menu_presentation.zig");
+    _ = @import("ui/footer/info_panel_presentation.zig");
     _ = @import("ui/footer/input_presentation.zig");
     _ = @import("ui/footer/interaction_state.zig");
     _ = @import("ui/footer/mcp_host_menu_presentation.zig");
+    _ = @import("ui/footer/menu_frame.zig");
     _ = @import("ui/footer/model_menu_presentation.zig");
     _ = @import("ui/footer/paint_plan.zig");
     _ = @import("ui/footer/picker_presentation.zig");
@@ -784,6 +823,7 @@ test {
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");
     _ = @import("ui/render_engine/question_resolution.zig");
+    _ = @import("ui/render_engine/table_layout.zig");
     _ = @import("ui/render_engine/terminal_diff.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
     _ = @import("ui/render_engine/transcript_measure.zig");

@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const recovery_prompt = @import("../shared/recovery_prompt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -616,7 +617,7 @@ pub fn repair_legacy_zero_image_ids(
     alloc: Allocator,
     history: []HistoryTurn,
 ) (Allocator.Error || error{ImageIdOverflow})!bool {
-    var repairs: std.ArrayList(LegacyImageRepair) = .empty;
+    var repairs: collections.List(LegacyImageRepair) = .empty;
     defer repairs.deinit(alloc);
     for (history, 0..) |*turn, turn_index| {
         var placeholders = LegacyImagePlaceholderIterator{
@@ -636,7 +637,7 @@ pub fn repair_legacy_zero_image_ids(
 
     try assign_legacy_image_ids(history, repairs.items);
 
-    var text_repairs: std.ArrayList(LegacyTurnTextRepair) = .empty;
+    var text_repairs: collections.List(LegacyTurnTextRepair) = .empty;
     defer text_repairs.deinit(alloc);
     errdefer for (text_repairs.items) |repair| alloc.free(repair.text);
     for (history, 0..) |_, turn_index| {

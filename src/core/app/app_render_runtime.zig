@@ -1204,6 +1204,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
+            // A busy terminal that took only part of the last write gets no
+            // new frame until it can take bytes again; the requests stay, and
+            // the loop keeps reading keys.
+            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
+                if (!app.shell.terminalTakesBytes()) return;
+            }
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
@@ -6970,7 +6976,7 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PublicationFaultSink.write };
         app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent()) catch |err| {
-            if (err != error.WriteFailed and err != error.DocumentAppendInterrupted) return err;
+            if (err != error.WriteFailed) return err;
         };
         app.shell.test_frame_sink = null;
         try std.testing.expect(sink.calls > 0 and sink.failed);

@@ -751,23 +751,15 @@ pub const V2Children = struct {
     /// The name closed child `child_id` had, from the close in the parent's
     /// log, which writes it as a spawn does. A closed child is gone from the
     /// registry, so a report owed from before its close is named this way.
-    /// Null when the log closed no such child or it had no name. `alloc`
-    /// owns the result.
+    /// Null when the log closed no such child or it had no name, as
+    /// `foldedClosedName` reads it. `alloc` owns the result.
     fn closedName(self: *V2Children, alloc: Allocator, child_id: []const u8) !?[]u8 {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
         const children = try self.parent.children(alloc);
         defer session_adapter.freeChildren(alloc, children);
         for (children) |entry| {
-            if (!std.mem.eql(u8, entry.id, child_id)) continue;
-            if (!foldedClosed(entry)) return null;
-            var scratch = std.heap.ArenaAllocator.init(alloc);
-            defer scratch.deinit();
-            const spawn = json_decode.parseFromSliceLeaky(SpawnData, scratch.allocator(), entry.spawn_data orelse return null, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
-            return if (spawn.agent) |name| try alloc.dupe(u8, name.text) else null;
+            if (std.mem.eql(u8, entry.id, child_id)) return foldedClosedName(alloc, entry);
         }
         return null;
     }
@@ -1140,9 +1132,25 @@ pub fn spawnNamesRule(data: ?[]const u8) bool {
 pub fn spawnReplaces(data: ?[]const u8, work_id: []const u8) bool {
     const bytes = data orelse return false;
     var buf: [256]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    return replacesIn(&buf, bytes, work_id) catch escapedReplaces(bytes, work_id);
+}
+
+/// `spawnReplaces` for a line whose work id JSON escapes, which the parse
+/// copies out of its escapes: at most the line, which the session keeps to
+/// `max_child_data_bytes`, in a list that grows by half again, beside the
+/// parser's own stack. A line without escapes never needs this buffer.
+fn escapedReplaces(bytes: []const u8, work_id: []const u8) bool {
+    var buf: [2 * session_adapter.max_child_data_bytes]u8 = undefined;
+    return replacesIn(&buf, bytes, work_id) catch false;
+}
+
+fn replacesIn(buf: []u8, bytes: []const u8, work_id: []const u8) error{OutOfMemory}!bool {
+    var fba = std.heap.FixedBufferAllocator.init(buf);
     const Wire = struct { replaces: ?[]const u8 = null };
-    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     const replaces = wire.replaces orelse return false;
     return std.mem.eql(u8, replaces, work_id);
 }
@@ -1155,7 +1163,7 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const Wire = struct { report: ?bool = null };
-    const wire = std.json.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
     return wire.report orelse false;
 }
 
@@ -1201,6 +1209,17 @@ pub fn foldedName(arena: Allocator, entry: session_adapter.Child) Allocator.Erro
     };
     const name = wire.agent orelse return null;
     return if (domain.validAgentName(name)) name else null;
+}
+
+/// Pure: the name folded child `entry` had when its newest line closed it
+/// for good, read as `foldedClosed` and `foldedName` read them, or null when
+/// that line closed nothing. `alloc` owns the result.
+fn foldedClosedName(alloc: Allocator, entry: session_adapter.Child) Allocator.Error!?[]u8 {
+    if (!foldedClosed(entry)) return null;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const name = (try foldedName(scratch.allocator(), entry)) orelse return null;
+    return try alloc.dupe(u8, name);
 }
 
 test "a folded child's name is its spawn's agent, when it is an agent name" {
@@ -1304,7 +1323,7 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
 /// Pure: the failure a `child_finished` line's `data` saved for its work,
 /// so a report posted after a restart says why the work failed, as the one
 /// posted when it ended does. Null for none, or for data this fx can't read.
-/// The failure is any text, as `forkCopy` reads it.
+/// The failure is any text. A fork's copy keeps the failure it reads.
 pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
     const bytes = data orelse return null;
     // A saved failure is at most `max_bytes`, and each of its bytes takes at
@@ -1333,15 +1352,10 @@ pub fn copyableAtFork(entry: session_adapter.Child) bool {
 /// is in `arena`.
 pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter.Session.ChildCopy {
     const outcome: session_adapter.ChildOutcome = if (entry.open) .cancelled else entry.outcome orelse .cancelled;
-    var failure: ?[]const u8 = null;
-    if (outcome == .failed) if (entry.finish_data) |raw| {
-        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const finish = json_decode.parseFromSliceLeaky(FinishData, arena, raw, options) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => FinishData{},
-        };
-        failure = finish.failure;
-    };
+    // The failure the source's reports read, through their one reader of it,
+    // so the copy keeps what they show.
+    const read: ?types.ModelFailureDiagnostic = if (outcome == .failed) finishFailure(entry.finish_data) else null;
+    const failure: ?[]const u8 = if (read) |*diagnostic| try arena.dupe(u8, diagnostic.view()) else null;
     var data: std.Io.Writer.Allocating = .init(arena);
     // An allocating writer fails only when it cannot grow.
     std.json.Stringify.value(FinishData{ .failure = failure, .report = false }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
@@ -1396,26 +1410,234 @@ test "a finish whose work never began saves its failure and how many messages ne
     try std.testing.expectEqual(longest.len, finishFailure(escaped).?.view().len);
 }
 
-fn fuzzFinishData(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [4096]u8 = undefined;
-    const data = buffer[0..smith.slice(&buffer)];
-    const end = finishEndFacts(data);
-    const failure = finishFailure(data);
+/// The most bytes of a child line's data that the session keeps, so the most
+/// that a decoder of saved child bytes reads.
+const fuzz_child_data_bytes = session_adapter.max_child_data_bytes;
+
+/// Every decoder of a child line's saved data in this file, on fuzzed input:
+/// first on raw bytes (`fuzzChildBytes`), then on facts fx writes
+/// (`fuzzChildFacts`). A new decoder of saved child bytes belongs in both
+/// (R3.2).
+fn fuzzChildData(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    // What a finish line's data says reads back the same once fx saves it
-    // again for a report that is still owed.
-    const failure_text: ?[]const u8 = if (failure) |*read| read.view() else null;
-    const saved = (try finishData(arena_state.allocator(), failure_text, true, end)).?;
-    try std.testing.expectEqual(end, finishEndFacts(saved));
-    if (failure_text) |text| {
-        try std.testing.expect(text.len <= types.ModelFailureDiagnostic.max_bytes);
-        try std.testing.expectEqualStrings(text, finishFailure(saved).?.view());
-    } else try std.testing.expect(finishFailure(saved) == null);
+    try fuzzChildBytes(arena_state.allocator(), smith);
+    try fuzzChildFacts(arena_state.allocator(), smith);
 }
 
-test "a child_finished line's data reads as its end facts and failure, or as none, on fuzzed bytes, and what reads writes back the same" {
-    try std.testing.fuzz({}, fuzzFinishData, .{
+/// Each decoder on fuzzed bytes: a `child_finished` line's data, then a
+/// `child_spawned` line's, a work id, and how the folded child stands. Each
+/// reads without a crash or a leak, and what it reads, fx writes back so
+/// that it reads the same.
+fn fuzzChildBytes(arena: Allocator, smith: *std.testing.Smith) !void {
+    var finish_buffer: [fuzz_child_data_bytes]u8 = undefined;
+    const finish = finish_buffer[0..smith.slice(&finish_buffer)];
+    var spawn_buffer: [fuzz_child_data_bytes]u8 = undefined;
+    const spawn = spawn_buffer[0..smith.slice(&spawn_buffer)];
+    var work_id_buffer: [64]u8 = undefined;
+    const work_id = work_id_buffer[0..smith.slice(&work_id_buffer)];
+    const open = smith.value(bool);
+    const outcomes = std.enums.values(session_adapter.ChildOutcome);
+    const outcome_index = smith.index(outcomes.len + 1);
+
+    // A finish line's data, saved again as fx saves it for a report that is
+    // still owed, or for one that is not, reads the same.
+    const end = finishEndFacts(finish);
+    const failure = finishFailure(finish);
+    const failure_text: ?[]const u8 = if (failure) |*read| read.view() else null;
+    const owed = (try finishData(arena, failure_text, true, end)).?;
+    try std.testing.expectEqual(end, finishEndFacts(owed));
+    try std.testing.expectEqual(@as(?bool, true), finishOwesFlag(owed));
+    if (failure_text) |text| {
+        try std.testing.expect(text.len <= types.ModelFailureDiagnostic.max_bytes);
+        try std.testing.expectEqualStrings(text, finishFailure(owed).?.view());
+        const not_owed = (try finishData(arena, text, false, end)).?;
+        try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(not_owed));
+        try std.testing.expectEqual(EndFacts{}, finishEndFacts(not_owed));
+        try std.testing.expectEqualStrings(text, finishFailure(not_owed).?.view());
+    } else try std.testing.expect(finishFailure(owed) == null);
+
+    // A spawn line's data, written again as fx writes a spawn, reads the same.
+    const entry: session_adapter.Child = .{
+        .id = @constCast("c"),
+        .work_id = work_id,
+        .open = open,
+        .outcome = if (outcome_index < outcomes.len) outcomes[outcome_index] else null,
+        .spawn_data = if (spawn.len > 0) spawn else null,
+        .finish_data = if (finish.len > 0) finish else null,
+        .seq = 1,
+    };
+    const started_by = spawnStartedBy(entry.spawn_data);
+    const names_rule = spawnNamesRule(entry.spawn_data);
+    // fx never writes an empty work id, nor a spawn that replaces one.
+    const replaces = work_id.len > 0 and spawnReplaces(entry.spawn_data, work_id);
+    const name = try foldedName(arena, entry);
+    if (name) |text| try std.testing.expect(domain.validAgentName(text));
+    const work: ActiveWork = .{ .id = @constCast("w"), .message = @constCast(""), .created_at_ms = 0, .replaces = if (replaces) work_id else null };
+    const fingerprint: [64]u8 = @splat('0');
+    var respawned = entry;
+    respawned.spawn_data = @constCast(try spawnData(arena, name, &fingerprint, null, if (names_rule) .final else null, started_by, null, null, work));
+    try std.testing.expectEqual(started_by, spawnStartedBy(respawned.spawn_data));
+    try std.testing.expectEqual(names_rule, spawnNamesRule(respawned.spawn_data));
+    try std.testing.expectEqual(replaces, work_id.len > 0 and spawnReplaces(respawned.spawn_data, work_id));
+    const name_again = try foldedName(arena, respawned);
+    try std.testing.expectEqual(name == null, name_again == null);
+    if (name) |text| try std.testing.expectEqualStrings(text, name_again.?);
+
+    // The folded child: one closed for good keeps the name it goes by, and a
+    // fork never copies it. A fork's copy owes no report, is never closed for
+    // good, and keeps the failure that the source's reports read; and the
+    // child it loads as owes the report its finish line says it owes.
+    const closed = foldedClosed(entry);
+    const closed_name = try foldedClosedName(std.testing.allocator, entry);
+    defer if (closed_name) |text| std.testing.allocator.free(text);
+    try expectSameName(if (closed) name else null, closed_name);
+    if (closed) try std.testing.expect(!copyableAtFork(entry)) else _ = copyableAtFork(entry);
+    const copy = try forkCopy(arena, entry);
+    try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(copy.finish_data));
+    const copied: session_adapter.Child = .{
+        .id = @constCast(copy.id),
+        .work_id = @constCast(copy.work_id),
+        .open = false,
+        .outcome = copy.outcome,
+        .spawn_data = if (copy.spawn_data) |data| @constCast(data) else null,
+        .finish_data = if (copy.finish_data) |data| @constCast(data) else null,
+        .seq = entry.seq,
+    };
+    try std.testing.expect(!foldedClosed(copied));
+    if (copy.outcome == .failed) {
+        const source_failure = finishFailure(entry.finish_data);
+        const copy_failure = finishFailure(copy.finish_data);
+        try std.testing.expectEqual(source_failure == null, copy_failure == null);
+        if (source_failure) |*read| try std.testing.expectEqualStrings(read.view(), copy_failure.?.view());
+    }
+    if (childFromFolded(std.testing.allocator, entry)) |loaded| {
+        var child = loaded;
+        defer child.deinit(std.testing.allocator);
+        try std.testing.expectEqual(finishOwesFlag(entry.finish_data) orelse false, child.last_report_owed);
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {},
+    }
+}
+
+/// Each decoder on facts from fuzzed values, as fx's own writers write them
+/// (`spawnData`, `finishData`, `closeLines`): each reads back exactly the
+/// facts fx wrote. The round trip in `fuzzChildBytes` can't see a decoder
+/// that drops a fact or always gives one answer, since fx then writes that
+/// answer back.
+fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
+    // fx gives a child an agent name, or none for a one-off.
+    var name_buffer: [domain.max_agent_name_bytes]u8 = undefined;
+    const name_bytes = name_buffer[0..smith.slice(&name_buffer)];
+    const name: ?[]u8 = if (domain.validAgentName(name_bytes)) name_bytes else null;
+    const rules = std.enums.values(reports.Rule);
+    const rule_index = smith.index(rules.len + 1);
+    const rule: ?reports.Rule = if (rule_index < rules.len) rules[rule_index] else null;
+    const starters = std.enums.values(reports.StartedBy);
+    const started_by = starters[smith.index(starters.len)];
+    // A work id is text, and fx never writes an empty one.
+    var replaces_buffer: [64]u8 = undefined;
+    const replaces_bytes = replaces_buffer[0..smith.slice(&replaces_buffer)];
+    const replaces: ?[]u8 = if (replaces_bytes.len > 0 and std.unicode.utf8ValidateSlice(replaces_bytes)) replaces_bytes else null;
+    const causes = std.enums.values(Cause);
+    const cause_index = smith.index(causes.len + 1);
+    const unrun: ?usize = if (smith.value(bool)) smith.value(usize) else null;
+    const end: EndFacts = .{ .started_by = started_by, .cause = if (cause_index < causes.len) causes[cause_index] else null, .unrun_messages = unrun };
+    var failure_buffer: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const failure_bytes = failure_buffer[0..smith.slice(&failure_buffer)];
+    const owed = smith.value(bool);
+    const open = smith.value(bool);
+    const outcomes = std.enums.values(session_adapter.ChildOutcome);
+    const outcome_index = smith.index(outcomes.len + 1);
+    const outcome: ?session_adapter.ChildOutcome = if (outcome_index < outcomes.len) outcomes[outcome_index] else null;
+    // fx saves a failure only for a work that failed.
+    const failure: ?[]const u8 = if (outcome == .failed and failure_bytes.len > 0) failure_bytes else null;
+
+    // The child's spawn and finish, as fx writes them.
+    const fingerprint: [64]u8 = @splat('0');
+    const work: ActiveWork = .{ .id = @constCast("w"), .message = @constCast(""), .created_at_ms = 0, .replaces = replaces };
+    const spawn = try spawnData(arena, name, &fingerprint, null, rule, started_by, null, null, work);
+    const finish = try finishData(arena, failure, owed, end);
+    const entry: session_adapter.Child = .{
+        .id = @constCast("c"),
+        .work_id = @constCast("w"),
+        .open = open,
+        .outcome = outcome,
+        .spawn_data = @constCast(spawn),
+        .finish_data = if (finish) |data| @constCast(data) else null,
+        .seq = 1,
+    };
+    try std.testing.expectEqual(started_by, spawnStartedBy(entry.spawn_data));
+    try std.testing.expectEqual(rule != null, spawnNamesRule(entry.spawn_data));
+    if (replaces) |id| try std.testing.expect(spawnReplaces(entry.spawn_data, id));
+    try std.testing.expect(!spawnReplaces(entry.spawn_data, try std.mem.concat(arena, u8, &.{ replaces orelse "", "x" })));
+    try expectSameName(name, try foldedName(arena, entry));
+    try std.testing.expectEqual(@as(?bool, if (finish == null) null else owed), finishOwesFlag(entry.finish_data));
+    try std.testing.expectEqual(if (owed) end else EndFacts{}, finishEndFacts(entry.finish_data));
+    try expectSameFailure(failure, finishFailure(entry.finish_data));
+    try std.testing.expect(!foldedClosed(entry));
+    try std.testing.expect((try foldedClosedName(arena, entry)) == null);
+    try std.testing.expectEqual(open or outcome != .lost, copyableAtFork(entry));
+    const copy = try forkCopy(arena, entry);
+    const copy_outcome: session_adapter.ChildOutcome = if (open) .cancelled else outcome orelse .cancelled;
+    try std.testing.expectEqual(copy_outcome, copy.outcome);
+    try expectSameFailure(if (copy_outcome == .failed) failure else null, finishFailure(copy.finish_data));
+    if (childFromFolded(std.testing.allocator, entry)) |loaded| {
+        var child = loaded;
+        defer child.deinit(std.testing.allocator);
+        try std.testing.expect(!open and outcome != null);
+        try std.testing.expectEqual(owed, child.last_report_owed);
+        try std.testing.expectEqual(if (owed) end else EndFacts{}, child.last_end);
+        try expectSameFailure(failure, child.last_failure);
+        try std.testing.expectEqual(rule orelse .final, child.report_rule);
+        try expectSameName(name, child.agentName());
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        // A fold loads only a child whose newest work finished.
+        error.InvalidState => try std.testing.expect(open or outcome == null),
+    }
+
+    // The same child closed for good, as fx closes it.
+    const kind: Kind = if (name) |text| .{ .persistent = .{ .agent = text, .instructions = &.{} } } else .one_off;
+    const lines = try closeLines(arena, .{ .id = @constCast("c"), .kind = kind, .phase = .idle }, "w2");
+    const closed: session_adapter.Child = .{
+        .id = @constCast("c"),
+        .work_id = @constCast("w2"),
+        .open = false,
+        .outcome = lines[1].finished.outcome,
+        .spawn_data = @constCast(lines[0].spawned.data.?),
+        .finish_data = @constCast(lines[1].finished.data.?),
+        .seq = 2,
+    };
+    try std.testing.expect(foldedClosed(closed));
+    try std.testing.expect(!copyableAtFork(closed));
+    try expectSameName(name, try foldedClosedName(arena, closed));
+    try expectSameName(name, try foldedName(arena, closed));
+    try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy(closed.spawn_data));
+    try std.testing.expect(!spawnNamesRule(closed.spawn_data));
+    try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(closed.finish_data));
+}
+
+/// Fails unless `found` is the agent name `expected`, or both are none.
+fn expectSameName(expected: ?[]const u8, found: ?[]const u8) !void {
+    try std.testing.expectEqual(expected == null, found == null);
+    if (expected) |text| try std.testing.expectEqualStrings(text, found.?);
+}
+
+/// Fails unless `found` is the failure `expected`, or both are none. A
+/// failure is any text, so a mismatch prints it escaped (R4.6).
+fn expectSameFailure(expected: ?[]const u8, found: ?types.ModelFailureDiagnostic) !void {
+    try std.testing.expectEqual(expected == null, found == null);
+    if (expected) |text| try @import("fuzz_seed").expectEqualEscaped(text, found.?.view());
+}
+
+/// A spawn line as fx writes it for a named child that owes final reports,
+/// started by the user, continuing work `w1` under a mode it ran in.
+const fuzz_spawn_line = "{\"agent\":\"reviewer\",\"fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"profile\":\"main\",\"report\":\"final\",\"by\":\"user\",\"purpose\":\"Review the diff\",\"replaces\":\"w1\",\"permission_mode\":\"auto\"}";
+
+test "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same" {
+    try std.testing.fuzz({}, fuzzChildData, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"failure\":\"start_failed: ReceiverRestarting\",\"report\":true,\"unrun\":2}",
             "{\"report\":true,\"by\":\"user\",\"cause\":\"user_stop\"}",
@@ -1425,12 +1647,40 @@ test "a child_finished line's data reads as its end facts and failure, or as non
             "{\"by\":[\"user\"],\"cause\":7,\"unrun\":-1}",
             "{\"failure\":\"\\u0000\\n\\\"\",\"unrun\":18446744073709551616}",
             "not json",
-        }) ++ @import("fuzz_corpus").subagent_finish_data.*),
+        }) ++ @import("fuzz_seed").slicesThen(.{
+            "{\"failure\":\"boom\",\"report\":true}",
+            "{\"closed\":true}",
+            "",
+        }, &.{
+            &.{ .{ .bytes = fuzz_spawn_line }, .{ .bytes = "w1" }, @import("fuzz_seed").value(bool, false), .{ .int = 1 } },
+            &.{ .{ .bytes = fuzz_spawn_line }, .{ .bytes = "w2" }, @import("fuzz_seed").value(bool, true), .{ .int = 5 } },
+            &.{ .{ .bytes = "{\"agent\":\"Bad Name\",\"fingerprint\":\"ab\",\"by\":7}" }, .{ .bytes = "" }, @import("fuzz_seed").value(bool, false), .{ .int = 4 } },
+        }) ++ fuzz_child_fact_seeds ++ @import("fuzz_corpus").subagent_child_data.*),
     });
 }
 
-test "every saved input of the subagent_finish_data fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_finish_data);
+/// Inputs with no raw bytes whose facts (`fuzzChildFacts`) are not the least
+/// values, so the replay checks each decoder on a fact other than its
+/// default: a named child whose failed work, started by its own child,
+/// replaces another and owes a report every turn; a one-off that owes none
+/// and names no report rule; and a lost work that continues one whose id
+/// JSON escapes.
+const fuzz_child_fact_seeds = seeds: {
+    const seed = @import("fuzz_seed");
+    const no_bytes = [_]seed.Read{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "" }, seed.value(bool, false), .{ .int = 0 } };
+    break :seeds [_][]const u8{
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "reviewer" }, .{ .int = 1 }, .{ .int = 2 }, .{ .bytes = "w1" }, .{ .int = 1 }, seed.value(bool, true), seed.value(usize, 3), .{ .bytes = "boom" }, seed.value(bool, true), seed.value(bool, false), .{ .int = 1 } })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, .{ .int = 3 }, .{ .int = 0 }, .{ .bytes = "" }, .{ .int = 3 }, seed.value(bool, false), .{ .bytes = "" }, seed.value(bool, false), seed.value(bool, false), .{ .int = 0 } })),
+        seed.encode(&(no_bytes ++ [_]seed.Read{ .{ .bytes = "" }, .{ .int = 0 }, .{ .int = 1 }, .{ .bytes = "\x1d" }, .{ .int = 2 }, seed.value(bool, true), seed.value(usize, 0), .{ .bytes = "" }, seed.value(bool, true), seed.value(bool, false), .{ .int = 4 } })),
+    };
+};
+
+test "every saved input of the subagent_child_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_child_data, fuzz_child_data_bytes);
+}
+
+test "every fact seed of the subagent_child_data fuzz target is read to its last byte" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzChildData, &fuzz_child_fact_seeds);
 }
 
 test "a finish that owes a report saves who started its work and why it was cancelled" {
@@ -1520,6 +1770,25 @@ test "forkCopy returns OutOfMemory instead of dropping failure when finish_data 
     var buf: [512]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     try std.testing.expectError(error.OutOfMemory, forkCopy(fba.allocator(), entry));
+}
+
+test "a fork's copy keeps the failure its source's reports read, beside a field this fx cannot read" {
+    // The fuzz target found it: forkCopy read the failure as part of all of
+    // FinishData, so a field it could not read, such as an `unrun` past
+    // usize, dropped the failure that `finishFailure` reads for a report.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var entry: session_adapter.Child = .{ .id = @constCast("kid"), .work_id = @constCast("w1"), .open = false, .outcome = .failed, .spawn_data = null, .finish_data = null, .seq = 9 };
+    for ([_][]const u8{
+        "{\"failure\":\"boom\",\"unrun\":18446744073709551616}",
+        "{\"failure\":\"boom\",\"by\":7,\"report\":true}",
+        "{\"failure\":\"boom\",\"closed\":\"yes\"}",
+    }) |data| {
+        entry.finish_data = @constCast(data);
+        try std.testing.expectEqualStrings("boom", finishFailure(entry.finish_data).?.view());
+        const copy = try forkCopy(arena_state.allocator(), entry);
+        try std.testing.expectEqualStrings("{\"failure\":\"boom\",\"report\":false}", copy.finish_data.?);
+    }
 }
 
 test "forkCopy keeps empty FinishData for malformed finish_data JSON" {
@@ -1802,6 +2071,23 @@ test "a spawn line names the work it replaces, and only that work" {
     try std.testing.expect(!spawnReplaces("not json", "work-1"));
 }
 
+test "a spawn line names the work it replaces when the work's id is text JSON escapes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fingerprint: [64]u8 = @splat('0');
+    // A control byte, quotes and a backslash, and an id of quotes as long as
+    // a line the session keeps holds.
+    const quotes: [1900]u8 = @splat('"');
+    for ([_][]const u8{ "\x1d", "a\"b\\c", &quotes }) |id| {
+        const work: ActiveWork = .{ .id = @constCast("w"), .message = @constCast(""), .created_at_ms = 0, .replaces = id };
+        const line = try spawnData(arena, "reviewer", &fingerprint, "main", .final, .user, null, null, work);
+        try std.testing.expect(line.len <= session_adapter.max_child_data_bytes);
+        try std.testing.expect(spawnReplaces(line, id));
+        try std.testing.expect(!spawnReplaces(line, "w"));
+    }
+}
+
 test "a work without the admission fields writes its spawn line as before" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1990,7 +2276,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .last_outcome = last_outcome,
         .last_failure = if (finish.failure) |text| types.ModelFailureDiagnostic.init(text) else null,
         .last_report_owed = finish.report orelse false,
-        .last_end = if (finish.report orelse false) endFactsOf(textOf(finish.by), textOf(finish.cause)) else .{},
+        .last_end = if (finish.report orelse false) finishEndFacts(entry.finish_data) else .{},
         .report_rule = if (textOf(spawn.report)) |name| std.meta.stringToEnum(reports.Rule, name) orelse .final else .final,
     };
 }
@@ -3654,8 +3940,7 @@ test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null 
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";
     // session_manager validates child_spawned.data as JSON on write, so broken
-    // JSON syntax cannot reach closedName; "{}" exercises invalid SpawnData
-    // decoding (missing required fields).
+    // JSON syntax cannot reach closedName; "{}" names no agent.
     try tp.parent.appendChildLines(&.{
         .{ .spawned = .{ .child = good_id, .work_id = "w1", .data = valid_spawn } },
         .{ .finished = .{ .child = good_id, .work_id = "w1", .outcome = .cancelled, .data = "{\"closed\":true}" } },
@@ -3673,6 +3958,30 @@ test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null 
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{ &tp.children, good_id });
 
     try std.testing.expectEqual(@as(?[]u8, null), try tp.children.closedName(std.testing.allocator, bad_id));
+}
+
+test "a closed child's name reads as the name it goes by, beside a field this fx cannot read" {
+    var tp: TestParent = undefined;
+    try tp.init(std.testing.allocator);
+    defer tp.deinit();
+    const fingerprint = "\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\"";
+    // The name it goes by, beside a fingerprint and a root request that are
+    // not what this fx reads; and a name that is no agent name, which a
+    // report would show raw.
+    const cases = [_]struct { id: []const u8, spawn: []const u8, name: ?[]const u8 }{
+        .{ .id = "1786460757753-kid1", .spawn = "{\"agent\":\"reviewer\",\"fingerprint\":7}", .name = "reviewer" },
+        .{ .id = "1786460757753-kid2", .spawn = "{\"agent\":\"reviewer\"," ++ fingerprint ++ ",\"root_user_messages\":[7]}", .name = "reviewer" },
+        .{ .id = "1786460757753-kid3", .spawn = "{\"agent\":\"a\\u001b[31m\"," ++ fingerprint ++ "}", .name = null },
+    };
+    for (cases) |case| try tp.parent.appendChildLines(&.{
+        .{ .spawned = .{ .child = case.id, .work_id = "w1", .data = case.spawn } },
+        .{ .finished = .{ .child = case.id, .work_id = "w1", .outcome = .ok, .data = "{\"closed\":true}" } },
+    });
+    for (cases) |case| {
+        const name = try tp.children.closedName(std.testing.allocator, case.id);
+        defer if (name) |text| std.testing.allocator.free(text);
+        try expectSameName(case.name, name);
+    }
 }
 
 test "FXC-2112: childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {

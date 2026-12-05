@@ -3220,6 +3220,8 @@ pub fn Runtime(comptime App: type) type {
             for (set) |entry| {
                 entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
                 entry.agent.managed_executions.shutdown();
             }
             for (set) |entry| {
@@ -3686,6 +3688,8 @@ pub fn Runtime(comptime App: type) type {
             // never lets go is closed but kept.
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 child.agent.managed_executions.shutdown();
             }
             for (app.child_agents.items) |child| _ = child.bound.waitReleased(releaseTimeoutMs());
@@ -3736,6 +3740,8 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
+                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
                 switch (mode) {
                     .cooperative => child.agent.managed_executions.shutdown(),
                     .force => child.agent.managed_executions.terminateForProcessExit(),
@@ -4425,6 +4431,8 @@ pub fn Runtime(comptime App: type) type {
         /// agent freed. Its session closes either way.
         pub fn dropHosted(app: *App, child: *ChildAgent) void {
             child.agent.worker.requestShutdown();
+            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             child.agent.managed_executions.shutdown();
             // A slot thread that never lets go leaves the agent allocated and
             // its worker whole, so it reads no freed memory, rather than
@@ -4806,14 +4814,21 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Stops `agent` and closes its session: its worker stops and is
-        /// joined, its finished turns are saved, and its session closes. It
-        /// frees nothing a slot thread may still read, so it also runs for an
-        /// agent whose slot thread has not let go.
+        /// joined, its cache warming stops, its finished turns are saved, and
+        /// its session closes. It frees nothing a slot thread may still read,
+        /// so it also runs for an agent whose slot thread has not let go.
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.worker.requestShutdown();
+            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| thread.join();
             agent.worker_thread = null;
+            // Only the agent's own worker arms the warmer, and it is joined, so
+            // no ping goes out for a closed agent, nor after fx frees the
+            // providers its pings use. A slot thread that has not let go reads
+            // the worker, never the warmer.
+            agent.session.closeCacheWarmer();
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };

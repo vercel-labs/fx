@@ -542,7 +542,7 @@ describe("Google provider (Gemini API key)", () => {
     expect(parsed.error).toBe("IncompleteStream");
   }, TIMEOUT);
 
-  test("--effort minimal on gemini-4-hydrogen sends low, the lowest level it lists, with no notice", async () => {
+  test("--effort minimal on gemini-4-hydrogen, which does not list it, is refused before any request", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Effort fallback answer."));
 
     const result = await runFx(
@@ -550,14 +550,10 @@ describe("Google provider (Gemini API key)", () => {
       { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
     );
 
-    expect(result.code).toBe(0);
-    expect(result.stdout).toContain("Effort fallback answer.");
-    expect(result.stderr).not.toContain("is not available for");
-    expect(f.requests).toHaveLength(1);
-    for (const req of f.allRequests) {
-      expect(req.body?.generation_config?.thinking_level).not.toBe("minimal");
-    }
-    expect(f.requests[0]!.body.generation_config?.thinking_level).toBe("low");
+    // fx would send the lowest listed level in its place, so it says so instead.
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`fx ask: Reasoning effort "minimal" is not available for model "${MODEL}" (available: `);
+    expect(f.requests).toHaveLength(0);
   }, TIMEOUT);
 
   test("auto-mode safety review asks gemini-3.8-flash with the skip thought step before the pending call", async () => {

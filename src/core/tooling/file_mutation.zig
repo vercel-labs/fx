@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const diff_mod = @import("../output/diff.zig");
@@ -1684,7 +1685,8 @@ fn matchFailureMessage(
         .file_lines => try notFoundMessage(alloc, content, old_string),
     };
     return switch (detail) {
-        .plain => try alloc.print(
+        .plain => try fmt_rt.allocPrint(
+            alloc,
             "edit_file failed: old_string is not unique (found {d} occurrences), provide more context",
             .{occurrence_count},
         ),

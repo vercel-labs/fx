@@ -26,7 +26,8 @@ pub const ActivityPaintInput = struct {
 
 pub const ActivityPaintStyle = enum {
     thinking,
-    /// `thinking`'s bullet and color with the bullet always shown.
+    /// `thinking`'s bullet, color, and blink with a still label, for a
+    /// status that is not the thinking row itself.
     live,
     tool_marker,
     neutral,

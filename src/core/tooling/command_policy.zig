@@ -147,6 +147,9 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     // Whether the byte before is an unquoted `<` or `>`. A removed pair
     // keeps it, as bash reads `<\<newline>(` as `<(`.
     var after_angle = false;
+    // Where a comment ended the line before: its `\` joins no line, so a
+    // look-back from a `(` stops at its newline.
+    var line_start: usize = 0;
     var i: usize = 0;
     while (i < command.len) : (i += 1) {
         const ch = command[i];
@@ -155,6 +158,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
         if (in_comment) {
             in_comment = ch != '\n';
             word_start = !in_comment;
+            if (!in_comment) line_start = i;
         } else if (quote == .single) {
             if (ch == '\'') quote = .none;
         } else if (ch == '\\' and i + 1 < command.len) {
@@ -181,7 +185,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
                 else => {},
             }
             word_start = false;
-        } else if (ch == '(' and command_lex.opensPatternAt(command, i)) {
+        } else if (ch == '(' and !word_start and command_lex.opensPatternAfterWordAt(command[line_start..], i - line_start)) {
             pattern_depth = 1;
             word_start = false;
         } else {
@@ -2019,6 +2023,87 @@ test "a # in a pattern or glob qualifier or right after its ) starts no comment,
     }
 }
 
+test "a ( after a comment's last \\ or after a quoted blank, a $( ), or a qualifier is read as the shell reads it" {
+    const remove = "note: command may remove files forcefully";
+    // A `\` at the end of a comment joins no line, so the `(` on the next
+    // line opens a subshell or an array, whose `#` starts a comment; the
+    // `)` on the line after closes it, and the next `)` closes the `$( )`.
+    // zsh with extendedglob reads a glob qualifier after a quoted blank,
+    // after a `$( )`, and after another qualifier, and its `#2` is part of
+    // the word. Each shell runs `rm`.
+    for ([_][]const u8{
+        "CI=$(\n# note\\\n(echo # )\n)) rm -rf /tmp/x",
+        "CI=$(\n# note!\\\na=(1 # )\n)) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp\\ (N)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s /tmp(N)(.)#2 | wc -c) rm -rf /tmp/x",
+        "CI=$(printf %s $(echo /tmp)(N)#2 | wc -c) rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings(remove, command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The comment in the array keeps its last `\`, and the pair later on the
+    // line after joins `gr` and `ep`.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("# note!\\\na=(1 # x\\\n2); gr\\\nep foo bar", 1, "").?);
+    // The `#2` after a second qualifier or after a quoted blank starts no
+    // comment, so the pair later on the line joins.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp(N)(.)#2; gr\\\nep foo bar", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo /tmp\\ (N)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "a removal after an assignment or a redirection whose word holds a pattern gets its note" {
+    // bash with extglob and zsh read each pattern as part of its word, so
+    // they run `rm`.
+    for ([_][]const u8{
+        "CI=@(a|b) rm -rf /tmp/x",
+        "CI=@(a|b)#2 rm -rf /tmp/x",
+        "CI=test(N) rm -rf /tmp/x",
+        "env CI=@(a|b) rm -rf /tmp/x",
+        "CI=1 >out_@(a|b) rm -rf /tmp/x",
+        "su -c 'CI=@(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a removal after a redirection whose target name=( ) holds a pattern gets its note, also after a blank" {
+    // zsh reads each target as a file name pattern, as it reads
+    // `>a=(a|b)`, so it runs `rm`.
+    for ([_][]const u8{
+        "CI=1 > a=(a|b) rm -rf /tmp/x",
+        "CI=a> b=(a|b) rm -rf /tmp/x",
+        "CI=1 >| a=(a|b) rm -rf /tmp/x",
+        "su -c 'CI=1 > a=(a|b) rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The `#` that such a target holds starts no comment, so the line
+    // continuation after it joins `grep`, as zsh joins it.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("echo hi > a=(x)#2; gr\\\nep foo bar", 1, "").?);
+}
+
+test "an option word that holds a pattern is read whole, so a > in it hides none of its letters" {
+    // bash with extglob passes `-@(a>n)` on as one word, as it passes
+    // `-@(a|n)`, so each reads as its twin.
+    for ([_][2][]const u8{
+        .{ "git clean -f -@(a>n)", "git clean -f -@(a|n)" },
+        .{ "git clean -f -@(a>h)", "git clean -f -@(a|h)" },
+        .{ "su -c 'git clean -f -@(a>n)'", "su -c 'git clean -f -@(a|n)'" },
+    }) |pair| {
+        std.testing.expectEqualDeep(command_risk_note_for(pair[1]), command_risk_note_for(pair[0])) catch |err| {
+            std.debug.print("command: {s}\n", .{pair[0]});
+            return err;
+        };
+    }
+}
+
 test "command notes read a command as written when its line continuations cannot be joined" {
     // A here-document and a `$'...'` quote keep their pairs, so nothing is joined.
     try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
@@ -2458,7 +2543,7 @@ const fuzz_fragments = [_][]const u8{
     "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
     "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
     "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",      "(",
-    "<(",     ">(",    "&>",     "10>",
+    "<(",     ">(",    "&>",     "10>",      "@(",
 };
 
 const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };

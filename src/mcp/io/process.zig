@@ -34,6 +34,36 @@ const everyone = struct {
     var exiting: std.atomic.Value(bool) = .init(false);
 };
 
+/// How the engine starts a server and the stop helper: the host hands in its
+/// own door, which fx's does, so its close can stop them; the default spawns
+/// direct, for the engine's lab. `release` is called once the exit watcher
+/// reaped the server, with the token its start returned.
+pub const Spawner = struct {
+    context: ?*anyopaque = null,
+    spawn: *const fn (context: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned = directSpawn,
+    release: *const fn (context: ?*anyopaque, token: Token) void = noRelease,
+    /// Starts a child that must outlive the program, as the stop helper does.
+    spawn_outliving: *const fn (context: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child = directOutliving,
+};
+
+/// What a host's start keeps for the child's release.
+pub const Token = [2]u64;
+
+pub const Spawned = struct {
+    child: std.process.Child,
+    token: Token = .{ 0, 0 },
+};
+
+fn directSpawn(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned {
+    return .{ .child = try std.process.spawn(io, options) };
+}
+
+fn noRelease(_: ?*anyopaque, _: Token) void {}
+
+fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+    return std.process.spawn(io, options);
+}
+
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
 /// starts. Their stdin closes when the program exits. Safe from any thread.
@@ -80,13 +110,14 @@ const helper = struct {
         \\for x in $g; do kill -s KILL -- "-$x"; done
     ;
 
-    /// Starts it, once, before the first server.
-    fn start(io: std.Io) void {
+    /// Starts it, once, before the first server. It outlives the program,
+    /// so the host's door does not list it.
+    fn start(io: std.Io, spawner: Spawner) void {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         if (started) return;
         started = true;
-        const child = std.process.spawn(io, .{
+        const child = spawner.spawn_outliving(spawner.context, io, .{
             .argv = &.{ "/bin/sh", "-c", script },
             .stdin = .pipe,
             .stdout = .ignore,
@@ -175,6 +206,8 @@ pub const Options = struct {
     /// be safe to call from another thread. Without one they are queued for
     /// `next`, and dropped when the queue is full.
     stderr: ?Sink = null,
+    /// How the server starts (`Spawner`); direct by default.
+    spawner: Spawner = .{},
 };
 
 pub const Sink = struct {
@@ -304,6 +337,9 @@ pub const Process = struct {
     pid_lock: std.Io.Mutex = .init,
     /// Set while the current process is unreaped.
     pid: ?std.posix.pid_t = null,
+    /// What the host's door returned for the current process, for its
+    /// release once it is reaped. Under `pid_lock`.
+    spawn_token: Token = .{ 0, 0 },
     stdin: ?*Stdin = null,
     /// The bytes behind the last `message` or `stderr` returned by `next`.
     held: ?[]u8 = null,
@@ -364,6 +400,7 @@ pub const Process = struct {
             std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
             var system: SystemWaiter = .{};
             reapKilledAndTell(p.io, pid, &system);
+            p.releaseSpawned();
             p.pid = null;
         }
         p.pid_lock.unlock(p.io);
@@ -529,9 +566,10 @@ pub const Process = struct {
 
     fn spawn(p: *Process, generation: core.Generation) SpawnError!void {
         std.debug.assert(p.stdin == null);
-        helper.start(p.io);
+        const spawner = p.options.spawner;
+        helper.start(p.io, spawner);
         const stdin = try p.gpa.create(Stdin);
-        const child = std.process.spawn(p.io, .{
+        const spawned = spawner.spawn(spawner.context, p.io, .{
             .argv = p.options.argv,
             .environ_map = p.options.environ_map,
             .cwd = if (p.options.cwd) |dir| .{ .path = dir } else .inherit,
@@ -544,9 +582,11 @@ pub const Process = struct {
             p.gpa.destroy(stdin);
             return err;
         };
+        const child = spawned.child;
         const pid = child.id.?;
         p.pid_lock.lockUncancelable(p.io);
         p.pid = pid;
+        p.spawn_token = spawned.token;
         p.pid_lock.unlock(p.io);
         // Before the exit watcher, which reaps it, starts.
         helper.tell(p.io, '+', pid);
@@ -580,12 +620,19 @@ pub const Process = struct {
         if (p.pid) |pid| {
             var system: SystemWaiter = .{};
             reapKilledAndTell(p.io, pid, &system);
+            p.releaseSpawned();
         }
         p.pid = null;
         p.pid_lock.unlock(p.io);
         p.closeStdin();
         if (stdout) |f| f.close(p.io);
         if (stderr) |f| f.close(p.io);
+    }
+
+    /// Tells the host's door the reaped server is gone. Under `pid_lock`.
+    fn releaseSpawned(p: *Process) void {
+        p.options.spawner.release(p.options.spawner.context, p.spawn_token);
+        p.spawn_token = .{ 0, 0 };
     }
 
     fn signal(p: *Process, which: core.Signal) void {
@@ -744,6 +791,7 @@ pub const Process = struct {
             if (gone) {
                 // Told while its id can't yet come round.
                 helper.tell(p.io, '-', pid);
+                p.releaseSpawned();
                 p.pid = null;
             }
             p.pid_lock.unlock(p.io);
@@ -1264,7 +1312,7 @@ test "a stop signals the server's whole process group, so its children stop too"
 
 test "the helper hears each server group that starts and each one that is reaped, in order" {
     // The test reads in place of the helper.
-    helper.start(testing.io);
+    helper.start(testing.io, .{});
     const ends = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer for (ends) |fd| {
         _ = std.c.close(fd);
@@ -1444,7 +1492,7 @@ fn startWithTaskLimit(limit: usize) !void {
 }
 
 test "a start whose tasks can't all run closes each of the server's pipes once" {
-    helper.start(testing.io);
+    helper.start(testing.io, .{});
     // One, two, then three tasks run: the stdout reader, then the stderr
     // reader, then the exit watcher can't start.
     for ([_]usize{ 1, 2, 3 }) |limit| {

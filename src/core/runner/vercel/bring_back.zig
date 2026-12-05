@@ -5,6 +5,7 @@
 //! imports only `vercel.zig`.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const api = @import("api.zig");
 const config_write = @import("../config_write.zig");
 const display_width = @import("../../shared/display_width.zig");
@@ -452,12 +453,12 @@ fn buildArgs(
         if (entry.baseline) |files| try baselines.put(arena, entry.stamp, try baselineMapOf(arena, files));
     }
     try args.append(arena, own_stamp);
-    try args.append(arena, try arena.print("{d}", .{ordered.len}));
-    try args.append(arena, try arena.print("{d}", .{spent.len}));
+    try args.append(arena, try fmt_rt.allocPrint(arena, "{d}", .{ordered.len}));
+    try args.append(arena, try fmt_rt.allocPrint(arena, "{d}", .{spent.len}));
     for (spent) |name| try args.append(arena, name);
     for (ordered) |entry| {
         const mark: []const u8 = if (entry.baseline != null) "b" else "n";
-        try args.append(arena, try arena.print("{s}{s}", .{ mark, entry.stamp }));
+        try args.append(arena, try fmt_rt.allocPrint(arena, "{s}{s}", .{ mark, entry.stamp }));
     }
 }
 

@@ -6,6 +6,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const close_latch = @import("../../core/shared/close_latch.zig");
 const open_job = @import("../../core/shared/open_job.zig");
 const tls_roots = @import("../../core/shared/tls_roots.zig");
+const http_decompress = @import("../../core/shared/http_decompress.zig");
 const test_markers = @import("../../core/shared/test_markers.zig");
 const url_policy = @import("url_policy.zig");
 
@@ -264,15 +265,15 @@ fn decodeContentEncoding(
 ) ![]u8 {
     const scratch_len: usize = switch (content_encoding) {
         .gzip, .deflate => std.compress.flate.max_window_len,
-        .zstd => std.compress.zstd.default_window_len + std.compress.zstd.block_size_max,
+        .zstd => http_decompress.zstd_decompress_buffer_bytes,
         .identity, .compress => unreachable,
     };
     const scratch = try alloc.alloc(u8, scratch_len);
     defer alloc.free(scratch);
 
     var encoded_reader: std.Io.Reader = .fixed(encoded);
-    var decompressor: std.http.Decompress = undefined;
-    const decoded_reader = std.http.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
+    var decompressor: http_decompress.Decompress = undefined;
+    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
     var decoded: std.ArrayList(u8) = .empty;
     errdefer decoded.deinit(alloc);
     const overflow_limit = std.math.add(usize, cap, 1) catch return error.BodyTooLarge;
