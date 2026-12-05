@@ -170,12 +170,9 @@ class CheckLibfxFolderTests(unittest.TestCase):
         self.assertIn(pair, err)
 
     def test_the_workspace_folder_s_allow_list_only_shrinks(self) -> None:
-        # One pair stays after L18c-2, for L18d; adding one changes this test.
-        self.assertLessEqual(len(check_libfx_folder.CLOSED_STILL_ALLOWED), 1)
-        for pair, removed_by in check_libfx_folder.CLOSED_STILL_ALLOWED.items():
-            self.assertEqual("L18d", removed_by, pair)
-            self.assertTrue(pair.startswith(check_libfx_folder.LIBFX), pair)
-            self.assertIn(f" -> {check_libfx_folder.CLOSED}", pair)
+        # L18d removed the last pair: no libfx file imports the workspace
+        # folder, and adding a pair changes this test.
+        self.assertLessEqual(len(check_libfx_folder.CLOSED_STILL_ALLOWED), 0)
 
     def test_a_product_import_of_fx_s_pack_after_a_test_block_fails(self) -> None:
         code, err, _ = self.run_check(
