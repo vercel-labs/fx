@@ -1774,9 +1774,7 @@ fn sendHistoryTurnAsUpdates(
         },
         .interrupted => |i| {
             try sendExecutionHistory(state, alloc, session_id, sources, i.execution);
-            if (i.assistant) |assistant| {
-                if (assistant.len > 0) try sendAgentHistoryChunk(state, alloc, session_id, assistant);
-            }
+            if (i.assistant) |assistant| try sendAgentHistoryChunk(state, alloc, session_id, assistant);
             try sendAgentHistoryChunk(
                 state,
                 alloc,
@@ -2149,6 +2147,7 @@ fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, sessio
 }
 
 fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
+    const chunk = acp_types.ChunkText.of(text) orelse return;
     var message_id: acp_types.MessageIdBuffer = undefined;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -2158,7 +2157,7 @@ fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_i
     try acp_types.writeAgentMessageChunk(
         &out.writer,
         acp_types.generateMessageId(&message_id),
-        text,
+        chunk,
     );
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
@@ -3300,6 +3299,36 @@ test "ACP load titles a read with the call from an earlier turn" {
     const captured = try readCaptured(&capture, alloc);
     defer alloc.free(captured);
     try std.testing.expect(std.mem.find(u8, captured, "Searching zig build test output for \\\"error:\\\"") != null);
+}
+
+test "the history replay sends no empty agent chunk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace, capture);
+    defer state.deinit();
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(arena);
+    // A turn that answered with no text of its own.
+    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+        .user = .{ .text = @constCast("list the files") },
+        .assistant = @constCast(""),
+    } });
+    // Every other replay sender passes the same function.
+    try sendAgentHistoryChunk(&state, arena, "session-1", "");
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, "\"sessionUpdate\":\"user_message_chunk\"") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "agent_message_chunk") == null);
 }
 
 test "ACP load maps one-off child denial to invalid params" {

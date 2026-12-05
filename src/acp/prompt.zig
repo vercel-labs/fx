@@ -743,12 +743,12 @@ const AcpContext = struct {
         };
         const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
         defer if (lead.len > 0) self.alloc.free(chunk);
-        // An empty chunk shows nothing, and a part that sends none has no
-        // text, so it leaves the text's end as it was.
-        if (chunk.len == 0) return;
+        // A part that sends no chunk has no text, so it leaves the text's
+        // end as it was.
+        const sent = acp_types.ChunkText.of(chunk) orelse return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeAgentMessageChunk(&out.writer, message_id, chunk);
+        try acp_types.writeAgentMessageChunk(&out.writer, message_id, sent);
         try self.sendUpdate(out.writer.buffered());
         self.text_end = self.text_end.after(chunk);
         if (content.len > 0) self.after_notice = part == .notice;
@@ -5486,9 +5486,10 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
 
 fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const text = acp_types.ChunkText.of(delta) orelse return;
     var update: std.Io.Writer.Allocating = .init(ctx.alloc);
     defer update.deinit();
-    try acp_types.writeAgentThoughtChunk(&update.writer, delta);
+    try acp_types.writeAgentThoughtChunk(&update.writer, text);
     try ctx.sendUpdate(update.written());
 }
 
@@ -5652,7 +5653,7 @@ fn pushInfoNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // ACP v1 Session Notices where the client shows them;
     // otherwise a message, as ACP allows.
     if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-        debug_trace.logf("hooks", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped info notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
     try pushSystemNotice(raw_ctx, text);
 }
@@ -5722,7 +5723,7 @@ const AcpInputResponse = struct {
     }
 };
 
-/// A question fx declined, said by the two paths `pushContextNotice` chooses between: an ACP v1 notice for a client that
+/// A question fx declined, said by the two paths `pushInfoNotice` chooses between: an ACP v1 notice for a client that
 /// advertised them, else an operational message. A repeat is not dropped, so each refused call is told.
 fn tellAcpMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
@@ -7322,6 +7323,27 @@ test "a hook notice is an ACP notice when the client set notices, and agent text
     try pushHookNotice(@ptrCast(&ctx), .warning, text);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+}
+
+test "no sender sends an empty agent chunk: live text, a notice, or reasoning" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+    try ctx.sendAgentText(ctx.assistantMessageId(), "");
+    try ctx.sendNoticeAsText(ctx.operationalMessageId(), "");
+    try pushReasoningDelta(@ptrCast(&ctx), "");
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+
+    try pushReasoningDelta(@ptrCast(&ctx), "thinking");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_thought_chunk\""));
 }
 
 test "a settings hook notice reaches an ACP client only when it set notices" {
