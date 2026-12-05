@@ -23,7 +23,7 @@ pub const Options = struct { action: Action, format: output.OutputFormat = .text
 pub fn parse(args: []const [:0]const u8) !Options {
     var action: ?Action = null;
     var format: output.OutputFormat = .text;
-    var parser: cli_flags.Parser = .init(&command_specs.slack_options, args);
+    var parser: cli_flags.Parser = .init(command_specs.packed_slack_options, args);
     while (parser.next() catch return error.InvalidSlackArguments) |item| switch (item) {
         .positional => |word| {
             if (action != null) return error.InvalidSlackArguments;

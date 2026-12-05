@@ -209,7 +209,7 @@ const SCENARIO_FOR_KEY: Record<string, ScenarioId> = {
   "EofReadLoop|reading|running|none|none|->|exited|running|none|closed=false|cancel=false": "eof_before_ask",
   "EofReadLoop|reading|decided_to_ask|permission|none|->|exited|decided_to_ask|none|closed=false|cancel=false": "eof_decide_to_insert",
   "EofReadLoop|reading|waiting|permission|open|->|exited|waiting|open|closed=false|cancel=false": "eof_while_waiting",
-  "BeginOutbound|eof_reaping|decided_to_ask|permission|none|->|eof_reaping|finished_cancelled|none|closed=true|cancel=true": "cancel_then_eof_decide_to_insert",
+  "EofReadLoop|reading|decided_to_ask|permission|none|->|exited|decided_to_ask|none|closed=false|cancel=true": "cancel_then_eof_decide_to_insert",
   "ClientAnswer|reading|waiting|permission|open|->|reading|waiting|answered|closed=false|cancel=false": "eof_after_finished_done",
   "BeginOutbound|reading|decided_to_ask|permission|none|->|reading|waiting|open|closed=false|cancel=false": "eof_after_finished_done",
   "CleanShutdown|reading|finished_done|none|none|->|eof_cancelling|finished_done|none|closed=false|cancel=false": "eof_after_finished_done",
@@ -234,10 +234,6 @@ const OUT_OF_REACH: Record<string, string> = {
   // and are pinned by `callHostTool` (`prompt.zig:923`), `flushJournal` (`prompt.zig:3335`), and `server.zig` unit tests.
   "BeginOutbound|close_reap|decided_to_ask|host_tool|none|->|close_reap|finished_cancelled|none|closed=false|cancel=true": "libfx host_tool only runs under libfx; pinned by callHostTool + server.zig unit tests",
   "BeginOutbound|close_reap|decided_to_ask|journal|none|->|close_reap|finished_cancelled|none|closed=false|cancel=true": "libfx journal only runs under libfx; pinned by flushJournal + server.zig unit tests",
-  "BeginOutbound|eof_cancelling|decided_to_ask|host_tool|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "libfx host_tool + single-thread readLine->closeOutboundOnEof gap",
-  "BeginOutbound|eof_cancelling|decided_to_ask|journal|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "libfx journal + single-thread readLine->closeOutboundOnEof gap",
-  "BeginOutbound|eof_reaping|decided_to_ask|host_tool|none|->|eof_reaping|finished_cancelled|none|closed=true|cancel=true": "libfx host_tool only runs under libfx; pinned by callHostTool + server.zig unit tests",
-  "BeginOutbound|eof_reaping|decided_to_ask|journal|none|->|eof_reaping|finished_cancelled|none|closed=true|cancel=true": "libfx journal only runs under libfx; pinned by flushJournal + server.zig unit tests",
   "BeginOutbound|reading|decided_to_ask|host_tool|none|->|reading|finished_cancelled|none|closed=false|cancel=true": "libfx host_tool only runs under libfx",
   "BeginOutbound|reading|decided_to_ask|host_tool|none|->|reading|waiting|open|closed=false|cancel=false": "libfx host_tool only runs under libfx",
   "BeginOutbound|reading|decided_to_ask|journal|none|->|reading|finished_cancelled|none|closed=false|cancel=true": "libfx journal only runs under libfx",
@@ -245,16 +241,16 @@ const OUT_OF_REACH: Record<string, string> = {
   "ClientAnswer|reading|waiting|host_tool|open|->|reading|waiting|answered|closed=false|cancel=false": "libfx host_tool only runs under libfx",
   "ClientAnswer|reading|waiting|journal|open|->|reading|waiting|answered|closed=false|cancel=false": "libfx journal only runs under libfx",
   "EofReadLoop|reading|decided_to_ask|host_tool|none|->|exited|decided_to_ask|none|closed=false|cancel=false": "libfx host_tool only runs under libfx",
-  "EofReadLoop|reading|decided_to_ask|host_tool|none|->|eof_cancelling|decided_to_ask|none|closed=false|cancel=true": "libfx host_tool only runs under libfx",
+  "EofReadLoop|reading|decided_to_ask|host_tool|none|->|exited|decided_to_ask|none|closed=false|cancel=true": "libfx host_tool only runs under libfx",
   "EofReadLoop|reading|decided_to_ask|journal|none|->|exited|decided_to_ask|none|closed=false|cancel=false": "libfx journal only runs under libfx",
-  "EofReadLoop|reading|decided_to_ask|journal|none|->|eof_cancelling|decided_to_ask|none|closed=false|cancel=true": "libfx journal only runs under libfx",
+  "EofReadLoop|reading|decided_to_ask|journal|none|->|exited|decided_to_ask|none|closed=false|cancel=true": "libfx journal only runs under libfx",
   "EofReadLoop|reading|waiting|host_tool|answered|->|exited|waiting|answered|closed=false|cancel=false": "libfx host_tool only runs under libfx",
-  "EofReadLoop|reading|waiting|host_tool|answered|->|eof_cancelling|waiting|answered|closed=false|cancel=true": "libfx host_tool only runs under libfx",
-  "EofReadLoop|reading|waiting|host_tool|cancelled|->|eof_cancelling|waiting|cancelled|closed=false|cancel=true": "libfx host_tool only runs under libfx",
+  "EofReadLoop|reading|waiting|host_tool|answered|->|exited|waiting|answered|closed=false|cancel=true": "libfx host_tool only runs under libfx",
+  "EofReadLoop|reading|waiting|host_tool|cancelled|->|exited|waiting|cancelled|closed=false|cancel=true": "libfx host_tool only runs under libfx",
   "EofReadLoop|reading|waiting|host_tool|open|->|exited|waiting|open|closed=false|cancel=false": "libfx host_tool only runs under libfx",
   "EofReadLoop|reading|waiting|journal|answered|->|exited|waiting|answered|closed=false|cancel=false": "libfx journal only runs under libfx",
-  "EofReadLoop|reading|waiting|journal|answered|->|eof_cancelling|waiting|answered|closed=false|cancel=true": "libfx journal only runs under libfx",
-  "EofReadLoop|reading|waiting|journal|cancelled|->|eof_cancelling|waiting|cancelled|closed=false|cancel=true": "libfx journal only runs under libfx",
+  "EofReadLoop|reading|waiting|journal|answered|->|exited|waiting|answered|closed=false|cancel=true": "libfx journal only runs under libfx",
+  "EofReadLoop|reading|waiting|journal|cancelled|->|exited|waiting|cancelled|closed=false|cancel=true": "libfx journal only runs under libfx",
   "EofReadLoop|reading|waiting|journal|open|->|exited|waiting|open|closed=false|cancel=false": "libfx journal only runs under libfx",
   "SessionCancel|reading|decided_to_ask|host_tool|none|->|reading|decided_to_ask|none|closed=false|cancel=true": "libfx host_tool only runs under libfx",
   "SessionCancel|reading|decided_to_ask|journal|none|->|reading|decided_to_ask|none|closed=false|cancel=true": "libfx journal only runs under libfx",
@@ -274,14 +270,12 @@ const OUT_OF_REACH: Record<string, string> = {
   "SessionCloseOrLoadStart|reading|waiting|journal|open|->|close_reap|waiting|cancelled|closed=false|cancel=true": "libfx journal only runs under libfx",
 
   // Transient single-thread / wakeup-window interleavings with no product seam (and no need for one):
-  "BeginOutbound|eof_cancelling|decided_to_ask|permission|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "two-instruction window between readLine EOF and closeOutboundOnEof on the main thread",
   "CleanShutdown|reading|finished_cancelled|none|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "session/cancel already finished the prompt before EOF arrived (covered by eof_after_finished_cancelled)",
-  "EofReadLoop|reading|decided_to_ask|permission|none|->|eof_cancelling|decided_to_ask|none|closed=false|cancel=true": "EOF arriving immediately after session/cancel while thread is still held",
   "EofReadLoop|reading|finished_cancelled|none|none|->|eof_cancelling|finished_cancelled|none|closed=false|cancel=true": "EOF arriving immediately after session/cancel on a finished turn",
-  "EofReadLoop|reading|running|none|none|->|eof_cancelling|running|none|closed=false|cancel=true": "EOF arriving immediately after session/cancel while running",
+  "EofReadLoop|reading|running|none|none|->|exited|running|none|closed=false|cancel=true": "the end of input after session/cancel while the turn runs: driven by cancel_mark.test.ts (a close by eof after the cancel)",
   "EofReadLoop|reading|waiting|permission|answered|->|exited|waiting|answered|closed=false|cancel=false": "transient window between handleClientResponse waking outbound_cond and awaitOutboundResponse returning",
-  "EofReadLoop|reading|waiting|permission|answered|->|eof_cancelling|waiting|answered|closed=false|cancel=true": "transient window after handleClientResponse + session/cancel before awaitOutboundResponse returns",
-  "EofReadLoop|reading|waiting|permission|cancelled|->|eof_cancelling|waiting|cancelled|closed=false|cancel=true": "transient window after session/cancel before awaitOutboundResponse returns",
+  "EofReadLoop|reading|waiting|permission|answered|->|exited|waiting|answered|closed=false|cancel=true": "transient window after handleClientResponse + session/cancel before awaitOutboundResponse returns",
+  "EofReadLoop|reading|waiting|permission|cancelled|->|exited|waiting|cancelled|closed=false|cancel=true": "transient window after session/cancel before awaitOutboundResponse returns",
   "SessionCancel|reading|finished_cancelled|none|none|->|reading|finished_cancelled|none|closed=false|cancel=false": "no-op session/cancel on an already finished turn (covered by acp.test.ts)",
   "SessionCancel|reading|finished_done|none|none|->|reading|finished_done|none|closed=false|cancel=false": "no-op session/cancel on an already finished turn (covered by acp.test.ts)",
   "SessionCancel|reading|idle|none|none|->|reading|idle|none|closed=false|cancel=false": "no-op session/cancel while idle (covered by acp.test.ts)",
@@ -384,15 +378,14 @@ async function runScenario(scenario: ScenarioId): Promise<void> {
         break;
       }
       case "cancel_then_eof_decide_to_insert": {
-        // A prompt the client cancelled ends cancelled at the end of input:
-        // fx reaps it, and it never asks (AcpEof.tla CancelledNeverLeftOpen).
+        // A prompt the client cancelled closes at the end of input with its
+        // cancel mark: fx ends at once, the prompt never asks, and no later
+        // start continues it (AcpEof.tla CancelledNeverLeftOpen, D108).
         acp.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sid, prompt: [{ type: "text", text: "ASK_FILE" }] } });
         await waitForFile(permissionReady);
         acp.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: { sessionId: sid } });
         await acp.waitLine((m) => m.id === 11);
         acp.endStdin();
-        await waitForFile(reapReady);
-        releaseNow();
         const exited = await acp.waitExit();
         expect(exited.code).toBe(0);
         expect(acp.stderr()).toBe("");

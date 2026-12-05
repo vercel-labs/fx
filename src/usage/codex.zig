@@ -6,6 +6,7 @@
 //! billed, so its usage is tokens, shares of usage and limit windows.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
@@ -259,7 +260,7 @@ pub fn breakdownPath(buf: []u8, first_day: i64) error{ NoSpaceLeft, YearOutOfRan
     const epoch: std.time.epoch.EpochDay = .{ .day = @intCast(@max(first_day, 0)) };
     const year_day = epoch.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{s}?start_date={d}-{d:0>2}-{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{s}?start_date={d}-{d:0>2}-{d:0>2}", .{
         breakdown_path,
         year_day.year,
         month_day.month.numeric(),

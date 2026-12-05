@@ -328,13 +328,13 @@ const LoginArgs = struct {
 };
 
 const LoginFlag = enum { api_key };
-const login_flag_ids = cli_flags.idTable(LoginFlag, &builtin_commands.login_options);
+const login_flag_ids = cli_flags.idTable(LoginFlag, builtin_commands.login_options);
 
 /// `fx login [<provider>] [--api-key]`, in either order.
 fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, ApiKeyNeedsVercelOrGoogle }!LoginArgs {
     var parsed: LoginArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.login_options, rest);
+    var parser: cli_flags.Parser = .init(builtin_commands.login_options, rest);
     while (parser.next() catch return error.InvalidLoginProviderArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLoginProviderArgs;
@@ -384,13 +384,13 @@ const LogoutArgs = struct {
 };
 
 const LogoutFlag = enum { disconnect };
-const logout_flag_ids = cli_flags.idTable(LogoutFlag, &builtin_commands.google_logout_options);
+const logout_flag_ids = cli_flags.idTable(LogoutFlag, builtin_commands.google_logout_options);
 
 /// `fx logout [<provider>] [--disconnect]`, in either order.
 fn parseLogoutArgs(rest: []const [:0]const u8) error{ InvalidLogoutArgs, DisconnectNeedsGoogle }!LogoutArgs {
     var parsed: LogoutArgs = .{};
     var provider_arg: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .init(&builtin_commands.google_logout_options, rest);
+    var parser: cli_flags.Parser = .init(builtin_commands.google_logout_options, rest);
     while (parser.next() catch return error.InvalidLogoutArgs) |item| switch (item) {
         .positional => |arg| {
             if (provider_arg != null) return error.InvalidLogoutArgs;
@@ -537,14 +537,14 @@ fn applyAgentFlag(
     alloc: Allocator,
     agent: *agent_run_flags.Overrides,
     flag: agent_run_flags.Flag,
-    docs: []const command_specs.OptionDoc,
+    docs: command_specs.PackedOptionList,
     match: cli_flags.Match,
     bad: *?BadAgentValue,
 ) !void {
     const value = match.value orelse "";
     agent.apply(alloc, flag, value) catch |err| switch (err) {
         error.InvalidAgentRunValue => {
-            bad.* = .{ .flag = cli_flags.flagName(docs[match.index]), .value = value };
+            bad.* = .{ .flag = cli_flags.flagName(docs.flag(match.index)), .value = value };
             return err;
         },
         else => |other| return other,
@@ -648,7 +648,7 @@ const LaunchFlag = enum {
     instances,
 };
 
-const launch_flag_ids = cli_flags.idTable(LaunchFlag, &builtin_commands.launch_options);
+const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
 
 /// Reads the global flags before a command or an interactive launch. When a
 /// flag repeats or conflicts, the last one wins. A malformed flag returns
@@ -687,8 +687,8 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
 
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
-        .before_command => .initPrefix(&builtin_commands.launch_options, args),
-        .around_prompt => .init(&builtin_commands.launch_options, args),
+        .before_command => .initPrefix(builtin_commands.launch_options, args),
+        .around_prompt => .init(builtin_commands.launch_options, args),
     };
     while (try parser.next()) |item| {
         // Prefix mode stops at positionals, so only the prompt mode sees one.
@@ -775,30 +775,30 @@ pub fn commandAfterGlobalLaunchArgs(args: []const [:0]const u8) ?[]const u8 {
 /// A flag after a first prompt, as in `fx "fix it" --jsno`, is past the
 /// launch prefix, so the whole line is checked as well.
 fn launchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
-    var parser: cli_flags.Parser = .initPrefix(&builtin_commands.launch_options, args);
+    var parser: cli_flags.Parser = .initPrefix(builtin_commands.launch_options, args);
     while (parser.next() catch return parser.failure) |_| {}
     // Flags may also follow a resume word and its target, as in `fx -c --model x`.
     const rest = args[parser.index..];
     if (rest.len > 0 and isResumeWord(rest[0])) {
-        return cli_flags.firstFailure(&builtin_commands.launch_options, rest[resumeHeadLen(rest, true)..]);
+        return cli_flags.firstFailure(builtin_commands.launch_options, rest[resumeHeadLen(rest, true)..]);
     }
-    return cli_flags.firstFailure(&builtin_commands.launch_options, args);
+    return cli_flags.firstFailure(builtin_commands.launch_options, args);
 }
 
 /// Every flag plain `fx` reads, so an unknown one can get a suggestion.
-const launch_suggestion_options = builtin_commands.launch_options ++ [_]command_specs.OptionDoc{
+const launch_suggestion_options = command_specs.packOptions(&(builtin_commands.launch_option_docs ++ [_]command_specs.OptionDoc{
     .{ .flag = "--help", .description = "" },
     .{ .flag = "--version", .description = "" },
     .{ .flag = "--continue", .description = "" },
     .{ .flag = "--resume", .description = "" },
-};
+}));
 
 /// The unknown flag that follows the launch flags in `args`, with the
 /// nearest flag `fx` knows. Slices borrow from `args`.
 fn unknownLaunchFlagFailure(args: []const [:0]const u8) ?cli_flags.Failure {
     const remaining = argsAfterGlobalLaunchArgs(args);
     if (remaining.len == 0) return null;
-    return cli_flags.firstFailure(&launch_suggestion_options, remaining[0..1]) orelse
+    return cli_flags.firstFailure(launch_suggestion_options, remaining[0..1]) orelse
         .{ .unknown = .{ .flag = remaining[0], .suggestion = null } };
 }
 
@@ -833,7 +833,7 @@ fn writeLaunchWordProblem(
         error.UnquotedPrompt => {
             // The shell split the prompt into words; show them quoted.
             try writer.writeAll("fx: put the prompt in quotes: fx \"");
-            var parser: cli_flags.Parser = .init(&builtin_commands.launch_options, args);
+            var parser: cli_flags.Parser = .init(builtin_commands.launch_options, args);
             var first = true;
             while (parser.next() catch null) |item| switch (item) {
                 .option => {},
@@ -861,7 +861,7 @@ fn printFlagPrompt(remaining: []const [:0]const u8) ?[]const u8 {
 }
 
 pub fn argsAfterGlobalLaunchArgs(args: []const [:0]const u8) []const [:0]const u8 {
-    var parser: cli_flags.Parser = .initPrefix(&builtin_commands.launch_options, args);
+    var parser: cli_flags.Parser = .initPrefix(builtin_commands.launch_options, args);
     while (parser.next() catch return &.{}) |_| {}
     return args[parser.index..];
 }
@@ -1185,13 +1185,16 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
     // taken for a mistyped command.
     var nearest: cli_flags.Nearest = .{ .word = word, .max_edits = if (word.len <= 4) 1 else 2 };
     for (command_catalog.specs) |spec| {
+        if (command_catalog.skipsKind(spec.kind)) continue;
         // `fx resume` is removed; its typos shouldn't point back to it.
         if (spec.kind == .@"resume") continue;
-        const names = [_][]const []const u8{ &.{spec.token}, spec.aliases };
-        for (names) |group| for (group) |name| {
+        const token = spec.token.slice(command_catalog.blob);
+        if (token.len > 0 and token[0] != '-') nearest.offer(token);
+        var aliases: command_specs.PackedWordIter = .{ .bytes = spec.aliases.slice(command_catalog.blob) };
+        while (aliases.next()) |name| {
             if (name.len == 0 or name[0] == '-') continue;
             nearest.offer(name);
-        };
+        }
     }
     return nearest.best;
 }
@@ -1242,11 +1245,11 @@ const OwnOutput = struct {
     fn commandError(self: *const OwnOutput, err: anyerror) anyerror {
         if (err != error.WriteFailed and err != error.BrokenPipe) return err;
         if (self.reader_gone.load(.acquire)) {
-            debug_trace.logf("core", "command output reader went away err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "command output reader went away err={t}", .{err});
             return error.OutputReaderGone;
         }
         if (err != error.WriteFailed or !self.failed.load(.acquire)) return err;
-        debug_trace.logf("core", "command output write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command output write failed err={t}", .{err});
         return error.OutputWriteFailed;
     }
 };
@@ -2357,8 +2360,8 @@ fn runNonInteractiveWithDeps(
                     .failure => |failure| {
                         debug_trace.logf(
                             "auth",
-                            "logout credential preference clear failed err={s}",
-                            .{@errorName(failure.err)},
+                            "logout credential preference clear failed err={t}",
+                            .{failure.err},
                         );
                         try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
                         return .handled_failure;
@@ -2451,7 +2454,7 @@ fn runNonInteractiveWithDeps(
                 defer attempt.deinit(alloc);
                 switch (attempt) {
                     .failure => |failure| {
-                        debug_trace.logf("config", "teams credential source save failed err={s}", .{@errorName(failure.err)});
+                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
                         try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
                         return .handled_failure;
                     },
@@ -3061,7 +3064,7 @@ fn runNonInteractiveWithDeps(
             }
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            try completion.writeScript(alloc, &out.writer, shell.?, cfg.command_catalog, &builtin_commands.launch_options);
+            try completion.writeScript(alloc, &out.writer, shell.?, cfg.command_catalog, builtin_commands.launch_options);
             try writeStdout(deps, out.written());
             return .handled_success;
         },
@@ -4333,22 +4336,22 @@ fn writeUsageOrJsonError(
 /// The options a command's parser reads through `cli_flags`, so a usage
 /// error can say which flag was wrong. Commands with their own parser are
 /// absent.
-fn parsedOptions(kind: TopLevelKind) ?[]const command_specs.OptionDoc {
+fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
     return switch (kind) {
-        .status, .models, .permissions, .credits => &builtin_commands.json_only_options,
-        .doctor => &builtin_commands.doctor_options,
-        .slack => &command_specs.slack_options,
-        .sessions => &builtin_commands.sessions_options,
-        .login => &builtin_commands.login_options,
-        .logout => &builtin_commands.google_logout_options,
-        .usage => &builtin_commands.usage_options,
-        .upgrade => &builtin_commands.upgrade_options,
-        .workspace => &builtin_commands.workspace_options,
-        .hook => &builtin_commands.hook_parse_options,
-        .config => &builtin_commands.config_parse_options,
-        .session => &builtin_commands.session_options,
-        .acp => &builtin_commands.acp_options,
-        .pr, .issue => &builtin_commands.pr_options,
+        .status, .models, .permissions, .credits => builtin_commands.json_only_options,
+        .doctor => builtin_commands.doctor_options,
+        .slack => command_specs.packed_slack_options,
+        .sessions => builtin_commands.sessions_options,
+        .login => builtin_commands.login_options,
+        .logout => builtin_commands.google_logout_options,
+        .usage => builtin_commands.usage_options,
+        .upgrade => builtin_commands.upgrade_options,
+        .workspace => builtin_commands.workspace_options,
+        .hook => builtin_commands.hook_parse_options,
+        .config => builtin_commands.config_parse_options,
+        .session => builtin_commands.session_options,
+        .acp => builtin_commands.acp_options,
+        .pr, .issue => builtin_commands.pr_options,
         else => null,
     };
 }
@@ -4817,11 +4820,11 @@ fn writeLivePagingError(
 }
 
 const SessionConvertFlag = enum { json };
-const session_convert_flag_ids = cli_flags.idTable(SessionConvertFlag, &builtin_commands.sessions_convert_options);
+const session_convert_flag_ids = cli_flags.idTable(SessionConvertFlag, builtin_commands.sessions_convert_options);
 
 fn parseSessionConvertArgs(args: []const [:0]const u8) !output_contracts.OutputFormat {
     var format: output_contracts.OutputFormat = .text;
-    var parser: cli_flags.Parser = .init(&builtin_commands.sessions_convert_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.sessions_convert_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => |match| switch (session_convert_flag_ids[match.index].?) {
@@ -5598,18 +5601,18 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
 }
 
 const AcpFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, log_file };
-const acp_flag_ids = cli_flags.idTable(AcpFlag, &builtin_commands.acp_options);
+const acp_flag_ids = cli_flags.idTable(AcpFlag, builtin_commands.acp_options);
 
 fn parseAcpArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !AcpOptions {
     var opts = AcpOptions{};
     errdefer opts.deinit(alloc);
-    var parser: cli_flags.Parser = .init(&builtin_commands.acp_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.acp_options, args);
     while (parser.next() catch return error.InvalidAcpArgs) |item| switch (item) {
         .positional => return error.InvalidAcpArgs,
         .option => |match| {
             const id = acp_flag_ids[match.index].?;
             if (agent_run_flags.fromId(id)) |flag| {
-                try applyAgentFlag(alloc, &opts.agent, flag, &builtin_commands.acp_options, match, bad);
+                try applyAgentFlag(alloc, &opts.agent, flag, builtin_commands.acp_options, match, bad);
                 continue;
             }
             switch (id) {
@@ -5843,7 +5846,7 @@ fn modelsListArgs(rest: []const [:0]const u8) []const [:0]const u8 {
 
 fn parseLocalSurfaceArgs(args: []const [:0]const u8) !LocalSurfaceOptions {
     var options = LocalSurfaceOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.json_only_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.json_only_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => options.format = .json,
@@ -5857,11 +5860,11 @@ const DoctorOptions = struct {
     deep: bool = false,
 };
 const DoctorFlag = enum { json, fix, deep };
-const doctor_flag_ids = cli_flags.idTable(DoctorFlag, &builtin_commands.doctor_options);
+const doctor_flag_ids = cli_flags.idTable(DoctorFlag, builtin_commands.doctor_options);
 
 fn parseDoctorArgs(args: []const [:0]const u8) !DoctorOptions {
     var options = DoctorOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.doctor_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.doctor_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => |match| switch (doctor_flag_ids[match.index].?) {
@@ -6303,13 +6306,13 @@ fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts
 }
 
 const UpgradeFlag = enum { channel, json };
-const upgrade_flag_ids = cli_flags.idTable(UpgradeFlag, &builtin_commands.upgrade_options);
+const upgrade_flag_ids = cli_flags.idTable(UpgradeFlag, builtin_commands.upgrade_options);
 
 /// On a `--channel` value that names no channel, sets `rejected_channel` to it,
 /// borrowed from `args`.
 fn parseUpgradeArgs(args: []const [:0]const u8, rejected_channel: *?[]const u8) !UpgradeOptions {
     var options = UpgradeOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.upgrade_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.upgrade_options, args);
     while (parser.next() catch return error.InvalidUpgradeArgs) |item| switch (item) {
         .positional => return error.InvalidUpgradeArgs,
         .option => |match| switch (upgrade_flag_ids[match.index].?) {
@@ -6337,7 +6340,7 @@ fn channelSavedLine(
 }
 
 const SessionListFlag = enum { live, all, limit, cursor, json };
-const session_list_flag_ids = cli_flags.idTable(SessionListFlag, &builtin_commands.sessions_options);
+const session_list_flag_ids = cli_flags.idTable(SessionListFlag, builtin_commands.sessions_options);
 
 /// The `sessions` arguments that name the list action. `fx sessions` lists by
 /// default, and `fx sessions ls` names the same action.
@@ -6348,7 +6351,7 @@ fn sessionListArgs(rest: []const [:0]const u8) []const [:0]const u8 {
 
 fn parseSessionListArgs(args: []const [:0]const u8) !SessionListOptions {
     var options = SessionListOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.sessions_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.sessions_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
         .positional => return error.InvalidLocalSurfaceArgs,
         .option => |match| switch (session_list_flag_ids[match.index].?) {
@@ -6396,11 +6399,11 @@ test "fx sessions --live reads through the shared parser and names the paging fl
 }
 
 const UsageFlag = enum { period, json };
-const usage_flag_ids = cli_flags.idTable(UsageFlag, &builtin_commands.usage_options);
+const usage_flag_ids = cli_flags.idTable(UsageFlag, builtin_commands.usage_options);
 
 fn parseUsageArgs(args: []const [:0]const u8) !UsageOptions {
     var options = UsageOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.usage_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.usage_options, args);
     while (parser.next() catch return error.InvalidUsageArgs) |item| switch (item) {
         .positional => return error.InvalidUsageArgs,
         .option => |match| switch (usage_flag_ids[match.index].?) {
@@ -6457,7 +6460,7 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
     var positional: [2][]const u8 = undefined;
     var positional_len: usize = 0;
     var options = WorkspaceOptions{};
-    var parser: cli_flags.Parser = .init(&builtin_commands.workspace_options, args);
+    var parser: cli_flags.Parser = .init(builtin_commands.workspace_options, args);
     while (parser.next() catch return error.InvalidWorkspaceArgs) |item| switch (item) {
         // `--json` is the only flag.
         .option => options.format = .json,
@@ -6492,7 +6495,7 @@ fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
 }
 
 const SessionFlag = enum { id, tail, json };
-const session_flag_ids = cli_flags.idTable(SessionFlag, &builtin_commands.session_options);
+const session_flag_ids = cli_flags.idTable(SessionFlag, builtin_commands.session_options);
 
 /// The most turns `fx session --tail` takes, as its placeholder says.
 const session_tail_max = 1000;
@@ -6514,7 +6517,7 @@ fn parseSessionTargetArgs(args: []const [:0]const u8) error{InvalidSessionArgs}!
     var parsed: SessionTargetArgs = .{};
     var positional: ?[]const u8 = null;
     var id_flag: ?[]const u8 = null;
-    var parser: cli_flags.Parser = .initDashOperands(&builtin_commands.session_options, args);
+    var parser: cli_flags.Parser = .initDashOperands(builtin_commands.session_options, args);
     while (parser.next() catch return error.InvalidSessionArgs) |item| switch (item) {
         .positional => |arg| {
             if (positional != null) return error.InvalidSessionArgs;
@@ -6662,18 +6665,18 @@ fn removedSpellingHint(err: anyerror) ?[]const u8 {
 
 const WorkflowFlag = enum { permission_mode, ask, auto, full_access, yolo, provider, model, effort, fast, no_fast, ultrafast, no_ultrafast, provider_order, provider_strict, no_provider_strict, create };
 // `fx issue` documents the same flags as `fx pr`.
-const workflow_flag_ids = cli_flags.idTable(WorkflowFlag, &builtin_commands.pr_options);
+const workflow_flag_ids = cli_flags.idTable(WorkflowFlag, builtin_commands.pr_options);
 
 /// Reads `--auto` and `--create`, then joins the rest into the context.
 fn parseWorkflowArgs(alloc: Allocator, args: []const [:0]const u8, bad: *?BadAgentValue) !WorkflowOptions {
     var opts: WorkflowOptions = .{};
     errdefer opts.agent.deinit(alloc);
-    var parser: cli_flags.Parser = .initPrefix(&builtin_commands.pr_options, args);
+    var parser: cli_flags.Parser = .initPrefix(builtin_commands.pr_options, args);
     // Prefix mode stops at positionals, so every item is an option.
     while (parser.next() catch return error.InvalidWorkflowArgs) |item| {
         const id = workflow_flag_ids[item.option.index].?;
         if (agent_run_flags.fromId(id)) |flag| {
-            try applyAgentFlag(alloc, &opts.agent, flag, &builtin_commands.pr_options, item.option, bad);
+            try applyAgentFlag(alloc, &opts.agent, flag, builtin_commands.pr_options, item.option, bad);
             continue;
         }
         switch (id) {
@@ -8572,12 +8575,12 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
             .{ .kind = .help, .usage = "guide" },
         } },
     };
-    const command_catalog = CommandCatalog{
+    const command_catalog = CommandCatalog.fromSpec(.{
         .specs = &specs,
         .description = "Injected command catalog.",
         .interactive_hint = "Injected interactive hint.",
         .help_groups = &help_groups,
-    };
+    });
 
     try std.testing.expectEqual(Command.help, parse(command_catalog, &.{@constCast("-?")}));
     switch (parse(command_catalog, &.{@constCast("start")})) {
@@ -8987,7 +8990,7 @@ test "with experimental.mods off, mod and mods are unknown words to parsing, hel
     for ([_]completion.Shell{ .bash, .zsh, .fish }) |shell| {
         var script: std.Io.Writer.Allocating = .init(alloc);
         defer script.deinit();
-        try completion.writeScript(alloc, &script.writer, shell, dark, &builtin_commands.launch_options);
+        try completion.writeScript(alloc, &script.writer, shell, dark, builtin_commands.launch_options);
         try std.testing.expect(std.mem.find(u8, script.written(), "mcp") != null);
         try std.testing.expect(std.mem.find(u8, script.written(), "mods") == null);
     }

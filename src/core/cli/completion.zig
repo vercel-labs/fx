@@ -18,7 +18,8 @@ const settings_keys = @import("../config/settings_keys.zig");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const OptionDoc = command_specs.OptionDoc;
-const SubcommandDoc = command_specs.SubcommandDoc;
+const PackedOptionList = command_specs.PackedOptionList;
+const PackedSubcommand = command_specs.PackedSubcommand;
 
 pub const Shell = enum { bash, zsh, fish };
 
@@ -121,13 +122,25 @@ fn placeholderValues(arena: Allocator, usage: []const u8) ![]const []const u8 {
     return list.items;
 }
 
-fn addOptions(model: *Model, arena: Allocator, target: *Node, options: []const OptionDoc) !void {
-    for (options) |doc| {
-        if (doc.replacement != null or doc.hidden) continue;
-        const name = cli_flags.flagName(doc);
+fn packedOptionValues(arena: Allocator, options: PackedOptionList, index: usize) ![]const []const u8 {
+    const packed_values = options.valuesBytes(index);
+    if (packed_values.len > 0) {
+        var list: std.ArrayList([]const u8) = .empty;
+        var iter: command_specs.PackedWordIter = .{ .bytes = packed_values };
+        while (iter.next()) |word| try list.append(arena, word);
+        return list.items;
+    }
+    return placeholderValues(arena, options.flag(index));
+}
+
+fn addOptions(model: *Model, arena: Allocator, target: *Node, options: PackedOptionList) !void {
+    for (0..options.len()) |index| {
+        if (options.replacement(index) != null or options.hidden(index)) continue;
+        const flag = options.flag(index);
+        const name = cli_flags.flagName(flag);
         if (!std.mem.startsWith(u8, name, "-") or std.mem.eql(u8, name, "--")) continue;
-        try addEntry(arena, &target.flags, .{ .name = name, .description = doc.description });
-        try model.noteFlag(arena, name, cli_flags.takesValue(doc), try fixedValues(arena, doc));
+        try addEntry(arena, &target.flags, .{ .name = name, .description = options.description(index) });
+        try model.noteFlag(arena, name, cli_flags.takesValue(flag), try packedOptionValues(arena, options, index));
     }
 }
 
@@ -135,19 +148,25 @@ const help_flag: Entry = .{ .name = "--help", .description = "Show help for this
 
 /// A word offers only the flags it declares, plus `--help`: a parent's flags
 /// may not apply, as `--api-key` doesn't after `fx login codex`.
-fn addSubcommands(model: *Model, arena: Allocator, parent_path: []const u8, subcommands: []const SubcommandDoc) !void {
+fn addSubcommands(
+    model: *Model,
+    arena: Allocator,
+    registry: command_specs.TopLevelRegistry,
+    parent_path: []const u8,
+    subcommands: []const PackedSubcommand,
+) !void {
     for (subcommands) |sub| {
-        const name = sub.name();
+        const name = sub.name(registry.blob);
         {
             const parent = try model.node(arena, parent_path);
-            try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description });
+            try addEntry(arena, &parent.words, .{ .name = name, .description = sub.description.slice(registry.blob) });
         }
         const path = try arena.print("{s} {s}", .{ parent_path, name });
         const child = try model.node(arena, path);
-        try addOptions(model, arena, child, sub.options);
+        try addOptions(model, arena, child, registry.subcommandOptions(sub));
         try addEntry(arena, &child.flags, help_flag);
-        if (sub.takesSettingKey()) child.keys = if (sub.settable_key) .settable else .all;
-        try addSubcommands(model, arena, path, sub.subcommands);
+        if (sub.takesSettingKey(registry.blob)) child.keys = if (sub.settable_key) .settable else .all;
+        try addSubcommands(model, arena, registry, path, registry.subcommandChildren(sub));
     }
 }
 
@@ -156,11 +175,13 @@ fn addSubcommands(model: *Model, arena: Allocator, parent_path: []const u8, subc
 /// The placeholder after the last spelling belongs to every spelling, so `-r`
 /// takes a value too. Only long spellings are offered; a short one is still
 /// read, so the value after it is skipped and completed.
-fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, flag: command_specs.TopLevelFlag, values_by_flag: []const ValueList) !void {
-    const takes_value = std.mem.findScalarLast(u8, flag.usage, ' ') != null and
-        std.mem.findAny(u8, flag.usage, "<[") != null;
-    var values = try placeholderValues(arena, flag.usage);
-    var parts = std.mem.splitSequence(u8, flag.usage, ", ");
+fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, blob: []const u8, flag: command_specs.PackedFlag, values_by_flag: []const ValueList) !void {
+    const usage = flag.usage.slice(blob);
+    const description = flag.description.slice(blob);
+    const takes_value = std.mem.findScalarLast(u8, usage, ' ') != null and
+        std.mem.findAny(u8, usage, "<[") != null;
+    var values = try placeholderValues(arena, usage);
+    var parts = std.mem.splitSequence(u8, usage, ", ");
     while (parts.next()) |part| {
         const end = std.mem.findScalar(u8, part, ' ') orelse part.len;
         const name = part[0..end];
@@ -169,26 +190,27 @@ fn addTopLevelFlag(model: *Model, arena: Allocator, root: *Node, flag: command_s
             if (values.len == 0 and std.mem.eql(u8, entry.flag, name)) values = entry.values;
         }
         if (std.mem.startsWith(u8, name, "--")) {
-            try addEntry(arena, &root.flags, .{ .name = name, .description = flag.description });
+            try addEntry(arena, &root.flags, .{ .name = name, .description = description });
         }
         try model.noteFlag(arena, name, takes_value, values);
     }
 }
 
-fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch_options: []const OptionDoc) !Model {
+fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch_options: PackedOptionList) !Model {
     var model: Model = .{};
     _ = try model.node(arena, "");
 
     for (registry.specs) |spec| {
-        if (spec.hidden_from_top_level_help) continue;
+        if (registry.skipsKind(spec.kind) or spec.hidden_from_top_level_help) continue;
+        const token = spec.token.slice(registry.blob);
         {
             const root = try model.node(arena, "");
-            try addEntry(arena, &root.words, .{ .name = spec.token, .description = spec.summary });
+            try addEntry(arena, &root.words, .{ .name = token, .description = spec.summary.slice(registry.blob) });
         }
-        const command = try model.node(arena, spec.token);
-        try addOptions(&model, arena, command, spec.options);
+        const command = try model.node(arena, token);
+        try addOptions(&model, arena, command, registry.specOptions(spec));
         try addEntry(arena, &command.flags, help_flag);
-        try addSubcommands(&model, arena, spec.token, spec.subcommands);
+        try addSubcommands(&model, arena, registry, token, registry.specSubcommands(spec));
     }
 
     // The launch flags' values, such as `--permission-mode`'s, also complete
@@ -197,7 +219,7 @@ fn buildModel(arena: Allocator, registry: command_specs.TopLevelRegistry, launch
     var scratch: Node = .{ .path = "" };
     try addOptions(&launch_model, arena, &scratch, launch_options);
     const root = try model.node(arena, "");
-    for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, flag, launch_model.values.items);
+    for (registry.flags) |flag| try addTopLevelFlag(&model, arena, root, registry.blob, flag, launch_model.values.items);
 
     for (settings_keys.keys) |key| {
         // Old names, maps, a key fx refuses, and `$schema`, which is for
@@ -220,7 +242,7 @@ pub fn writeScript(
     writer: *Writer,
     shell: Shell,
     registry: command_specs.TopLevelRegistry,
-    launch_options: []const OptionDoc,
+    launch_options: PackedOptionList,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -781,14 +803,14 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
             .{ .usage = "trust", .description = "", .subcommands = &.{.{ .usage = "reset", .description = "Forget" }} },
         },
     }};
-    const registry: command_specs.TopLevelRegistry = .{
+    const registry = command_specs.TopLevelRegistry.fromSpec(.{
         .specs = &specs,
         .description = "",
         .interactive_hint = "",
         .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
-    };
-    const launch = [_]OptionDoc{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }};
-    const model = try buildModel(arena, registry, &launch);
+    });
+    const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
+    const model = try buildModel(arena, registry, launch);
 
     var get: ?Node = null;
     var reset: ?Node = null;

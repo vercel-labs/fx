@@ -144,6 +144,7 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "credential", .reason = "sign-in; each turn takes the host's current sign-in" },
     .{ .field = "deferred_credential", .reason = "sign-in the terminal resolves after its first frame" },
     .{ .field = "credential_load_failure", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "credential_read", .reason = "what the startup sign-in read was for, not a setting" },
     .{ .field = "auth_mode", .reason = "how the host signs in" },
     .{ .field = "credential_source_preference", .reason = "which sign-in the host prefers" },
     .{ .field = "credential_onboarding_skipped", .reason = "sign-in onboarding state" },

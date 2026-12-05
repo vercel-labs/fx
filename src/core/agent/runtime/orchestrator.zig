@@ -29,6 +29,8 @@ const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
+const hold_marker = @import("../../shared/hold_marker.zig");
+const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
 const runtime_profile = @import("../../hosts/runtime_profile.zig");
@@ -7553,6 +7555,7 @@ fn persistCancelledTurn(
         clearRecoveryCheckpoint(deps, "cancel");
         return;
     }
+    holdBeforeCancelEnd();
     runtime_interruption.persistCancelledTurnOnce(
         deps,
         finalization,
@@ -7576,6 +7579,22 @@ fn persistCancelledTurn(
         );
         return err;
     };
+}
+
+/// Test-only, from the environment: with `FX_TEST_CANCEL_END_HELD` and
+/// `FX_TEST_CANCEL_END_RELEASE` set, a cancelled turn writes the held marker
+/// before it saves its own end and waits until the release file exists, for
+/// at most a minute. A test then ends fx after the turn's cancel mark and
+/// before its end (`tests/tla/drivers/acp_eof/cancel_mark.test.ts`). libfx
+/// and the unit tests leave it out, and a build without the controls reads
+/// one variable.
+fn holdBeforeCancelEnd() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const held = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_HELD") orelse return;
+    const release = io_mod.getenvAbsolutePath("FX_TEST_CANCEL_END_RELEASE") orelse return;
+    hold_marker.write(held, "cancel_end_held") catch return;
+    const deadline = io_mod.milliTimestamp() + 60 * std.time.ms_per_s;
+    while (!test_markers.pathExists(release) and io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
 }
 
 fn prepareExternalFailureDiagnostic(
@@ -16955,4 +16974,73 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
     try std.testing.expectEqual(@as(usize, 2), probe.seen_kinds.items.len);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.command_cwd, probe.seen_kinds.items[0]);
     try std.testing.expectEqual(tool_dispatch.PermissionTargetKind.none, probe.seen_kinds.items[1]);
+}
+
+test "a live-authority call whose arguments give no permission target is refused, not an error that ends the turn" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Probe = struct {
+        hooks: support.FakeAgentRuntimeDeps,
+        targets: std.ArrayList([]const u8) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            _: Allocator,
+            _: ToolCall,
+            _: []const u8,
+            target: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.targets.append(self.hooks.alloc, target);
+            return .{
+                .authority = .{
+                    .generation = 1,
+                    .root_id = "root",
+                    .tools = &.{"web_fetch"},
+                    .integrations = &.{},
+                    .rules = .{},
+                    .grants = &.{},
+                    .permission_mode = .ask,
+                },
+                .decision = .allow,
+            };
+        }
+    };
+
+    var probe = Probe{ .hooks = support.FakeAgentRuntimeDeps.init(alloc) };
+    defer probe.hooks.deinit();
+    defer probe.targets.deinit(alloc);
+    probe.hooks.resolve_permission_target = true;
+    var deps = probe.hooks.deps();
+    deps.tool_registry = .{ .tools = &.{builtin_tools.web_fetch} };
+    deps.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve };
+
+    const padded = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-padded",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\" https://example.com/x \"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expect(padded == .resolved);
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
+    try std.testing.expectEqualStrings("domain:example.com", probe.targets.items[0]);
+
+    const unsupported = try resolveLiveToolAuthority(&deps, arena, .{
+        .id = "fetch-ftp",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"ftp://example.com/x\"}",
+    }, "/tmp/workspace", &.{}, null);
+    try std.testing.expectEqualStrings(
+        "The tool arguments are not valid for this call.",
+        switch (unsupported) {
+            .tool_failure => |failure| failure.model,
+            .resolved => return error.TestExpectedToolFailure,
+        },
+    );
+    try std.testing.expectEqual(@as(usize, 1), probe.targets.items.len);
 }

@@ -5080,7 +5080,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -5212,7 +5212,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
@@ -6148,7 +6148,7 @@ describe("acp: model-independent", () => {
       const spawnFx = () => {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
@@ -6234,7 +6234,7 @@ describe("acp: model-independent", () => {
       try {
         const proc = nodeSpawn(FX_BIN, ["acp"], {
           cwd: root.workspace,
-          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         client = new AcpClient(proc);
