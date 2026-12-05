@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -138,7 +139,7 @@ pub const Runtime = struct {
             var detached_buf: [32]u8 = undefined;
             const raw = switch (value) {
                 .branch => |branch| branch,
-                .detached => |sha| std.mem.print(
+                .detached => |sha| fmt_rt.bufPrint(
                     &detached_buf,
                     "detached:{s}",
                     .{sha},

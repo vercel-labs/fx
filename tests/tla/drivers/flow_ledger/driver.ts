@@ -33,6 +33,13 @@
 //   bun tests/tla/drivers/flow_ledger/driver.ts --walks 2 --self-check
 //   bun tests/tla/drivers/flow_ledger/driver.ts --seed 1 --only 7
 //   bun tests/tla/drivers/flow_ledger/driver.ts --bin /path/to/main/fx
+//   bun tests/tla/drivers/flow_ledger/driver.ts --busy
+//
+// --busy starts fx on a terminal whose writes do not wait (O_NONBLOCK), so
+// they stop part way whenever tmux reads too slowly (FramePartial). A resize
+// or a theme change redraws the whole flow in one frame, which such a
+// terminal takes only part of, so in those walks fx must end with its busy
+// redraw message (ResizeCut) instead of redrawing again and again.
 //
 // --self-check also reruns the first walk with LiveShown's expectation
 // inverted (one hidden frame expected), which the driver must reject.
@@ -41,7 +48,7 @@
 
 import { existsSync } from "node:fs";
 import { FX_BIN } from "../../../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, resetFrames, resumeWithLiveTurn, waitFor, type Scenario } from "../../../e2e/resume-fill-harness";
+import { BUSY_REDRAW_MESSAGE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, resetFrames, resumeWithLiveTurn, waitFor, type Scenario } from "../../../e2e/resume-fill-harness";
 import type { TmuxSession } from "../../../e2e/tmux-helpers";
 import type { FillSteps } from "../../../e2e/resume-fill-harness";
 
@@ -76,6 +83,9 @@ const only = option("--only", 0);
 const selfCheck = process.argv.includes("--self-check");
 // Another fx build to walk, such as main's; the tape is read with this checkout's build.
 const bin = process.argv.includes("--bin") ? process.argv[process.argv.indexOf("--bin") + 1] : undefined;
+// Every walk on a terminal that takes only part of a write when tmux does
+// not read fast enough (FramePartial).
+const busy = process.argv.includes("--busy");
 
 /// A small seeded generator, so a failing walk can be run again by its seed.
 function generator(start: number) {
@@ -142,6 +152,43 @@ async function runAction(terminal: TmuxSession, trace: () => string, steps: Fill
   await terminal.waitForComposer(TIMEOUT);
 }
 
+/// The actions that redraw the whole flow in one frame.
+const redraws: readonly Action[] = ["resize", "theme"];
+
+/// Starts `action`'s redraw on a busy terminal, without waiting for it: fx
+/// ends while it writes it.
+async function startRedraw(terminal: TmuxSession, steps: FillSteps, action: Action) {
+  await terminal.waitForComposer(TIMEOUT);
+  if (action === "resize") await terminal.resizeWindow(70, 30);
+  else if (action === "theme") steps.switchTheme();
+}
+
+/// On a busy terminal, a walk with a redraw: its steps up to the first
+/// redraw, then fx must end with its busy redraw message.
+async function checkBusyRedrawWalk(walk: Walk): Promise<string[]> {
+  const result = await resumeWithLiveTurn({
+    bin,
+    busyTerminal: true,
+    lines,
+    send: walk.send,
+    tool: walk.tool,
+    expectExit: true,
+    duringFill: async (terminal, trace, steps) => {
+      for (const action of walk.during) {
+        if (redraws.includes(action)) return startRedraw(terminal, steps, action);
+        await runAction(terminal, trace, steps, action);
+      }
+    },
+  });
+  const problems: string[] = [];
+  if (result.exit?.ended !== true) problems.push("ResizeCut: fx did not end after a redraw the busy terminal cut");
+  if ((result.exit?.reset_cuts ?? 0) === 0) problems.push("ResizeCut: no redraw was cut");
+  if (!result.exit?.stderr.startsWith(`fx: ${BUSY_REDRAW_MESSAGE}\n`)) {
+    problems.push(`ResizeCut: fx said ${JSON.stringify(result.exit?.stderr.slice(0, 200))}`);
+  }
+  return problems;
+}
+
 function describeWalk(walk: Walk): string {
   return `send=${walk.send} tool=${walk.tool} during=[${walk.during.join(",")}] esc=${walk.esc}`;
 }
@@ -149,8 +196,10 @@ function describeWalk(walk: Walk): string {
 /// The laws one walk must meet; `hiddenExpected` is 0 unless a self-check
 /// plants a wrong expectation.
 async function checkWalk(walk: Walk, hiddenExpected: number): Promise<string[]> {
+  if (busy && walk.during.some((action) => redraws.includes(action))) return checkBusyRedrawWalk(walk);
   const result = await resumeWithLiveTurn({
     bin,
+    busyTerminal: busy,
     lines,
     send: walk.send,
     tool: walk.tool,
@@ -200,12 +249,15 @@ for (const [index, walk] of planned.entries()) {
   }
 }
 
-if (selfCheck && planned.length > 0) {
+// The first walk whose frames are checked: on a busy terminal a walk with a
+// redraw ends fx instead.
+const selfCheckWalk = planned.find((walk) => !(busy && walk.during.some((action) => redraws.includes(action))));
+if (selfCheck && selfCheckWalk) {
   // The same walk again, expecting one hidden frame that the design never
   // shows: the driver must report it.
   let rejected = false;
   try {
-    rejected = (await checkWalk(planned[0]!, 1)).length > 0;
+    rejected = (await checkWalk(selfCheckWalk, 1)).length > 0;
   } catch {
     rejected = true;
   }

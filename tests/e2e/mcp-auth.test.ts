@@ -1288,6 +1288,28 @@ describe("MCP login", () => {
     expect(auth.revocations).toBe(2);
   }, 60_000);
 
+  test("a kept MCP sign-out record fx cannot read is reported once, at the next fx mcp logout", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    writeFileSync(keptSignOuts(root), "{invalid-json", { mode: 0o600 });
+    chmodSync(keptSignOuts(root), 0o600);
+    const env = v2Env(root);
+    const first = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(first.stdout).toBe("fixture wasn't signed in.\n");
+    expect(first.stderr).toBe(
+      "fx: 1 earlier MCP sign-out was dropped before fx could revoke it; it may stay active until it expires.\n",
+    );
+    expect(first.code).toBe(0);
+    expect(auth.revocations).toBe(0);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+
+    const second = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(second.stdout).toBe("fixture wasn't signed in.\n");
+    expect(second.stderr).toBe("");
+    expect(second.code).toBe(0);
+  }, 60_000);
+
   // A terminal that hangs up ends the wait quietly with 129, as fx login does (FXC-2532).
   test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
     upstream = startModernMcpHttpFixture("json");
@@ -1402,7 +1424,9 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toBe("saved_login");
   }, 60_000);
 
-  test("an fx mcp login that fails sends no kept sign-out and keeps it", async () => {
+  // The kept sign-outs go before the sign-in starts, as for fx login, so a
+  // sign-in that then fails has still sent them.
+  test("an fx mcp login sends the kept sign-outs before it signs in, also when the sign-in then fails", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { revokeStatus?: number; rejectCodeExchange?: boolean } = { revokeStatus: 503 };
     auth = startAuthFixture(upstream.url, options);
@@ -1417,9 +1441,33 @@ describe("MCP login", () => {
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(login.code).toBe(1);
     expect(login.stderr).toContain("Couldn't sign in to fixture");
-    expect(auth.revocations).toBe(1);
-    expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    const paths = auth.requests.map((request) => request.path);
+    expect(paths.lastIndexOf("/revoke")).toBeLessThan(paths.indexOf("/authorize"));
+    expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
+
+  test("fx mcp add sends the kept sign-outs before it signs in to the new server", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { revokeStatus?: number; registration: boolean } = { revokeStatus: 503, registration: true };
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    const env = v2Env(root);
+    const logout = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(logout.stdout).toBe(unconfirmedLogout);
+
+    delete options.revokeStatus;
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: {} }));
+    const added = await runFx(["mcp", "add", "web", auth.url], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    expect(added.stderr).toBe("");
+    expectExit0(added);
+    expect(added.stdout).toEndWith("Signed in to web.\n");
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    const paths = auth.requests.map((request) => request.path);
+    expect(paths.lastIndexOf("/revoke")).toBeLessThan(paths.indexOf("/authorize"));
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+  }, 90_000);
 
   test("a confirmed logout keeps nothing", async () => {
     upstream = startModernMcpHttpFixture("json");

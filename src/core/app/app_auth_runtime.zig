@@ -846,7 +846,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Reports a remote revocation that finished with a failure, or confirms
-        /// Google Account disconnection.
+        /// Google Account disconnection. Also warns once about kept sign-outs
+        /// that the start retry found dropped before fx could revoke them.
         pub fn collectRemoteRevocationFacts(app: *App) !void {
             while (app.auth.takeRemoteRevocation()) |outcome| {
                 // A cancelled sign-in's revocation; the trace has it.
@@ -861,6 +862,15 @@ pub fn Runtime(comptime App: type) type {
                     });
                 }
             }
+            const dropped = app.auth.takeKeptSignOutsDropped();
+            if (dropped != 0) try writeDroppedKeptSignOutsWarning(app, dropped);
+        }
+
+        fn writeDroppedKeptSignOutsWarning(app: *App, dropped: u32) !void {
+            const notice: pending_revocation.DroppedNotice = .{ .count = dropped };
+            const body = try app.alloc.print("{f}", .{notice});
+            defer app.alloc.free(body);
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = body });
         }
 
         /// `retry_kept` says whether the tokens are kept, so fx revokes them
@@ -3835,6 +3845,8 @@ const TestTeamSelection = struct {
 const TestAuth = struct {
     /// Finished revocations that `takeRemoteRevocation` hands out, in order.
     revocation_outcomes: [4]?auth_runtime.RemoteRevocationOutcome = @splat(null),
+    /// What `takeKeptSignOutsDropped` hands out once.
+    kept_sign_outs_dropped: u32 = 0,
     startup_pending: bool = false,
     select_result: ?bool = false,
     sign_in_transition: login_flow.SignInTransition = .none,
@@ -3885,6 +3897,11 @@ const TestAuth = struct {
             }
         }
         return null;
+    }
+
+    fn takeKeptSignOutsDropped(self: *TestAuth) u32 {
+        defer self.kept_sign_outs_dropped = 0;
+        return self.kept_sign_outs_dropped;
     }
 
     fn credentialSource(self: *const TestAuth) ?credentials.Source {
@@ -4957,6 +4974,20 @@ test "a cancelled sign-in's revocation says nothing, and a logout's failure stil
     app.auth.revocation_outcomes[0] = .{ .source = .chatgpt_subscription, .failed = true, .retry_kept = false };
     try Runtime(TestApp).collectRemoteRevocationFacts(&app);
     try std.testing.expectEqualStrings("The local Codex session was removed, but remote revocation could not be confirmed.\n", app.transcript.items);
+}
+
+test "kept sign-outs the start retry dropped are told once" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings("", app.transcript.items);
+
+    app.auth.kept_sign_outs_dropped = 2;
+    const told = "2 earlier sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings(told, app.transcript.items);
+    try Runtime(TestApp).collectRemoteRevocationFacts(&app);
+    try std.testing.expectEqualStrings(told, app.transcript.items);
 }
 
 test "a pick of a team fx knows it cannot use says why and sends no request" {

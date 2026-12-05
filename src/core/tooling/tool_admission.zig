@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -498,7 +499,7 @@ fn decodeFileMutationInput(
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
-        else => try alloc.print("file mutation target resolution failed: {s}", .{@tagName(failure)}),
+        else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
 
@@ -2929,6 +2930,28 @@ pub fn workerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
     return .{
         .context = @ptrCast(worker),
         .request_fn = requestWorkerPermission,
+        .person_answers = true,
+    };
+}
+
+fn requestWorkerPermissionAnyTime(
+    raw: *anyopaque,
+    alloc: Allocator,
+    request: permission_request.PermissionRequest,
+    _: ToolCall,
+    review: ?*const diff_mod.FileReview,
+    _: ?[]const PermissionGrant,
+) anyerror!permission_request.OwnedPermissionResponse {
+    const worker: *WorkerRuntime = @ptrCast(@alignCast(raw));
+    return worker.requestPermissionAnyTime(alloc, request, review);
+}
+
+/// `workerPrompter` for a command's `fx mcp call` in the terminal app: the
+/// person is asked on screen at once, whether or not a turn runs.
+pub fn anyTimeWorkerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
+    return .{
+        .context = @ptrCast(worker),
+        .request_fn = requestWorkerPermissionAnyTime,
         .person_answers = true,
     };
 }

@@ -2419,6 +2419,9 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(3);
       expect(gateway.requests).toHaveLength(3);
+      // The wait names its countdown and the resend its try, as the main
+      // chat's retries do.
+      expect(result.stderr).toContain("Waiting for safety review · retrying in 1s (try 2)");
       expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
@@ -3385,12 +3388,25 @@ describe("lean auto mode reliability", () => {
         JSON.stringify({ error: { message: "reviewer busy" } }),
         { status: 503, headers: { "content-type": "application/json", "retry-after": "3" } },
       );
+      // The resend stays unanswered while the test watches its row.
+      let answerResend!: () => void;
+      const resendAnswered = new Promise<void>((resolve) => {
+        answerResend = resolve;
+      });
+      let resendArrived = false;
       const gateway = startGateway(
         [
           commandCall(command, "trace_review_retried"),
           fakeGatewayFinalText("retried review traced"),
         ],
-        [reviewerBusy, fakeGatewayPermissionDecision("clear", "retried_clear")],
+        [
+          reviewerBusy,
+          async () => {
+            resendArrived = true;
+            await resendAnswered;
+            return fakeGatewayPermissionDecision("clear", "retried_clear");
+          },
+        ],
       );
       activeSession = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
@@ -3402,9 +3418,34 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      // The 503's Retry-After keeps the wait on screen for three seconds.
-      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
+      // The 503's Retry-After keeps the wait on screen for three seconds,
+      // a warning that counts down to the next try once a second.
+      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      // While the review is sent again, its row is live: its bullet blinks
+      // once a second, so the row never looks stuck.
+      const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
+      await activeSession.waitForPane((pane) => resendArrived && pane.split("\n").some((row) => resendRow.test(row.trimEnd())), TIMEOUT);
+      const watchUntil = Date.now() + 4_000;
+      let frames = 0;
+      let bulletFlips = 0;
+      let lastBullet: string | undefined;
+      while (Date.now() < watchUntil) {
+        const pane = await activeSession.capturePane();
+        expect(pane).not.toContain("⚠ Waiting for safety review");
+        const matches = pane.split("\n").map((row) => resendRow.exec(row.trimEnd())).filter((match) => match !== null);
+        expect(matches).toHaveLength(1);
+        const bullet = matches[0]![1];
+        if (lastBullet !== undefined && bullet !== lastBullet) bulletFlips += 1;
+        lastBullet = bullet;
+        frames += 1;
+      }
+      expect(frames).toBeGreaterThan(4);
+      // Eight flips in four seconds; a slow capture can miss a few.
+      expect(bulletFlips).toBeGreaterThanOrEqual(3);
       expect(existsSync(marker)).toBe(false);
+      answerResend();
       await activeSession.waitForReplyAndTurnEnd("retried review traced", TIMEOUT);
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
@@ -3452,7 +3493,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
+      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
       // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);

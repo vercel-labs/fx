@@ -36,6 +36,7 @@ Match(o) ==
 TraceInit ==
     /\ Init
     /\ notices = Notices
+    /\ libfx = FALSE
     /\ i = 0
     /\ silent = 0
 

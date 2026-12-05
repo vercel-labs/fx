@@ -25,8 +25,8 @@
     {
       "id": "S4",
       "breaks": "Load is checked before the token, so a client without one learns the bridge is busy.",
-      "find": "[] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"\n      [] ~IsFollowed(TokenOwner(t)) -> \"not_followed\"\n      [] Cardinality(entries) >= MaxEntries -> \"busy\"",
-      "replace": "[] Cardinality(entries) >= MaxEntries -> \"busy\"\n      [] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"\n      [] ~IsFollowed(TokenOwner(t)) -> \"not_followed\"",
+      "find": "[] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"\n      [] Cardinality(entries) >= MaxEntries -> \"busy\"",
+      "replace": "[] Cardinality(entries) >= MaxEntries -> \"busy\"\n      [] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"",
       "expect": "RefusalsAreQuiet"
     },
     {
@@ -59,9 +59,9 @@
     },
     {
       "id": "S9",
-      "breaks": "A subagent's end leaves its prompts and calls running.",
-      "find": "/\\ registered' = {r \\in registered : r.owner # o}\n            /\\ followed' = followed \\ {o}\n            /\\ AbandonAll({e \\in entries : e.owner = o})",
-      "replace": "/\\ registered' = {r \\in registered : r.owner # o}\n            /\\ followed' = followed \\ {o}\n            /\\ AbandonAll({})",
+      "breaks": "A command's end leaves its prompts and calls running.",
+      "find": "/\\ registered' = {r \\in registered : r.owner # o}\n            /\\ AbandonAll({e \\in entries : e.owner = o})",
+      "replace": "/\\ registered' = {r \\in registered : r.owner # o}\n            /\\ AbandonAll({})",
       "expect": "LiveWorkHasOwner"
     },
     {
@@ -87,7 +87,7 @@
     },
     {
       "id": "S13",
-      "breaks": "A subagent's call runs with the session's access.",
+      "breaks": "A command's call runs with the bridge's own access.",
       "find": "CallsFor(E) == {[kind |-> \"call\", id |-> e.id, owner |-> e.owner]",
       "replace": "CallsFor(E) == {[kind |-> \"call\", id |-> e.id, owner |-> \"main\"]",
       "expect": "EffectsCarryEntryOwner"
@@ -130,31 +130,31 @@
     },
     {
       "id": "S19",
-      "breaks": "An unfollowed owner's request is admitted.",
-      "find": "[] ~IsFollowed(TokenOwner(t)) -> \"not_followed\"",
-      "replace": "[] FALSE -> \"not_followed\"",
-      "expect": "AdmitOnlyFollowed"
+      "breaks": "A check that needs a person waits for a turn even while a turn of its agent runs, so a turn that started during the check is missed.",
+      "find": "IF AgentOf(Entry(i).owner) \\in turning\n",
+      "replace": "IF FALSE\n",
+      "expect": "NoLostTurn"
     },
     {
       "id": "S20",
-      "breaks": "Unfollow removes the owner instead of keeping it.",
-      "find": "THEN /\\ registered' = registered\n            /\\ followed' = followed \\ {o}",
-      "replace": "THEN /\\ registered' = {r \\in registered : r.owner # o}\n            /\\ followed' = followed \\ {o}",
-      "expect": "UnfollowKeepsOwner"
+      "breaks": "A turn's start leaves its agent's waiting requests waiting, so no person is asked until the wait runs out.",
+      "find": "/\\ entries' = {IF e \\in waiting THEN [e EXCEPT !.stage = \"authorizing\"] ELSE e : e \\in entries}",
+      "replace": "/\\ entries' = entries",
+      "expect": "TurnRechecks"
     },
     {
       "id": "S21",
-      "breaks": "Unfollow with cancel leaves the owner's work running.",
-      "find": "IF cancel\n               THEN AbandonAll({e \\in entries : e.owner = o})",
-      "replace": "IF cancel\n               THEN /\\ out' = {}\n                    /\\ UNCHANGED entries",
-      "expect": "CancelLetsGo"
+      "breaks": "A request whose wait for a turn ran out hears that fx was busy, not that it needed a person.",
+      "find": "/\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"no_turn\"]}",
+      "replace": "/\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"busy\"]}",
+      "expect": "ReplyMatchesOutcome"
     },
     {
-      "id": "S22-today-unregister-on-return",
-      "breaks": "Today's bug: returning from the shell call unregisters the owner and drops its access before the command ends.",
-      "find": "THEN /\\ registered' = registered\n            /\\ followed' = followed \\ {o}\n            /\\ IF cancel\n               THEN AbandonAll({e \\in entries : e.owner = o})\n               ELSE /\\ out' = {}\n                    /\\ UNCHANGED entries",
-      "replace": "THEN /\\ registered' = {r \\in registered : r.owner # o}\n            /\\ followed' = followed \\ {o}\n            /\\ AbandonAll({e \\in entries : e.owner = o})",
-      "expect": "UnfollowKeepsOwner"
+      "id": "S22-today-follow-gate",
+      "breaks": "Today's bug (B13): a command's request is refused while nothing of its agent follows it, here while no turn of its agent runs, so a script fails even when its check needs no person.",
+      "find": "[] v # 1 -> \"unsupported_version\"\n",
+      "replace": "[] v # 1 -> \"unsupported_version\"\n      [] TokenOwner(t) # \"main\" /\\ AgentOf(TokenOwner(t)) \\notin turning -> \"busy\"\n",
+      "expect": "RefusalsAreQuiet"
     },
     {
       "id": "S23",
@@ -181,8 +181,8 @@
     {
       "id": "S26",
       "breaks": "A client that leaves while it waits keeps its place, so its call runs for nobody.",
-      "find": "[] Holds(i, {\"queued\"}) ->\n              /\\ entries' = Remove(i)\n              /\\ out' = {}",
-      "replace": "[] Holds(i, {\"queued\"}) ->\n              /\\ entries' = entries\n              /\\ out' = {}",
+      "find": "[] Holds(i, {\"queued\", \"awaiting_turn\"}) ->\n              /\\ entries' = Remove(i)\n              /\\ out' = {}",
+      "replace": "[] Holds(i, {\"queued\", \"awaiting_turn\"}) ->\n              /\\ entries' = entries\n              /\\ out' = {}",
       "expect": "GoneLetsGo"
     },
     {
@@ -194,8 +194,8 @@
     },
     {
       "id": "S28",
-      "breaks": "Stopping the session leaves waiting requests in the queue, so they run after their session ended.",
-      "find": "[] e.stage = \"queued\" -> [e EXCEPT !.stage = \"answering\"]",
+      "breaks": "Stopping the bridge leaves requests waiting for room or a turn, so they run after their commands ended.",
+      "find": "[] e.stage \\in {\"queued\", \"awaiting_turn\"} -> [e EXCEPT !.stage = \"answering\"]",
       "replace": "[] FALSE -> [e EXCEPT !.stage = \"answering\"]",
       "expect": "LiveWorkHasOwner"
     },
@@ -206,6 +206,35 @@
       "find": "THEN Settle(Remove(i), IF delivered THEN {} ELSE {Log(i, \"reply_lost\")})",
       "replace": "THEN /\\ entries' = Remove(i)\n            /\\ out' = IF delivered THEN {} ELSE {Log(i, \"reply_lost\")}",
       "expect": "Drained"
+    },
+    {
+      "id": "S30",
+      "breaks": "A client that leaves while it waits for a turn keeps its place, so its check runs again for nobody.",
+      "find": "[] Holds(i, {\"queued\", \"awaiting_turn\"}) ->\n              /\\ entries' = Remove(i)",
+      "replace": "[] Holds(i, {\"queued\"}) ->\n              /\\ entries' = Remove(i)",
+      "expect": "GoneLetsGo"
+    },
+    {
+      "id": "S31",
+      "breaks": "A request waiting for a turn counts as a call in flight, so a person's absence holds room another call could use.",
+      "find": "InFlightStages == {\"calling\", \"replying\", \"abandoned_call\"}",
+      "replace": "InFlightStages == {\"calling\", \"replying\", \"abandoned_call\", \"awaiting_turn\"}",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "S32",
+      "breaks": "The wait for a turn has no deadline, so a request whose agent never gets another turn waits forever.",
+      "find": "/\\ SF_vars(Decide(i)) /\\ SF_vars(EndWait(i))",
+      "replace": "/\\ SF_vars(Decide(i))",
+      "expect": "Drained",
+      "cfg": "MCDrained.cfg"
+    },
+    {
+      "id": "S33",
+      "breaks": "A denied check waits for a turn instead of hearing its denial, so a request waits that no person needs to answer.",
+      "find": "                 [] d = \"deny\" ->\n                      /\\ entries' = SetStage(i, \"answering\")\n                      /\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"denied\"]}",
+      "replace": "                 [] d = \"deny\" ->\n                      /\\ entries' = SetStage(i, \"awaiting_turn\")\n                      /\\ out' = {}",
+      "expect": "WaitOnlyWithoutTurn"
     }
   ],
   "code": [
@@ -233,8 +262,8 @@
     {
       "id": "C4",
       "breaks": "Load is checked before the token, so a client without one learns the bridge is busy.",
-      "find": "    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n    if (!isFollowed(state, owner.?)) return .not_followed;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n",
-      "replace": "    if (entryCount(state) >= state.entry_limit) return .busy;\n    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n    if (!isFollowed(state, owner.?)) return .not_followed;\n",
+      "find": "    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n",
+      "replace": "    if (entryCount(state) >= state.entry_limit) return .busy;\n    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n",
       "expect": "RefusalsAreQuiet"
     },
     {
@@ -254,13 +283,13 @@
     {
       "id": "C7",
       "breaks": "A duplicated allow runs the call again.",
-      "find": "        .queued, .calling, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
-      "replace": "        .calling => out.push(.{ .call = .{ .id = id, .owner = state.slots[index].?.owner } }),\n        .queued, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
+      "find": "        .awaiting_turn, .queued, .calling, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
+      "replace": "        .calling => out.push(.{ .call = .{ .id = id, .owner = entry.owner } }),\n        .awaiting_turn, .queued, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
       "expect": "StaleIsQuiet"
     },
     {
       "id": "C8",
-      "breaks": "Stopping the session leaves prompts and calls running.",
+      "breaks": "Stopping the bridge leaves prompts and calls running.",
       "find": "    abandonWhere(state, &out, null);\n",
       "replace": "    _ = &out;\n",
       "expect": "LiveWorkHasOwner"
@@ -288,7 +317,7 @@
     },
     {
       "id": "C12",
-      "breaks": "A subagent's call runs with the session's access.",
+      "breaks": "A command's call runs with the bridge's own access.",
       "find": "        out.push(.{ .call = .{ .id = entry.id, .owner = entry.owner } });\n",
       "replace": "        out.push(.{ .call = .{ .id = entry.id, .owner = .main } });\n",
       "expect": "EffectsCarryEntryOwner"
@@ -296,8 +325,8 @@
     {
       "id": "C13",
       "breaks": "A duplicated call end writes a second reply.",
-      "find": "        .authorizing, .queued, .replying, .answering, .abandoned_auth => return logged(id, .stale),\n",
-      "replace": "        .replying => out.push(.{ .reply = .{ .id = id, .outcome = .ok } }),\n        .authorizing, .queued, .answering, .abandoned_auth => return logged(id, .stale),\n",
+      "find": "        .authorizing, .awaiting_turn, .queued, .replying, .answering, .abandoned_auth => return logged(id, .stale),\n",
+      "replace": "        .replying => out.push(.{ .reply = .{ .id = id, .outcome = .ok } }),\n        .authorizing, .awaiting_turn, .queued, .answering, .abandoned_auth => return logged(id, .stale),\n",
       "expect": "OneReplyPerRequest"
     },
     {
@@ -309,7 +338,7 @@
     },
     {
       "id": "C15",
-      "breaks": "A subagent's end leaves its prompts and calls running.",
+      "breaks": "A command's end leaves its prompts and calls running.",
       "find": "    abandonWhere(state, &out, owner);\n",
       "replace": "    _ = &out;\n",
       "expect": "LiveWorkHasOwner"
@@ -337,24 +366,24 @@
     },
     {
       "id": "C19",
-      "breaks": "An unfollowed owner's request is admitted.",
-      "find": "    if (!isFollowed(state, owner.?)) return .not_followed;\n",
-      "replace": "",
-      "expect": "AdmitOnlyFollowed"
+      "breaks": "A check that needs a person waits for a turn even while a turn of its agent runs, so a turn that started during the check is missed.",
+      "find": "if (agent != null and agentTurning(state, agent.?)) {",
+      "replace": "if (agent != null and agentTurning(state, agent.?) and !agentTurning(state, agent.?)) {",
+      "expect": "NoLostTurn"
     },
     {
       "id": "C20",
-      "breaks": "Unfollow removes the owner instead of keeping it.",
-      "find": "    state.owners[index].?.followed = false;\n    if (cancel) abandonWhere(state, &out, owner);\n",
-      "replace": "    state.owners[index] = null;\n    if (cancel) abandonWhere(state, &out, owner);\n",
-      "expect": "UnfollowKeepsOwner"
+      "breaks": "A turn's start leaves its agent's waiting requests waiting.",
+      "find": "if (entry.stage != .awaiting_turn or agentOf(state, entry.owner) != agent) continue;",
+      "replace": "if (entry.stage != .awaiting_turn or agentOf(state, entry.owner) != agent or entry.stage == .awaiting_turn) continue;",
+      "expect": "TurnRechecks"
     },
     {
       "id": "C21",
-      "breaks": "Unfollow with cancel leaves the owner's work running.",
-      "find": "    if (cancel) abandonWhere(state, &out, owner);\n",
-      "replace": "    _ = cancel;\n    _ = &out;\n",
-      "expect": "CancelLetsGo"
+      "breaks": "A request whose wait for a turn ran out hears that fx was busy, not that it needed a person.",
+      "find": "out.push(.{ .reply = .{ .id = id, .outcome = .no_turn } });",
+      "replace": "out.push(.{ .reply = .{ .id = id, .outcome = .busy } });",
+      "expect": "ReplyMatchesOutcome"
     },
     {
       "id": "C22",
@@ -380,8 +409,8 @@
     {
       "id": "C25",
       "breaks": "A client that leaves while it waits keeps its place, so its call runs for nobody.",
-      "find": "        .queued => state.slots[index] = null,\n        else => letGo(state, &out, index),\n",
-      "replace": "        .queued => {},\n        else => letGo(state, &out, index),\n",
+      "find": "        .queued, .awaiting_turn => state.slots[index] = null,\n        else => letGo(state, &out, index),\n",
+      "replace": "        .queued => {},\n        .awaiting_turn => state.slots[index] = null,\n        else => letGo(state, &out, index),\n",
       "expect": "GoneLetsGo"
     },
     {
@@ -393,10 +422,31 @@
     },
     {
       "id": "C27",
-      "breaks": "Stopping the session leaves waiting requests in the queue.",
-      "find": "        .queued => {\n            entry.stage = .answering;\n            out.push(.{ .reply = .{ .id = entry.id, .outcome = .ended } });\n        },\n        .replying, .answering, .abandoned_auth, .abandoned_call => {},\n",
-      "replace": "        .queued, .replying, .answering, .abandoned_auth, .abandoned_call => {},\n",
+      "breaks": "Stopping the bridge leaves requests waiting for room or a turn.",
+      "find": "        .queued, .awaiting_turn => {\n            entry.stage = .answering;\n            out.push(.{ .reply = .{ .id = entry.id, .outcome = .ended } });\n        },\n        .replying, .answering, .abandoned_auth, .abandoned_call => {},\n",
+      "replace": "        .queued, .awaiting_turn, .replying, .answering, .abandoned_auth, .abandoned_call => {},\n",
       "expect": "LiveWorkHasOwner"
+    },
+    {
+      "id": "C28",
+      "breaks": "A client that leaves while it waits for a turn is answered as if its command ended.",
+      "find": ".queued, .awaiting_turn => state.slots[index] = null,",
+      "replace": ".queued => state.slots[index] = null,",
+      "expect": "ReplyMatchesOutcome"
+    },
+    {
+      "id": "C29",
+      "breaks": "A request waiting for a turn counts as a call in flight, so a person's absence holds room another call could use.",
+      "find": ".calling, .replying, .abandoned_call => count += 1,",
+      "replace": ".calling, .replying, .abandoned_call, .awaiting_turn => count += 1,",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "C30",
+      "breaks": "A denied check waits for a turn instead of hearing its denial.",
+      "find": "            .deny => {\n                entry.stage = .answering;\n                out.push(.{ .reply = .{ .id = id, .outcome = .denied } });\n            },",
+      "replace": "            .deny => {\n                entry.stage = .awaiting_turn;\n            },",
+      "expect": "WaitOnlyWithoutTurn"
     }
   ]
 }

@@ -215,6 +215,13 @@ pub fn waitCardKey(byte: u8, action: ?question_prompt.Action) WaitCardKey {
     };
 }
 
+/// The input limits `App` sets, or the defaults.
+pub fn inputLimitsForApp(comptime App: type) paste_framing.InputLimits {
+    if (comptime @hasDecl(App, "input_limits")) return App.input_limits;
+    if (comptime @hasDecl(App, "input_byte_limit")) return paste_framing.InputLimits.single(App.input_byte_limit);
+    return paste_framing.default_input_limits;
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -675,6 +682,20 @@ pub fn Runtime(comptime App: type) type {
             expireEscClearArm(app, now);
             expireEscapeInterruptArm(app, agent, now);
             try endStalledPaste(app, now);
+        }
+
+        /// Finishes a paste whose end marker came, followed only by the
+        /// start of a start marker that never finished, such as an Esc
+        /// pressed right after the paste. Its text came whole, so it is
+        /// kept, and those bytes are dropped as input in the read that ended
+        /// the paste. Unlike `expireTerminalInputGestures`, it finishes the
+        /// paste into its owner, so the input loop calls it on its own.
+        pub fn endStalledContinuation(app: *App, agent: *AppAgent, now: i64) !void {
+            if (!app.input_runtime.paste.continuationStalled(now)) return;
+            if (terminalInputWaiting(app)) return;
+            const stopped = app.input_runtime.paste.stopAwaitingContinuation();
+            std.debug.assert(stopped);
+            try settleTerminalPasteDeliveryEpochWithLimits(app, agent, inputLimitsForApp(App));
         }
 
         /// Ends a paste that has had no bytes for a while: its end marker is
@@ -13807,6 +13828,25 @@ test "app_input_runtime a long key-field paste whose reads come with no settle b
 
     try std.testing.expect(app.auth.apiKeyEntryActive());
     try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
+}
+
+test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    // The Esc could begin the start marker of the paste's next block.
+    try feedRoutingBytes(&app, "\x1b[200~new\x1b[201~\x1b");
+    try std.testing.expect(app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    const start = io_mod.milliTimestamp();
+    try Runtime(RoutingFakeApp).endStalledContinuation(&app, app.agent(), start);
+    try std.testing.expect(app.input_runtime.paste.active());
+    try Runtime(RoutingFakeApp).endStalledContinuation(&app, app.agent(), start + 1_000);
+
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("new", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("Input that arrived right after the paste was ignored.", app.notice_body.items);
 }
 
 test "app_input_runtime a device sign-in drops any paste with the same notice, whatever it holds" {

@@ -532,6 +532,7 @@ pub const AgentRuntimeDeps = struct {
         var observed_request = request;
         observed_request.observer = self.observer orelse request.observer;
         const result = self.execute_tool_call(self.ctx, observed_request) catch |err| {
+            close_latch.holdToolEnd();
             if (self.observer) |observer| observer.emit(.{ .tool_end = .{
                 .call = request.call,
                 .status = if (err == error.Cancelled) "cancelled" else "failure",
@@ -539,6 +540,10 @@ pub const AgentRuntimeDeps = struct {
             } });
             return err;
         };
+        // Nor is its end saved once the close stopped the process it may
+        // have waited on (`tests/tla/recovery/HeadlessClose.tla`
+        // StoppedToolUnsaved).
+        close_latch.holdToolEnd();
         if (self.observer) |observer| observer.emit(.{ .tool_end = .{
             .call = request.call,
             .output = result.model_output,

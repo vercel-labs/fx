@@ -5614,6 +5614,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "last_paint_bottom_reserved_rows",
     "shadow_vt",
     "shadow_vt_alloc",
+    "terminal_owed",
     "detached_commit_alloc",
     "ui_observer",
 };
@@ -5865,6 +5866,9 @@ pub const TranscriptRuntime = struct {
     /// update boundaries.
     shadow_vt: ?*vt_emulator.Grid = null,
     shadow_vt_alloc: ?Allocator = null,
+    /// Bytes the terminal must get before any other byte, such as the rest
+    /// of a cut frame's cleanup a busy terminal did not take.
+    terminal_owed: transcript_io.OwedBytes = .{},
     /// Detached presentations share a physical terminal shadow with their
     /// owning surface, but retain independent transcript commit state.
     /// This allocator releases that commit state without claiming ownership
@@ -13041,7 +13045,32 @@ pub const TranscriptRuntime = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_frame_sink) |sink| return sink;
         }
-        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink);
+        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
+    }
+
+    /// Writes `bytes` to the terminal after the bytes it still owes, as a
+    /// frame does (`transcript_io.writeFrameBytes`).
+    pub fn writeTerminalBytes(self: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
+        return transcript_io.writeFrameBytes(self, metrics, bytes);
+    }
+
+    /// False while a busy terminal still cannot take the rest of the last
+    /// write; no frame is built until it can (`transcript_io.terminalTakesBytes`).
+    pub fn terminalTakesBytes(self: *TranscriptRuntime) bool {
+        return transcript_io.terminalTakesBytes(self);
+    }
+
+    /// The terminal holds the last frame fx committed, whole: no frame a busy
+    /// terminal cut is being recovered from, and no byte is owed to it. Only
+    /// then does its cursor stand where the committed footer says, so only
+    /// then can a cursor report tell that the screen was cleared outside fx.
+    pub fn terminalHoldsCommittedFrame(self: *const TranscriptRuntime) bool {
+        return self.transcript_commit_state != .recovering and self.terminal_owed.len == 0;
+    }
+
+    fn oweFrameSink(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        return transcript_io.oweFrameBytes(self, bytes);
     }
 
     pub fn writeNotificationBell(

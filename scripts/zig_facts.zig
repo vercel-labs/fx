@@ -10,10 +10,13 @@
 //!
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
-//!      "tests": [[FIRST, LAST], ...],      the lines of each top-level test
+//!      "tests": [[FIRST, LAST, NAME], ...], each top-level test: its lines,
+//!                                          and its name as Zig names it,
+//!                                          HEX, or null for an unnamed test
 //!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
+//!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "code": HEX}                        only with --code
 //!
 //! `eql` holds each call of std.mem.eql, through any name the file gives
@@ -27,6 +30,11 @@
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
+//!
+//! `starts` holds each call that starts a process (`startsProcess`): a std
+//! spawn, run, exec, or fork, named through any constants as `eql` reads
+//! them, with the name of the innermost function it is in (null when none),
+//! whether an argument names something in std.testing, and the call's path.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -110,6 +118,10 @@ const Value = union(enum) {
     other,
 };
 
+/// One top-level test: its first and last tokens, and its name token, a
+/// string literal or an identifier, or null for an unnamed test.
+const Test = struct { first: Ast.TokenIndex, last: Ast.TokenIndex, name: ?Ast.TokenIndex };
+
 /// One parsed file. Every allocation is the caller's arena's.
 const Source = struct {
     gpa: Allocator,
@@ -117,8 +129,8 @@ const Source = struct {
     line_starts: []const u32,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
-    /// The token spans of the top-level test blocks.
-    tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
+    /// The top-level test blocks.
+    tests: std.ArrayList(Test) = .empty,
 
     fn line(source: *const Source, token: Ast.TokenIndex) u32 {
         const offset = source.tree.tokenStart(token);
@@ -143,6 +155,19 @@ const Source = struct {
         };
     }
 
+    /// The name a test's name token gives it, as Zig names the test: a
+    /// string's text with its escapes decoded, or an identifier's name. A
+    /// string Zig rejects, which fails the build, reads as written between
+    /// its quotes.
+    fn testName(source: *const Source, token: Ast.TokenIndex) Allocator.Error![]const u8 {
+        if (source.tree.tokenTag(token) != .string_literal) return source.name(token);
+        const slice = source.tree.tokenSlice(token);
+        return std.zig.string_literal.parseAlloc(source.gpa, slice) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => slice[1 .. slice.len - 1],
+        };
+    }
+
     fn declare(source: *Source, name_token: Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex, value: Ast.Node.OptionalIndex) Allocator.Error!void {
         const entry = try source.decls.getOrPut(source.gpa, try source.name(name_token));
         if (!entry.found_existing) entry.value_ptr.* = .empty;
@@ -161,8 +186,8 @@ const Source = struct {
     }
 
     fn inTest(source: *const Source, token: Ast.TokenIndex) bool {
-        for (source.tests.items) |span| {
-            if (span[0] <= token and token <= span[1]) return true;
+        for (source.tests.items) |found| {
+            if (found.first <= token and token <= found.last) return true;
         }
         return false;
     }
@@ -355,7 +380,11 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }.lessThan);
 
     for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{
+            .first = tree.firstToken(decl),
+            .last = tree.lastToken(decl),
+            .name = tree.nodeData(decl).opt_token_and_node[0].unwrap(),
+        });
     }
 
     // The nodes that can name a value, by their main token, so the ones in
@@ -381,13 +410,15 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeByte(']');
     }
     try out.writeAll("],\"tests\":[");
-    for (source.tests.items, 0..) |span, n| {
+    for (source.tests.items, 0..) |found, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("[{d},{d}]", .{ source.line(span[0]), source.line(span[1]) });
+        try out.print("[{d},{d},", .{ source.line(found.first), source.line(found.last) });
+        if (found.name) |name| try writeHex(out, try source.testName(name)) else try out.writeAll("null");
+        try out.writeByte(']');
     }
     try out.writeAll("],\"tests_start\":");
     if (source.tests.items.len > 0) {
-        try out.print("{d}", .{tree.tokenStart(source.tests.items[0][0])});
+        try out.print("{d}", .{tree.tokenStart(source.tests.items[0].first)});
     } else {
         try out.writeAll("null");
     }
@@ -430,11 +461,102 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeAll("]]");
     }
     try out.writeByte(']');
+    try writeStarts(gpa, out, &source);
     if (code_wanted) {
         try out.writeAll(",\"code\":");
         try writeHex(out, try codeView(gpa, text));
     }
     try out.writeAll("}\n");
+}
+
+/// Writes `"starts"`: each call that starts a process, through any name the
+/// file gives std or the function, as [LINE, IN_TEST, FUNCTION, TESTING,
+/// [PART, ...]]: the innermost function it is in (null at container level),
+/// whether an argument names something in std.testing, and the call's path.
+fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
+    const tree = &source.tree;
+    const node_count = tree.nodes.len;
+    // Each function body's tokens, with the function's name token.
+    var functions: std.ArrayList(struct { Ast.TokenIndex, Ast.TokenIndex, Ast.TokenIndex }) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) != .fn_decl) continue;
+        var buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, node) orelse continue;
+        const name_token = proto.name_token orelse continue;
+        _, const body = tree.nodeData(node).node_and_node;
+        try functions.append(gpa, .{ tree.firstToken(body), tree.lastToken(body), name_token });
+    }
+    var starts: std.ArrayList(struct { u32, Ast.Node.Index, []const []const u8 }) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node) orelse continue;
+        const parts = switch (try source.resolve(call.ast.fn_expr, 0)) {
+            .import => |parts| parts,
+            else => continue,
+        };
+        if (!startsProcess(parts)) continue;
+        try starts.append(gpa, .{ source.line(tree.firstToken(node)), node, parts });
+    }
+    std.mem.sort(struct { u32, Ast.Node.Index, []const []const u8 }, starts.items, {}, struct {
+        fn lessThan(_: void, a: struct { u32, Ast.Node.Index, []const []const u8 }, b: struct { u32, Ast.Node.Index, []const []const u8 }) bool {
+            return a[0] < b[0];
+        }
+    }.lessThan);
+    try out.writeAll(",\"starts\":[");
+    for (starts.items, 0..) |entry, n| {
+        if (n > 0) try out.writeByte(',');
+        const node = entry[1];
+        const token = tree.nodeMainToken(node);
+        try out.print("[{d},{d},", .{ entry[0], @intFromBool(source.inTest(token)) });
+        // The innermost function: of the bodies that hold the call, the one
+        // that starts last.
+        var inner: ?struct { Ast.TokenIndex, Ast.TokenIndex } = null;
+        for (functions.items) |function| {
+            if (function[0] <= token and token <= function[1] and (inner == null or function[0] > inner.?[0])) inner = .{ function[0], function[2] };
+        }
+        if (inner) |function| try writeHex(out, try source.name(function[1])) else try out.writeAll("null");
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node).?;
+        var testing = false;
+        for (call.ast.params) |param| {
+            switch (try source.resolve(param, 0)) {
+                .import => |parts| if (parts.len >= 2 and std.mem.eql(u8, parts[0], "std") and std.mem.eql(u8, parts[1], "testing")) {
+                    testing = true;
+                },
+                else => {},
+            }
+        }
+        try out.print(",{d},[", .{@intFromBool(testing)});
+        for (entry[2], 0..) |part, k| {
+            if (k > 0) try out.writeByte(',');
+            try writeHex(out, part);
+        }
+        try out.writeAll("]]");
+    }
+    try out.writeByte(']');
+}
+
+/// Whether the std function that `parts` names starts a process: a spawn,
+/// a run, an exec, or a fork, of std.process, std.posix, std.c, or std.os.
+fn startsProcess(parts: []const []const u8) bool {
+    if (parts.len < 3 or !std.mem.eql(u8, parts[0], "std")) return false;
+    const last = parts[parts.len - 1];
+    if (std.mem.eql(u8, parts[1], "process")) {
+        for ([_][]const u8{ "spawn", "spawnPath", "run", "replace", "replacePath" }) |name| {
+            if (parts.len == 3 and std.mem.eql(u8, last, name)) return true;
+        }
+        return false;
+    }
+    for ([_][]const u8{ "posix", "c", "os" }) |place| {
+        if (!std.mem.eql(u8, parts[1], place)) continue;
+        if (std.mem.startsWith(u8, last, "exec")) return true;
+        for ([_][]const u8{ "fork", "vfork", "clone", "clone3", "posix_spawn", "posix_spawnp", "system", "popen" }) |name| {
+            if (std.mem.eql(u8, last, name)) return true;
+        }
+    }
+    return false;
 }
 
 fn isMemEql(value: Value) bool {

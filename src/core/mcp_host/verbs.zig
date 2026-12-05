@@ -349,15 +349,16 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  match QUERY, one per line: the name, a tab, and the description.
             \\  help prints the arguments TOOL takes and what it does.
             \\  Works only in a command that fx's shell tool runs, until that command
-            \\  ends. When the shell call returns first, the command's calls wait
-            \\  until a shell interact checks on it, for up to 2 minutes. Asks
-            \\  permission as a direct call of TOOL would; list, search, and help
-            \\  need none and show only the tools that agent may use.
+            \\  ends, also after its shell call returns. Asks permission as a
+            \\  direct call of TOOL would at that moment; in an editor that asks
+            \\  only during a prompt, a call that needs an answer waits up to 2
+            \\  minutes for the next one. list, search, and help need no permission
+            \\  and show only the tools that agent may use.
             \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a command fx's shell tool runs, after that command ends,
-            \\  after 2 minutes with no shell call checking on it, or against another
-            \\  fx version, 4 when too many calls are running, 5 when permission is
-            \\  not granted, and 6 when the tool returns an error.
+            \\  3 outside a command fx's shell tool runs, after that command or its
+            \\  agent ends, after 2 minutes with no prompt to ask in, or against
+            \\  another fx version, 4 when too many calls are running, 5 when
+            \\  permission is not granted, and 6 when the tool returns an error.
             \\
         , .{ p, p, p, p }),
     }
@@ -393,9 +394,11 @@ pub const Context = struct {
     agent_is_fx: bool,
     /// Ends a `show` still connecting, such as when fx quits.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// How a `login` that signs in and every `logout` send the sign-outs that
-    /// earlier logouts kept (`kept_sign_outs.zig`). Null: they wait for the
-    /// next TUI start, or for an `fx mcp` command that has this.
+    /// How a `login` or an `add` sends the sign-outs that earlier logouts
+    /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
+    /// and again once it signed in, and how every `logout` sends them. Null:
+    /// they wait for the next TUI start, or for an `fx mcp` command that has
+    /// this.
     kept_sign_outs: ?KeptSignOutRetry = null,
 };
 
@@ -406,13 +409,19 @@ const KeptSignOutRetry = struct {
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
-    /// kept it already did.
-    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8) void {
+    /// kept it already did. Sign-outs fx dropped before it could revoke them
+    /// get one line on `err`.
+    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) void {
         const r = retry orelse return;
         const outcome = kept_sign_outs.retry(alloc, home, r.transport, r.notice);
-        if (outcome.revoked != 0 or outcome.failed) {
-            debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={}", .{ outcome.revoked, outcome.failed });
+        if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
+            debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
+        if (outcome.dropped == 0) return;
+        const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = "MCP" };
+        err.print("fx: {f}\n", .{notice}) catch |write_err| {
+            debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported count={d} err={s}", .{ outcome.dropped, @errorName(write_err) });
+        };
     }
 };
 
@@ -1048,6 +1057,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     }
     // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try c.out.print("{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1255,7 +1265,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // The sign-out just kept is leased to this fx, so this retry leaves it
     // and sends only older ones.
     try c.out.flush();
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     return 0;
 }
 
@@ -1331,6 +1341,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
     }
     // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1399,7 +1410,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
                     try c.out.print("Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
                 } else try c.out.print("Signed in to {s}.\n", .{try safe(arena, name)});
                 try c.out.flush();
-                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home);
+                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
                 return 0;
             }
             try c.err.print("Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });
