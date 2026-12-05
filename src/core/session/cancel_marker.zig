@@ -1,5 +1,6 @@
-//! The cancel marker: one thread per process that writes the durable mark
-//! of every turn the person cancelled, `turn_cancelling`, and syncs it (D108).
+//! The cancel marker: one `std.Io` task per process that writes the durable
+//! mark of every turn the person cancelled, `turn_cancelling`, and syncs it
+//! (D108).
 //!
 //! The thread that takes a cancel (the ACP reader, the terminal's input, or
 //! `fx ask`'s signal handler) only sets the turn's cancel flag and calls
@@ -10,8 +11,14 @@
 //! no mark missing, up to one shared deadline
 //! (`tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel).
 //!
-//! The thread lives as long as the process, as the closer's does: nothing
-//! fx owns outlives the process, and a scan holds nothing across its end.
+//! The sessions that watch a cancel own it (`RULES.md` R3.9): it runs from
+//! the first `start` while one of them is open, and the end of the last one
+//! stops it and awaits it (`release`), so an embedded libfx host that
+//! destroys its engine keeps no marker and no pipe. The stop closes the wake
+//! pipe's write end, which ends the task's wait for a wake and its wait
+//! before a retry at once. The closer ends the process with the task
+//! running, as it ends every other thread: a scan holds nothing across that
+//! end.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -33,8 +40,13 @@ const supported = !builtin.single_threaded and builtin.target.os.tag != .wasi an
 const retry_ms: u64 = 5;
 
 /// The wake pipe's write end. `wake` reads it from any thread and from a
-/// signal handler, so it is atomic; -1 until the marker runs.
+/// signal handler, so it is atomic; -1 while no marker runs.
 var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
+/// The wakes between their read of `wake_write` and their write, so a stop
+/// closes the descriptor only once no wake can still write to it.
+var wakes_in_flight: std.atomic.Value(u32) = .init(0);
+/// Set by a stop: the task ends at its next look.
+var stop_asked: std.atomic.Value(bool) = .init(false);
 /// Scans begun and finished, and the missing marks the newest finished
 /// scan left. A wait compares them against the scan count at its call.
 var scans_started: std.atomic.Value(u64) = .init(0);
@@ -42,18 +54,20 @@ var scans_done: std.atomic.Value(u64) = .init(0);
 var missing: std.atomic.Value(usize) = .init(0);
 
 var start_mutex: std.Io.Mutex = .init;
-/// Under `start_mutex`.
-var started = false;
+/// The running marker's task, under `start_mutex`.
+var marker: ?std.Io.Future(void) = null;
+/// The sessions that watch a cancel, under `start_mutex`.
+var holders: u32 = 0;
 
-/// Starts the marker once per process. Safe to call from any thread and any
-/// number of times. Returns false when the thread cannot run; a close then
+/// Starts the marker if it does not run. Safe to call from any thread and
+/// any number of times. Returns false when it cannot run; a close then
 /// writes the marks on its own thread (`waitMarked`).
 pub fn start(scan: Scan) bool {
     if (comptime !supported) return false;
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
-    if (started) return true;
+    if (marker != null) return true;
     // Close-on-exec, so the commands and servers fx starts do not inherit it.
     const pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
         debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
@@ -68,16 +82,52 @@ pub fn start(scan: Scan) bool {
         _ = std.c.close(pipe[1]);
         return false;
     };
-    const thread = std.Thread.spawn(.{}, markerMain, .{ pipe[0], scan }) catch |err| {
+    stop_asked.store(false, .seq_cst);
+    marker = io.concurrent(markerMain, .{ pipe[0], scan }) catch |err| {
         debug_trace.logf("session", "event=cancel_marker_unavailable err={s}", .{@errorName(err)});
         _ = std.c.close(pipe[0]);
         _ = std.c.close(pipe[1]);
         return false;
     };
-    thread.detach();
     wake_write.store(pipe[1], .release);
-    started = true;
     return true;
+}
+
+/// A session began to watch a cancel: the marker may run until the last
+/// such session ends.
+pub fn hold() void {
+    if (comptime !supported) return;
+    const io = io_mod.getIo();
+    start_mutex.lockUncancelable(io);
+    defer start_mutex.unlock(io);
+    holders += 1;
+}
+
+/// A session that watched a cancel ended, out of the registry of open turns
+/// first, so no scan reaches it. The end of the last one stops the marker
+/// and awaits it.
+pub fn release() void {
+    if (comptime !supported) return;
+    const io = io_mod.getIo();
+    start_mutex.lockUncancelable(io);
+    defer start_mutex.unlock(io);
+    std.debug.assert(holders > 0);
+    holders -= 1;
+    if (holders == 0) stopLocked(io);
+}
+
+/// Under `start_mutex`: ends the marker's task and awaits it. A wake that
+/// read the old descriptor ends its write first; the closed write end then
+/// ends the task's wait.
+fn stopLocked(io: std.Io) void {
+    var running = marker orelse return;
+    stop_asked.store(true, .seq_cst);
+    const fd = wake_write.swap(-1, .seq_cst);
+    // A failed yield only makes this look again sooner.
+    while (wakes_in_flight.load(.seq_cst) != 0) std.Thread.yield() catch {};
+    if (fd >= 0) _ = std.c.close(fd);
+    running.await(io);
+    marker = null;
 }
 
 /// Asks the marker to scan. Async-signal-safe: one atomic load and one
@@ -85,7 +135,9 @@ pub fn start(scan: Scan) bool {
 /// that case.
 pub fn wake() void {
     if (comptime !supported) return;
-    const fd = wake_write.load(.acquire);
+    _ = wakes_in_flight.fetchAdd(1, .seq_cst);
+    defer _ = wakes_in_flight.fetchSub(1, .seq_cst);
+    const fd = wake_write.load(.seq_cst);
     if (fd < 0) return;
     const byte = [1]u8{1};
     // A full pipe already holds a wake the marker has not read, so a lost
@@ -132,24 +184,35 @@ fn setNonBlocking(fd: std.posix.fd_t) error{FileControlFailed}!void {
 
 /// Owns the pipe's read end.
 fn markerMain(wake_read: std.posix.fd_t, scan: Scan) void {
+    if (builtin.is_test) _ = markers_running.fetchAdd(1, .seq_cst);
+    defer if (builtin.is_test) {
+        _ = markers_running.fetchSub(1, .seq_cst);
+    };
     defer _ = std.c.close(wake_read);
     var buffer: [64]u8 = undefined;
-    while (true) {
+    while (!stop_asked.load(.seq_cst)) {
         const read = std.c.read(wake_read, &buffer, buffer.len);
         if (read < 0 and std.posix.errno(read) == .INTR) continue;
-        // Only a test's reset closes the write end.
+        // Only a stop closes the write end.
         if (read <= 0) return;
-        while (true) {
+        while (!stop_asked.load(.seq_cst)) {
             _ = scans_started.fetchAdd(1, .seq_cst);
             const left = scan();
             missing.store(left, .seq_cst);
             _ = scans_done.fetchAdd(1, .seq_cst);
             if (left == 0) break;
-            // A test's reset ends the marker even while a mark waits.
-            if (builtin.is_test and wake_write.load(.acquire) < 0) return;
-            sleepMs(retry_ms);
+            waitRetry(wake_read);
         }
     }
+}
+
+/// Waits `retry_ms` before the marker tries a mark again, or less: a new
+/// wake, or the stop's closed write end, ends it at once. The wake's byte
+/// stays for the marker's next read, which only scans once more.
+fn waitRetry(wake_read: std.posix.fd_t) void {
+    var fds = [_]std.posix.pollfd{.{ .fd = wake_read, .events = std.posix.POLL.IN, .revents = 0 }};
+    // A failed poll only makes the next try come sooner.
+    _ = std.posix.poll(&fds, @intCast(retry_ms)) catch {};
 }
 
 fn sleepMs(ms: u64) void {
@@ -158,16 +221,22 @@ fn sleepMs(ms: u64) void {
     io_mod.getIo().sleep(.fromNanoseconds(ms * std.time.ns_per_ms), .awake) catch {};
 }
 
-/// Test-only: stops the marker so the next `start` begins again.
+/// Test-only: stops the marker and awaits it, as the last watching
+/// session's end does, so the next `start` begins again. It also drops the
+/// holds of sessions that a failed test left open, so a later test's last
+/// session end still stops the marker and the test runner's end does not
+/// wait for it. Call it after the test's own sessions ended.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
-    const fd = wake_write.swap(-1, .seq_cst);
-    if (fd >= 0) _ = std.c.close(fd);
-    started = false;
+    stopLocked(io);
+    holders = 0;
 }
+
+/// Test-only: the marker tasks running now.
+var markers_running: std.atomic.Value(u32) = .init(0);
 
 // Tests.
 
@@ -229,4 +298,54 @@ test "waitMarked gives up at its deadline when a mark cannot be written" {
     const began = io_mod.awakeMilliTimestamp();
     try std.testing.expect(!waitMarked(StuckScan.scan, began + 50));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - began < 5_000);
+}
+
+fn descriptorOpen(fd: std.posix.fd_t) bool {
+    return std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.GETFD, @as(usize, 0))) != .BADF;
+}
+
+test "a stop ends the marker and closes its pipe at once, even while a scan waits to retry" {
+    resetForTest();
+    defer resetForTest();
+    try std.testing.expect(start(StuckScan.scan));
+    const write_end = wake_write.load(.seq_cst);
+    const before = scans_started.load(.seq_cst);
+    wake();
+    // The scan finds a mark it cannot write and waits to retry, again and
+    // again, until the stop. A failed yield only makes this look sooner.
+    while (scans_started.load(.seq_cst) < before + 2) std.Thread.yield() catch {};
+    const began = io_mod.awakeMilliTimestamp();
+    resetForTest();
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - began < 1_000);
+    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
+    try std.testing.expect(!descriptorOpen(write_end));
+    // The read end was the descriptor below the write end: pipe2 takes the
+    // two lowest free ones, and nothing else opened one since.
+    try std.testing.expect(!descriptorOpen(write_end - 1));
+    // A wake after the stop does nothing.
+    wake();
+}
+
+test "the end of the last session that watches a cancel stops the marker, and an earlier end does not" {
+    resetForTest();
+    defer resetForTest();
+    hold();
+    hold();
+    TestScan.left.store(0, .seq_cst);
+    try std.testing.expect(start(TestScan.scan));
+    // A running marker's wake pipe is open from `start` on; its task may
+    // not have begun yet.
+    const write_end = wake_write.load(.seq_cst);
+    release();
+    try std.testing.expectEqual(write_end, wake_write.load(.seq_cst));
+    try std.testing.expect(descriptorOpen(write_end));
+    release();
+    try std.testing.expectEqual(@as(u32, 0), markers_running.load(.seq_cst));
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), wake_write.load(.seq_cst));
+    try std.testing.expect(!descriptorOpen(write_end));
+    // A session that watches a cancel later gets a marker again.
+    hold();
+    defer release();
+    try std.testing.expect(start(TestScan.scan));
+    try std.testing.expect(wake_write.load(.seq_cst) >= 0);
 }

@@ -1426,9 +1426,13 @@ fn endOfInput(state: *ServerState) void {
     handleCancel(state, false);
 }
 
-/// A prompt runs and the client has not cancelled it: a cancelled one ends
-/// cancelled, so nothing continues it (`tests/tla/acp_eof/AcpEof.tla`
-/// CancelledNeverLeftOpen).
+/// A prompt runs that the end of input closes: one the client has not
+/// cancelled, which the close leaves open for the next launch, or one the
+/// person cancelled, whose cancel mark the close writes, so nothing
+/// continues it (`tests/tla/acp_eof/AcpEof.tla` CancelledNeverLeftOpen,
+/// `tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel). A prompt whose
+/// cancel flag fx set without the person's cancel, such as a steer that cut
+/// its reply, is left to end on its own.
 fn promptRuns(state: *ServerState) bool {
     const active = state.active_prompt orelse return false;
     if (active.reapable.load(.seq_cst)) return false;
@@ -4686,6 +4690,14 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
 /// the turn's durable cancel mark, off this reader thread, so the next
 /// launch never continues it (D108, `RULES.md` R2.1), and the turn stops.
 fn handleUserCancel(state: *ServerState) void {
+    // After a close signal or the end of input, the closer saves the turn
+    // open and ends fx, as for `fx ask`'s Ctrl+C: a cancel now would mark or
+    // end the turn the close leaves open for the next launch
+    // (`tests/tla/recovery/HeadlessClose.tla` LateCancelLoses, CloseResumes).
+    if (closer.closeTaken()) {
+        debug_trace.logf("acp", "event=cancel_dropped reason=close_taken", .{});
+        return;
+    }
     if (state.active_session) |*session| {
         if (state.active_prompt != null) {
             session.cancel_intent.store(true, .seq_cst);
@@ -6320,6 +6332,48 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     try std.testing.expect(!session.turn_cancel.load(.seq_cst));
     handleCancel(&state, false);
     try std.testing.expect(session.turn_cancel.load(.seq_cst));
+}
+
+test "a session/cancel after a close was taken neither marks nor cancels the turn the close leaves open" {
+    const alloc = std.testing.allocator;
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+    };
+    state.cfg.minimal_kernel = true;
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "default",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .max_tool_result_bytes = 0,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    // Only its presence is read.
+    var prompt: ActivePrompt = undefined;
+    state.active_prompt = &prompt;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    closer.claimClose(std.posix.SIG.TERM);
+    handleUserCancel(&state);
+    const session = &state.active_session.?;
+    try std.testing.expect(!session.cancel_intent.load(.seq_cst));
+    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!session.cancel_flag.load(.seq_cst));
 }
 
 test "ACP outbound waiters resolve to deny on cancellation" {

@@ -2260,6 +2260,8 @@ pub const Session = struct {
     /// turn. Atomic, because the cancel marker reads it before it takes this
     /// session's lock.
     cancel_intent: std.atomic.Value(?*const std.atomic.Value(bool)) = .init(null),
+    /// This session holds the cancel marker (`watchCancel`) until it ends.
+    watches_cancel: bool = false,
     /// The open turn carries its `turn_cancelling` mark, or the mark's
     /// write failed and was traced; either way nothing writes it again
     /// (D108).
@@ -2722,6 +2724,11 @@ pub const Session = struct {
         // A no-op after `close` or `dropImport`; it covers an adapter freed
         // on an error path before either ran.
         unregisterOpenTurn(self);
+        // Out of the registry, so no scan of the marker reaches it.
+        if (self.watches_cancel) {
+            self.watches_cancel = false;
+            cancel_marker.release();
+        }
         const alloc = self.alloc;
         if (self.capability) |*capability| capability.deinit();
         BlobHost.release(self.host);
@@ -3494,6 +3501,12 @@ pub const Session = struct {
     /// clears it before it opens the next turn. `flag` outlives the session.
     pub fn watchCancel(self: *Session, flag: *const std.atomic.Value(bool)) void {
         self.cancel_intent.store(flag, .release);
+        // The sessions that watch a cancel own the marker: the end of the
+        // last one stops it (`destroyInner`, `RULES.md` R3.9).
+        if (!self.watches_cancel) {
+            self.watches_cancel = true;
+            cancel_marker.hold();
+        }
         if (!cancel_marker.start(markCancelledTurns)) {
             debug_trace.logf("session", "event=sessions_v2_cancel_marker_unavailable session={s} marks=at_close", .{self.id()});
         }
@@ -4402,6 +4415,9 @@ pub const Session = struct {
         self.turn_closing_marked = false;
         self.turn_cancel_marked = false;
         registerOpenTurn(self);
+        // A cancel that came while the turn's first write ran found no open
+        // turn to mark, and the marker went back to its wait: wake it now.
+        if (self.cancelNeedsMarkLocked()) cancel_marker.wake();
         self.turn_token = opener;
         // The marker was written with this turn when it continues a yielded one.
         const marked = self.markedContinuation();
@@ -11267,6 +11283,29 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     // The turn stays open for its own end.
     try testing.expect(s.turn_open);
+}
+
+test "a cancel that came before its turn registered gets its mark when the turn opens (D108)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var cancelled = std.atomic.Value(bool).init(false);
+    s.watchCancel(&cancelled);
+    // The cancel came while the turn's first write ran: its wake found no
+    // open turn, and nothing wakes the marker again.
+    cancelled.store(true, .seq_cst);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // The marker writes the mark on its own thread; it gives no other sign,
+    // so this looks again every 5 ms within its bound.
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    while (try countKind(t.store.manager, s.id(), .turn_cancelling) == 0) {
+        if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestUnexpectedResult;
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
 }
 
 test "a close writes a cancelled turn's mark itself when the marker has not (D108)" {

@@ -257,6 +257,8 @@ Use the `zig` skill (`.fx/skills/zig/SKILL.md`) when you write, review, or upgra
 
 * Mutexes: `std.Io.Mutex`, initialized with `.init`, locked with `.lockUncancelable(io)`.
 
+* Background work runs as a `std.Io` task (`io.concurrent` or `std.Io.Group`) that its owner awaits or cancels, never with `std.Thread.spawn` or `.detach()` (`RULES.md` R3.9). `scripts/check-thread-start-boundary.sh` enforces this in CI, with the sites that predate it listed in its rule until each moves to an owned task.
+
 * HTTP: `std.http.Client` requires `.io = io_mod.getIo()` in its initializer.
 
 * `ArrayList(T)` initializes with `.empty` (not `.{}`).

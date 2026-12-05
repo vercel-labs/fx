@@ -197,6 +197,70 @@ class StartDoor:
 PROCESS_DOOR_NEXT = "moves to the process door in FXC-3189"
 
 
+# The ticket that moves the raw thread starts from before the thread-start
+# check to owned std.Io tasks.
+THREAD_START_NEXT = "FXC-3245"
+
+# The functions whose raw thread start, or detach, predates the thread-start
+# check; FXC-3245 moves each to an owned std.Io task and off this list. The
+# closer's thread is kept apart: it ends the process, so nothing waits for it.
+THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/runtime/closer.zig", "start"),
+    ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
+    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
+    ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
+    ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
+    ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
+    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
+    ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
+    ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
+    ("src/core/app/model_cache_runtime.zig", "startWarmupWithSharedSignIn"),
+    ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
+    ("src/core/flight_recorder/lab.zig", "runEmit"),
+    ("src/core/flight_recorder/lab_script.zig", "executeScriptAction"),
+    ("src/core/indexer/scan.zig", "runMain"),
+    ("src/core/mcp_host/host.zig", "stop"),
+    ("src/core/mcp_host/runtime.zig", "startOwner"),
+    ("src/core/mods/mod_pins.zig", "collectDetached"),
+    ("src/core/notifications/sound.zig", "startDetachedWaiter"),
+    ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
+    ("src/core/runner/vercel/test_server.zig", "start"),
+    ("src/core/session/session_catalog_cache.zig", "listActionableCatalog"),
+    ("src/core/session/session_title_generation.zig", "spawn"),
+    ("src/core/shared/bounded_process.zig", "runLateOutputAfterCancel"),
+    ("src/core/shared/http_pool.zig", "warmAsync"),
+    ("src/core/shared/net_connect.zig", "start"),
+    ("src/core/shared/testing_fifo.zig", "start"),
+    ("src/core/shared/testing_listener.zig", "start"),
+    ("src/core/shared/testing_signal_storm.zig", "start"),
+    ("src/core/shared/testing_threads.zig", "spawn"),
+    ("src/core/subagent/managed_owner.zig", "startSlot"),
+    ("src/core/terminal/client.zig", "admit"),
+    ("src/core/terminal/client.zig", "workerMain"),
+    ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
+    ("src/core/upgrade/auto_upgrade.zig", "start"),
+    ("src/core/upgrade/upgrade_helpers.zig", "start"),
+    ("src/core/upgrade/upgrade_runtime.zig", "runInner"),
+    ("src/core/workspace/capture_store.zig", "captureBesideFifo"),
+    ("src/core/workspace/capture_store.zig", "captureConcurrently"),
+    ("src/core/workspace/directory_completion_job.zig", "spawn"),
+    ("src/core/workspace/file_index.zig", "startLoad"),
+    ("src/core/workspace/grep_search.zig", "runParallelScan"),
+    ("src/gateway/raw_answer_testing.zig", "abandon"),
+    ("src/gateway/raw_answer_testing.zig", "serve"),
+    ("src/gateway/stuck_lookup_testing.zig", "cancelOnceStuck"),
+    ("src/napi_core_main.zig", "createRuntime"),
+    ("src/tools/web/http_fetch.zig", "start"),
+    ("src/usage/usage.zig", "maybeStartLocked"),
+)
+
+
+def starts_thread(call: zig_facts.Call) -> bool:
+    """A raw thread start or detach: std.Thread.spawn, under any name that ends
+    in Thread, or a handle's detach."""
+    return call.callee.endswith("Thread.spawn") or call.callee.endswith(".detach")
+
+
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals (`globals`).
 ACTS = (
@@ -205,7 +269,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -371,6 +435,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor |
             "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
             allowed=("src/core/session_manager",),
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
+        ),
+    ),
+    "thread-start": (
+        CallScan(
+            "src",
+            starts_thread,
+            "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
+            "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
+            f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
+            "moves them:",
+            allowed_in=THREAD_STARTS_BEFORE,
         ),
     ),
     "toolbox": (
