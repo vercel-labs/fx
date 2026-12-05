@@ -62,6 +62,9 @@ pub const TurnHooks = struct {
     trust_required: bool,
     surface: hooks_engine.Surface,
     session_id: ?[]const u8,
+    /// A subagent's chat and names, for its hooks (`LifecycleContext.program_identity`).
+    chat_session_id: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
     subagent_id: ?u64,
     workspace_root: []const u8,
     turn_id: ?u64,
@@ -87,6 +90,8 @@ pub const TurnHooks = struct {
             .trust_required = lifecycle.trust_required,
             .surface = surfaceOf(lifecycle),
             .session_id = lifecycle.scope.session_id,
+            .chat_session_id = chatOf(lifecycle),
+            .agent = if (lifecycle.program_identity) |identity| identity.agent else null,
             .subagent_id = lifecycle.scope.subagent_id,
             .workspace_root = lifecycle.scope.workspace_root,
             .turn_id = turn_id,
@@ -104,6 +109,8 @@ pub const TurnHooks = struct {
         return .{
             .surface = self.surface,
             .session_id = self.session_id,
+            .chat_session_id = self.chat_session_id,
+            .agent = self.agent,
             .turn_id = self.turn_id,
             .subagent_id = self.subagent_id,
             .cwd = self.workspace_root,
@@ -1017,12 +1024,23 @@ pub fn notification(lifecycle: runtime_lifecycle.LifecycleContext, notification_
     runtime.dispatchDetached(event, lifecycle.trust_required);
 }
 
+/// The chat a subagent's hooks name: its program identity's chat. A subagent
+/// whose chat has none, as in `fx ask --no-save`, names the empty id, which
+/// fx gives as no `FX_SESSION_ID`, not its own session. Null for an agent
+/// whose own session is the chat.
+fn chatOf(lifecycle: runtime_lifecycle.LifecycleContext) ?[]const u8 {
+    const identity = lifecycle.program_identity orelse return null;
+    return identity.session_id orelse "";
+}
+
 /// The scope of an event that fx raises outside a turn. Such an event has no permission mode,
 /// so the scope reports an empty one.
 fn noModeScope(lifecycle: runtime_lifecycle.LifecycleContext) hooks_engine.Scope {
     return .{
         .surface = surfaceOf(lifecycle),
         .session_id = lifecycle.scope.session_id,
+        .chat_session_id = chatOf(lifecycle),
+        .agent = if (lifecycle.program_identity) |identity| identity.agent else null,
         .subagent_id = lifecycle.scope.subagent_id,
         .cwd = lifecycle.scope.workspace_root,
         .project_dir = lifecycle.scope.workspace_root,
@@ -1266,6 +1284,8 @@ fn copyEvent(arena: std.mem.Allocator, event: hooks_engine.Event) std.mem.Alloca
     }
     var scope = event.scope;
     scope.session_id = try dupeOptional(arena, event.scope.session_id);
+    scope.chat_session_id = try dupeOptional(arena, event.scope.chat_session_id);
+    scope.agent = try dupeOptional(arena, event.scope.agent);
     scope.cwd = try arena.dupe(u8, event.scope.cwd);
     scope.project_dir = try arena.dupe(u8, event.scope.project_dir);
     scope.permission_mode = try arena.dupe(u8, event.scope.permission_mode);
