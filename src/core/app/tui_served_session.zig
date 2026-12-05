@@ -18,6 +18,9 @@ const std = @import("std");
 const libfx = @import("../../libfx/lib.zig");
 const session_join = @import("../../acp/session_join.zig");
 const sh_fx = @import("../../protocol/fx/sh_fx.zig");
+const connection = @import("../../protocol/libfx/connection.zig");
+const frame_writer = @import("../../protocol/libfx/writer.zig");
+const turn_sink = @import("../../protocol/libfx/sink.zig");
 const session_adapter = libfx.session_adapter;
 const model_provider = libfx.model_provider;
 const types = libfx.types;
@@ -55,6 +58,105 @@ pub const Settings = struct {
     }
 };
 
+/// A joiner listed in a served session's audience. The audience owns it, as fx acp's audience owns
+/// its members (`src/acp/server.zig` Audience): made by the join, freed when its connection leaves
+/// (`ServedSession.leave`), when a write to it fails, or when the session's entry is freed, each
+/// under the audience lock.
+pub const Member = struct {
+    connection_id: connection.ConnectionId,
+    /// The connection's writer. It lives as long as the connection, which leaves every audience
+    /// before its writer goes.
+    writer: *frame_writer.Writer,
+    extensions: sh_fx.Set,
+    client_notices: bool,
+    client_compaction: bool,
+
+    pub fn joiner(self: *Member) session_join.Joiner {
+        return .{
+            .connection_id = self.connection_id,
+            .writer = self.writer,
+            .extensions = self.extensions,
+            .client_notices = self.client_notices,
+            .client_compaction = self.client_compaction,
+            .handle = self,
+        };
+    }
+};
+
+/// The joiners of one served session. Every function here needs the entry's audience lock held.
+pub const Audience = struct {
+    members: std.ArrayList(*Member) = .empty,
+
+    pub fn findLocked(self: *const Audience, connection_id: connection.ConnectionId) ?*Member {
+        for (self.members.items) |member| if (connection.sameConnection(member.connection_id, connection_id)) return member;
+        return null;
+    }
+
+    /// Lists `member`, whose memory the audience then owns. False, and nothing listed, when its
+    /// connection is listed already. The join reserved the room first.
+    pub fn listLocked(self: *Audience, member: *Member) bool {
+        if (self.findLocked(member.connection_id) != null) return false;
+        self.members.appendAssumeCapacity(member);
+        return true;
+    }
+
+    /// Takes the record of `connection_id` out and frees it. A connection that ends calls it, so no
+    /// write uses its writer after that.
+    pub fn removeLocked(self: *Audience, alloc: Allocator, connection_id: connection.ConnectionId) bool {
+        for (self.members.items, 0..) |member, index| {
+            if (!connection.sameConnection(member.connection_id, connection_id)) continue;
+            _ = self.members.orderedRemove(index);
+            alloc.destroy(member);
+            return true;
+        }
+        return false;
+    }
+
+    /// Sends one notification to each member, `with` to those that `need` covers and `without` to
+    /// the others (none when it is null). A member whose write fails, or whose writer has stopped
+    /// because its client closed, is dropped: it loses this update and the rest go on, as in fx acp.
+    pub fn writeEachLocked(self: *Audience, alloc: Allocator, session_id: []const u8, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) void {
+        var index: usize = 0;
+        while (index < self.members.items.len) {
+            const member = self.members.items[index];
+            const params = if (session_join.memberTakes(member.joiner(), need)) with else without orelse {
+                index += 1;
+                continue;
+            };
+            const failed: ?anyerror = if (member.writer.writeNotification(alloc, method, params)) |_| null else |err| err;
+            if (failed == null and !writerStopped(member.writer)) {
+                index += 1;
+                continue;
+            }
+            if (failed) |err| {
+                debug_trace.logf("acp", "event=follower_dropped session={s} method={s} reason=write_failed err={s}", .{ session_id, method, @errorName(err) });
+            } else {
+                debug_trace.logf("acp", "event=follower_dropped session={s} method={s} reason=client_gone", .{ session_id, method });
+            }
+            _ = self.members.orderedRemove(index);
+            alloc.destroy(member);
+        }
+    }
+
+    /// Drops every member before the session's memory goes, as fx acp's `closeMembers` does.
+    pub fn closeLocked(self: *Audience, alloc: Allocator, session_id: []const u8) void {
+        for (self.members.items) |member| {
+            debug_trace.logf("acp", "event=follower_dropped session={s} reason=session_closed", .{session_id});
+            alloc.destroy(member);
+        }
+        self.members.deinit(alloc);
+        self.members = .empty;
+    }
+
+    /// A writer that stopped after a broken pipe returns no error for a notification, so this is
+    /// asked after each write. `dropping` is set under the writer's own lock.
+    fn writerStopped(writer: *frame_writer.Writer) bool {
+        writer.mutex.lockUncancelable(io_mod.getIo());
+        defer writer.mutex.unlock(io_mod.getIo());
+        return writer.dropping;
+    }
+};
+
 /// `Handle` is the session handle type: it has `close()`. Tests give a fake one.
 pub fn ServedSessionOf(comptime Handle: type) type {
     return struct {
@@ -76,6 +178,7 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             next_retired: ?*Entry = null,
             /// The audience lock: the joiners and the running copy change only under it.
             audience: std.Io.Mutex = .init,
+            joiners: Audience = .{},
             running_copy: session_join.RunningCopy = .{},
         };
 
@@ -247,7 +350,40 @@ pub fn ServedSessionOf(comptime Handle: type) type {
             self.freeEntry(entry);
         }
 
+        /// Sends one update of the TUI's turn to `entry`'s joiners and keeps it in the running copy,
+        /// in one hold of the audience lock, which a join holds for its whole replay: a joiner sees
+        /// each update once, from the copy or live (G5; `tests/tla/acp/AcpTuiLeader.tla` LoadSeesAll,
+        /// the planted `copy-outside-lock`).
+        pub fn deliver(self: *Self, entry: *Entry, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) void {
+            entry.audience.lockUncancelable(io_mod.getIo());
+            defer entry.audience.unlock(io_mod.getIo());
+            entry.joiners.writeEachLocked(alloc, entry.id, method, need, with, without);
+            entry.running_copy.add(self.alloc, method, need, with, without);
+        }
+
+        /// A connection's end: its records leave every served entry under the audience lock, so
+        /// nothing writes to its writer after this returns. The `ServedSession` lock keeps each entry
+        /// alive while it is visited; an entry already freed dropped its members first.
+        pub fn leave(self: *Self, connection_id: connection.ConnectionId) void {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            if (self.current) |entry| self.leaveEntry(entry, connection_id);
+            var retired = self.retired;
+            while (retired) |entry| : (retired = entry.next_retired) self.leaveEntry(entry, connection_id);
+        }
+
+        fn leaveEntry(self: *Self, entry: *Entry, connection_id: connection.ConnectionId) void {
+            entry.audience.lockUncancelable(io_mod.getIo());
+            defer entry.audience.unlock(io_mod.getIo());
+            _ = entry.joiners.removeLocked(self.alloc, connection_id);
+        }
+
         fn freeEntry(self: *Self, entry: *Entry) void {
+            {
+                entry.audience.lockUncancelable(io_mod.getIo());
+                defer entry.audience.unlock(io_mod.getIo());
+                entry.joiners.closeLocked(self.alloc, entry.id);
+            }
             entry.running_copy.release(self.alloc, .session_released);
             self.alloc.free(entry.id);
             self.alloc.free(entry.folder);
@@ -339,4 +475,187 @@ test "served session: settings are copied whole for each answer and replaced who
     try std.testing.expectEqualStrings("m2", second.model);
     try std.testing.expectEqualStrings("auto", second.mode_id);
     try std.testing.expectEqual(@as(?bool, null), second.fast);
+}
+
+/// A joiner's writer for the audience tests: counts what reached it, fails when told to, and
+/// records a write that comes after its connection left.
+const TestJoinerWriter = struct {
+    frames: usize = 0,
+    fail: bool = false,
+    gone: std.atomic.Value(bool) = .init(false),
+    written_after_leave: std.atomic.Value(bool) = .init(false),
+    writer: frame_writer.Writer = undefined,
+
+    fn init(self: *TestJoinerWriter) void {
+        self.writer = frame_writer.Writer.initCallback(self, write);
+    }
+
+    fn write(raw: ?*anyopaque, _: []const u8) !void {
+        const self: *TestJoinerWriter = @ptrCast(@alignCast(raw.?));
+        if (self.gone.load(.acquire)) self.written_after_leave.store(true, .release);
+        if (self.fail) return error.BrokenPipe;
+        self.frames += 1;
+    }
+};
+
+fn testMember(alloc: Allocator, target: *TestJoinerWriter) !*Member {
+    const member = try alloc.create(Member);
+    member.* = .{ .connection_id = connection.newConnectionId(), .writer = &target.writer, .extensions = .empty, .client_notices = false, .client_compaction = false };
+    return member;
+}
+
+/// Lists `member` in the current entry, as a join does.
+fn testList(served: *TestServed, member: *Member) !bool {
+    const entry = served.current.?;
+    entry.audience.lockUncancelable(io_mod.getIo());
+    defer entry.audience.unlock(io_mod.getIo());
+    try entry.joiners.members.ensureUnusedCapacity(served.alloc, 1);
+    return entry.joiners.listLocked(member);
+}
+
+fn testDeliver(served: *TestServed) void {
+    const entry = served.current.?;
+    entry.audience.lockUncancelable(io_mod.getIo());
+    defer entry.audience.unlock(io_mod.getIo());
+    entry.joiners.writeEachLocked(served.alloc, entry.id, "session/update", .none, "{}", null);
+}
+
+fn testJoinerCount(served: *TestServed) usize {
+    const entry = served.current.?;
+    entry.audience.lockUncancelable(io_mod.getIo());
+    defer entry.audience.unlock(io_mod.getIo());
+    return entry.joiners.members.items.len;
+}
+
+test "served session: a write that fails drops that joiner, and the other joiner still gets the update" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    try served.publishSession(&handle, "s1", "/w");
+    var failing: TestJoinerWriter = .{ .fail = true };
+    failing.init();
+    var healthy: TestJoinerWriter = .{};
+    healthy.init();
+    try std.testing.expect(try testList(served, try testMember(alloc, &failing)));
+    const kept = try testMember(alloc, &healthy);
+    try std.testing.expect(try testList(served, kept));
+    testDeliver(served);
+    try std.testing.expectEqual(@as(usize, 1), testJoinerCount(served));
+    try std.testing.expectEqual(@as(usize, 1), healthy.frames);
+    // The same connection is never listed twice.
+    var again = kept.*;
+    try std.testing.expect(!try testList(served, &again));
+    _ = served.retireSession(&handle);
+}
+
+test "served session: a retire drops both listed joiners before the session's memory goes" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    var first: TestJoinerWriter = .{};
+    first.init();
+    var second: TestJoinerWriter = .{};
+    second.init();
+
+    // Retired while a join holds it: the joiners stay listed until the last join ends.
+    try served.publishSession(&handle, "s1", "/w");
+    const one = try testMember(alloc, &first);
+    const two = try testMember(alloc, &second);
+    try std.testing.expect(try testList(served, one));
+    try std.testing.expect(try testList(served, two));
+    const ids = [_]connection.ConnectionId{ one.connection_id, two.connection_id };
+    const held = served.pin("s1").pinned;
+    try std.testing.expectEqual(TestServed.Retire.kept, served.retireSession(&handle));
+    served.unpin(held);
+    try std.testing.expectEqual(@as(usize, 1), handle.closed);
+    // The connections end later: nothing is left to take out, and nothing is freed twice.
+    for (ids) |id| served.leave(id);
+
+    // Retired with no join: the joiners go at once.
+    try served.publishSession(&handle, "s2", "/w");
+    try std.testing.expect(try testList(served, try testMember(alloc, &first)));
+    try std.testing.expect(try testList(served, try testMember(alloc, &second)));
+    try std.testing.expectEqual(TestServed.Retire.close_now, served.retireSession(&handle));
+    // The testing allocator fails the test if a record outlived its entry.
+}
+
+test "served session: a connection that ends during a delivery leaves after it, and no write reaches its writer after it left" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    try served.publishSession(&handle, "s1", "/w");
+    var staying: TestJoinerWriter = .{};
+    staying.init();
+    var leaving: TestJoinerWriter = .{};
+    leaving.init();
+    try std.testing.expect(try testList(served, try testMember(alloc, &staying)));
+    const gone = try testMember(alloc, &leaving);
+    const gone_id = gone.connection_id;
+    try std.testing.expect(try testList(served, gone));
+
+    const Deliverer = struct {
+        fn run(target: *TestServed, stop: *std.atomic.Value(bool)) void {
+            while (!stop.load(.acquire)) testDeliver(target);
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, Deliverer.run, .{ served, &stop });
+    // Let some deliveries reach both joiners before the connection ends.
+    while (true) {
+        const entry = served.current.?;
+        entry.audience.lockUncancelable(io_mod.getIo());
+        const reached = leaving.frames;
+        entry.audience.unlock(io_mod.getIo());
+        if (reached >= 10) break;
+        std.Thread.yield() catch {};
+    }
+    served.leave(gone_id);
+    leaving.gone.store(true, .release);
+    // Ten more deliveries after the leave: the joiner that stays gets each one.
+    const staying_at_leave = staying_at_leave: {
+        const entry = served.current.?;
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        break :staying_at_leave staying.frames;
+    };
+    while (true) {
+        const entry = served.current.?;
+        entry.audience.lockUncancelable(io_mod.getIo());
+        const after = staying.frames;
+        entry.audience.unlock(io_mod.getIo());
+        if (after >= staying_at_leave + 10) break;
+        std.Thread.yield() catch {};
+    }
+    stop.store(true, .release);
+    thread.join();
+    try std.testing.expect(!leaving.written_after_leave.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), testJoinerCount(served));
+    _ = served.retireSession(&handle);
+}
+
+test "served session: a delivery reaches the listed joiners and stays in the copy a later join replays" {
+    const alloc = std.testing.allocator;
+    const served = try TestServed.create(alloc);
+    defer served.destroy();
+    var handle: FakeHandle = .{};
+    try served.publishSession(&handle, "s1", "/w");
+    var listed: TestJoinerWriter = .{};
+    listed.init();
+    try std.testing.expect(try testList(served, try testMember(alloc, &listed)));
+    const entry = served.current.?;
+    served.deliver(entry, alloc, "session/update", .none, "{\"n\":1}", null);
+    try std.testing.expectEqual(@as(usize, 1), listed.frames);
+    var late: TestJoinerWriter = .{};
+    late.init();
+    const joiner: session_join.Joiner = .{ .connection_id = connection.newConnectionId(), .writer = &late.writer, .extensions = .empty, .client_notices = false, .client_compaction = false };
+    {
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        try session_join.replayRunningCopy(joiner, alloc, entry.id, &entry.running_copy);
+    }
+    try std.testing.expectEqual(@as(usize, if (connection.follow_supported) 1 else 0), late.frames);
+    _ = served.retireSession(&handle);
 }

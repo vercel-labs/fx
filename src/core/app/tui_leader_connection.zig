@@ -61,6 +61,8 @@ fn runConnection(context: ?*anyopaque, reader: transport.Reader, writer: frame_w
     const served: *Served = @ptrCast(@alignCast(context.?));
     var state = Connection{ .served = served, .writer = writer, .connection_id = connection.newConnectionId() };
     frame_loop.run(Handlers, &state, std.heap.c_allocator, reader);
+    // Before `writer` goes: no audience writes to it after this (R-S14a3-member).
+    served.session.leave(state.connection_id);
 }
 
 const Connection = struct {
@@ -244,7 +246,7 @@ const Join = struct {
             .session_id = self.entry.id,
             .running_copy = &self.entry.running_copy,
             .writer = &self.connection.writer,
-            .member_alloc = std.heap.c_allocator,
+            .member_alloc = self.connection.served.session.alloc,
         };
     }
 
@@ -270,28 +272,44 @@ const Join = struct {
         return of(ctx).entry.closing.load(.acquire);
     }
 
-    // A joiner gets nothing after its answer until S14a-4, so the join keeps no record of it.
-    fn reserveMember(_: *anyopaque) Allocator.Error!void {}
+    fn memberOf(joiner: session_join.Joiner) *tui_served_session.Member {
+        return @ptrCast(@alignCast(joiner.handle.?));
+    }
 
-    fn makeJoiner(ctx: *anyopaque, _: Allocator) anyerror!session_join.Joiner {
+    fn reserveMember(ctx: *anyopaque) Allocator.Error!void {
+        const self = of(ctx);
+        return self.entry.joiners.members.ensureUnusedCapacity(self.connection.served.session.alloc, 1);
+    }
+
+    /// The joiner's record, which the entry's audience owns once it is listed.
+    fn makeJoiner(ctx: *anyopaque, alloc: Allocator) anyerror!session_join.Joiner {
         const state = of(ctx).connection;
-        return .{
+        const member = try alloc.create(tui_served_session.Member);
+        member.* = .{
             .connection_id = state.connection_id,
             .writer = &state.writer,
             .extensions = state.extensions,
             .client_notices = state.client_notices,
             .client_compaction = state.client_compaction,
         };
+        return member.joiner();
     }
 
-    fn destroyJoiner(_: *anyopaque, _: session_join.Joiner) void {}
-
-    fn listJoiner(_: *anyopaque, _: session_join.Joiner) bool {
-        return true;
+    fn destroyJoiner(ctx: *anyopaque, joiner: session_join.Joiner) void {
+        of(ctx).connection.served.session.alloc.destroy(memberOf(joiner));
     }
 
-    fn unlistJoiner(_: *anyopaque, _: connection.ConnectionId) void {}
+    fn listJoiner(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+        return of(ctx).entry.joiners.listLocked(memberOf(joiner));
+    }
 
+    fn unlistJoiner(ctx: *anyopaque, connection_id: connection.ConnectionId) void {
+        const self = of(ctx);
+        _ = self.entry.joiners.removeLocked(self.connection.served.session.alloc, connection_id);
+    }
+
+    // The connection finds its records at its end through `ServedSession.leave`, so it keeps no
+    // list of its own.
     fn addMembership(_: *anyopaque, _: session_join.Joiner) void {}
 
     // A joiner answers no permission question of the TUI's (S12).
