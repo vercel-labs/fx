@@ -35,14 +35,14 @@ const SPLIT_READ_THEN_COPY = [
   String.raw`    /\ joiner' = [joiner EXCEPT ![j] = "listed"]`,
   String.raw`    /\ got' = [got EXCEPT ![j] = log]`,
   String.raw`    /\ mark' = [mark EXCEPT ![j] = Len(owner)]`,
-  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed>>`,
+  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed, outboxVars>>`,
   "",
   String.raw`SplitB(j) ==`,
   String.raw`    /\ joiner[j] = "listed"`,
   String.raw`    /\ joiner' = [joiner EXCEPT ![j] = "loaded"]`,
   String.raw`    /\ got' = [got EXCEPT ![j] = got[j] \o copy \o (IF dropped THEN <<Note>> ELSE <<>>) \o <<Ans>>]`,
   String.raw`    /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]`,
-  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, closedLen, early, changed>>`,
+  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, closedLen, early, changed, outboxVars>>`,
 ].join("\n");
 
 const LIST_THEN_REPLAY = [
@@ -52,14 +52,14 @@ const LIST_THEN_REPLAY = [
   String.raw`    /\ joiner' = [joiner EXCEPT ![j] = "listed"]`,
   String.raw`    /\ got' = [got EXCEPT ![j] = <<>>]`,
   String.raw`    /\ mark' = [mark EXCEPT ![j] = Len(owner)]`,
-  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed>>`,
+  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed, outboxVars>>`,
   "",
   String.raw`ReplayR(j) ==`,
   String.raw`    /\ joiner[j] = "listed"`,
   String.raw`    /\ joiner' = [joiner EXCEPT ![j] = "loaded"]`,
   String.raw`    /\ got' = [got EXCEPT ![j] = got[j] \o log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>) \o <<Ans>>]`,
   String.raw`    /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]`,
-  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, closedLen, early, changed>>`,
+  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, closedLen, early, changed, outboxVars>>`,
 ].join("\n");
 
 const LIST_THEN_ANSWER = [
@@ -70,13 +70,13 @@ const LIST_THEN_ANSWER = [
   String.raw`    /\ got' = [got EXCEPT ![j] = log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>)]`,
   String.raw`    /\ mark' = [mark EXCEPT ![j] = Len(owner)]`,
   String.raw`    /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]`,
-  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed>>`,
+  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed, outboxVars>>`,
   "",
   String.raw`AnsA(j) ==`,
   String.raw`    /\ joiner[j] = "listed"`,
   String.raw`    /\ joiner' = [joiner EXCEPT ![j] = "loaded"]`,
   String.raw`    /\ got' = [got EXCEPT ![j] = Append(got[j], Ans)]`,
-  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed>>`,
+  String.raw`    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed, outboxVars>>`,
 ].join("\n");
 
 const MUTANTS: Mutant[] = [
@@ -160,7 +160,7 @@ const SPEC_FILES = ["AcpJoin.tla", "MCAcpJoin.tla", "MCAcpJoin.cfg", "AcpJoinTod
 
 /// The constants every config here uses: two joiners, two turns of two updates,
 /// a copy of one update, and fx's join.
-const MC_CONSTANTS = ["    Joiners = {j1, j2}", "    MaxTurns = 2", "    MaxSends = 2", "    Limit = 1", "    Rules = TRUE", "    JoinPlanted = \"none\""];
+const MC_CONSTANTS = ["    Joiners = {j1, j2}", "    MaxTurns = 2", "    MaxSends = 2", "    Limit = 1", "    Outbox = FALSE", "    Cap = 0", "    Rules = TRUE", "    JoinPlanted = \"none\""];
 
 /// The config that checks one planted bug: its named invariant, alone.
 function targetCfg(target: string): string {

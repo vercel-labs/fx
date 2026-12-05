@@ -85,17 +85,20 @@ VARIABLES
     foundOk,    \* ghost: a found answer came from the lock's holder
     staleOk,    \* ghost: a stale socket belonged to a dead process
     turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
-    mark, skip, closedLen, early, changed    \* AcpJoin's variables, unchanged in meaning
+    mark, skip, closedLen, early, changed,   \* AcpJoin's variables, unchanged in meaning
+    fifo, pend, replay, holdWrote            \* AcpJoin's outbox variables, unused while Outbox is FALSE
 
 \* The joiner rules are AcpJoin's, for the one reader connection. Its turns,
 \* joiner, and running copy are the TUI holder's.
 J == INSTANCE AcpJoin WITH Joiners <- {Reader}, MaxTurns <- MaxTurns,
-                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TuiJoin, JoinPlanted <- "none"
+                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TuiJoin, JoinPlanted <- "none",
+                          Outbox <- FALSE, Cap <- 0
 
+outboxVars == <<fifo, pend, replay, holdWrote>>
 leaderVars == <<started, alive, listening, failed, locked, holder, record, leads, killed, folder>>
 readerVars == <<fstep, ftarget, fconn, foundOk, staleOk>>
 turnVars == <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got,
-              mark, skip, closedLen, early, changed>>
+              mark, skip, closedLen, early, changed, outboxVars>>
 vars == <<leaderVars, readerVars, turnVars>>
 
 \* The TUI's session is free for release: its turn has ended, and no joiner
@@ -236,7 +239,7 @@ DropTurn ==
     /\ dropped' = FALSE
     /\ joiner' = [j \in {Reader} |-> "closed"]
     /\ closedLen' = [j \in {Reader} |-> Len(got[j])]
-    /\ UNCHANGED <<turn, log, owner, got, mark, skip, early, changed>>
+    /\ UNCHANGED <<turn, log, owner, got, mark, skip, early, changed, outboxVars>>
 
 \* The process is killed: it ends at once, its record and folder stay on disk,
 \* and it releases the lock. A TUI holder's turn stops, and its joiner is closed.
@@ -328,7 +331,7 @@ MutJoinLoad ==
     /\ mark' = [mark EXCEPT ![Reader] = Len(owner)]
     /\ skip' = [skip EXCEPT ![Reader] = J!SkipAtJoin]
     /\ UNCHANGED <<leaderVars, readerVars>>
-    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed, outboxVars>>
 
 \* A turn runs only while a TUI holds the session and its socket listens.
 HolderOpen == holder \in Tui /\ alive[holder] /\ listening[holder]
@@ -354,7 +357,7 @@ CopyFirst ==
     /\ runItems' = Append(runItems, J!SendItem)
     /\ copy' = IF J!Keeps THEN Append(copy, J!SendItem) ELSE copy
     /\ dropped' = (dropped \/ ~J!Keeps)
-    /\ UNCHANGED <<turn, phase, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<turn, phase, sent, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
     /\ UNCHANGED <<leaderVars, readerVars>>
 
 Deliver ==
@@ -364,7 +367,7 @@ Deliver ==
     /\ owner' = Append(owner, J!SendItem)
     /\ got' = [j \in {Reader} |-> IF J!Hears(j) THEN Append(got[j], J!SendItem) ELSE got[j]]
     /\ early' = [j \in {Reader} |-> early[j] \/ (joiner[j] \in {"listed", "resuming"} /\ J!Hears(j))]
-    /\ UNCHANGED <<turn, phase, runItems, copy, dropped, log, joiner, mark, skip, closedLen, changed>>
+    /\ UNCHANGED <<turn, phase, runItems, copy, dropped, log, joiner, mark, skip, closedLen, changed, outboxVars>>
     /\ UNCHANGED <<leaderVars, readerVars>>
 TurnSendTail == HolderOpen /\ J!SendTail /\ UNCHANGED <<leaderVars, readerVars>>
 TurnRelease == HolderOpen /\ J!Release /\ UNCHANGED <<leaderVars, readerVars>>
@@ -379,7 +382,7 @@ ReleaseEarly ==
     /\ HolderOpen /\ Planted = "release-before-commit"
     /\ phase = "running" /\ copy /= <<>>
     /\ copy' = <<>> /\ dropped' = FALSE
-    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
     /\ UNCHANGED <<leaderVars, readerVars>>
 
 \* The commit of a split save: the log takes the turn; the copy keeps it until its release.
@@ -387,7 +390,7 @@ TurnCommit ==
     /\ HolderOpen /\ Planted \in SplitSave
     /\ phase = "running" /\ Len(runItems) = sent
     /\ phase' = "saved" /\ log' = log \o runItems
-    /\ UNCHANGED <<turn, sent, runItems, copy, dropped, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<turn, sent, runItems, copy, dropped, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
     /\ UNCHANGED <<leaderVars, readerVars>>
 
 \* Planted release-outside-hold: the copy is freed after the commit, outside the audience
@@ -397,7 +400,7 @@ LateRelease ==
     /\ HolderOpen /\ Planted = "release-outside-hold"
     /\ phase = "saved" /\ copy /= <<>>
     /\ copy' = <<>> /\ dropped' = FALSE
-    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed>>
+    /\ UNCHANGED <<turn, phase, sent, runItems, log, owner, joiner, got, mark, skip, closedLen, early, changed, outboxVars>>
     /\ UNCHANGED <<leaderVars, readerVars>>
 
 Next ==

@@ -72,6 +72,9 @@ const TRACE_CFG = [
   "    MaxSends <- TMaxSends",
   "    Limit <- TLimit",
   "    Rules <- TRules",
+  // fx acp's join today writes its replay in the hold (s14a3 part 4 replaces it).
+  "    Outbox = FALSE",
+  "    Cap = 0",
   "    JoinPlanted = \"none\"",
   "INIT TraceInit",
   "NEXT TraceNext",

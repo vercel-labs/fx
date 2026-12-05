@@ -64,7 +64,14 @@
 # AcpJoin-early-answer rows plant a live update before the answer: early-resume breaks
 # AnswerFirst alone (its -others config holds), early-answer also breaks LoadSeesAll,
 # since a load's notice must be followed by its answer. AcpJoin-witness-listed shows
-# that the window is reached.
+# that the window is reached. Those rows keep Outbox FALSE: the join as fx acp writes it
+# today, its replay and answer written in the audience hold, which AcpJoin-held-replay
+# shows breaks NoWriteUnderHold. MCAcpJoin has Outbox TRUE, the outbox join that replaces
+# it: a hold only appends to memory, a member is listed as pending before its replay,
+# and each connection's drain writes its FIFO with no lock held (NoWriteUnderHold,
+# EachFrameOnceInOrder, OutboxBounded). Planted: write-under-hold (also breaks
+# EachFrameOnceInOrder, so its -others leaves that out), listed-after-replay, and
+# outbox-no-cap, each with an -others config.
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
@@ -392,6 +399,13 @@ MCAcpJoin AcpJoin-early-answer-resume AnswerFirst
 MCAcpJoin AcpJoin-early-answer-resume-others -
 MCAcpJoin AcpJoin-early-answer-notice LoadSeesAll
 MCAcpJoin AcpJoin-witness-listed WitnessListed
+MCAcpJoin AcpJoin-held-replay NoWriteUnderHold
+MCAcpJoin AcpJoin-write-under-hold NoWriteUnderHold
+MCAcpJoin AcpJoin-write-under-hold-others -
+MCAcpJoin AcpJoin-listed-after-replay EachFrameOnceInOrder
+MCAcpJoin AcpJoin-listed-after-replay-others -
+MCAcpJoin AcpJoin-outbox-no-cap OutboxBounded
+MCAcpJoin AcpJoin-outbox-no-cap-others -
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end NoProviderListReadAfterFree
