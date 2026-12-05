@@ -335,6 +335,8 @@ pub const ToolPresentation = struct {
     path: ?[]const u8 = null,
     /// Where an admitted shell command runs: `local`, `remote` or `isolated`.
     placement: ?[]const u8 = null,
+    /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call.
+    mcp_available: bool = false,
 };
 
 /// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
@@ -352,6 +354,7 @@ fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, firs
             try writeJsonStr(value, w);
         }
     }
+    if (presentation.mcp_available) try w.writeAll(if (wrote_any) ",\"mcpAvailable\":true" else "\"mcpAvailable\":true");
 }
 
 /// The update that gives a card new facts of its presentation, such as the
@@ -427,6 +430,8 @@ pub const ToolOutcome = struct {
     fetch: ?ToolFetch = null,
     search: ?ToolSearch = null,
     subagent: ?ToolSubagent = null,
+    /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call's end.
+    mcp_available: bool = false,
     /// The name under which fx saved a `shell` call's whole output in the session's store, as
     /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
     output_file: ?[]const u8 = null,
@@ -554,6 +559,7 @@ pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outco
     }
     if (outcome.search) |search| try w.print(",\"search\":{{\"searches\":{d},\"durationMs\":{d}}}", .{ search.searches, search.duration_ms });
     if (outcome.subagent) |subagent| try writeToolSubagent(w, subagent);
+    if (outcome.mcp_available) try w.writeAll(",\"mcpAvailable\":true");
     if (outcome.output_file) |name| {
         try w.writeAll(",\"outputFile\":");
         try writeJsonStr(name, w);

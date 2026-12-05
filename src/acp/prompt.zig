@@ -2939,6 +2939,7 @@ fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
             .describe_tool_action = describeToolAction,
             .describe_tool_action_completed = describeToolActionCompleted,
             .describe_tool_action_denied = describeToolActionDenied,
+            .dynamic_tool_available = dynamicToolAvailableHook,
             // Bound on every turn: a member that does not list session.compaction still gets the done line.
             .compaction_activity = .{
                 .begin = compactionBegin,
@@ -3643,6 +3644,12 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+/// Core's question for a card's facts: the same test the describe hooks word an MCP row by.
+fn dynamicToolAvailableHook(raw_ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return lifecycleDynamicMcpToolAvailable(ctx, name, advertised_dynamic_tool_names);
 }
 
 fn lifecycleDynamicMcpToolAvailable(ctx: *AcpContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -8285,6 +8292,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
+        .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,

@@ -5902,6 +5902,7 @@ pub fn dupeToolLifecycleEvent(
                 .target = target,
                 .local_target = local_target,
                 .local_arguments_json = local_arguments_json,
+                .mcp_available = started.mcp_available,
             } };
         },
         .progress => |progress| blk: {

@@ -467,6 +467,7 @@ pub fn Bindings(comptime App: type) type {
                     .describe_tool_action = agentDescribeToolAction,
                     .describe_tool_action_completed = agentDescribeToolActionCompleted,
                     .describe_tool_action_denied = agentDescribeToolActionDenied,
+                    .dynamic_tool_available = if (comptime @hasDecl(App, "dynamicToolAvailable")) agentDynamicToolAvailable else null,
                     .subagent_status_renderer = subagentStatusRenderer(agent),
                     .compaction_activity = if (comptime @hasDecl(Worker, "beginCompactionActivity")) .{
                         .begin = beginCompactionActivity,
@@ -1233,6 +1234,12 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
+        }
+
+        fn agentDynamicToolAvailable(ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.dynamicToolAvailable(agent, name, advertised_dynamic_tool_names);
         }
 
         fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -3909,6 +3916,7 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .describe_tool_action = B.agentDescribeToolAction,
         .describe_tool_action_completed = B.agentDescribeToolActionCompleted,
         .describe_tool_action_denied = B.agentDescribeToolActionDenied,
+        .dynamic_tool_available = if (comptime @hasDecl(App, "dynamicToolAvailable")) B.agentDynamicToolAvailable else null,
         .subagent_status_renderer = B.subagentStatusRenderer(agent),
         .permission_target_for_call = B.agentPermissionTargetForCall,
         .execute_tool_call = B.agentExecuteToolCall,

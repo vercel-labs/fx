@@ -1276,6 +1276,16 @@ pub fn commandPlacementFromAuthority(
     };
 }
 
+/// Whether `name` is a dynamic tool the step offered that the host's MCP host
+/// has now, by the host's own test (`dynamic_tool_available`), which its
+/// describe hooks word the row by. A name the tool registry knows is no
+/// dynamic tool, so the host is not asked.
+fn dynamicToolAvailable(hooks: *const AgentRuntimeDeps, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    if (hooks.tool_registry.lookup(name) != null) return false;
+    const available = hooks.dynamic_tool_available orelse return false;
+    return available(hooks.ctx, name, advertised_dynamic_tool_names);
+}
+
 pub noinline fn startToolVisibleLifecycle(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1326,6 +1336,7 @@ pub noinline fn startToolVisibleLifecycle(
         .target = target,
         .local_target = local_target,
         .local_arguments_json = call.arguments_json,
+        .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     } } } });
     if (activity_line) |line| {
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
@@ -1411,6 +1422,7 @@ fn finishDeferredToolStatus(
             .kind = .deferred,
             .summary = line,
         },
+        .facts = .{ .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
     } } } });
 }
 
@@ -1458,7 +1470,7 @@ fn finishDeniedToolStatusInternal(
                     .denied,
                 .summary = denied_line,
             },
-            .facts = .{ .reason = reason },
+            .facts = .{ .reason = reason, .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1511,7 +1523,10 @@ pub fn finishCancelledToolStatus(
             .kind = .cancelled,
             .summary = line,
         },
-        .facts = .{ .reason = if (stopped_waiting) .stopped_waiting else null },
+        .facts = .{
+            .reason = if (stopped_waiting) .stopped_waiting else null,
+            .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        },
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } } } });
@@ -1619,6 +1634,7 @@ pub fn finishExecutedToolStatus(
     var facts: types.ToolOutcomeFacts = .{
         .web_fetch = result.web_fetch_completion,
         .web_search = result.web_search_completion,
+        .mcp_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
     };
     if (command_decision != null) {
         commandFacts(&facts, result_memory.command_process_presentation);

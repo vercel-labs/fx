@@ -907,8 +907,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) bool {
-            _ = .{ app, agent, name, advertised_dynamic_tool_names, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url };
-            return false;
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            if (ctx.tool_registry.lookup(name) != null) return false;
+            return mcpToolAvailable(ctx, name);
         }
 
         pub fn describeToolActionCompleted(

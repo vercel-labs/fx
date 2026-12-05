@@ -238,6 +238,7 @@ fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecyc
                 .group = started.presentation_group_id,
                 .replaces = started.reconciles_provisional_call_id,
                 .target = started.target,
+                .mcp_available = started.mcp_available,
             });
         },
         .terminal => |terminal| {
@@ -310,6 +311,8 @@ pub const CardPresentation = struct {
     replaces: ?[]const u8 = null,
     /// What the call works on, as core names it.
     target: ?[]const u8 = null,
+    /// The call's tool is a dynamic tool the step offered that the host's MCP host had.
+    mcp_available: bool = false,
 };
 
 /// How a call ended, as the facts `sh.fx/toolCall`'s `outcome` carries,
@@ -342,6 +345,7 @@ fn toolOutcome(arena: Allocator, kind: types.ToolOutcomeKind, facts: types.ToolO
             },
         } else null,
         .search = if (facts.web_search) |search| .{ .searches = search.searches, .duration_ms = search.duration_ms } else null,
+        .mcp_available = facts.mcp_available,
         .subagent = if (facts.subagent) |subagent| .{
             .ok = subagent.ok,
             .roster = subagent.roster,
@@ -413,9 +417,10 @@ fn toolPresentation(arena: Allocator, call: ToolCall, card: CardPresentation) Al
         .target = card.target,
         .path = call.resolved_display_target,
         .placement = if (call.command_placement) |placement| @tagName(placement) else null,
+        .mcp_available = card.mcp_available,
     };
     const known = presentation.provisional or presentation.activity != null or presentation.group != null or presentation.replaces != null or
-        presentation.target != null or presentation.path != null or presentation.placement != null;
+        presentation.target != null or presentation.path != null or presentation.placement != null or presentation.mcp_available;
     return if (known) presentation else null;
 }
 

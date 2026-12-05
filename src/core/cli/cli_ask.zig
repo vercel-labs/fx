@@ -2753,6 +2753,7 @@ fn askSocketOptions(ctx: *AskContext) libfx.socket.HostOptions {
             .describe_tool_action = describeToolAction,
             .describe_tool_action_completed = describeToolActionCompleted,
             .describe_tool_action_denied = describeToolActionDenied,
+            .dynamic_tool_available = dynamicToolAvailableHook,
         },
     };
 }
@@ -3287,6 +3288,12 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+/// Core's question for a card's facts: the same test the describe hooks word an MCP row by.
+fn dynamicToolAvailableHook(raw_ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    return lifecycleDynamicMcpToolAvailable(ctx, name, advertised_dynamic_tool_names);
 }
 
 fn lifecycleDynamicMcpToolAvailable(ctx: *AskContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -11203,6 +11210,7 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
+        .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
