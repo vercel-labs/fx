@@ -5538,20 +5538,46 @@ test "a message that Ctrl+G overtakes on its way into a running subagent's turn 
     try waitUntilQuiet(runtime);
 }
 
+/// What ends a message's wait for its child's start in
+/// `expectStartWaitEndsAtOnce`.
+const StartWaitAct = enum {
+    /// The parent closes the child.
+    close,
+    /// The parent stops the child.
+    stop,
+    /// The user stops the child on its screen.
+    user_stop,
+    /// The start goes on, and its run ends before its turn begins.
+    start_ends,
+};
+
+/// What `expectStartWaitEndsAtOnce` saw, for its test to name when it fails.
+const StartWaitSeen = struct {
+    waited_ms: i64 = 0,
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn answer(self: *const StartWaitSeen) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 /// A message to a child whose work is held before its worker attaches waits
-/// for that start (`message_waits_start`). Once it waits, `act` runs on its
-/// own thread, and the message must answer at once: the call passes no cancel
-/// and the host asks no restart, so the wait looks at nothing on a clock, and
-/// only the signal of what `act` changed ends it before its limit
+/// for that start (`message_waits_start`). Once it waits, `act` happens, and
+/// the message must answer at once: the call passes no cancel and the host
+/// asks no restart, so the wait looks at nothing on a clock, and only the
+/// signal of what `act` changed ends it before its limit
 /// (`managed_owner.Owner.start_changes`). The answer must hold `expected`.
-fn expectStartWaitEndsAtOnce(comptime act: enum { close, stop }, expected: []const u8) !void {
+/// `seen` gets how long the wait went on after `act` and the answer.
+fn expectStartWaitEndsAtOnce(act: StartWaitAct, expected: []const u8, seen: *StartWaitSeen) !void {
     defer HeldStart.clear();
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    var fixture = MailboxFixture{ .hold = true };
+    // A run that refuses ends its work before its turn begins.
+    var fixture = MailboxFixture{ .hold = true, .refuses_for_restart = act == .start_ends };
     defer fixture.deinit();
     const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run });
     runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
@@ -5568,6 +5594,7 @@ fn expectStartWaitEndsAtOnce(comptime act: enum { close, stop }, expected: []con
     defer HeldStart.release();
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
     try HeldStart.waitHeld();
+    const child_id = try reviewerId(runtime, arena);
 
     const Waits = struct {
         var began: std.Io.Event = .unset;
@@ -5587,6 +5614,17 @@ fn expectStartWaitEndsAtOnce(comptime act: enum { close, stop }, expected: []con
             self.answer = callTool(on, self.arena.allocator(), input, id, null) catch |err| @errorName(err);
             self.answered_ms = io_mod.milliTimestamp();
         }
+
+        /// A close or a stop can wait for the held start to end, so it
+        /// runs on its own thread.
+        fn perform(self: *@This(), on: *Runtime, how: StartWaitAct, child: []const u8) void {
+            switch (how) {
+                .close => self.run(on, .{ .close = .{ .agent = "reviewer" } }, "call-2"),
+                .stop => self.run(on, .{ .stop = .{ .agent = "reviewer" } }, "call-2"),
+                .user_stop => on.userStopped(child, 0),
+                .start_ends => {},
+            }
+        }
     };
     var message: Call = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
     defer message.arena.deinit();
@@ -5595,35 +5633,50 @@ fn expectStartWaitEndsAtOnce(comptime act: enum { close, stop }, expected: []con
     const message_thread = try std.Thread.spawn(.{}, Call.run, .{ &message, runtime, model_contract.RequestInput{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1" });
     try Waits.began.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
     const acted_ms = io_mod.milliTimestamp();
-    const input: model_contract.RequestInput = switch (act) {
-        .close => .{ .close = .{ .agent = "reviewer" } },
-        .stop => .{ .stop = .{ .agent = "reviewer" } },
-    };
-    // A close or a stop can wait for the held start to end, so it runs on
-    // its own thread too.
-    const action_thread = try std.Thread.spawn(.{}, Call.run, .{ &action, runtime, input, "call-2" });
+    if (act == .start_ends) HeldStart.release();
+    const action_thread = try std.Thread.spawn(.{}, Call.perform, .{ &action, runtime, act, child_id });
     message_thread.join();
     HeldStart.release();
     action_thread.join();
-    const waited_ms = message.answered_ms - acted_ms;
-    if (waited_ms >= limit_ms / 2) {
-        std.debug.print("the message's start wait ended {d} ms after the {s}: nothing signalled it\n", .{ waited_ms, @tagName(act) });
-        return error.TestUnexpectedResult;
-    }
-    if (std.mem.find(u8, message.answer, expected) == null) {
-        std.debug.print("the message answered {s}\n", .{message.answer});
-        return error.TestUnexpectedResult;
-    }
+    seen.waited_ms = message.answered_ms - acted_ms;
+    seen.len = @min(message.answer.len, seen.buf.len);
+    @memcpy(seen.buf[0..seen.len], message.answer[0..seen.len]);
     fixture.release.set(io);
     try waitUntilQuiet(runtime);
+    if (seen.waited_ms >= limit_ms / 2) return error.StartWaitNotSignalled;
+    if (std.mem.find(u8, message.answer, expected) == null) return error.UnexpectedAnswer;
 }
 
 test "a close of a starting child refuses the message that waits for its start at once" {
-    try expectStartWaitEndsAtOnce(.close, "\"error_code\":\"child_closing\"");
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.close, "\"error_code\":\"child_closing\"", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the close, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
 }
 
 test "a stop of a starting child sends the message that waits for its start to the next turn at once" {
-    try expectStartWaitEndsAtOnce(.stop, "\"ok\":true");
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.stop, "\"ok\":true", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the stop, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
+}
+
+test "the user's stop of a starting child sends the message that waits for its start to the next turn at once" {
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.user_stop, "\"ok\":true", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the user_stop, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
+}
+
+test "a start that ends before its turn begins lets the message that waits for it go on at once" {
+    var seen: StartWaitSeen = .{};
+    expectStartWaitEndsAtOnce(.start_ends, "\"ok\":", &seen) catch |err| {
+        std.debug.print("{s}: the start wait ended {d} ms after the start_ends, and the message answered {s}\n", .{ @errorName(err), seen.waited_ms, seen.answer() });
+        return err;
+    };
 }
 
 test "a message waiting for a starting child's turn is refused once Ctrl+G asks the turns to stop" {

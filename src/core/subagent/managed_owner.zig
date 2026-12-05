@@ -1408,9 +1408,9 @@ test "a turn that begins on a starting work's worker wakes a message waiting for
     slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
     try owner.slots.append(alloc, slot);
     // Set as the attach sets it (`runSlot`), and cleared as the detach does.
-    worker.turn_begins.store(&owner.start_changes, .release);
+    worker.watchTurnBegins(&owner.start_changes);
     defer {
-        worker.turn_begins.store(null, .release);
+        worker.watchTurnBegins(null);
         slot.worker = null;
         worker.deinit(alloc);
         owner.deinit();
@@ -1752,7 +1752,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     owner.mutex.lockUncancelable(io_mod.getIo());
     // Before the work's message reaches the worker, so its turn's begin wakes
     // a message that waits for it; `detachWorker` clears it.
-    turn.workerRuntime().turn_begins.store(&owner.start_changes, .release);
+    turn.workerRuntime().watchTurnBegins(&owner.start_changes);
     slot.worker = turn.workerRuntime();
     // A slot runs its later works too: this run's route is open again, and the
     // last run's `detachWorker` waited for every reference it had.
@@ -2102,7 +2102,7 @@ fn detachWorker(slot: *Slot, active: *const child_state.ActiveWork) void {
     }
     if (slot.worker) |worker| {
         keepLeftovers(owner.alloc, slot, worker, active);
-        worker.turn_begins.store(null, .release);
+        worker.watchTurnBegins(null);
     }
     slot.worker = null;
     slot.hosted = false;
