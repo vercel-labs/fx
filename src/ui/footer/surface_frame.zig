@@ -1845,7 +1845,7 @@ test "surface footer measurement reserves rows for vertical slash completions" {
 
 test "surface footer measurement reserves six inline skill choices" {
     const alloc = std.testing.allocator;
-    const skills = [_]@import("../../core/skills/skill_runtime.zig").Skill{
+    const skills = [_]@import("../../libfx/skills/skills.zig").skill_runtime.Skill{
         .{ .name = "one", .description = "", .path = "/tmp/one", .source = .global_fx },
         .{ .name = "two", .description = "", .path = "/tmp/two", .source = .global_fx },
         .{ .name = "three", .description = "", .path = "/tmp/three", .source = .global_fx },

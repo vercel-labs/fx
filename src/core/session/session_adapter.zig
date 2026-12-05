@@ -2,7 +2,9 @@
 //! session store.
 //!
 //! Hosts call this file; it is the only fx file that imports
-//! `session_manager`, and the boundary test at the bottom keeps it so. v1
+//! `session_manager`, and the only one that imports `session_storage`, the
+//! file system it fills the session manager's storage socket with. The
+//! boundary test at the bottom keeps it so. v1
 //! code is never called from here except for its encoders and its turn
 //! builder, so a session converted from v1 holds the same bytes for the same
 //! history as one fx started here.
@@ -38,6 +40,7 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
+const session_storage = @import("session_storage");
 /// A line boundary in a session log, for hosts that walk it.
 pub const LogCursor = sm.Cursor;
 /// The session manager's rule for a session id, for code that may not
@@ -70,7 +73,7 @@ const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const history_range = @import("../shared/history_range.zig");
 const json_decode = @import("../shared/json_decode.zig");
-const continuation_rule = @import("../continuation/continuation.zig");
+const continuation_rule = @import("../../libfx/continuation/continuation.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
 const durable_sessions_enabled = runtime_profile.host.durable_sessions;
@@ -212,7 +215,7 @@ pub const Store = struct {
         try checkSessionsPath(owned_home);
         const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
         defer alloc.free(root);
-        const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
+        const manager = try sm.Manager.init(alloc, session_storage.socket(io_mod.getIo()), .{
             .root = root,
             .diagnostics = .{ .context = null, .emit = traceDiagnostic },
         });
@@ -18604,7 +18607,7 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
     try testing.expectEqual(@as(usize, 2), doctor_report.keeps_left_out);
 }
 
-test "only the adapter imports the session manager" {
+test "only the adapter imports the session manager and its storage" {
     // Set by `zig build test`.
     const root = @import("test_paths").source_root;
     const io = io_mod.getIo();
@@ -18615,13 +18618,17 @@ test "only the adapter imports the session manager" {
     var checked: usize = 0;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        if (std.mem.startsWith(u8, entry.path, "core/session_manager/")) continue;
+        if (std.mem.startsWith(u8, entry.path, "libfx/session_manager/")) continue;
+        // The storage socket's host imports the session manager for the socket's types.
+        if (std.mem.startsWith(u8, entry.path, "core/session_storage/")) continue;
         if (std.mem.eql(u8, entry.path, "core/session/session_adapter.zig")) continue;
         const source = try dir.readFileAlloc(io, entry.path, testing.allocator, .limited(16 << 20));
         defer testing.allocator.free(source);
-        if (std.mem.find(u8, source, "@import(\"session_manager\")") != null) {
-            std.debug.print("{s} imports the session manager; only session_adapter.zig may\n", .{entry.path});
-            return error.BoundaryViolation;
+        inline for (.{ "session_manager", "session_storage" }) |module| {
+            if (std.mem.find(u8, source, "@import(\"" ++ module ++ "\")") != null) {
+                std.debug.print("{s} imports " ++ module ++ "; only session_adapter.zig may\n", .{entry.path});
+                return error.BoundaryViolation;
+            }
         }
         checked += 1;
     }

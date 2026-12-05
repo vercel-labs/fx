@@ -1,6 +1,6 @@
 const std = @import("std");
-const skill_contract = @import("../skills/skill_contract.zig");
-const skill_invocation = @import("../skills/skill_invocation.zig");
+const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
+const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -21,7 +21,7 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
+const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
 const context_contract = @import("../workspace/context_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const execution_memory = @import("../agent/execution_memory.zig");

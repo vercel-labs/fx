@@ -11,12 +11,12 @@
 
 const std = @import("std");
 const server = @import("server.zig");
-const skill_loading = @import("../core/skills/skill_loading.zig");
+const skill_loading = @import("../libfx/skills/skills.zig").skill_loading;
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const skill_runtime = @import("../core/skills/skill_runtime.zig");
+const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;

@@ -61,17 +61,17 @@ CI_MESSAGE = ".github/workflows/ci.yml does not run `zig build test` on shard 0"
 CI_SHARD_ZERO = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'
 SESSION_BUILD_ZIG = "\n".join(
     (
-        'root_source_file = b.path("src/core/session_manager/api.zig")',
-        "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+        'root_source_file = b.path("src/libfx/session_manager/api.zig")',
+        "const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });",
         "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
         "test_step.dependOn(&run_session_manager_tests.step);",
     )
 )
 HOOK_BUILD_ZIG = "\n".join(
     (
-        'root_source_file = b.path("src/core/session_manager/api.zig")',
+        'root_source_file = b.path("src/libfx/session_manager/api.zig")',
         "const session_manager_hook_tests = b.addTest(.{",
-        "    .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),",
+        "    .root_module = session_manager_hook_test_modules.session_manager",
         "});",
         "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
         "test_step.dependOn(&run_session_manager_hook_tests.step);",
@@ -91,12 +91,12 @@ def session_manager_src(root: pathlib.Path) -> pathlib.Path:
     src = root / "src"
     write_zig(
         src,
-        "core/session_manager/api.zig",
+        "libfx/session_manager/api.zig",
         'const storage = @import("storage.zig");\nconst faults = @import("storage_fault.zig");\n'
         'const trace = @import("trace.zig");\ntest "api" {}\n',
     )
     for name in ("storage", "storage_fault", "trace"):
-        write_zig(src, f"core/session_manager/{name}.zig", f'test "{name}" {{}}\n')
+        write_zig(src, f"libfx/session_manager/{name}.zig", f'test "{name}" {{}}\n')
     return src
 
 
@@ -400,7 +400,7 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual("", result.stdout)
 
     def test_the_imports_file_may_not_import_a_file_built_elsewhere(self) -> None:
-        namespace = "core/session_manager/api"
+        namespace = "libfx/session_manager/api"
         self.assertIn(namespace, shards.OUTSIDE_FX_TESTS)
         with tempfile.TemporaryDirectory() as tmp:
             src = fake_src(pathlib.Path(tmp), {"core/one/file": 5, namespace: 3})
@@ -439,19 +439,19 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             src = root / "src"
-            (src / "core/session_manager").mkdir(parents=True)
-            (src / "core/session_manager/api.zig").write_text(
+            (src / "libfx/session_manager").mkdir(parents=True)
+            (src / "libfx/session_manager/api.zig").write_text(
                 'const storage = @import("storage.zig");\ntest "api" {}\n',
                 encoding="utf-8",
             )
-            (src / "core/session_manager/storage.zig").write_text(
+            (src / "libfx/session_manager/storage.zig").write_text(
                 'test "storage" {}\n',
                 encoding="utf-8",
             )
             build_zig = "\n".join(
                 [
-                    'root_source_file = b.path("src/core/session_manager/api.zig")',
-                    "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+                    'root_source_file = b.path("src/libfx/session_manager/api.zig")',
+                    "const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });",
                     "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
                     "test_step.dependOn(&run_session_manager_tests.step);",
                 ]
@@ -460,7 +460,7 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual(
                 [],
                 shards.outside_problems(
-                    {"core/session_manager/storage": "zig build test-session-manager"},
+                    {"libfx/session_manager/storage": "zig build test-session-manager"},
                     src=src,
                     build_zig_text=build_zig,
                     ci_yml_text=ci_yml,
@@ -501,7 +501,7 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
             found = shards.outside_problems(
-                {"core/session_manager/storage": NON_HOOK_BUILD},
+                {"libfx/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
                 ci_yml_text='step="test"\nzig build "$step"\n',
@@ -552,7 +552,7 @@ class UnitTestShardTests(unittest.TestCase):
             src = session_manager_src(pathlib.Path(tmp))
             build_zig = SESSION_BUILD_ZIG.replace("const session_manager_tests = ", "const other = ")
             found = shards.outside_problems(
-                {"core/session_manager/storage": NON_HOOK_BUILD},
+                {"libfx/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=build_zig,
                 ci_yml_text=CI_SHARD_ZERO,
@@ -567,7 +567,7 @@ class UnitTestShardTests(unittest.TestCase):
                 with self.subTest(line=line):
                     build_zig = SESSION_BUILD_ZIG.replace(line, "// " + line)
                     found = shards.outside_problems(
-                        {"core/session_manager/storage": NON_HOOK_BUILD},
+                        {"libfx/session_manager/storage": NON_HOOK_BUILD},
                         src=src,
                         build_zig_text=build_zig,
                         ci_yml_text=CI_SHARD_ZERO,
@@ -579,39 +579,39 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
             found = shards.outside_problems(
-                {"core/session_manager/gone": NON_HOOK_BUILD},
+                {"libfx/session_manager/gone": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
                 ci_yml_text=CI_SHARD_ZERO,
             )
-        self.assertEqual(["OUTSIDE_FX_TESTS names src/core/session_manager/gone.zig, which is missing"], found)
+        self.assertEqual(["OUTSIDE_FX_TESTS names src/libfx/session_manager/gone.zig, which is missing"], found)
 
     def test_an_outside_file_without_named_tests_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
-            write_zig(src, "core/session_manager/storage.zig", "const x = 1;\n")
+            write_zig(src, "libfx/session_manager/storage.zig", "const x = 1;\n")
             found = shards.outside_problems(
-                {"core/session_manager/storage": NON_HOOK_BUILD},
+                {"libfx/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
                 ci_yml_text=CI_SHARD_ZERO,
             )
-        self.assertEqual(["OUTSIDE_FX_TESTS names src/core/session_manager/storage.zig, which has no named tests"], found)
+        self.assertEqual(["OUTSIDE_FX_TESTS names src/libfx/session_manager/storage.zig, which has no named tests"], found)
 
     def test_an_unreachable_outside_file_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
-            write_zig(src, "core/session_manager/api.zig", 'test "api" {}\n')
+            write_zig(src, "libfx/session_manager/api.zig", 'test "api" {}\n')
             found = shards.outside_problems(
-                {"core/session_manager/storage": NON_HOOK_BUILD},
+                {"libfx/session_manager/storage": NON_HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
                 ci_yml_text=CI_SHARD_ZERO,
             )
         self.assertEqual(
             [
-                "OUTSIDE_FX_TESTS[src/core/session_manager/storage.zig] is not reachable from "
-                "core/session_manager/api.zig in 'zig build test-session-manager'"
+                "OUTSIDE_FX_TESTS[src/libfx/session_manager/storage.zig] is not reachable from "
+                "libfx/session_manager/api.zig in 'zig build test-session-manager'"
             ],
             found,
         )
@@ -620,13 +620,13 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
             found = shards.outside_problems(
-                {"core/session_manager/storage": "zig build nothing"},
+                {"libfx/session_manager/storage": "zig build nothing"},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
                 ci_yml_text=CI_SHARD_ZERO,
             )
         self.assertEqual(
-            ["OUTSIDE_FX_TESTS[src/core/session_manager/storage.zig] names 'zig build nothing', which is not a CI shard-0 test_step build"],
+            ["OUTSIDE_FX_TESTS[src/libfx/session_manager/storage.zig] names 'zig build nothing', which is not a CI shard-0 test_step build"],
             found,
         )
 
@@ -634,7 +634,7 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
             found = shards.outside_problems(
-                {"core/session_manager/storage_fault": HOOK_BUILD, "core/session_manager/trace": HOOK_BUILD},
+                {"libfx/session_manager/storage_fault": HOOK_BUILD, "libfx/session_manager/trace": HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG + "\n" + HOOK_BUILD_ZIG,
                 ci_yml_text=CI_SHARD_ZERO,
@@ -645,7 +645,7 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
             found = shards.outside_problems(
-                {"core/session_manager/storage_fault": HOOK_BUILD},
+                {"libfx/session_manager/storage_fault": HOOK_BUILD},
                 src=src,
                 build_zig_text=SESSION_BUILD_ZIG,
                 ci_yml_text=CI_SHARD_ZERO,
@@ -666,7 +666,8 @@ class UnitTestShardTests(unittest.TestCase):
         for label, text in changed.items():
             with self.subTest(label):
                 found = shards.outside_problems(build_zig_text=text)
-                self.assertEqual(2, len(found), found)
+                hook_only = [name for name, build in shards.OUTSIDE_FX_TESTS.items() if build == HOOK_BUILD]
+                self.assertEqual(len(hook_only), len(found), found)
                 for message in found:
                     self.assertIn(f"does not wire '{HOOK_BUILD}' into test_step", message)
 

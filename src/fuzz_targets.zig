@@ -40,7 +40,7 @@ test {
     _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/app/trace_report.zig");
-    _ = @import("core/compactor/compactor.zig");
+    _ = @import("libfx/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
@@ -51,12 +51,12 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_data.zig");
     _ = @import("core/images/image_route.zig");
-    _ = @import("core/mcp/elicitation.zig");
-    _ = @import("core/mcp/features/tools.zig");
+    _ = @import("libfx/mcp/elicitation.zig");
+    _ = @import("libfx/mcp/features/tools.zig");
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
-    _ = @import("core/mcp/tool_result.zig");
-    _ = @import("core/mcp/tool_search.zig");
+    _ = @import("libfx/mcp/tool_result.zig");
+    _ = @import("libfx/mcp/tool_search.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
@@ -86,8 +86,8 @@ test {
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
-    _ = @import("core/skills/skill_contract.zig");
-    _ = @import("core/skills/skill_invocation.zig");
+    _ = @import("libfx/skills/skill_contract.zig");
+    _ = @import("libfx/skills/skill_invocation.zig");
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");

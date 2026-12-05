@@ -11495,7 +11495,7 @@ describe("acp: model-independent", () => {
   );
 
   // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so fx
-  // refuses a result or a listed tool nested past 128 levels (`src/core/mcp/server_json_depth.zig`). The same
+  // refuses a result or a listed tool nested past 128 levels (`src/libfx/mcp/server_json_depth.zig`). The same
   // cases through `fx mcp` are in mcp-stdio.test.ts.
   for (const [site, depth, listsDeepTool] of [
     ["structured", 258, false],

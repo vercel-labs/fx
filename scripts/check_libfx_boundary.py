@@ -64,10 +64,10 @@ HOST_FOLDERS = ("src/core/app/", "src/core/cli/")
 ENGINE_AREAS = (
     ("agent and worker", ("src/core/agent/",)),
     ("session", ("src/core/session/",)),
-    ("compactor", ("src/core/compactor/",)),
+    ("compactor", ("src/libfx/compactor/",)),
     ("subagent", ("src/core/subagent/",)),
-    ("skills", ("src/core/skills/",)),
-    ("MCP core", ("src/core/mcp/",)),
+    ("skills", ("src/libfx/skills/",)),
+    ("MCP core", ("src/libfx/mcp/",)),
     ("tool runner", ("src/core/tooling/",)),
     ("permissions", ("src/core/permissions/",)),
 )

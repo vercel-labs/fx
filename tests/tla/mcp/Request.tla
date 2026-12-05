@@ -38,7 +38,7 @@
 \* alone: it gives a grace to it and to no other (scope s = its id); a stdio line has one stream
 \* for all requests, so it is about every one (scope 0). A request has at most one grace. One timer covers the requests a line finds without a
 \* grace, and it goes when the last of them lets go of it, by ending or by progress for its own
-\* token (`disarm_refused` in src/mcp/core/request.zig), so the timers armed for refused lines
+\* token (`disarm_refused` in src/libfx/mcp/core/request.zig), so the timers armed for refused lines
 \* never outnumber the requests that hold a grace, however many lines and progress
 \* notifications come. Time is abstract unless Timed: then `now` counts
 \* ticks, a request's own deadline is the end of the modelled time (one sooner than the

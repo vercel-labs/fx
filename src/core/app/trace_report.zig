@@ -1536,7 +1536,7 @@ fn writeCompactionEventFields(r: *Records, event: *const diagnostics.CompactionE
     try r.boolean("failed", event.failed);
     // A detail holds internal counters and names, and for a failed
     // summary request the provider's error text, which was masked when
-    // it was recorded (src/core/compactor/trace.zig).
+    // it was recorded (src/libfx/compactor/trace.zig).
     if (event.detail_len > 0) try r.text("detail", try neutralized(r.arena, event.detail()));
     try r.boolean("truncated", event.truncated);
 }

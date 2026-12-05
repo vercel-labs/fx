@@ -1,4 +1,4 @@
-// Walks fx's request-recovery module (src/core/recovery/recovery.zig) along
+// Walks fx's request-recovery module (src/libfx/recovery/recovery.zig) along
 // its model, tests/tla/recovery/Recovery.tla.
 //
 // TLC writes the model's state graph. The driver walks to every edge of the
@@ -399,7 +399,7 @@ function report(name: string, walks: Walk[], outcome: ReturnType<typeof check>):
 
 const out = outDir("recovery-driver");
 const started = performance.now();
-const module = join(REPO_ROOT, "src", "core", "recovery", "recovery.zig");
+const module = join(REPO_ROOT, "src", "libfx", "recovery", "recovery.zig");
 const lab = buildLab(module, out, "recovery_lab");
 const graph = await loadGraph(out);
 const unanswered = unansweredWalks(graph);

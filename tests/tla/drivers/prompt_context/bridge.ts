@@ -79,7 +79,7 @@ const short = (text: string) => sha(text).slice(0, 16);
 /** Blocks today's fx inserts ahead of the history mid-session. */
 const INSERTED = ["scoped", "skill"] as const;
 const SKILL_TEXT = "Explicitly invoked skill content for this query:";
-/** Opens the short note an older fx saved in place of a named skill's text (src/core/skills/skill_invocation.zig skill_used_open_tag). */
+/** Opens the short note an older fx saved in place of a named skill's text (src/libfx/skills/skill_invocation.zig skill_used_open_tag). */
 const SKILL_USED = "<fx-skill-used>";
 
 type SystemKind = (typeof ORDER)[number] | (typeof INSERTED)[number] | "catalog" | "other";

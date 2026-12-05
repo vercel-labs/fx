@@ -77,8 +77,22 @@ to report the matching invariant or action property as violated. The first
 | `ForkChildren.tla` | `/fork` taking copies of the source's subagents (D97) | Only children made by the fork point are offered; each copy is its child's log up to the fork point, a turn open there ended as cancelled; the fork names only copies on disk and has all of them or none; the source and its children are never written | `OnlyEligible`, `CopyAtPoint`, `CopyClosed`, `RegisteredExist`, `AllOrNone`, property `ForkLeavesSources` |
 | `Subagents.tla` | Children, persistent work, a start that fails, cancel, parent crash and repair (L2) | Every work item ends in a known state; one unfinished work item per child; `lost` only without a log; no orphan child logs | `OneOpenWork`, `FinishClosesOpenWork`, `NoOrphanChild`, `NoIndeterminate`, property `LostMeansNoLog` |
 | `Catalog.tla` | index.jsonl, list self-heal, delete, rebuild (L3) | list never returns a missing session; a deleted id never comes back; rebuild is exact | `ListedAreLive`, `NoResurrection`, `IndexNamesPublished`, property `RebuildIsExact` |
+| `StorageSocket.tla` | What the format half asks of its storage, before it moves behind a socket that the host fills (L0) | A reported line or index replace survives a machine crash; the index name shows the old or the new file whole; a process writes and syncs only while it alone holds the lock; open leaves the file ending where the writer writes, every line whole; with no machine crash, no finished write is lost | `AckedSurvive`, `RenameWhole`, `LockHeldAcrossWrite`, `OpenIsClean`, `NoLossWithoutCrash` |
 
 Every spec also checks `TypeOK` where one is defined.
+
+`StorageSocket.tla` states the rules of the storage socket that the session
+manager reaches storage through (`src/libfx/session_manager/storage_socket.zig`).
+fx's file system host (`src/core/session_storage/`) is its `Bug = "none"`
+config. It plants one storage defect per rule in its own configs, not in
+`mutants.py`: a sync that returns before the bytes are durable, a rename that
+copies, an unlock with lines still unsynced, a `setLength` that does not cut,
+and a write kept in a process buffer. `check.sh StorageSocket` requires each
+`StorageSocket-mutant-<bug>.cfg` to break its rule and each
+`StorageSocket-mutant-<bug>-others.cfg`, which checks every other rule, to
+pass. `../drivers/session_manager/storage-socket.test.ts` plants the same
+defects under the real session manager (`storage_socket_lab.zig`, Linux
+only) and requires the same verdicts on the real files.
 
 **What the `PowerLoss` action means.** It models a machine crash: the OS
 goes down without flushing the page cache, and only synced bytes survive.
@@ -138,6 +152,7 @@ current format, such as `v0.0.14`.
 
 ```sh
 bun test ../drivers/session_manager/       # from this folder; needs tmux
+bun test ../drivers/session_manager/storage-socket.test.ts  # the storage socket on Linux
 FX_RELEASE_ZIG=/path/to/zig-0.16 bun test ../drivers/session_manager/conversion/
 ```
 
@@ -148,7 +163,7 @@ FX_RELEASE_ZIG=/path/to/zig-0.16 bun test ../drivers/session_manager/conversion/
 - Byte offsets. `Fork.tla` copies lines as values, so it cannot see that a
   snapshot's `compaction_offset` moves when the fork's line 1 is longer; the
   driver found that, and the fork now encodes each copied snapshot again
-  (`src/core/session_manager/session.zig` test "a fork after a compaction and snapshots").
+  (`src/libfx/session_manager/session.zig` test "a fork after a compaction and snapshots").
 - Which bytes open reads. `SessionLog.tla` recovers a whole log; the manager
   reads only line 1, the newest snapshot and what follows, so older damage
   is found by `read` and `verify` (`system-design.md` Reliability And

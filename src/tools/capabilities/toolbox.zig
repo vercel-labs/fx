@@ -20,7 +20,7 @@ const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
 const capability_search_impl = @import("capability_search.zig");
 const skill_impl = @import("../skills/skill.zig");
-const skill_invocation = @import("../../core/skills/skill_invocation.zig");
+const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const skill_search = @import("../skills/skill_search.zig");
 const toolbox_core = @import("../../core/tooling/toolbox.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
@@ -913,7 +913,7 @@ test "toolbox checks kind, limit, and cursor where each goes" {
 }
 
 test "a skill's name the menu also lists as a server or tool opens nothing and names both" {
-    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
     const skills = [_]skill_contract.Skill{
         .{ .name = "linear", .description = "", .path = "/skills/linear", .source = .global_fx },
         .{ .name = "install_skill", .description = "", .path = "/skills/install_skill", .source = .global_fx },
@@ -1021,7 +1021,7 @@ fn expectScratchStaysOutOfTurn(base: tool_dispatch.DispatchContext, args_json: [
 test "each toolbox action works in the scratch allocator and leaves only its result in the turn" {
     const io = std.testing.io;
     const io_mod = @import("../../core/shared/io.zig");
-    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
