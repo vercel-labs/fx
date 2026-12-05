@@ -182,6 +182,12 @@ class CheckLibfxFolderTests(unittest.TestCase):
         profiles = [pair for pair in check_libfx_folder.CLOSED_STILL_ALLOWED if pair.split(" -> ")[1].startswith(profile_folders)]
         self.assertEqual([], profiles)
 
+    def test_no_pair_stays_on_the_mcp_engine_folder_s_allow_list(self) -> None:
+        # L18f: the MCP core gets its trace writer from its owner and its
+        # elicitation URL rule from libfx, so no libfx file imports src/mcp/.
+        engine = [pair for pair in check_libfx_folder.CLOSED_STILL_ALLOWED if pair.split(" -> ")[1].startswith("src/mcp/")]
+        self.assertEqual([], engine)
+
     def test_an_import_of_the_host_profile_loader_fails(self) -> None:
         code, err, _ = self.run_check(
             {

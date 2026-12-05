@@ -16,8 +16,10 @@ under a tests/ folder or named *_test.zig or *_tests.zig, a test block, and
 the branch of `if (builtin.is_test) @import(...)` that runs in test builds.
 
 The folders in CLOSED are closed: the engine reaches the workspace (plan row
-L18c) and agent profiles (plan row L18e) through their sockets, so no code
-under src/libfx/, product or test, imports them, whatever the baseline says.
+L18c) and agent profiles (plan row L18e) through their sockets, and the MCP
+engine in src/mcp/ uses the MCP core, never the other way (plan row L18f), so
+no code under src/libfx/, product or test, imports them, whatever the
+baseline says.
 Only the pairs in CLOSED_STILL_ALLOWED stay, each until the slice it names
 removes the import and the entry in one commit; an entry whose import is gone
 fails, so the list only shrinks.
@@ -54,10 +56,24 @@ CLOSED: dict[str, str] = {
     "src/core/workspace/": "the workspace through the workspace socket",
     "src/core/profiles/": "agent profiles through the profiles socket",
     "src/host/profiles/": "agent profiles through the profiles socket",
+    "src/mcp/": "the MCP engine only from the host; the MCP core's trace writer comes from its owner",
 }
 # The imports of a closed folder that stay until their slice removes them.
 # The slice that removes the last entry leaves this list empty.
-CLOSED_STILL_ALLOWED: dict[str, str] = {}
+CLOSED_STILL_ALLOWED: dict[str, str] = {
+    "src/libfx/mcp/core/auth.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/catalog.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/elicitation.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/engine.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/era.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/http_legacy.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/http_modern.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/mrtr.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/request.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/stdio_conn.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/core/subscription.zig -> src/mcp/io/trace.zig": "L18f",
+    "src/libfx/mcp/elicitation.zig -> src/mcp/mcp.zig": "L18f",
+}
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
