@@ -35,7 +35,7 @@
 # keychain_process_timeout is CallMax in StoreLockBudget.tla.
 # tests/e2e/fixtures/mcp-modern-http.ts also starts the subagent check, because
 # its accepted-input driver loads it. Files that only call into the host, such
-# as src/main.zig and src/core/tooling/tool_runtime.zig, are checked by the run
+# as src/main.zig and src/host/tools/tool_runtime.zig, are checked by the run
 # on main. src/acp/sessions.zig (appendMcpConfigs) is also modeled by
 # ConfigEdit.tla, but a change to it starts only the libfx and ACP jobs, not
 # these MCP jobs, so when you change appendMcpConfigs, run
@@ -102,7 +102,7 @@
 # driver code in tests/tla/drivers/lib/. The same builds then run libfx's
 # socket driver (tests/tla/drivers/libfx/sockets.ts), which a change to its
 # model (tests/tla/libfx/), the driver, or the rules it checks
-# (src/core/tooling/host_tool_runtime.zig, src/core/tooling/tool_admission.zig,
+# (src/host/tools/host_tool_runtime.zig, src/host/tools/tool_admission.zig,
 # src/core/config/startup_state.zig, src/core/hosts/js_host_permission.zig)
 # also starts.
 #
@@ -324,7 +324,7 @@ while IFS= read -r -d '' path; do
       require_turns "$path: turn event model changed" ;;
     tests/tla/drivers/agent_runtime/turn_events* | tests/tla/drivers/acp/turn_events/* | tests/tla/drivers/lib/*)
       require_turns "$path: turn event driver or its shared code changed" ;;
-    tests/tla/libfx/* | tests/tla/drivers/libfx/* | src/core/tooling/host_tool_runtime.zig | src/core/tooling/tool_admission.zig | src/core/config/startup_state.zig | src/core/hosts/js_host_permission.zig)
+    tests/tla/libfx/* | tests/tla/drivers/libfx/* | src/host/tools/host_tool_runtime.zig | src/host/tools/tool_admission.zig | src/core/config/startup_state.zig | src/core/hosts/js_host_permission.zig)
       require_turns "$path: libfx's socket model, its driver, or the rules it checks changed" ;;
   esac
 done < "$tmp"

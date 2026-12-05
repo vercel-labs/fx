@@ -16,7 +16,7 @@
        stopCap, and max_denied_retries
        each cap is checked before its hook starts; a retry or a continue answer
        adds one; deny blocks the call; allow sets the permission hint
-     src/core/tooling/tool_admission.zig, the hook_permission == .allow branch
+     src/host/tools/tool_admission.zig, the hook_permission == .allow branch
        a hook's allow approves the call once, without the prompt
      src/hooks/merge.zig, the failure arm of the merge
        a failed hook is a deny when it is set to block, and no opinion when it

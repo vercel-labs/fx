@@ -19,7 +19,7 @@
 (* the fx ask loop in src/core/cli/cli_ask.zig. In that turn main may      *)
 (* `approve` or `deny` (`answerApproval` in tool_host.zig) and then        *)
 (* `EndTurn`. `approve` runs the subagent's exact call through main's own  *)
-(* permission check (`checkNestedCall` in src/core/tooling/tool_runtime.zig *)
+(* permission check (`checkNestedCall` in src/host/tools/tool_runtime.zig   *)
 (* and `requestPermissionOutcome` in tool_admission.zig): "allow" resolves *)
 (* the request allowed, "refuse" resolves it refused with the check's      *)
 (* reason. `deny` always refuses. An answer for a request that is not      *)

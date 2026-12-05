@@ -170,7 +170,7 @@ function instructionOf(body: any): string | undefined {
 }
 
 // The target call ID the instruction names. It writes the ID as a JSON string
-// and then XML-escapes the review data (src/core/permissions/auto_classifier.zig
+// and then XML-escapes the review data (src/host/permissions/auto_classifier.zig
 // buildReviewInstruction), so this undoes both.
 function reviewTarget(body: any): string | undefined {
   const instruction = instructionOf(body);

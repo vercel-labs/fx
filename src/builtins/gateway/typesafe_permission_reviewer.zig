@@ -9,7 +9,7 @@
 //! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
 
 const std = @import("std");
-const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_listener = @import("../../core/shared/testing_listener.zig");

@@ -8,13 +8,13 @@ const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/result_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
-const command_output_content = @import("../../tooling/command_output_content.zig");
+const command_output_content = @import("../../tooling/tooling.zig").command_output_content;
 const io_mod = @import("../../shared/io.zig");
 const continuation = @import("../../../libfx/continuation/continuation.zig");
-const file_mutation = @import("../../tooling/file_mutation.zig");
+const file_mutation = @import("../../../host/tools/file_mutation.zig");
 const diff_mod = @import("../../output/diff.zig");
-const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
-const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+const tool_result_errors = @import("../../tooling/tooling.zig").tool_result_errors;
+const tool_result_limits = @import("../../tooling/tooling.zig").tool_result_limits;
 const text_utils = @import("../../shared/text_utils.zig");
 const history_range = @import("../../shared/history_range.zig");
 

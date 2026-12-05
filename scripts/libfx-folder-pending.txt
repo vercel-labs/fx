@@ -15,7 +15,6 @@ src/core/agent/
 
 src/core/session/
 # The terminal app's session commands, usage menu and prompt history; libfx never reaches them.
-!src/core/session/session_commands.zig
 !src/core/session/usage_menu.zig
 !src/core/session/js_host_prompt_history.zig
 !src/core/session/prompt_history_provider.zig
@@ -28,20 +27,8 @@ src/core/subagent/
 !src/core/subagent/delivery_test_controls.zig
 
 src/core/tooling/
-# fx's tool pack: its executor, admission, file mutation checks, web tools and the bindings' host tools.
-!src/core/tooling/tool_runtime.zig
-!src/core/tooling/tool_admission.zig
-!src/core/tooling/file_mutation
-!src/core/tooling/web_fetch_
-!src/core/tooling/web_search_
-!src/core/tooling/host_tool_runtime.zig
 
-src/core/permissions/
-# The auto reviewer is host policy, and the approval prompt is screen code.
-!src/core/permissions/auto_classifier
-!src/core/permissions/approval_prompt.zig
 
-src/core/hooks/
 src/core/modes/
 
 # Becomes a named module that libfx and the host both import, once its host imports are cut.

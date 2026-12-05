@@ -23,6 +23,16 @@
 #   provider-offered       a provider tool offered before it is on     ProviderToolsOffUntilOn
 #   own-effect             libfx writes a file on its own              NoOwnEffects
 #   power-off-runs         a call runs after power is off              PowerOffStops
+#   post-tool-early        PostToolUse runs before its tool            HookOrder
+#   drop-on-failure        a failed write's lease is no longer tracked  LeaseGivenBack
+#
+# sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
+# every other rule, which must hold: the defect breaks only HookOrder.
+# sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack.
+#
+# sockets-lease.cfg and the drop-on-failure configs run the lease part of the
+# model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
+# takes the session over. The other configs leave the lease part off.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -73,6 +83,11 @@ MCSockets sockets-mutation-provider-offered ProviderToolsOffUntilOn
 MCSockets sockets-mutation-own-effect NoOwnEffects
 MCSockets sockets-mutation-power-off-runs PowerOffStops
 MCSockets sockets-mutation-answer-reused AskWithoutPolicy
+MCSockets sockets-mutation-post-tool-early HookOrder
+MCSockets sockets-mutation-post-tool-early-others -
+MCSocketsLease sockets-lease -
+MCSocketsLease sockets-mutation-drop-on-failure LeaseGivenBack
+MCSocketsLease sockets-mutation-drop-on-failure-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins
