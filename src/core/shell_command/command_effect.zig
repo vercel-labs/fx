@@ -1,6 +1,7 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -162,7 +163,7 @@ fn reversibleGit(words: []const command_lex.ArgvToken) bool {
 /// prefix of a long option, so an option spelled any other way goes to
 /// review. That keeps out `--upload-pack`, which names a command for git to
 /// run, and the prune options, which delete remote-tracking branches.
-const reversible_git_fetch_flags = [_][]const u8{
+const reversible_git_fetch_flags = packed_words.pack(.{
     "--all",                    "--tags",               "-t",
     "--no-tags",                "-n",                   "--quiet",
     "-q",                       "--verbose",            "-v",
@@ -174,14 +175,14 @@ const reversible_git_fetch_flags = [_][]const u8{
     "--set-upstream",           "--refetch",            "--prefetch",
     "--ipv4",                   "-4",                   "--ipv6",
     "-6",                       "--recurse-submodules", "--no-recurse-submodules",
-};
+});
 
 /// Options that take a value, accepted only as `--name=value`. `--filter`
 /// is left out: it turns a full clone into a partial clone for good.
-const reversible_git_fetch_value_options = [_][]const u8{
+const reversible_git_fetch_value_options = packed_words.pack(.{
     "--depth=", "--deepen=",             "--shallow-since=", "--shallow-exclude=",
     "--jobs=",  "--recurse-submodules=",
-};
+});
 
 fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
     var options_ended = false;
@@ -204,7 +205,7 @@ fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
 /// Transports git runs itself, case-insensitively. git sends any other
 /// `<scheme>://` URL to a `git-remote-<scheme>` program, and `http` and
 /// `https` to the ones in its own exec path, which it searches before `PATH`.
-const builtin_git_url_schemes = [_][]const u8{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" };
+const builtin_git_url_schemes = packed_words.pack(.{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" });
 
 /// Whether git hands this repository to a remote helper it may find on
 /// `PATH`: `<helper>::<address>`, or a URL whose scheme is not a built-in
@@ -220,20 +221,12 @@ fn namesGitRemoteHelper(value: []const u8) bool {
     const rest = value[end..];
     if (std.mem.startsWith(u8, rest, "::")) return true;
     if (!std.mem.startsWith(u8, rest, "://")) return false;
-    for (builtin_git_url_schemes) |scheme| {
-        if (std.ascii.eqlIgnoreCase(value[0..end], scheme)) return false;
-    }
-    return true;
+    return !packed_words.containsIgnoreCase(&builtin_git_url_schemes, value[0..end]);
 }
 
 fn isReversibleGitFetchOption(value: []const u8) bool {
-    for (reversible_git_fetch_flags) |flag| {
-        if (std.mem.eql(u8, value, flag)) return true;
-    }
-    for (reversible_git_fetch_value_options) |prefix| {
-        if (std.mem.startsWith(u8, value, prefix)) return true;
-    }
-    return false;
+    return packed_words.contains(&reversible_git_fetch_flags, value) or
+        packed_words.startsWithAny(&reversible_git_fetch_value_options, value);
 }
 
 fn reversibleNpm(words: []const command_lex.ArgvToken) bool {
