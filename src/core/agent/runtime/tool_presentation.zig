@@ -1440,21 +1440,20 @@ fn finishDeferredToolStatus(
     call: ToolCall,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
-    const line = try hooks.describe_tool_action_denied(
-        hooks.ctx,
-        arena,
-        call,
-        null,
-        types.context_deferred_tool_status_label,
-        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-    );
+    const facts: types.ToolOutcomeFacts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) };
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
+        .kind = .deferred,
+        .facts = facts,
+    });
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .outcome = .{
             .kind = .deferred,
             .summary = line,
         },
-        .facts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+        .facts = facts,
     } } } });
 }
 
@@ -1474,15 +1473,26 @@ fn finishDeniedToolStatusInternal(
     command_result_json: ?[]const u8,
 ) !void {
     if (!status_started) return;
-    const denied_line = try hooks.describe_tool_action_denied(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        label,
-        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-    );
-    const command_artifact_handle = if (activityKindForCall(arena, hooks.tool_registry, call) == .command)
+    const kind: types.ToolOutcomeKind = if (std.mem.eql(u8, label, "Cancelled"))
+        .cancelled
+    else if (std.mem.eql(u8, label, "Failed"))
+        .failed
+    else
+        .denied;
+    const facts: types.ToolOutcomeFacts = .{
+        .reason = reason,
+        .not_executed_cause = not_executed_cause,
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+    };
+    const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
+    const denied_line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activity_kind,
+        .kind = kind,
+        .facts = facts,
+    });
+    const command_artifact_handle = if (activity_kind == .command)
         try commandArtifactHandle(arena, command_result_json)
     else
         null;
@@ -1495,19 +1505,10 @@ fn finishDeniedToolStatusInternal(
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
-                .kind = if (std.mem.eql(u8, label, "Cancelled"))
-                    .cancelled
-                else if (std.mem.eql(u8, label, "Failed"))
-                    .failed
-                else
-                    .denied,
+                .kind = kind,
                 .summary = denied_line,
             },
-            .facts = .{
-                .reason = reason,
-                .not_executed_cause = not_executed_cause,
-                .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-            },
+            .facts = facts,
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1527,20 +1528,19 @@ pub fn finishCancelledToolStatus(
 ) !void {
     if (!status_started) return;
     const stopped_waiting = try isShellWaitCall(arena, call);
-    const label = if (stopped_waiting) "Stopped waiting for" else "Cancelled";
-    const line = try hooks.describe_tool_action_denied(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        label,
-        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-    );
-    const command_activity = activityKindForCall(
-        arena,
-        hooks.tool_registry,
-        call,
-    ) == .command;
+    const facts: types.ToolOutcomeFacts = .{
+        .reason = if (stopped_waiting) .stopped_waiting else null,
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+    };
+    const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activity_kind,
+        .kind = .cancelled,
+        .facts = facts,
+    });
+    const command_activity = activity_kind == .command;
     const shell_command = command_activity and std.mem.eql(u8, call.name, "shell");
     const command_artifact_handle = if (command_activity and !shell_command)
         commandArtifactHandle(arena, result.command_result_json) catch |err| blk: {
@@ -1560,10 +1560,7 @@ pub fn finishCancelledToolStatus(
             .kind = .cancelled,
             .summary = line,
         },
-        .facts = .{
-            .reason = if (stopped_waiting) .stopped_waiting else null,
-            .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-        },
+        .facts = facts,
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } } } });
@@ -1602,33 +1599,16 @@ pub fn publishSubagentCompletionPreview(
     advertised_dynamic_tool_names: []const []const u8,
 ) !bool {
     if (!std.mem.eql(u8, call.name, "subagent")) return false;
-    const base_line = if (try tooling_presentation.subagentStatusLine(
-        arena,
-        call,
-        result.model_output,
-    )) |line|
-        try arena.print("● {s}", .{line})
-    else switch (result.status) {
-        .success => try hooks.describe_tool_action_completed(
-            hooks.ctx,
-            arena,
-            call,
-            null,
-            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-        ),
-        .failure => try hooks.describe_tool_action_denied(
-            hooks.ctx,
-            arena,
-            call,
-            null,
-            try tooling_presentation.subagentFailureLabel(call, result.model_output),
-            dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-        ),
-    };
-    const line = if (result.subagent_completion) |status|
-        renderedSubagentSummary(.ofHooks(hooks), arena, base_line, status)
-    else
-        base_line;
+    const line = try subagentPreviewRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
+        .kind = if (result.status == .success) .completed else .failed,
+        .facts = .{
+            .subagent = try subagentOutcomeFacts(arena, call, result),
+            .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        },
+        .result_text = result.model_output,
+    });
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .text = line,
@@ -1678,13 +1658,7 @@ pub fn finishExecutedToolStatus(
     } else if (terminal_action_decision != null) {
         terminalActionFacts(&facts, result_memory.terminal_action_presentation.?);
     }
-    if (std.mem.eql(u8, call.name, "subagent")) {
-        var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
-        subagent.status = result.subagent_completion;
-        if (subagent.ok != null or subagent.roster != null or subagent.delivery != null or subagent.pending or subagent.status != null) {
-            facts.subagent = subagent;
-        }
-    }
+    facts.subagent = try subagentOutcomeFacts(arena, call, result);
     const kind: types.ToolOutcomeKind = if (outcome_decision) |decision|
         decision.outcome
     else if (result.status == .success)
@@ -1702,7 +1676,7 @@ pub fn finishExecutedToolStatus(
         },
         .failure => try failureFacts(arena, &facts, call, result, display_result, advertised_dynamic_tool_names),
     };
-    const line = try executedRow(.ofHooks(hooks), arena, .{
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
         .call = call,
         .display_target = display_target,
         .activity_kind = activity_kind,
@@ -1815,12 +1789,13 @@ fn subagentStatus(facts: types.ToolOutcomeFacts) ?types.SubagentStatus {
 
 /// The lines a call's change added and removed.
 pub const DiffStats = struct {
-    additions: u32,
-    deletions: u32,
+    additions: usize,
+    deletions: usize,
 };
 
-/// A call that ran and ended, as its row is worded from it (`executedRow`).
-pub const ExecutedCall = struct {
+/// A call that ended, as a front end has it from the call's card and
+/// outcome, which its row is worded from (`outcomeRow`).
+pub const EndedCall = struct {
     call: ToolCall,
     display_target: ?[]const u8 = null,
     activity_kind: types.ToolActivityKind,
@@ -1834,11 +1809,57 @@ pub const ExecutedCall = struct {
     diff_stats: ?DiffStats = null,
 };
 
+/// The row of a call that ended, from its kind and facts: a deferred, denied
+/// or cancelled call's label (`unrunLabel`), or the row of a call that ran
+/// and completed or failed (`executedRow`). A deferred call's row names no
+/// display target.
+pub fn outcomeRow(words: RowWords, arena: Allocator, ended: EndedCall) ![]const u8 {
+    const label = unrunLabel(ended.kind, ended.facts.reason) orelse return executedRow(words, arena, ended);
+    const display_target = if (ended.kind == .deferred) null else ended.display_target;
+    return words.describe_denied(words.ctx, arena, ended.call, display_target, label, ended.facts.mcp_tool_available);
+}
+
+/// The row a finished subagent call shows before core settles its end
+/// (`publishSubagentCompletionPreview`): its end's row, with the glyph a
+/// progress row puts before the subagent's own line.
+pub fn subagentPreviewRow(words: RowWords, arena: Allocator, ended: EndedCall) ![]const u8 {
+    const subagent = ended.facts.subagent orelse return executedRow(words, arena, ended);
+    const line = (try tooling_presentation.subagentStatusLineFromFacts(arena, ended.call, subagent)) orelse
+        return executedRow(words, arena, ended);
+    const base = try arena.print("● {s}", .{line});
+    const status = subagent.status orelse return base;
+    return renderedSubagentSummary(words, arena, base, status);
+}
+
+/// The label of a deferred, denied or cancelled call's row, from its kind
+/// and reason, or null for a call that completed or failed. A cancelled
+/// `shell` action reads "Cancelled" too, as `terminalActionOutcomeDecision`
+/// words it.
+fn unrunLabel(kind: types.ToolOutcomeKind, reason: ?types.ToolOutcomeReason) ?[]const u8 {
+    return switch (kind) {
+        .deferred => types.context_deferred_tool_status_label,
+        .denied => deniedLabel(reason),
+        .cancelled => if (reason == .stopped_waiting) "Stopped waiting for" else "Cancelled",
+        .completed, .failed => null,
+    };
+}
+
+/// A denial's label, from its reason: "Not executed" for a call a check
+/// stopped, or the permission denial's own label. Core ends a call as
+/// denied only with one of these reasons (`UnrunEnd`); "Denied" stands for
+/// any other.
+fn deniedLabel(reason: ?types.ToolOutcomeReason) []const u8 {
+    const value = reason orelse return "Denied";
+    if (value == .not_executed) return types.deferred_tool_result_output;
+    const denial = runtime_tool_admission.permissionDenialOfReason(value) orelse return "Denied";
+    return runtime_tool_admission.permissionDeniedStatusLabel(denial);
+}
+
 /// The row of a call that ran and ended, from its facts: a subagent's own
 /// line, a command's or a `shell` action's end (`outcomeDecisionFromFacts`),
 /// or a plain success or failure, then a web fetch's, a web search's or a
 /// subagent's details and a change's line counts.
-pub fn executedRow(words: RowWords, arena: Allocator, ended: ExecutedCall) ![]const u8 {
+fn executedRow(words: RowWords, arena: Allocator, ended: EndedCall) ![]const u8 {
     const call = ended.call;
     const facts = ended.facts;
     const subagent_line = if (facts.subagent) |subagent|
@@ -1889,6 +1910,16 @@ pub fn executedRow(words: RowWords, arena: Allocator, ended: ExecutedCall) ![]co
         base_line;
     const stats = ended.diff_stats orelse return summary_line;
     return formatToolStatusWithStats(arena, summary_line, stats.additions, stats.deletions, words.diff_marker_styles);
+}
+
+/// What a `subagent` call's result says, with the subagent's status when its
+/// turn ended, or null for any other call or a result that says nothing.
+fn subagentOutcomeFacts(arena: Allocator, call: ToolCall, result: ToolExecutionResult) !?types.SubagentOutcomeFacts {
+    if (!std.mem.eql(u8, call.name, "subagent")) return null;
+    var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
+    subagent.status = result.subagent_completion;
+    if (subagent.ok == null and subagent.roster == null and subagent.delivery == null and !subagent.pending and subagent.status == null) return null;
+    return subagent;
 }
 
 /// Why a call's arguments failed, or null for valid arguments.
@@ -2770,20 +2801,14 @@ pub fn finishCommittedFileStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const base_line = try hooks.describe_tool_action_completed(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-    );
-    const line = try formatToolStatusWithStats(
-        arena,
-        base_line,
-        preview.additions,
-        preview.deletions,
-        hooks.diff_marker_styles,
-    );
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
+        .kind = .completed,
+        .facts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+        .diff_stats = .{ .additions = preview.additions, .deletions = preview.deletions },
+    });
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
@@ -4981,7 +5006,7 @@ test "the row worded from a finished call's outcome facts is the summary core se
         try finishExecutedToolStatus(&hooks, arena, 5, case.call, true, null, case.result, case.result.model_output, case.memory, null, &.{});
         const terminal = capture.events.items[capture.events.items.len - 1].terminal;
         try std.testing.expectEqualStrings(case.row, terminal.outcome.summary);
-        const row = try executedRow(.ofHooks(&hooks), arena, .{
+        const row = try outcomeRow(.ofHooks(&hooks), arena, .{
             .call = case.call,
             .activity_kind = activityKindForCall(arena, test_tool_registry, case.call),
             .kind = terminal.outcome.kind,
@@ -4990,6 +5015,92 @@ test "the row worded from a finished call's outcome facts is the summary core se
             .result_text = case.result.model_output,
         });
         try std.testing.expectEqualStrings(terminal.outcome.summary, row);
+    }
+}
+
+// The row a front end words from the outcome of a call that did not run to
+// its end, of a committed file change, and of a subagent call's preview, is
+// the text core sent with it. The describe hooks here name the display
+// target, so a deferred row that names none is checked too.
+test "the row worded from an unrun, committed or previewed call's facts is the text core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    var hooks = capture.hooks();
+    const Words = struct {
+        fn completed(_: *anyopaque, a: Allocator, call: ToolCall, target: ?[]const u8, _: bool) ![]const u8 {
+            return a.print("done {s} @{s}", .{ call.name, target orelse "-" });
+        }
+        fn denied(_: *anyopaque, a: Allocator, call: ToolCall, target: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
+            return a.print("{s} {s} @{s}", .{ label, call.name, target orelse "-" });
+        }
+        fn expectEnd(h: *const AgentRuntimeDeps, a: Allocator, events: []const types.ToolLifecycleEvent, call: ToolCall, target: ?[]const u8, stats: ?DiffStats) !void {
+            const terminal = events[events.len - 1].terminal;
+            const row = try outcomeRow(.ofHooks(h), a, .{
+                .call = call,
+                .display_target = target,
+                .activity_kind = activityKindForCall(a, h.tool_registry, call),
+                .kind = terminal.outcome.kind,
+                .facts = terminal.facts,
+                .diff_stats = stats,
+            });
+            try std.testing.expectEqualStrings(terminal.outcome.summary, row);
+        }
+    };
+    hooks.describe_tool_action_completed = Words.completed;
+    hooks.describe_tool_action_denied = Words.denied;
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    const wait = ToolCall{ .id = "wait", .name = "shell", .arguments_json = "{\"action\":\"wait\"}" };
+    const edit = ToolCall{ .id = "edit", .name = "edit_file", .arguments_json = "{\"path\":\"a.md\",\"old_string\":\"a\",\"new_string\":\"b\"}" };
+
+    for (std.enums.values(UnrunEnd)) |end| {
+        try finishDeniedToolStatus(&hooks, arena, 5, read, true, "a.md", end, &.{});
+        try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    }
+    for (std.enums.values(types.ToolPermissionDenialReason)) |reason| {
+        try finishPermissionDeniedToolStatus(&hooks, arena, 5, read, true, "a.md", reason, &.{});
+        try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    }
+    for (std.enums.values(types.NotExecutedCause), 0..) |cause, index| {
+        const id = try arena.print("skipped_{d}", .{index});
+        _ = try statuses.record(alloc, id);
+        const call = ToolCall{ .id = id, .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+        try std.testing.expect(try statuses.settleNotExecutedCall(&hooks, alloc, arena, 5, call, cause, &.{}));
+        try Words.expectEnd(&hooks, arena, capture.events.items, call, null, null);
+    }
+    try finishCancelledToolStatus(&hooks, arena, 5, read, true, "a.md", .{ .model_output = "" }, &.{});
+    try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    try finishCancelledToolStatus(&hooks, arena, 5, wait, true, "shell-1", .{ .model_output = "" }, &.{});
+    try std.testing.expectEqualStrings("Stopped waiting for shell @shell-1", capture.events.items[capture.events.items.len - 1].terminal.outcome.summary);
+    try Words.expectEnd(&hooks, arena, capture.events.items, wait, "shell-1", null);
+    // A deferred row names no display target, though the card has one.
+    try finishDeferredToolStatus(&hooks, arena, 5, read, &.{});
+    try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    try finishCommittedFileStatus(&hooks, arena, 5, edit, true, "a.md", .{ .path = "a.md", .lines = &.{}, .additions = 3, .deletions = 1, .truncated = false }, "/w/a.md", &.{});
+    try Words.expectEnd(&hooks, arena, capture.events.items, edit, "a.md", .{ .additions = 3, .deletions = 1 });
+
+    const message = ToolCall{ .id = "message", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" };
+    const previews = [_]ToolExecutionResult{
+        .{ .model_output = "{\"ok\":true,\"delivery\":\"queued\"}" },
+        .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\"}" },
+        .{ .model_output = "{\"ok\":true,\"result\":\"done\"}" },
+    };
+    for (previews) |result| {
+        try std.testing.expect(try publishSubagentCompletionPreview(&hooks, arena, 5, message, result, &.{}));
+        const progress = capture.events.items[capture.events.items.len - 1].progress;
+        const row = try subagentPreviewRow(.ofHooks(&hooks), arena, .{
+            .call = message,
+            .activity_kind = .subagent,
+            .kind = if (result.status == .success) .completed else .failed,
+            .facts = .{ .subagent = try subagentOutcomeFacts(arena, message, result) },
+            .result_text = result.model_output,
+        });
+        try std.testing.expectEqualStrings(progress.text, row);
     }
 }
 
