@@ -16,6 +16,12 @@
 # catalog-wait-design must pass; catalog-wait-current is fx before the watch,
 # where EOF and the cancel wait for the load; each catalog-wait-mutant-* must
 # fail its named check.
+#
+# CatalogUpdate: a setup reply lists what fx holds while the catalog's first
+# load may still run, and one config_option_update follows when the load
+# lands and changes it (src/acp/catalog_update.zig). catalog-update-design
+# must pass; catalog-update-current is fx before it, whose reply waits for
+# the load; each catalog-update-mutant-* must fail its named check.
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -45,4 +51,11 @@ CatalogWait catalog-wait-mutant-no-join OneReader
 CatalogWait catalog-wait-mutant-drop-buffered InOrder
 CatalogWait catalog-wait-mutant-any-cancel OnlyItsCancel
 CatalogWait catalog-wait-mutant-reread-after-end deadlock
+CatalogUpdate catalog-update-design -
+CatalogUpdate catalog-update-current temporal
+CatalogUpdate catalog-update-mutant-load-thread-sends UpdateAfterReply
+CatalogUpdate catalog-update-mutant-unchanged UpdateChanges
+CatalogUpdate catalog-update-mutant-send-on-failure NoUpdateOnFailure
+CatalogUpdate catalog-update-mutant-no-wake temporal
+CatalogUpdate catalog-update-mutant-adopt-during-prompt CatalogStillDuringPrompt
 EOF
