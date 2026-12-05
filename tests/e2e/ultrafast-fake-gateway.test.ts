@@ -1983,7 +1983,7 @@ describe("ACP speed options", () => {
         expectUltrafastRequest(gateway.requests[1]!.body);
 
         expect(speedOptions((await set(7, "fast", "true")).result)).toEqual({ fast: "true", ultrafast: "false" });
-        expect(speedOptions((await set(8, "model", FAST_ONLY_MODEL)).result)).toEqual({ fast: "true", ultrafast: "absent" });
+        expect(speedOptions((await set(8, "model", FAST_ONLY_MODEL)).result)).toEqual({ fast: "false", ultrafast: "absent" });
         expect(speedOptions((await set(9, "model", PLAIN_MODEL)).result)).toEqual({ fast: "absent", ultrafast: "absent" });
         await client.prompt(sessionId, "Plain model.", 10);
         expectNoLaneRequest(gateway.requests[2]!.body);

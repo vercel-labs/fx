@@ -55,11 +55,12 @@
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
 # and accepted-input models in tests/tla/session/, and drives a built fx along
-# them, which takes a few minutes. It also checks the storage socket model,
+# them, which takes a few minutes. The TLA+ storage socket model and driver
+# job reads the same output: it checks the storage socket model,
 # tests/tla/session_manager/StorageSocket.tla with its planted bugs, and runs
 # the real session format over each planted storage defect
 # (tests/tla/drivers/session_manager/storage-socket.test.ts). A pull request
-# runs it only when it touches src/libfx/session_manager/,
+# runs them only when it touches src/libfx/session_manager/,
 # src/core/session_storage/, that model and its check.sh, that driver and its
 # lab,
 # src/libfx/subagent/, its host files in src/host/subagent/, src/libfx/session/,
@@ -87,8 +88,10 @@
 # drives the built fx acp along those models. A pull request runs it only when
 # it touches src/acp/, src/protocol/, those models, their drivers in
 # tests/tla/drivers/acp/, the code they share: tests/tla/drivers/lib/ and
-# tests/tla/lib/, or the helpers the drivers load: the fake Gateway in
-# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts.
+# tests/tla/lib/, the helpers the drivers load: the fake Gateway in
+# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts, or the TUI's
+# message shadow that the TUI-client driver runs:
+# src/core/app/app_callbacks.zig and src/core/app/tui_messages.zig.
 #
 # turns: the turn event driver, tests/tla/drivers/agent_runtime/turn_events.ts,
 # runs on every pull request on fx acp, fx ask, and the TUI. It also runs on
@@ -267,6 +270,8 @@ while IFS= read -r -d '' path; do
       require_mcp "$path: the host's leases, swaps and sign-in sink changed" ;;
     src/builtins/mcp.zig)
       require_mcp "$path: the host's loading and config reading changed" ;;
+    src/core/app/app_callbacks.zig | src/core/app/tui_messages.zig)
+      require_acp "$path: the TUI's message shadow, which the TUI-client driver runs, changed" ;;
     tests/tla/mcp/* | tests/tla/mcp_host/*)
       require_mcp "$path: MCP model changed" ;;
     src/ui/transcript/transcript_window*)

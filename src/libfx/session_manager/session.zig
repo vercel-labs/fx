@@ -177,7 +177,7 @@ pub const CatalogObserver = struct {
     notify: *const fn (context: *anyopaque, id: []const u8, what: CatalogStep) void,
 };
 
-pub const Cause = enum { header, host, snapshot, close, interrupt_repair, child_repair, workspace_repair };
+pub const Cause = enum { header, host, snapshot, close, end_open_turn, interrupt_repair, child_repair, workspace_repair };
 
 pub const Observer = struct {
     context: *anyopaque,
@@ -1050,6 +1050,47 @@ pub const Session = struct {
             const observer = session.env.observer orelse return;
             observer.notify(observer.context, session, what);
         }
+    }
+
+    /// Ends the open turn with `turn_interrupted` and reason `closed`, the
+    /// line `close` writes for it, synced, and leaves the session open. A
+    /// host that gives up its turn with nobody's answer leaves it as a closed
+    /// window does, so the turn resumes as one (D1,
+    /// `tests/tla/session_manager/TurnLifecycle.tla` EndOpenTurn). The
+    /// manager picks the reason, as for every crash and close interruption.
+    /// With no turn open, nothing is written: InvalidTransition.
+    pub fn endOpenTurnAsClosed(session: *Session) AppendError!Appended {
+        const io = session.env.s.io;
+        var sync_through: ?u64 = null;
+        const result = blk: {
+            session.mutex.lockUncancelable(io);
+            defer session.mutex.unlock(io);
+            session.observe(.mutex_acquired);
+            const live = switch (session.phase) {
+                .closed => return error.SessionClosed,
+                .failed => return session.fault orelse error.Io,
+                .held => return error.InvalidTransition,
+                .live => |*live| live,
+            };
+            if (faultFromCode(session.sync_fault.load(.acquire))) |cause| {
+                session.markFailed(cause);
+                return cause;
+            }
+            const turn = session.state.open_turn orelse return error.InvalidTransition;
+            const turns_before = session.state.committed + session.state.interrupted;
+            try session.writeBodies(live, &.{.{ .turn_interrupted = .{ .turn = turn, .reason = .closed } }}, session.timestamp(), .end_open_turn);
+            sync_through = session.state.last_seq;
+            session.observe(.mutex_releasing);
+            break :blk Appended{
+                .last_seq = session.state.last_seq,
+                .published = false,
+                .listing_changed = false,
+                .turn_started = false,
+                .turn_ended = session.state.committed + session.state.interrupted != turns_before,
+            };
+        };
+        if (sync_through) |seq| try session.syncThrough(seq);
+        return result;
     }
 
     /// Ends the session: an open turn is interrupted, `closed` is appended
@@ -3161,6 +3202,32 @@ const session_tests = struct {
         s.destroy();
     }
 
+    test "endOpenTurnAsClosed ends the open turn as close does and keeps the session open, and refuses with no turn open" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        _ = try s.endOpenTurnAsClosed();
+        var state = try s.stateCopy(gpa);
+        defer state.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), state.open_turn);
+        try testing.expectEqual(@as(u64, 1), state.last_interrupted.?.turn);
+        try testing.expectEqual(schema.Reason.closed, state.last_interrupted.?.reason);
+        try testing.expectError(error.InvalidTransition, s.endOpenTurnAsClosed());
+        // The session stays open: its next turn is turn 2.
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_interrupted, .turn_started, .item, .turn_committed, .closed });
+        const r = try resumeRoot(&t, id);
+        var reopened = try r.stateCopy(gpa);
+        defer reopened.deinit(gpa);
+        try testing.expectEqual(@as(u64, 2), reopened.last_turn);
+        try closeAndDestroy(r);
+    }
+
     test "resuming from another workspace records it once" {
         var t: TestEnv = undefined;
         t.init(.{});
@@ -4542,6 +4609,28 @@ const session_model_tests = struct {
 
     test "TurnLifecycle trace: planted bug, an item outside a turn" {
         try runTurnTrace("planted-accept_item_outside_turn", .accept_item_outside_turn);
+    }
+
+    test "TurnLifecycle trace: a host ends its open turn as closed, and the session goes on" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        var tracer: trace.TurnTraces = .{ .gpa = gpa, .io = io, .root = tmp.dir, .dir = trace.default_dir, .case = "end-open-turn" };
+        defer tracer.deinit();
+        var env = testEnv(&tmp, &fault, .{});
+        env.observer = tracer.observer();
+        const item: fold.Event = .{ .item = .{ .type = "assistant", .data = "{}" } };
+
+        const s = try session_mod.openNew(&env, .{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, item });
+        _ = try s.endOpenTurnAsClosed();
+        try testing.expectError(error.InvalidTransition, s.endOpenTurnAsClosed());
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        try s.close();
+        s.destroy();
+        try testing.expectEqual(@as(usize, 1), tracer.traced().len);
+        try tracer.finish();
     }
 
     // ---------------------------------------------------------------------------

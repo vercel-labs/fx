@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent_prompts = @import("agent_prompts.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const debug_trace = @import("shared").debug_trace;
@@ -28,8 +29,8 @@ pub fn Runtime(comptime App: type) type {
             return app.terminal.fullTranscriptScreenActive();
         }
 
-        fn approvalOwnsCurrentSurface(_: *const App, agent: *const AppAgent) bool {
-            return agent.approval_prompt.isActive();
+        fn approvalOwnsCurrentSurface(app: *const App, agent: *const AppAgent) bool {
+            return agent_prompts.of(app, agent).approval.isActive();
         }
 
         pub fn routeByte(app: *App, agent: *AppAgent, byte: u8) !bool {
@@ -91,7 +92,7 @@ pub fn Runtime(comptime App: type) type {
             if (from == .inline_mode) {
                 std.debug.assert(to == .full);
                 if (app.terminal.alternate_screen_owner != .none) return;
-                if (agent.approval_prompt.isActive()) return;
+                if (agent_prompts.of(app, agent).approval.isActive()) return;
                 if (comptime @hasDecl(
                     @TypeOf(app.shell),
                     "requestFullTranscriptOpen",

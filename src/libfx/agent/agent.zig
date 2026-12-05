@@ -29,6 +29,7 @@ pub const runtime_orchestrator = @import("runtime/orchestrator.zig");
 pub const runtime_output_limit = @import("runtime/output_limit.zig");
 pub const runtime_parallel_execution = @import("runtime/parallel_execution.zig");
 pub const runtime_prompt_context = @import("runtime/prompt_context.zig");
+pub const runtime_reply_renderer = @import("runtime/reply_renderer.zig");
 pub const runtime_request_image_budget = @import("runtime/request_image_budget.zig");
 pub const runtime_request_recovery = @import("runtime/request_recovery.zig");
 pub const runtime_resend_strategy = @import("runtime/resend_strategy.zig");

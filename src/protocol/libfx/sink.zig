@@ -32,6 +32,9 @@ pub const Need = union(enum) {
     /// A context notice's text: a member that does not show notices takes `with` when its listing of
     /// `sh.fx/contextNotice` is `listed`.
     context_text: struct { listed: bool },
+    /// fx's own text that a member shows as a notice or reads as a message: a member takes `with`
+    /// when it shows notices as `notices` says and its listing of `sh.fx/fxText` is `listed`.
+    fx_text_notice: struct { notices: bool, listed: bool },
     /// A member takes `with` unless it is `sender`, the connection that sent the
     /// prompt, which sees its own prompt in its own client.
     except_sender: ConnectionId,

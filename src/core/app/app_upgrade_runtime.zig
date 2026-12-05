@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
@@ -601,11 +602,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "stream") and !supportsYield(App)) {
                 if (agent.stream.active) return "update is unavailable until the response finishes";
             }
-            if (comptime agents.hasAgentField(App, "question_prompt")) {
-                if (agent.question_prompt.isActive()) return "update is unavailable while a question is open";
+            if (comptime agent_prompts.has(App, "question")) {
+                if (agent_prompts.of(app, agent).question.isActive()) return "update is unavailable while a question is open";
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return "update is unavailable while an approval is open";
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return "update is unavailable while an approval is open";
             }
             if (comptime @hasField(App, "auth") and
                 @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
@@ -956,13 +957,16 @@ const TestAgent = struct {
     stream: struct { active: bool = false } = .{},
     submission: struct { pending: ?u8 = null } = .{},
     pending_images: std.ArrayList(u8) = .empty,
-    question_prompt: TestToggle = .{},
-    approval_prompt: TestToggle = .{},
     session_persistence: TestSessionPersistence = .{},
     managed_executions: TestManagedExecutions = .{},
     role: enum { instance, subagent } = .instance,
     /// Whether this agent holds the resume handoff an upgrade asked for.
     upgrade_handoff: bool = false,
+};
+
+const TestPrompts = struct {
+    question: TestToggle = .{},
+    approval: TestToggle = .{},
 };
 
 const TestScreenSlot = struct {
@@ -971,6 +975,7 @@ const TestScreenSlot = struct {
 
 const TestChild = struct {
     agent: TestAgent = .{},
+    prompts: TestPrompts = .{},
     screen: TestScreenSlot = .{},
 };
 
@@ -979,6 +984,7 @@ const TestApp = struct {
     auto_upgrade_enabled: bool = true,
     upgrader: TestUpgrader = .{},
     main_agent: TestAgent = .{},
+    main_prompts: TestPrompts = .{},
     screen_owner: ?*TestAgent = null,
     child_agents: std.ArrayList(*TestChild) = .empty,
     main_screen: TestScreenSlot = .{},
@@ -2101,11 +2107,11 @@ test "app_upgrade_runtime auto-restart holds while a question is open" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.upgrader.state = .ready;
-    app.main_agent.question_prompt.active = true;
+    app.main_prompts.question.active = true;
 
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
-            target.main_agent.question_prompt.active = false;
+            target.main_prompts.question.active = false;
         }
     }.clear);
 }
@@ -2114,11 +2120,11 @@ test "app_upgrade_runtime auto-restart holds while an approval is open" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.upgrader.state = .ready;
-    app.main_agent.approval_prompt.active = true;
+    app.main_prompts.approval.active = true;
 
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
-            target.main_agent.approval_prompt.active = false;
+            target.main_prompts.approval.active = false;
         }
     }.clear);
 }

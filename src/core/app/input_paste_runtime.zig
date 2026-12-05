@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const file_picker_path = @import("shared").file_picker_path;
 const login_flow = @import("../auth/login_flow.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -158,9 +159,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
-        fn waitCardActive(agent: *const AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
-            return agent.wait_card_prompt.isActive();
+        fn waitCardActive(app: *const App, agent: *const AppAgent) bool {
+            if (comptime !agent_prompts.has(App, "wait_card")) return false;
+            return agent_prompts.of(app, agent).wait_card.isActive();
         }
 
         fn forkMenuAsking(agent: *const AppAgent) bool {
@@ -194,18 +195,18 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// The capture target for a paste that starts now: whichever prompt or
         /// the auth code entry owns input, otherwise the composer.
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
-            const owner: paste_framing.Owner = if (agent.question_prompt.isActive())
-                if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (agent.approval_prompt.isAmending())
+            const owner: paste_framing.Owner = if (agent_prompts.of(app, agent).question.isActive())
+                if (agent_prompts.of(app, agent).question.isFreeformSelected()) .question_freeform else .decision_prompt
+            else if (agent_prompts.of(app, agent).approval.isAmending())
                 .approval_amendment
-            else if (agent.approval_prompt.isActive())
+            else if (agent_prompts.of(app, agent).approval.isActive())
                 .decision_prompt
             else if (forkMenuAsking(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
-            else if (waitCardActive(agent))
+            else if (waitCardActive(app, agent))
                 .decision_prompt
             else if (authPickerEntryActive(app))
                 .auth_picker
@@ -416,9 +417,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .none => {},
                 .decision_prompt => app.input_runtime.paste.resetWithTrace(.decision_prompt_active),
                 .question_freeform => {
-                    if (comptime agents.hasAgentField(App, "question_prompt")) {
+                    if (comptime agent_prompts.has(App, "question")) {
                         if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .question_freeform, .modal);
-                        const outcome = agent.question_prompt.insertFreeformSlice(
+                        const outcome = agent_prompts.of(app, agent).question.insertFreeformSlice(
                             app.alloc,
                             app.input_runtime.paste.buffer.items,
                             max_input_len,
@@ -454,9 +455,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                 },
                 .approval_amendment => {
-                    if (comptime agents.hasAgentField(App, "approval_prompt")) {
+                    if (comptime agent_prompts.has(App, "approval")) {
                         if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .approval_amendment, .modal);
-                        const outcome = agent.approval_prompt.decision.insertAmendmentSlice(
+                        const outcome = agent_prompts.of(app, agent).approval.decision.insertAmendmentSlice(
                             app.alloc,
                             app.input_runtime.paste.buffer.items,
                             max_input_len,
@@ -767,7 +768,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                             stage.images.items.len,
                         ) catch return error.ImageIdOverflow;
                         attached.id = id;
-                        switch (try image_attachments.captureImageAttachmentForAdmission(App, app, &attached)) {
+                        switch (try image_attachments.captureImageAttachmentForAdmission(App, app, agents.screenAgentOf(app), &attached)) {
                             .captured => {},
                             .rejected => continue,
                         }

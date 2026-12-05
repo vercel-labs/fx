@@ -4,8 +4,8 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 
-const question_prompt = @import("../host/agent/question_prompt.zig");
-const wait_card = @import("../host/agent/wait_card.zig");
+const question_prompt = @import("agent/question_prompt.zig");
+const wait_card = @import("agent/wait_card.zig");
 const debug_trace = @import("shared").debug_trace;
 const display_width = @import("shared").display_width;
 const diff_mod = @import("shared").diff;
@@ -22,7 +22,7 @@ const builtin_commands = @import("../builtins/commands.zig");
 const surface_frame = @import("footer/surface_frame.zig");
 const surface_invalidation = @import("footer/surface_invalidation.zig");
 const interaction_state = @import("footer/interaction_state.zig");
-const approval_prompt = @import("../host/permissions/approval_prompt.zig");
+const approval_prompt = @import("permissions/approval_prompt.zig");
 const render_input = @import("footer/render_input.zig");
 const footer_viewport = @import("footer/viewport.zig");
 const activity_runtime = @import("../core/output/activity_runtime.zig");
