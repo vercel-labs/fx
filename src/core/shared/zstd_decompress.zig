@@ -1149,30 +1149,52 @@ test "every saved input of the zstd_decompress fuzz target starts with the lengt
 }
 
 fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buf: [512]u8 = undefined;
-    const input = input_buf[0..@intCast(smith.slice(&input_buf))];
-    const alloc = testing.allocator;
-
     const fuzz_win: usize = 64 * 1024;
-    const compact_buf = try alloc.alloc(u8, fuzz_win + 3 * block_size_max);
-    defer alloc.free(compact_buf);
-    var in_c: Reader = .fixed(input);
-    var dec_c = Decompress.init(&in_c, compact_buf, .{ .window_len = fuzz_win, .verify_checksum = false });
-    var out_c: Writer.Allocating = .init(alloc);
-    defer out_c.deinit();
-    const res_c = dec_c.reader.streamRemaining(&out_c.writer);
+    const Scratch = struct {
+        threadlocal var input_buf: [64 * 1024]u8 = undefined;
+        threadlocal var compact_buf: [fuzz_win + 3 * block_size_max]u8 = undefined;
+        threadlocal var std_buf: [fuzz_win + std.compress.zstd.block_size_max]u8 = undefined;
+        threadlocal var out_c_buf: [512 * 1024]u8 = undefined;
+        threadlocal var out_s_buf: [512 * 1024]u8 = undefined;
+    };
 
-    const std_buf = try alloc.alloc(u8, fuzz_win + std.compress.zstd.block_size_max);
-    defer alloc.free(std_buf);
+    const input = Scratch.input_buf[0..@intCast(smith.slice(&Scratch.input_buf))];
+
     var in_s: Reader = .fixed(input);
-    var dec_s = std.compress.zstd.Decompress.init(&in_s, std_buf, .{ .window_len = fuzz_win });
-    var out_s: Writer.Allocating = .init(alloc);
-    defer out_s.deinit();
-    const res_s = dec_s.reader.streamRemaining(&out_s.writer);
+    var dec_s = std.compress.zstd.Decompress.init(&in_s, &Scratch.std_buf, .{ .window_len = fuzz_win });
+    var out_s: Writer = .fixed(&Scratch.out_s_buf);
+    const res_s = dec_s.reader.streamRemaining(&out_s);
 
-    if (res_c) |_| {
-        if (res_s) |_| {
-            try testing.expectEqualSlices(u8, out_s.written(), out_c.written());
+    var in_c: Reader = .fixed(input);
+    var dec_c = Decompress.init(&in_c, &Scratch.compact_buf, .{ .window_len = fuzz_win, .verify_checksum = false });
+    var out_c: Writer = .fixed(&Scratch.out_c_buf);
+    const res_c = dec_c.reader.streamRemaining(&out_c);
+
+    if (res_s) |_| {
+        if (res_c) |_| {
+            try testing.expectEqualSlices(u8, out_s.buffered(), out_c.buffered());
+        } else |_| {
+            // Zig 0.17's std.compress.zstd omits three RFC 8878 validations that
+            // both libzstd and zstd_decompress enforce (4-stream Huffman stream
+            // boundaries, frame-boundary offset isolation, and Huffman tree
+            // completeness). Fail the fuzzer on any other rejection.
+            switch (dec_c.err orelse return error.ReadFailed) {
+                error.UnexpectedEndOfLiteralStream,
+                error.InvalidBitStream,
+                error.MalformedSequence,
+                error.HuffmanTreeIncomplete,
+                => {},
+                else => |e| return e,
+            }
+        }
+    } else |_| {
+        if (res_c) |_| {
+            // Compact decoder accepts valid RFC 8878 frames with dict_id_flag != 0
+            // and Dictionary_ID == 0, which Zig 0.17 std.compress.zstd rejects.
+            if (dec_s.err) |se| switch (se) {
+                error.WindowOversize, error.OutputBufferUndersize, error.DictionaryIdFlagUnsupported => {},
+                else => return error.MalformedFrameHeader,
+            };
         } else |_| {}
-    } else |_| {}
+    }
 }
