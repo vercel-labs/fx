@@ -2410,3 +2410,30 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+// The leader TUI's own row and Ctrl+O show a command as the call has it,
+// with a secret in full, though every message's `target` and `rawInput`
+// mask it (X161; Pranit's answer to Q-S14c2-secret: keep it as today).
+const SECRET = "sk-abcdefghijklmnopqrstuvwxyz123456";
+const SECRET_COMMAND: StoryStep[] = [
+  { at: 0, calls: [sh(`echo 'key: ${SECRET}'`)] },
+  { at: 1, text: "The key is printed." },
+];
+
+test.skipIf(!tmuxAvailable())(
+  "the leader's row and Ctrl+O show a command with a secret in full",
+  async () => {
+    const { session, pane } = await runStory(SECRET_COMMAND, { prompt: "print the key", finalText: "The key is printed." });
+    expect(paneLines(pane)).toContain(`● Ran echo 'key: ${SECRET}' ✓`);
+    expect(pane).not.toContain("[redacted]");
+    await session.sendKeys("C-o");
+    const full = await session.waitForText("esc close", TIMEOUT);
+    const fullLines = paneLines(full);
+    expect(fullLines).toContain(`● Ran echo 'key: ${SECRET}'`);
+    expect(fullLines.map((line) => line.trim())).toContain(`key: ${SECRET}`);
+    expect(full).not.toContain("[redacted]");
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
+  },
+  TIMEOUT,
+);
