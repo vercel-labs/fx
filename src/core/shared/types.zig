@@ -384,6 +384,12 @@ pub const ToolLifecycleEvent = union(enum) {
         /// writes it, as no message writes the reply's staged source.
         /// Borrowed for this push only.
         local_target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: the call's
+        /// arguments as streamed so far, whole or not, with their secrets, for
+        /// the row text the TUI builds from the card's facts with its own
+        /// describe hooks, as core does. Every message's `rawInput` masks them.
+        /// Borrowed for this push only.
+        local_arguments_json: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,
@@ -412,6 +418,12 @@ pub const ToolLifecycleEvent = union(enum) {
         /// writes it, as no message writes the reply's staged source.
         /// Borrowed for this push only.
         local_target: ?[]const u8 = null,
+        /// Local to the leader TUI's own screen, never encoded: the call's
+        /// arguments as the call has them, with their secrets, for the row text
+        /// the TUI builds from the card's facts with its own describe hooks, as
+        /// core does. `arguments_json` and every message's `rawInput` mask them.
+        /// Borrowed for this push only.
+        local_arguments_json: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,

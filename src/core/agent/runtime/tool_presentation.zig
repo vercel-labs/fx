@@ -1881,6 +1881,34 @@ test "a call's start and a streamed row keep their unmasked target for the leade
     try std.testing.expectEqualStrings("keys/" ++ secret ++ ".txt", provisional.local_target orelse "");
 }
 
+// The leader TUI builds a card's row text from its facts with its own describe
+// hooks, as core does, and those hooks read the call's arguments as the call
+// has them; every message's arguments are masked, so core hands the leader the
+// unmasked arguments in a field that no message writes.
+test "a call's start and a streamed row keep their unmasked arguments for the leader's own screen only" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const arguments = "{\"action\":\"run\",\"command\":\"echo " ++ secret ++ "\"}";
+    const shell = ToolCall{ .id = "shell", .name = "shell", .arguments_json = arguments };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena_state.allocator(), 5, null, shell, null, &.{}));
+    const started = capture.events.items[0].authoritative_started;
+    try std.testing.expect(std.mem.find(u8, started.arguments_json orelse "", secret) == null);
+    try std.testing.expectEqualStrings(arguments, started.local_arguments_json orelse "");
+
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const streamed = "{\"path\":\"keys/" ++ secret ++ ".txt\",\"start_li";
+    try statuses.publish(&hooks, alloc, 5, "read_1", "read_file", .read, "Reading", "keys/" ++ secret ++ ".txt", streamed);
+    const provisional = capture.events.items[2].provisional;
+    try std.testing.expect(provisional.arguments_json == null);
+    try std.testing.expectEqualStrings(streamed, provisional.local_arguments_json orelse "");
+}
+
 // A front end words a card's row itself, from facts: what the call works on
 // at its start, and how it ended at its end. Both hosts send the same facts,
 // since core makes them, while each host words the summary its own way.
