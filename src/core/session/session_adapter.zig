@@ -275,7 +275,15 @@ pub const Store = struct {
     fn checkSessionsPath(home: []const u8) !void {
         // Start from the folder that holds fx's folder, so FX_HOME is checked.
         var parent = openFxFolderParent(profile_paths.rootParent(home)) catch |err| switch (err) {
-            error.FileNotFound => return,
+            error.FileNotFound => {
+                // A link to nothing is refused as NotDir, as before; a missing folder is made later.
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), profile_paths.rootParent(home), .{ .follow_symlinks = false }) catch |stat_err| switch (stat_err) {
+                    error.FileNotFound => return,
+                    else => return stat_err,
+                };
+                if (stat.kind == .sym_link) return error.NotDir;
+                return;
+            },
             else => return err,
         };
         defer parent.close();
@@ -9583,6 +9591,25 @@ test "a symlinked folder above FX_HOME is followed, and a session saves under FX
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("first answer", restored.history[0].assistant.assistant);
+}
+
+test "a dangling symlink above FX_HOME is refused as NotDir, not read as a folder not made yet" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    try tmp.dir.symLink(io, "missing", "dangling", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "dangling", "home" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    if (Store.open(testing.allocator, root)) |opened| {
+        var store = opened;
+        store.deinit(testing.allocator);
+        return error.TestExpectedNotDir;
+    } else |err| try testing.expectEqual(error.NotDir, err);
 }
 
 test "a symlinked FX_HOME folder, or a symlinked sessions folder under FX_HOME, is still refused (D67)" {
