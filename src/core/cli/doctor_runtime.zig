@@ -183,6 +183,10 @@ pub fn collect(
         .max_agent_steps = detailed.settings.max_agent_steps,
     }, default_agent_step_limit);
     snapshot.in_git_repository = try appendGitCheck(&checks, alloc, snapshot.workspace_root);
+    // doctor skips startup, which installs the profile's symlink authorities for
+    // every other command, so install them here before discovery checks links.
+    // tests/e2e/doctor.test.ts pins this.
+    try skill_runtime.setConfiguredSymlinkAuthorities(detailed.settings.skill_symlink_authorities orelse &.{});
     try appendSkillChecks(&checks, alloc, snapshot.workspace_root, options.skill_root_policy);
     try appendModAssetChecks(&checks, alloc, paths.home_fx_dir);
 
