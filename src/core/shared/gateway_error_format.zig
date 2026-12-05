@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
@@ -99,7 +100,7 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     if (status_code == 403) {
         if (message) |text| {
             if (token_pass.deniedCause(text)) |cause| {
-                const with_rows = try alloc.print("{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
+                const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
                 alloc.free(body);
                 body = with_rows;
             }
@@ -108,9 +109,9 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
 
     var codes_out: std.Io.Writer.Allocating = .init(alloc);
     errdefer codes_out.deinit();
-    try codes_out.writer.print("HTTP {d}", .{status_code});
-    if (code) |text| try codes_out.writer.print(" · {s}", .{text});
-    if (provider) |text| try codes_out.writer.print(" · Provider: {s}", .{text});
+    try fmt_rt.print(&codes_out.writer, "HTTP {d}", .{status_code});
+    if (code) |text| try fmt_rt.print(&codes_out.writer, " · {s}", .{text});
+    if (provider) |text| try fmt_rt.print(&codes_out.writer, " · Provider: {s}", .{text});
     const codes_raw = try codes_out.toOwnedSlice();
     defer alloc.free(codes_raw);
     const codes = try sanitizeExternalText(alloc, codes_raw, max_published_error_bytes);
