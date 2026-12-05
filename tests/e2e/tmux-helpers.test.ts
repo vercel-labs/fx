@@ -554,6 +554,27 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
   }
 });
 
+// A pane starts from its tmux server's environment, so a server that a
+// TmuxSession starts must hold FX_SOUND=0 even when the tests run with sound.
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = process.env.FX_SOUND;
+  process.env.FX_SOUND = "max";
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    if (original === undefined) delete process.env.FX_SOUND;
+    else process.env.FX_SOUND = original;
+  }
+});
+
 test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except FX_SOUND", () => {
   const text = readFileSync(join(REPO_ROOT, "src", "core", "config", "env_settings.zig"), "utf8");
   const settings = new Set<string>();

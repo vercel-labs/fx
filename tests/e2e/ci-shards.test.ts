@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { buildShardPlan, restrictToFiles, selectShard, shardUnits } from "./ci-shards";
 import { parsePart } from "./e2e-part";
-import { wholeEnvTmuxLines } from "./whole-env-scan";
+import { processEnvFxLaunchLines, wholeEnvTmuxLines } from "./whole-env-scan";
 
 const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
 
@@ -913,6 +913,84 @@ describe("TmuxSession environments", () => {
       for (const line of wholeEnvTmuxLines(source)) found.push(`${file}:${line}`);
     }
     expect(calls).toBeGreaterThan(100);
+    expect(found).toEqual([]);
+  });
+});
+
+// A test that launches fx builds its environment with fxChildEnv, so the
+// names that DEFAULT_UNSET_ENV_KEYS lists, such as the credentials, FX_HOME
+// and FX_TEST_*, never reach fx from the shell that runs the tests
+// (tests/AGENTS.md).
+describe("fx launch environments", () => {
+  test("the scan finds a launch of fx in a function that builds an environment from process.env", () => {
+    const found = {
+      spread: `function run() {\n  const env = { ...process.env, HOME: home };\n  return spawn(FX_BIN, ["ask"], { env });\n}`,
+      copyLoop: [
+        `function start(root: Root): ChildProcess {`,
+        `  const env: Record<string, string> = {};`,
+        `  for (const [key, value] of Object.entries({ ...process.env, ...root.env })) if (value !== undefined) env[key] = value;`,
+        `  if (quiet) {`,
+        `    return nodeSpawn(FX_BIN, args, { env });`,
+        `  }`,
+        `  return nodeSpawn(FX_BIN, args, { env });`,
+        `}`,
+      ].join("\n"),
+      whole: `const proc = Bun.spawn([FX_BIN, "acp"], { env: process.env });`,
+      assign: `function run() {\n  const env = Object.assign({}, process.env);\n  return spawnSync(FX_BIN, [], { env });\n}`,
+      alias: `const fx = FX_BIN;\nconst run = () => {\n  const env = { ...process.env };\n  return execFileSync(fx, ["--version"], { env });\n};`,
+      bracedReturnType: [
+        `async function acp(): Promise<{ ids: string[]; done: boolean }> {`,
+        `  const env = { ...process.env };`,
+        `  const proc = spawn(FX_BIN, ["acp"], { env });`,
+        `  return { ids: [], done: true };`,
+        `}`,
+      ].join("\n"),
+    };
+    const clean = {
+      builder: `function run() {\n  const env = fxChildEnv({ HOME: home });\n  return spawn(FX_BIN, ["ask"], { env });\n}`,
+      readsOneName: `function run() {\n  const env = fxChildEnv({ PATH: process.env.PATH ?? "" });\n  return nodeSpawn(FX_BIN, [], { env });\n}`,
+      otherFunction: `function git() { return spawnSync("git", ["status"], { env: { ...process.env, GIT_DIR: dir } }); }\nfunction ask() { return spawn(FX_BIN, ["ask"], { env: fxChildEnv() }); }`,
+      otherProgram: `function run() {\n  const env = { ...process.env, HOME: home };\n  return spawn("tmux", ["new-session"], { env });\n}`,
+      inText: `function run() {\n  // { ...process.env } would keep the credentials\n  const note = "{ ...process.env }";\n  return spawn(FX_BIN, [], { env: fxChildEnv() });\n}`,
+      inIfBlock: `function run() {\n  if (ready) {\n    const env = fxChildEnv();\n    return spawn(FX_BIN, [], { env });\n  }\n}\nconst other = { ...process.env };`,
+    };
+    const scan = (cases: Record<string, string>) =>
+      Object.fromEntries(Object.entries(cases).map(([name, source]) => [name, processEnvFxLaunchLines(source)]));
+    expect(scan(found)).toEqual({ spread: [3], copyLoop: [5, 7], whole: [1], assign: [3], alias: [4], bracedReturnType: [3] });
+    expect(scan(clean)).toEqual({ builder: [], readsOneName: [], otherFunction: [], otherProgram: [], inText: [], inIfBlock: [] });
+  });
+
+  test("no test under tests/ launches fx with an environment built from process.env", () => {
+    const repo = join(import.meta.dir, "..", "..");
+    // Launches that take process.env on purpose, with how many each file has.
+    const allowed = new Map([
+      // runFx is the one launcher for evals and live tests: it keeps the
+      // developer's credentials on purpose, and fxChildEnv builds the rest.
+      ["tests/evals/eval-helpers.ts", 1],
+    ]);
+    const sources: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (/\.(ts|mjs)$/.test(entry.name)) sources.push(path);
+      }
+    };
+    for (const dir of ["e2e", "evals", "tla"]) walk(join(repo, "tests", dir));
+
+    let launchers = 0;
+    const found: string[] = [];
+    for (const path of sources) {
+      const file = relative(repo, path);
+      const source = readFileSync(path, "utf8");
+      if (!source.includes("FX_BIN")) continue;
+      launchers += 1;
+      const lines = processEnvFxLaunchLines(source);
+      if (lines.length === (allowed.get(file) ?? 0)) continue;
+      for (const line of lines) found.push(`${file}:${line}`);
+    }
+    expect(launchers).toBeGreaterThan(50);
     expect(found).toEqual([]);
   });
 });

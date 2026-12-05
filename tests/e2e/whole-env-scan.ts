@@ -471,3 +471,88 @@ export function wholeEnvTmuxLines(source: string): number[] {
   }
   return lines;
 }
+
+// The words whose `(...)` head a block that is not a function's body.
+const BLOCK_HEADS = new Set(["catch", "for", "if", "switch", "while", "with"]);
+
+// Finds each launch of fx whose function also builds an environment from
+// process.env, for the check in tests/e2e/ci-shards.test.ts: such an
+// environment keeps every name that fxChildEnv removes, such as the
+// credentials, FX_HOME and FX_TEST_* (tests/AGENTS.md). A launch is a spawn
+// whose program is FX_BIN, or a name the file assigns FX_BIN to; its function
+// is the innermost function body around it, else the file's top level. It
+// reads the source as text and does not follow a program held in an argv
+// variable, or an environment that another function builds.
+export function processEnvFxLaunchLines(source: string): number[] {
+  const code = codeOnly(source);
+  const names = new Set(["FX_BIN"]);
+  for (const m of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*FX_BIN\b/g)) names.add(m[1]!);
+  const program = [...names].map(escapeRegex).join("|");
+  const launch = new RegExp(`\\b(?:spawn|spawnSync|nodeSpawn|execFile|execFileSync)\\s*\\(\\s*\\[?\\s*(?:${program})\\b`, "g");
+  const fromProcessEnv = /\.\.\.\s*process\.env\b|\benv\s*:\s*process\.env\b(?!\s*[.[])|\bObject\.(?:entries|assign)\s*\([^;]*\bprocess\.env\b(?!\s*[.[])/;
+  // Whether the `{` at `open` opens a function body: after `=>`, or after
+  // the `)` of a parameter list, with or without a return type between.
+  const opensFunction = (open: number): boolean => {
+    let k = open - 1;
+    while (k >= 0 && /\s/.test(code[k]!)) k -= 1;
+    if (code[k] === ">" && code[k - 1] === "=") return true;
+    let close = code[k] === ")" ? k : -1;
+    if (close < 0) {
+      // `): Type {`: back over the type, which can hold brackets, to its `:`.
+      let depth = 0;
+      for (let t = k; t >= 0 && t > open - 400; t -= 1) {
+        const c = code[t]!;
+        if (c === "}" || c === "]" || c === ")") depth += 1;
+        else if (c === "{" || c === "[" || c === "(") {
+          if (depth === 0) break;
+          depth -= 1;
+        } else if (depth === 0 && (c === ";" || (c === "=" && code[t + 1] !== ">"))) break;
+        else if (depth === 0 && c === ":") {
+          let u = t - 1;
+          while (u >= 0 && /\s/.test(code[u]!)) u -= 1;
+          if (code[u] === ")") close = u;
+          break;
+        }
+      }
+    }
+    if (close < 0) return false;
+    let parens = 0;
+    let paren = close;
+    for (; paren >= 0; paren -= 1) {
+      if (code[paren] === ")") parens += 1;
+      else if (code[paren] === "(" && --parens === 0) break;
+    }
+    let w = paren - 1;
+    while (w >= 0 && /\s/.test(code[w]!)) w -= 1;
+    const wordEnd = w + 1;
+    while (w >= 0 && /[\w$]/.test(code[w]!)) w -= 1;
+    return !BLOCK_HEADS.has(code.slice(w + 1, wordEnd));
+  };
+  // The `{` that opens the innermost function body around `at`, or -1.
+  const functionOpen = (at: number): number => {
+    let depth = 0;
+    for (let j = at - 1; j >= 0; j -= 1) {
+      if (code[j] === "}") depth += 1;
+      else if (code[j] === "{") {
+        if (depth > 0) depth -= 1;
+        else if (opensFunction(j)) return j;
+      }
+    }
+    return -1;
+  };
+  const blockEnd = (open: number): number => {
+    let depth = 0;
+    for (let j = open; j < code.length; j += 1) {
+      if (code[j] === "{") depth += 1;
+      else if (code[j] === "}" && --depth === 0) return j + 1;
+    }
+    return code.length;
+  };
+  const lines = new Set<number>();
+  for (const m of code.matchAll(launch)) {
+    const open = functionOpen(m.index!);
+    const scope = open < 0 ? code : code.slice(open, blockEnd(open));
+    if (fromProcessEnv.test(scope)) lines.add(source.slice(0, m.index!).split("\n").length);
+  }
+  return [...lines];
+}
