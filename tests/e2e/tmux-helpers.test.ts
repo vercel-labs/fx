@@ -558,7 +558,8 @@ test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, 
   }
   expect(settings).toContain("FX_PROVIDER_ORDER");
   expect(settings).toContain("FX_SOUND");
-  // Every launcher sets FX_SOUND=0 itself, so a test never plays sound.
+  // `fxChildEnv` and `TmuxSession` set FX_SOUND=0 themselves, so a test
+  // never plays sound unless it sets FX_SOUND.
   settings.delete("FX_SOUND");
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
@@ -931,15 +932,18 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   const inherited: Record<string, string> = { PATH: "/usr/bin" };
   for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
 
-  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin" });
+  // Every child is muted, unless the test sets FX_SOUND itself.
+  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
   expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
     PATH: "/usr/bin",
+    FX_SOUND: "0",
     HOME: "/Users/example",
     FX_HOME: "/Users/example/profile",
     NO_COLOR: undefined,
   });
   expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
     PATH: "/usr/bin",
+    FX_SOUND: "0",
     AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
     VERCEL_OIDC_TOKEN: "stale-vercel_oidc_token",
     VERCEL_TOKEN: "stale-vercel_token",

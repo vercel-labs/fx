@@ -291,7 +291,7 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("core/one/file.zig", found[0])
         self.assertEqual([], shards.problems(files, 2, {"core/one/file": ["plain"], "core/two/file": ["plain"]}))
 
-    def test_the_imports_file_may_lag_new_files_but_not_name_gone_ones(self) -> None:
+    def test_the_imports_file_lists_every_test_file_and_no_gone_one(self) -> None:
         files = {"core/one/file": 5, "tools/two/run": 3}
         with tempfile.TemporaryDirectory() as tmp:
             src = fake_src(pathlib.Path(tmp), files)
@@ -299,10 +299,14 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertIn("is missing", shards.imports_problems(src)[0])
             (src / shards.IMPORTS_FILE).write_text(shards.imports_text(found), encoding="utf-8")
             self.assertEqual([], shards.imports_problems(src))
-            # CI writes the list before each shard builds, so a new test
-            # file needs no list update in the pull request that adds it.
+            # A filtered local test build compiles only the files the list
+            # reaches, so a new test file must join it.
             (src / "core/three").mkdir()
             (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("leaves out 1 file(s) with named tests, such as src/core/three/new.zig", found[0])
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text(shards.test_files(src)), encoding="utf-8")
             self.assertEqual([], shards.imports_problems(src))
             # A listed file that is gone breaks every test build.
             (src / "tools/two/run.zig").unlink()
