@@ -389,8 +389,7 @@ pub fn encodeTerminalSafe(
 /// that the text is cut; a UTF-8 sequence the prefix cuts in two encodes as a
 /// `\xNN` escape at least as long as the whole sequence, which fits no better.
 pub fn terminalSafeSourcePrefix(raw: []const u8, max_encoded_bytes: usize) []const u8 {
-    _ = max_encoded_bytes;
-    return raw;
+    return raw[0..@min(raw.len, max_encoded_bytes +| 1)];
 }
 
 test "a label's first bytes past the encoding limit encode as the whole label does" {

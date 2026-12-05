@@ -241,8 +241,9 @@ pub const ProvisionalToolStatuses = struct {
         self.tracked.items[index].shown = true;
         // A target is a fact for every client, so its secrets are masked, as the card's arguments are.
         const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), try text_utils.maskSecrets(scratch.allocator(), value), 240)).bytes else null;
-        // The leader TUI's own row keeps the label as the call has it; no message writes it.
-        const local_target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes else null;
+        // The leader TUI's own row keeps the label as the call has it, and
+        // encodes it at each use; no message writes it.
+        const local_target = if (observed_label) |value| text_utils.terminalSafeSourcePrefix(value, diff.max_encoded_label_bytes) else null;
         hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
