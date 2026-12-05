@@ -889,10 +889,12 @@ fn handleRestoreSession(
         var notice: ConversionNotice = .{ .state = state, .alloc = alloc, .session_id = session_id };
         v2_store.notice = .{ .context = &notice, .emit = ConversionNotice.emit };
         defer v2_store.notice = null;
-        v2 = session_adapter.Session.resumeSession(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
-            return handleLoadFailure(state, alloc, msg, err);
+        // One try of the writer lock, so a session open in another fx is
+        // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
+        v2 = session_adapter.Session.resumeSessionWithoutWaiting(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
+            return handleLoadFailure(state, alloc, msg, session_id, err);
         v2_resumed = v2.?.durableState(alloc, workspace_root) catch |err|
-            return handleLoadFailure(state, alloc, msg, err);
+            return handleLoadFailure(state, alloc, msg, session_id, err);
     }
     const durable: *const session_codec.DurableSessionState = &v2_resumed.?.state;
 
@@ -1453,6 +1455,7 @@ fn handleLoadFailure(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
+    session_id: []const u8,
     err: anyerror,
 ) !void {
     debug_trace.logf(
@@ -1473,9 +1476,13 @@ fn handleLoadFailure(
         });
     }
     if (err == error.SessionBusy) {
+        // The client watches the holder and loads again when it exits. A PID
+        // that cannot be read leaves it out and still answers busy.
+        const holder_pid = if (server.sessionsStore(state)) |store| store.holderPid(session_id) else null;
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Session is busy",
+            .holder_pid = holder_pid,
         });
     }
     if (err == error.InvalidSessionId) {
@@ -3299,6 +3306,67 @@ test "ACP load titles a read with the call from an earlier turn" {
     try std.testing.expect(std.mem.find(u8, captured, "Searching zig build test output for \\\"error:\\\"") != null);
 }
 
+test "ACP load of a session another open holds is busy at once and names the holder's PID" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-busy.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var elapsed_ms: i64 = undefined;
+    {
+        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        defer state.deinit();
+        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        try state.active_session.?.v2.?.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("hold me") },
+            .assistant = @constCast("held"),
+        } }, types.ConversationLanguage.default());
+        const sid = try arena.dupe(u8, state.active_session.?.session_id);
+        try server.releaseActiveSession(&state);
+
+        // Its own open of the lock file holds the flock, as another fx does.
+        const holder = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+        defer holder.close();
+
+        var params: std.Io.Writer.Allocating = .init(arena);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(sid, &params.writer);
+        try params.writer.writeAll(",\"mcpServers\":[]}");
+        var load_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = params.writer.buffered() };
+        const started = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds();
+        try handleLoadSession(&state, arena, &load_msg);
+        elapsed_ms = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds() - started;
+        try std.testing.expect(state.active_session == null);
+        try capture.sync(io_mod.getIo());
+    }
+    // A load that waited the default 2 s for the lock would take that long.
+    try std.testing.expect(elapsed_ms < 1000);
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-busy.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
+    defer alloc.free(captured);
+    const want = try alloc.print("\"id\":2,\"error\":{{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{{\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}}}}}", .{std.c.getpid()});
+    defer alloc.free(want);
+    try std.testing.expect(std.mem.find(u8, captured, want) != null);
+}
+
 test "ACP load maps one-off child denial to invalid params" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3326,6 +3394,7 @@ test "ACP load maps one-off child denial to invalid params" {
             &state,
             arena,
             &msg,
+            "child-session",
             error.OneOffSessionNotResumable,
         );
         try std.testing.expect(state.active_session == null);

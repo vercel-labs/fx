@@ -106,6 +106,9 @@ pub const RpcError = struct {
         model: ?[]const u8 = null,
         capability: ?[]const u8 = null,
     } = null,
+    /// The process that holds a busy session, written as
+    /// `data._meta.fx.holderPid` beside any `data` fields.
+    holder_pid: ?i64 = null,
 };
 
 /// What parseFrame makes of one line: a message to dispatch, or a frame that the
@@ -317,16 +320,23 @@ pub const Writer = struct {
                     try w.print("{d}", .{response.err.code});
                     try w.writeAll(",\"message\":");
                     try writeJsonStr(response.err.message, w);
-                    if (response.err.data) |data| {
-                        try w.writeAll(",\"data\":{\"code\":");
-                        try writeJsonStr(data.code, w);
-                        if (data.model) |model| {
-                            try w.writeAll(",\"model\":");
-                            try writeJsonStr(model, w);
+                    if (response.err.data != null or response.err.holder_pid != null) {
+                        try w.writeAll(",\"data\":{");
+                        if (response.err.data) |data| {
+                            try w.writeAll("\"code\":");
+                            try writeJsonStr(data.code, w);
+                            if (data.model) |model| {
+                                try w.writeAll(",\"model\":");
+                                try writeJsonStr(model, w);
+                            }
+                            if (data.capability) |capability| {
+                                try w.writeAll(",\"capability\":");
+                                try writeJsonStr(capability, w);
+                            }
                         }
-                        if (data.capability) |capability| {
-                            try w.writeAll(",\"capability\":");
-                            try writeJsonStr(capability, w);
+                        if (response.err.holder_pid) |pid| {
+                            if (response.err.data != null) try w.writeByte(',');
+                            try w.print("\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}", .{pid});
                         }
                         try w.writeByte('}');
                     }
@@ -951,6 +961,32 @@ test "Writer Frame formats protocol lines" {
         } }).write(&out.writer);
         try std.testing.expectEqualStrings(
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32001,\"message\":\"This turn crashed fx three times, so fx stopped it. Send a message to go on.\",\"data\":{\"code\":\"crash_loop\"}}}\n",
+            out.writer.buffered(),
+        );
+    }
+
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try (Writer.Frame{ .error_response = .{
+            .id = .{ .integer = 9 },
+            .err = .{ .code = ErrorCode.internal_error, .message = "Session is busy", .holder_pid = 4242 },
+        } }).write(&out.writer);
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{\"_meta\":{\"fx\":{\"holderPid\":4242}}}}}\n",
+            out.writer.buffered(),
+        );
+    }
+
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try (Writer.Frame{ .error_response = .{
+            .id = .{ .integer = 10 },
+            .err = .{ .code = ErrorCode.internal_error, .message = "Session is busy", .data = .{ .code = "busy" }, .holder_pid = 7 },
+        } }).write(&out.writer);
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{\"code\":\"busy\",\"_meta\":{\"fx\":{\"holderPid\":7}}}}}\n",
             out.writer.buffered(),
         );
     }

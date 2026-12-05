@@ -2645,7 +2645,10 @@ const api_tests = struct {
         // The fixture's manager waits 50 ms; each open's own wait wins.
         try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
         try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, null) < 400);
+        // No wait of its own still waits out the manager's.
+        const default_ms = try Timed.busyAfterMs(m, id, null);
+        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
+        try testing.expect(default_ms < 400);
 
         held.release();
         released = true;

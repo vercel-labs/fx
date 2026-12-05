@@ -496,7 +496,8 @@ reused as ideas; no v1 code is shared.
 - **Between processes (native):** one exclusive `flock` on `{id}/lock`, held
   from open to close. A contender retries for up to 2 s on the monotonic
   clock, however long each sleep between tries lasts, then gets Busy; a
-  resume may set its own wait, and fx's session picker sets none (D38). The
+  resume may set its own wait, and fx's session picker and ACP's
+  `session/load` and `session/resume` set none (D38, D108). The
   wait for `index.lock` is measured the same way (`lock_wait.zig`). The
   kernel releases the lock on process death (`WriterLock.tla`).
 - **Between writers (wasm):** single-writer is optimistic. Every commit
@@ -2523,6 +2524,23 @@ not drop the cached prompt):
   message and every turn's end only, with no stamp, which is right until
   the first lost write and wrong forever after; or rebuild the index on
   every listing, which reads every log.
+
+- **D108 Decision:** ACP's `session/load` and `session/resume` try the
+  writer lock once (`lock_wait_ms` 0, as D38's picker does), and their
+  Busy answer names the holder's PID as `data._meta.fx.holderPid`, read
+  with one more try of the lock (`lockStatus`). A PID that cannot be read
+  is left out; the answer is still Busy. Every other resume keeps the 2 s.
+  **Why:** the desktop app waited 2 s to learn that a chat was open in
+  another fx. An fx that is exiting still holds the lock for a few ms, so
+  one try can say Busy just before the lock frees; the app watches the PID
+  with a kernel exit event and loads again the moment it exits, so it
+  never needs fx to wait. **Alternative:** keep the 2 s, which the app
+  shows as a frozen chat; or a shorter wait, which still delays every busy
+  answer and still races an exit. No TLA+ change: `WriterLock.tla` models
+  Busy as `Open` being disabled while the lock is held, with no clock, and
+  `LiveSessions.tla` already checks an open with no wait
+  (`live-witness-open-fails-on-scan.cfg`, `Wait = 0`) and the lock try
+  that `lockStatus` makes (`ScanHoldsOneTry`).
 
 ## Design Risks And Failure Behavior
 
