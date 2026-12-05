@@ -1988,6 +1988,40 @@ pub fn runSubagentChild(
     }, turn, message, admission, cancel);
 }
 
+/// `subagent_tool_host.DetachedCommandStop.stop_fn`: stops what a closed
+/// child's ended turn `turn_id` left in the background, as a parent's stop
+/// of a running turn does (`tool_runtime.stop_steering_detached_commands`).
+/// A child's turn ran with its session's tool context (`runSubagentChild`),
+/// so the stop builds the same one.
+pub fn stopClosedChildCommands(raw: ?*anyopaque, turn_id: u64) void {
+    const active: *server.ActiveSessionState = @ptrCast(@alignCast(raw.?));
+    const main_record = server.holdMain(active);
+    defer main_record.drop();
+    const alloc = main_record.alloc;
+    var turn_settings = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        break :blk TurnSettings.capture(alloc, active) catch |err| {
+            debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+            return;
+        };
+    };
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = main_record.host,
+        .session = active,
+        .turn = &turn_settings,
+        .session_id = active.session_id,
+        .updates = turnUpdates(alloc, active, active.session_id),
+    };
+    defer ctx.deinitPublishedToolCalls();
+    const tool_context = ctx.toolContextWithGrants(&.{}, active.permission_mode);
+    tool_runtime.stop_steering_detached_commands(tool_context, turn_id) catch |err| {
+        debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+    };
+}
+
 /// Gathers `session`'s project context again from its own workspace.
 fn refreshProjectContext(
     host: *server.Host,
