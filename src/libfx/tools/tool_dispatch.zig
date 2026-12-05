@@ -16,7 +16,6 @@ const model_context_encoding = @import("shared").model_context_encoding;
 const mod_registry = @import("../../core/mods/registry.zig");
 const permission_gate = @import("../permissions/permissions.zig").permission_gate;
 const change_tracker = @import("../../core/workspace/change_tracker.zig");
-const read_tracker_mod = @import("../../core/workspace/read_tracker.zig");
 const session_child_store = @import("../session/session.zig").session_child_store;
 const command_replay_store = @import("../session/session.zig").command_replay_store;
 const command_runner = @import("../../core/execution/command_runner.zig");
@@ -290,7 +289,6 @@ pub const DispatchContext = struct {
     skills_dir: []const u8 = "",
     skill_locations: ?*const skill_contract.Locations = null,
     context_limits: context_limits.Values = .{},
-    read_tracker: ?*read_tracker_mod.ReadTracker = null,
     change_tracker: ?*change_tracker.ChangeTracker = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// Set when steering waits for this turn behind a running tool

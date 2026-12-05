@@ -369,7 +369,6 @@ test {
     _ = @import("core/workspace/output_limit_metrics.zig");
     _ = @import("core/workspace/path_completion.zig");
     _ = @import("core/workspace/pathing.zig");
-    _ = @import("core/workspace/read_tracker.zig");
     _ = @import("core/workspace/record_tape.zig");
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
