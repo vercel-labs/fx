@@ -3655,16 +3655,16 @@ const replaced_rules_preface = "The rules below replace the earlier copy from th
 /// The notes design's commit (D93): records the delivery and queues the
 /// selected rules as a context note, which joins the turn after this step's
 /// results. Takes `selected.content`. The note keeps each delivered file with
-/// its stamp from `instruction_files`, which read it, so a later turn counts
-/// an unchanged file as delivered. When a file changed since an earlier note,
-/// the note says it replaces that copy. Reminders for rules an earlier turn
+/// its stamp from the host's provider in `registry`, which read it, so a
+/// later turn counts an unchanged file as delivered. When a file changed
+/// since an earlier note, the note says it replaces that copy. Reminders for rules an earlier turn
 /// delivered follow in a note of their own, without sources, and leave
 /// `remind_sources` for this turn.
 fn commitContextNote(
     arena: Allocator,
     pending_notes: *std.ArrayList(ChatMessage),
     context_delivery_state: *context_contract.DeliveryState,
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     selected: *context_contract.ProviderContext,
     replaced_sources: []const []const u8,
     remind_sources: *std.ArrayList([]const u8),
@@ -3673,7 +3673,7 @@ fn commitContextNote(
         if (TestHooks.context_gate_commit) |hook| try hook();
     }
     if (selected.content != null) {
-        try commitRulesNote(arena, pending_notes, context_delivery_state, instruction_files, selected, replaced_sources);
+        try commitRulesNote(arena, pending_notes, context_delivery_state, registry, selected, replaced_sources);
     } else {
         try context_delivery_state.commit(arena, selected);
     }
@@ -3688,7 +3688,7 @@ fn commitRulesNote(
     arena: Allocator,
     pending_notes: *std.ArrayList(ChatMessage),
     context_delivery_state: *context_contract.DeliveryState,
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     selected: *context_contract.ProviderContext,
     replaced_sources: []const []const u8,
 ) Allocator.Error!void {
@@ -3696,7 +3696,7 @@ fn commitRulesNote(
     const sources = try arena.alloc(types.ContextNoteSource, selected.delivered_sources.len);
     var replaces = false;
     for (selected.delivered_sources, sources) |source, *dest| {
-        dest.* = .{ .path = try arena.dupe(u8, source), .stamp = instruction_files.sourceStamp(arena, source) };
+        dest.* = .{ .path = try arena.dupe(u8, source), .stamp = registry.sourceStamp(arena, source) };
         if (containsString(replaced_sources, source)) replaces = true;
     }
     const text = if (replaces) try std.mem.concat(arena, u8, &.{ replaced_rules_preface, content }) else content;
@@ -3752,7 +3752,7 @@ fn queueAttachedFolderRules(
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.emit(.{ .context_notice = notice });
     const queued_before = pending_notes.items.len;
-    try commitContextNote(arena, pending_notes, context_delivery_state, registry.instruction_files, &selected, replaced_sources, remind_sources);
+    try commitContextNote(arena, pending_notes, context_delivery_state, registry, &selected, replaced_sources, remind_sources);
     debug_trace.logf("context", "attached folder rules images={d} files={d} omitted={d} notes_queued={d}", .{
         images.len,
         attached.targets.len,
@@ -3762,7 +3762,7 @@ fn queueAttachedFolderRules(
 }
 
 /// Counts each instruction file a saved note delivered as delivered when the
-/// file has not changed since, by its stamp from `instruction_files`, so the
+/// file has not changed since, by the stamp `registry` gives, so the
 /// gate does not deliver it again (D93). A changed or missing file goes to
 /// `replaced` instead, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
@@ -3773,7 +3773,7 @@ fn seedNoteDeliveredSources(
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: *std.ArrayList([]const u8),
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     history: []const types.HistoryTurn,
     recovery: ?types.ExecutionMemory,
 ) Allocator.Error!void {
@@ -3783,9 +3783,9 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, instruction_files, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, registry, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, instruction_files, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, registry, execution.context_notes);
 }
 
 fn seedNoteSources(
@@ -3793,11 +3793,11 @@ fn seedNoteSources(
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: ?*std.ArrayList([]const u8),
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
     for (notes) |note| for (note.sources) |source| {
-        const current = instruction_files.sourceStamp(arena, source.path);
+        const current = registry.sourceStamp(arena, source.path);
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
                 if (current == 0) "missing" else "changed",
@@ -3814,6 +3814,52 @@ fn seedNoteSources(
         const list = remindable orelse continue;
         if (!containsString(list.items, source.path)) try list.append(arena, try arena.dupe(u8, source.path));
     };
+}
+
+test "a saved note's rules file counts as delivered by the stamp the host's provider gives (D93)" {
+    // The paths are not on this disk: a stat by the engine would find
+    // nothing, so only the host's stamp can count the file as delivered
+    // (`tests/tla/libfx/Sockets.tla` WorkspaceThroughSocket).
+    const Host = struct {
+        var asked: usize = 0;
+        fn stamp(_: Allocator, files: context_contract.InstructionFiles, path: []const u8) u64 {
+            std.debug.assert(files == .filesystem);
+            asked += 1;
+            if (std.mem.eql(u8, path, "/no/such/workspace/AGENTS.md")) return 41;
+            if (std.mem.eql(u8, path, "/no/such/workspace/sub/AGENTS.md")) return 43;
+            return 0;
+        }
+    };
+    var provider = context_contract.empty_provider;
+    provider.stamp_instruction_file_fn = Host.stamp;
+    const registry = context_contract.Registry{ .default_provider = provider };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var sources = [_]types.ContextNoteSource{
+        .{ .path = "/no/such/workspace/AGENTS.md", .stamp = 41 },
+        .{ .path = "/no/such/workspace/sub/AGENTS.md", .stamp = 42 },
+    };
+    const notes = [_]types.PersistedContextNote{.{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &sources }};
+
+    try seedNoteSources(arena, &state, &replaced, &remindable, registry, &notes);
+
+    try std.testing.expectEqual(@as(usize, 2), Host.asked);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings("/no/such/workspace/AGENTS.md", state.delivered_sources.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), replaced.items.len);
+    try std.testing.expectEqualStrings("/no/such/workspace/sub/AGENTS.md", replaced.items[0]);
+
+    // A provider that fills no stamp counts nothing as delivered.
+    const unstamped = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    var unstamped_state: context_contract.DeliveryState = .{};
+    var unstamped_replaced: std.ArrayList([]const u8) = .empty;
+    try seedNoteSources(arena, &unstamped_state, &unstamped_replaced, null, unstamped, &notes);
+    try std.testing.expectEqual(@as(usize, 0), unstamped_state.delivered_sources.items.len);
+    try std.testing.expectEqual(@as(usize, 2), unstamped_replaced.items.len);
 }
 
 fn candidateHasApplicableContextDelta(
@@ -9392,7 +9438,7 @@ fn processQueuedPromptLoop(
         &context_delivery_state,
         &replaced_note_sources,
         &remind_sources,
-        registry.instruction_files,
+        registry,
         job.history,
         if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
     );
@@ -13032,7 +13078,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
-            commitContextNote(arena, &pending_context_notes, &context_delivery_state, context_registry.instruction_files, &selected, replaced_note_sources.items, &remind_sources) catch |err| {
+            commitContextNote(arena, &pending_context_notes, &context_delivery_state, context_registry, &selected, replaced_note_sources.items, &remind_sources) catch |err| {
                 return settleFailedContextGate(
                     deps,
                     &stream_ctx.provisional_statuses,
