@@ -55,6 +55,7 @@ DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",
     "src/libfx/session": "src/libfx/session/session.zig",
     "src/libfx/host": "src/libfx/host/host.zig",
+    "src/libfx/workspace": "src/libfx/workspace/workspace.zig",
     "src/libfx/hooks": "src/libfx/hooks/hooks.zig",
     "src/libfx/permissions": "src/libfx/permissions/permissions.zig",
     "src/libfx/compactor": "src/libfx/compactor/compactor.zig",
