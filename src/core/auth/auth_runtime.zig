@@ -4263,8 +4263,9 @@ pub const Runtime = struct {
         return cancelled;
     }
 
-    /// Revokes the tokens of a sign-in that a cancel dropped after its
-    /// provider granted them, quietly, since the person did not ask for it.
+    /// Revokes the tokens of a sign-in that a cancel or a failed completion
+    /// dropped after its provider granted them, quietly, since the person did
+    /// not ask for it.
     /// The tokens are kept first (`pending_revocation`), so a revocation
     /// that does not finish now runs again at the next start.
     fn revokeDiscardedSignIn(self: *Self, alloc: Allocator, when: enum { now, keep_only }) void {
@@ -4273,7 +4274,7 @@ pub const Runtime = struct {
         if (comptime host_target.is_wasm) return;
         const source = self.sign_in_source;
         const target = (RemoteRevocation.ofDiscardedSignIn(source, discarded) catch null) orelse {
-            debug_trace.logf("auth", "cancelled sign-in tokens not revoked source={t} reason=unrevocable", .{source});
+            debug_trace.logf("auth", "dropped sign-in tokens not revoked source={t} reason=unrevocable", .{source});
             return;
         };
         // Only a revocation that starts now holds the kept tokens with a lease.
@@ -4281,7 +4282,7 @@ pub const Runtime = struct {
             .now => pending_revocation.keep(alloc, target.keptSource(), target.keptTokens()),
             .keep_only => pending_revocation.keepUnleased(alloc, target.keptSource(), target.keptTokens()),
         };
-        debug_trace.logf("auth", "cancelled sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
+        debug_trace.logf("auth", "dropped sign-in tokens to revoke source={t} kept={} when={t}", .{ source, kept, when });
         switch (when) {
             // Releases `target` itself when the worker cannot start.
             .now => _ = self.startRemoteRevocation(target, kept, true),
