@@ -1180,29 +1180,33 @@ test "resume menu caps long URL titles at 60 columns with trailing ellipsis on w
         .now_ms = 1_000 + 3 * std.time.ms_per_day,
     };
 
-    const short_text = try menuRowText(alloc, projection, 2, 200);
-    defer alloc.free(short_text);
-    const url_text = try menuRowText(alloc, projection, 3, 200);
-    defer alloc.free(url_text);
-    const sixty_text = try menuRowText(alloc, projection, 4, 200);
-    defer alloc.free(sixty_text);
+    // The column is the same at every width a person may use: a wide
+    // terminal must not let a pasted URL carry the metadata to the edge.
+    for ([_]u16{ 120, 200, 320 }) |width| {
+        const short_text = try menuRowText(alloc, projection, 2, width);
+        defer alloc.free(short_text);
+        const url_text = try menuRowText(alloc, projection, 3, width);
+        defer alloc.free(url_text);
+        const sixty_text = try menuRowText(alloc, projection, 4, width);
+        defer alloc.free(sixty_text);
 
-    // 2-cell indent + 60-cell capped title column + 4-cell gap = column 66.
-    const expected_metadata_col: usize = 2 + 60 + picker_presentation.inline_picker_column_gap_width;
-    const short_meta = std.mem.find(u8, short_text, "research · 3d · 8 turns") orelse return error.MissingShortMetadata;
-    const url_meta = std.mem.find(u8, url_text, "research · 3d · 1 turn") orelse return error.MissingUrlMetadata;
-    const sixty_meta = std.mem.find(u8, sixty_text, "research · 3d · 2 turns") orelse return error.MissingSixtyMetadata;
-    try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(short_text[0..short_meta]));
-    try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(url_text[0..url_meta]));
-    try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(sixty_text[0..sixty_meta]));
+        // 2-cell indent + 60-cell capped title column + 4-cell gap = column 66.
+        const expected_metadata_col: usize = 2 + 60 + picker_presentation.inline_picker_column_gap_width;
+        const short_meta = std.mem.find(u8, short_text, "research · 3d · 8 turns") orelse return error.MissingShortMetadata;
+        const url_meta = std.mem.find(u8, url_text, "research · 3d · 1 turn") orelse return error.MissingUrlMetadata;
+        const sixty_meta = std.mem.find(u8, sixty_text, "research · 3d · 2 turns") orelse return error.MissingSixtyMetadata;
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(short_text[0..short_meta]));
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(url_text[0..url_meta]));
+        try std.testing.expectEqual(expected_metadata_col, display_width.visibleWidth(sixty_text[0..sixty_meta]));
 
-    // Trailing ellipsis keeps the readable URL prefix and drops the query tail.
-    try std.testing.expect(std.mem.find(u8, url_text, long_url[0..59] ++ "…") != null);
-    try std.testing.expect(std.mem.find(u8, url_text, "response_type") == null);
+        // Trailing ellipsis keeps the readable URL prefix and drops the query tail.
+        try std.testing.expect(std.mem.find(u8, url_text, long_url[0..59] ++ "…") != null);
+        try std.testing.expect(std.mem.find(u8, url_text, "response_type") == null);
 
-    // A 60-cell title fits whole without an ellipsis.
-    try std.testing.expect(std.mem.find(u8, sixty_text, exact_sixty) != null);
-    try std.testing.expect(std.mem.find(u8, sixty_text, "…") == null);
+        // A 60-cell title fits whole without an ellipsis.
+        try std.testing.expect(std.mem.find(u8, sixty_text, exact_sixty) != null);
+        try std.testing.expect(std.mem.find(u8, sixty_text, "…") == null);
+    }
 }
 
 test "resume menu escapes terminal control sequences in saved titles" {
@@ -1274,60 +1278,4 @@ test "resume menu escapes terminal control sequences in saved workspace basename
         display_width.visibleWidth(bad_text[0..bad_age]),
         display_width.visibleWidth(plain_text[0..plain_age]),
     );
-}
-test "a pasted URL title keeps the age and turns in their column on a wide row" {
-    const alloc = std.testing.allocator;
-    // The report: a session whose title is a URL with no spaces, on a wide
-    // terminal, carried the metadata to the far edge of the row.
-    var title_buf: [280]u8 = undefined;
-    @memset(&title_buf, 'a');
-    @memcpy(title_buf[0.."https://example.com/".len], "https://example.com/");
-    const summaries = [_]session_store.SessionSummary{
-        .{
-            .id = @constCast("url"),
-            .workspace_root = @constCast("/Users/example/Developer/Fx/worktrees/resume-catalog"),
-            .title = &title_buf,
-            .created_at_ms = 1,
-            .updated_at_ms = 1_000,
-            .conversation_language = .literal("en"),
-            .history_len = 3,
-        },
-        .{
-            .id = @constCast("short"),
-            .workspace_root = @constCast("/Users/example/Developer/Fx/worktrees/resume-catalog"),
-            .title = @constCast("Short title"),
-            .created_at_ms = 1,
-            .updated_at_ms = 1_000,
-            .conversation_language = .literal("en"),
-            .history_len = 12,
-        },
-    };
-    const projection: SessionMenuProjection = .{
-        .active = true,
-        .load_state = .ready,
-        .summaries = &summaries,
-        .scope = .current_workspace,
-        .now_ms = 1_000 + 8 * std.time.ms_per_min,
-    };
-
-    for ([_]u16{ 120, 200, 320 }) |width| {
-        var url_row = try composeSessionMenuRow(alloc, projection, 2, width, 5);
-        defer url_row.deinit(alloc);
-        var short_row = try composeSessionMenuRow(alloc, projection, 3, width, 5);
-        defer short_row.deinit(alloc);
-
-        const label = sessionWorkspaceLabel(summaries[0]);
-        const url_cluster = std.mem.find(u8, url_row.items, label) orelse return error.TestMissingMetadata;
-        const short_cluster = std.mem.find(u8, short_row.items, label) orelse return error.TestMissingMetadata;
-        const url_column = display_width.visibleWidthIgnoringAnsi(url_row.items[0..url_cluster]);
-        const short_column = display_width.visibleWidthIgnoringAnsi(short_row.items[0..short_cluster]);
-        // The title column is capped at 60, so the cluster cannot pass 80
-        // columns whatever the row holds, and both rows put it in the same
-        // place. The bound is a literal so a change to the cap is caught.
-        try std.testing.expect(url_column <= 80);
-        try std.testing.expectEqual(url_column, short_column);
-        try std.testing.expect(std.mem.find(u8, url_row.items, "8m") != null);
-        try std.testing.expect(std.mem.find(u8, url_row.items, "3 turns") != null);
-        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(url_row.items) <= width);
-    }
 }
