@@ -872,17 +872,20 @@ fn namedBy(list: []const u8, host: []const u8) bool {
 }
 
 test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzProxyNoProxy, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "example.com,.internal.example.com",
-            "localhost,127.0.0.1,::1",
-            "*",
-            "proxy.test:8080,10.0.0.0/8",
-            "",
-            ",,,",
-            ".example.com",
-        }) ++ @import("fuzz_corpus").proxy_no_proxy.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each list with no host, a host under a listed domain, a loopback name, and a bracketed address.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "api.example.com" }}, &.{.{ .bytes = "localhost" }}, &.{.{ .bytes = "[::1]" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "example.com,.internal.example.com",
+        "localhost,127.0.0.1,::1",
+        "*",
+        "proxy.test:8080,10.0.0.0/8",
+        "",
+        ",,,",
+        ".example.com",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzProxyNoProxy, &seeds);
+    try std.testing.fuzz({}, fuzzProxyNoProxy, .{ .corpus = &(seeds ++ @import("fuzz_corpus").proxy_no_proxy.*) });
 }
 
 test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {

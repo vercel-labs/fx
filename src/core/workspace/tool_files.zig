@@ -362,15 +362,18 @@ test "a saved file-index snapshot loads or is refused on fuzzed bytes" {
     defer tmp.cleanup();
     const dir = try @import("../shared/io.zig").dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
     defer std.testing.allocator.free(dir);
-    try std.testing.fuzz(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "build",
-            "app/build\x00web/node_modules\x00.next",
-            "odd\nname\x00/\x00dist/",
-            "\xff\xfe\x01",
-            "",
-        }) ++ @import("fuzz_corpus").file_index_snapshot.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each listing saved and loaded, then with noise written at the start of the payload and 40 bytes in.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{ .{ .bytes = "\x00\x00\xff\xffjunk" }, .{ .int = 0 } }, &.{ .{ .bytes = "z" }, .{ .int = 40 } } };
+    const seeds = fuzz_seed.slicesThen(.{
+        "build",
+        "app/build\x00web/node_modules\x00.next",
+        "odd\nname\x00/\x00dist/",
+        "\xff\xfe\x01",
+        "",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, &seeds);
+    try std.testing.fuzz(SnapshotFuzz{ .dir = dir }, fuzzSnapshot, .{ .corpus = &(seeds ++ @import("fuzz_corpus").file_index_snapshot.*) });
 }
 
 test "every saved input of the file_index_snapshot fuzz target starts with the length of the bytes it holds" {
