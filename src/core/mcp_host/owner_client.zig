@@ -815,7 +815,7 @@ test "a close's pass ends every connection to the owner, and each client still c
     var client = try Client.init(testing.io, alloc, home, false, wake);
     try client.ensureReady(5_000);
     try testing.expect(!client.isClosed());
-    _ = process_group.stopEvery(0);
+    _ = process_group.stopEvery(0, .{});
     // The reader sees the end of its connection and marks the client closed.
     // It gives no other sign, so this looks again every 5 ms, as the cap test
     // above does.
@@ -827,7 +827,7 @@ test "a close's pass ends every connection to the owner, and each client still c
     }
     client.deinit();
     // A closed client is off the list, so a second pass touches nothing.
-    _ = process_group.stopEvery(0);
+    _ = process_group.stopEvery(0, .{});
 
     stop.store(true, .release);
     thread.join();

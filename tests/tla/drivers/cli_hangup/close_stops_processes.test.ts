@@ -604,7 +604,7 @@ test.skipIf(!tmuxAvailable())("the interactive app's idle hang-up ends a tty com
       launcherEndedFirst: false,
     });
     expect(lines(run.trace).filter((line) => line.includes("terminal launcher kept until its session ends"))).toEqual([]);
-    expect(readFileSync(join(run.root, "tui-stderr.log"), "utf8")).not.toContain("panic");
+    expect(readFileSync(join(run.root, "tui-stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();
     run.stop();
