@@ -8526,7 +8526,10 @@ pub fn loadCatalogForSession(state: *ServerState, active: *ActiveSessionState) m
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
-    if (active.subagent_host) |subagents| if (!subagents.quiet()) return;
+    if (active.subagent_host) |subagents| if (!subagents.quiet()) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+        return;
+    };
     var cancel_flag = std.atomic.Value(bool).init(false);
     var ticket = blk: {
         active.settings_mutex.lockUncancelable(io_mod.getIo());
