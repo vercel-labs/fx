@@ -872,6 +872,28 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
+/// Throws when `env` gives a name on `DEFAULT_UNSET_ENV_KEYS` the value that
+/// `inherited` holds. That is a copy of this process's environment, such as
+/// `{ ...process.env }`, and the launch does not unset a name the test sets,
+/// so the copy would hand the pane every name that list keeps from a test's
+/// fx. An unset (`undefined`) and a value of the test's own are fine, and so
+/// is a credential at the runner's value, which a test passes on purpose.
+function refuseCopiedEnv(
+  env: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined>,
+): void {
+  const credentials = new Set<string>(CREDENTIAL_ENV_KEYS);
+  const copied = DEFAULT_UNSET_ENV_KEYS.filter((key) =>
+    !credentials.has(key) && env[key] !== undefined && env[key] === inherited[key]
+  );
+  if (copied.length === 0) return;
+  throw new Error(
+    `TmuxSession env copies this process's value of ${copied.join(", ")}. ` +
+      "A test's fx gets these names only from the test: set the value the test needs, " +
+      "or leave them out (fxChildEnv removes them).",
+  );
+}
+
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
 /// `launchScript` instead of `tmuxCommand`, so large environments (such as a
@@ -893,8 +915,9 @@ export function buildTmuxLaunchCommand(opts: {
   launchScript: string;
   tmuxCommand: string;
 } {
-  const env = localCreditsEnv(opts.env);
   const inherited = opts.inheritedEnv ?? process.env;
+  refuseCopiedEnv(opts.env, inherited);
+  const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
   const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
     value === undefined ? ["-u", shellQuote(key)] : []
