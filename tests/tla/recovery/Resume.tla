@@ -51,6 +51,13 @@
 (*   in one write with that send's record; a turn that asks first is       *)
 (*   written when the question shows.                                      *)
 (*                                                                         *)
+(* fx acp asks its client the question instead of a person, and keeps    *)
+(* running when nobody answers: the client sends an error, or it cannot   *)
+(* show the form (Unanswered). The module closes the request as a close   *)
+(* does, and the turn the question wrote ends as a closed window ends it, *)
+(* so the next continueRecovery, in the same process, finds the request   *)
+(* as a new launch does (ResumeAgain).                                    *)
+(*                                                                         *)
 (* A save and the send it goes with are one step: the record cannot tell a *)
 (* send that was saved but not yet sent from one on the wire, so a death   *)
 (* in that window counts as an in-flight death, as Recovery.tla's Visible  *)
@@ -71,7 +78,8 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "reset_on_resume", "resume_answered", "resume_cancelled",
          "ignore_age", "no_lock", "yield_unclean", "yield_first",
          "yield_unsaved", "note_turn", "cancel_strands",
-         "cancel_keeps_relaunch", "cancel_unsaved", "fail_open"}
+         "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
+         "unanswered_open"}
 
 Procs == {1, 2}
 Reqs  == 1..MaxReq
@@ -112,9 +120,10 @@ NoTurn == [req |-> 0, st |-> "done", rec |-> NoRec, work |-> "none", at |-> 0]
 \* only) has it on the wire before its record is saved; "final" has the final
 \* answer saved and the turn not yet committed; "tools" runs the turn's tool
 \* calls between requests; "ask" shows a question at launch; "held" has the
-\* turn stopped at its save before a send while a restart waits (Hold).
+\* turn stopped at its save before a send while a restart waits (Hold);
+\* "kept" is fx acp after a question nobody answered, keeping the request.
 PCs == {"off", "idle", "ask", "save", "flight", "late", "wait", "need",
-        "tools", "final", "held"}
+        "tools", "final", "held", "kept"}
 Questions == {"none", "crash", "old", "other"}
 
 ProcStates == [pc: PCs, req: 0..MaxReq, cont: BOOLEAN, md: 0..CrashLoopAfter,
@@ -226,20 +235,22 @@ Init ==
     /\ up = NoUpgrade
     /\ split = FALSE
 
-\* The launch opens the session, the manager ends an open turn as a crash,
-\* and fx decides whether to continue it. Planted defect no_lock: a second
-\* process opens a session another holds.
-Launch(p) ==
-    LET t == [turn EXCEPT !.st = IF @ = "open" THEN "crash" ELSE @]
-        resumable ==
-            /\ t.req > 0
-            /\ \/ t.st = "crash"
-               \* Planted defect resume_cancelled: a turn the user cancelled
-               \* resumes too.
-               \/ Bug = "resume_cancelled" /\ t.st = "cancel"
-            \* Planted defect resume_answered: so does one whose final
-            \* answer was saved.
-            /\ t.work # "final" \/ Bug = "resume_answered"
+\* Whether t, the newest turn as fx reads it, holds a request to continue:
+\* one a crash or a closed window ended. An open turn is not one.
+Resumable(t) ==
+    /\ t.req > 0
+    /\ \/ t.st = "crash"
+       \* Planted defect resume_cancelled: a turn the user cancelled
+       \* resumes too.
+       \/ Bug = "resume_cancelled" /\ t.st = "cancel"
+    \* Planted defect resume_answered: so does one whose final
+    \* answer was saved.
+    /\ t.work # "final" \/ Bug = "resume_answered"
+
+\* fx decides whether to continue t, the newest turn as it reads it: it
+\* sends at once, asks first, or leaves the request for the user.
+Decide(p, t) ==
+    LET resumable == Resumable(t)
         isOld == t.at # wall
         asksOld == isOld /\ Bug # "ignore_age"
         c == Count(t.rec)
@@ -252,10 +263,7 @@ Launch(p) ==
                                               md |-> c, q |-> q, auto |-> FALSE, old |-> isOld,
                                               fresh |-> FALSE]]
     IN
-    /\ ps[p].pc = "off"
-    /\ lock = {} \/ Bug = "no_lock"
-    /\ lock' = lock \cup {p}
-    /\ IF ~resumable \/ Today
+    IF ~resumable \/ Today
           THEN /\ turn' = t
                /\ ps' = [ps EXCEPT ![p] = Idle(t.req)]
                /\ stranded' = (stranded \/ (resumable /\ ~isOld))
@@ -268,10 +276,29 @@ Launch(p) ==
                          /\ ps' = [ps EXCEPT ![p] = [pc |-> "save", req |-> t.req,
                                        cont |-> TRUE, md |-> c, q |-> "none",
                                        auto |-> TRUE, old |-> isOld, fresh |-> FALSE]]
+
+\* The launch opens the session, the manager ends an open turn as a crash,
+\* and fx decides whether to continue it. Planted defect no_lock: a second
+\* process opens a session another holds.
+Launch(p) ==
+    LET t == [turn EXCEPT !.st = IF @ = "open" THEN "crash" ELSE @] IN
+    /\ ps[p].pc = "off"
+    /\ lock = {} \/ Bug = "no_lock"
+    /\ lock' = lock \cup {p}
+    /\ Decide(p, t)
     \* A relaunch's request goes on in this launch, at once or after asking.
     /\ up' = [up EXCEPT !.yielded = 0,
-                        !.lost = @ \/ (up.yielded # 0 /\ ~(resumable /\ t.req = up.yielded))]
+                        !.lost = @ \/ (up.yielded # 0 /\ ~(Resumable(t) /\ t.req = up.yielded))]
     /\ UNCHANGED <<wall, faults, fate, answered, seen, split>>
+
+\* fx acp's continueRecovery in the process that holds the session: it reads
+\* the newest turn as it stands, since no launch ends an open one, and
+\* decides as a launch does (session_adapter.zig interruptedRequest).
+ResumeAgain(p) ==
+    /\ Proposed /\ ps[p].pc = "kept" /\ Holds(p) /\ ~up.pending
+    /\ Resumable(turn)
+    /\ Decide(p, turn)
+    /\ UNCHANGED <<lock, wall, faults, fate, answered, seen, up, split>>
 
 -----------------------------------------------------------------------------
 (* The user.                                                               *)
@@ -322,6 +349,34 @@ Esc(p) ==
     /\ seen' = 0
     /\ UNCHANGED <<lock, wall, faults, answered, stranded, up, split>>
 
+\* fx acp's question gets no answer, and fx keeps running: the client sent
+\* a JSON-RPC error, or it cannot show the form. The module closes the
+\* request as a close does, so the record it saves, marked clean, keeps the
+\* question, and the turn the question wrote ends as a closed window ends
+\* it (prompt.zig endUnansweredResumeTurn). A failed question is no death,
+\* so `seen` stays. Planted defect unanswered_open: the turn stays open, as
+\* fx acp before this left it, so only a new process finds the request.
+Unanswered(p) ==
+    /\ Proposed /\ ps[p].pc = "ask" /\ Holds(p)
+    /\ turn' = [turn EXCEPT !.st = IF Bug = "unanswered_open" THEN "open" ELSE "crash",
+                            !.rec = [@ EXCEPT !.clean = TRUE],
+                            !.at = wall]
+    /\ ps' = [ps EXCEPT ![p] = [Idle(ps[p].req) EXCEPT !.pc = "kept"]]
+    /\ UNCHANGED <<lock, wall, faults, fate, answered, seen, stranded, up, split>>
+
+\* A new message to fx acp while it keeps a request: its turn reaches the log
+\* at once, before its first send (prompt.zig opens the v2 turn before the
+\* model is asked), so the kept request is given up in the log at once too.
+PromptAfterKept(p) ==
+    LET r == NextReq IN
+    /\ ps[p].pc = "kept" /\ Holds(p) /\ r <= MaxReq
+    /\ fate' = [fate EXCEPT ![r] = "open",
+                            ![Cur] = IF Cur > 0 /\ @ = "open" THEN "cancel" ELSE @]
+    /\ turn' = [req |-> r, st |-> "open", rec |-> NoRec, work |-> "none", at |-> wall]
+    /\ ps' = [ps EXCEPT ![p] = [OffProc EXCEPT !.pc = "save", !.req = r]]
+    /\ seen' = 0
+    /\ UNCHANGED <<lock, wall, faults, answered, stranded, up, split>>
+
 \* An exit other than the restart: the relaunch it prepared is dropped
 \* while the restart still waits (auto_upgrade.zig takeRelaunchRequest);
 \* one that is still held after the restart stopped waiting relaunches.
@@ -342,7 +397,9 @@ Quit(p) ==
          [] OTHER -> UNCHANGED <<turn, fate>>
     /\ ps' = [ps EXCEPT ![p] = OffProc]
     /\ lock' = lock \ {p}
-    /\ seen' = IF pc \in {"idle", "off"} THEN seen ELSE 0
+    \* A request kept after its unanswered question is not running, so its
+    \* deaths stay counted, as for an idle process.
+    /\ seen' = IF pc \in {"idle", "off", "kept"} THEN seen ELSE 0
     /\ up' = ExitUp
     /\ UNCHANGED <<wall, faults, answered, stranded, split>>
 
@@ -583,7 +640,8 @@ Next ==
           \/ Quit(p) \/ Save(p) \/ LateSave(p) \/ Respond(p) \/ Finish(p)
           \/ ToolsDone(p) \/ Fail(p) \/ Retry(p) \/ NeedFail(p) \/ EndFail(p)
           \/ Kill(p) \/ Close(p) \/ Upgrade(p) \/ Hold(p) \/ Relaunch(p)
-          \/ CancelRestart(p) \/ YieldSaveFails(p)
+          \/ CancelRestart(p) \/ YieldSaveFails(p) \/ Unanswered(p) \/ ResumeAgain(p)
+          \/ PromptAfterKept(p)
     \/ Day
 
 Spec == Init /\ [][Next]_vars
@@ -635,5 +693,10 @@ HeldOnlyWhileRestartWaits == \A p \in Procs : ps[p].pc = "held" => up.pending
 
 \* An exit after a cancelled restart is a plain exit, not the restart.
 CancelledRestartStays == ~up.stray
+
+\* A request kept after its question went unanswered is one the process
+\* that holds the session can resume: fx acp never keeps it with the newest
+\* turn left open, which only a new process's launch would end.
+KeptAfterFailedQuestion == \A p \in Procs : ps[p].pc = "kept" => turn.st # "open"
 
 =============================================================================

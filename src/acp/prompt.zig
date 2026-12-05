@@ -52,6 +52,7 @@ const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
@@ -59,6 +60,7 @@ const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
 const catalog_state = @import("../core/mcp/catalog_state.zig");
 const mcp_elicitation = @import("../core/mcp/elicitation.zig");
+const request_recovery_rules = @import("../core/recovery/recovery.zig");
 const mrtr = @import("../core/mcp/mrtr.zig");
 const mcp_tools = @import("../core/mcp/features/tools.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
@@ -230,6 +232,39 @@ fn noInterruptedTurn() TerminalOutcome {
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_params,
         .message = "No interrupted turn to resume",
+    } };
+}
+
+/// A resumed request asks the person `need` before it goes out again, and no
+/// client of the session can answer (`src/protocol/spec/sh-fx.md`,
+/// `sh.fx/continueRecovery`). The turn and its record stay as they are, so a
+/// later continueRecovery from a client that takes questions asks again.
+fn resumeQuestionUnanswered(need: request_recovery_rules.Status.Need) TerminalOutcome {
+    const resume_hint = ". Resume it from a client that takes questions (elicitation.form), or send a new prompt.";
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = switch (need) {
+            .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ resume_hint,
+            else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ resume_hint,
+        },
+    } };
+}
+
+/// A resumed request asked `need` of a client that could answer, and no
+/// answer came, such as for a JSON-RPC error (`src/protocol/spec/sh-fx.md`,
+/// `sh.fx/continueRecovery`). Nobody chose, so the turn and its record stay
+/// as they are, and the next continueRecovery asks again, as the runner's
+/// copy question asks again after it fails (`src/core/runner/setup.zig`
+/// `prompt_failed`). The code is the one of every other resume that cannot
+/// go on now.
+fn resumeQuestionFailed(need: request_recovery_rules.Status.Need) TerminalOutcome {
+    const failed_hint = ": the question could not be shown or answered. Resume it again to be asked again.";
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = switch (need) {
+            .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ failed_hint,
+            else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ failed_hint,
+        },
     } };
 }
 
@@ -434,6 +469,10 @@ const AcpContext = struct {
     /// history, so a native resume's taken copy of the stopped turn is no
     /// longer the only one in memory.
     history_committed: bool = false,
+    /// A resumed request's question reached a client that could answer, and
+    /// no answer came, such as for a JSON-RPC error (`askResumeRetry`), so
+    /// the prompt's error says so (`resumeQuestionFailed`).
+    resume_question_failed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     /// The mode and permission policy the turn started with. They shape the
@@ -677,6 +716,7 @@ const AcpContext = struct {
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
+                .catalog_failure_fn = modelCatalogFailure,
             },
             .model_override_resolver = .{
                 .context = @ptrCast(self),
@@ -1506,6 +1546,11 @@ pub fn handlePromptWithInputId(
         // A native session continues the turn its log left open, as the same turn.
         const v2 = session.v2.?;
         const found = (try v2.interruptedRequest()) orelse return noInterruptedTurn();
+        // A resume that asks first needs a client that can answer; without one,
+        // nothing changes (`answerResumeQuestion` in the agent loop).
+        if (request_recovery_rules.resumeQuestion(.{ .resume_from = found.record })) |need| {
+            if (request_recovery_rules.resumeQuestionText(need) != null and !clientTakesQuestions(host, session)) return resumeQuestionUnanswered(need);
+        }
         if (prompt_input.rerun_call_ids.len > 0) {
             // A native log has no journal to answer a rerun from, so the ids are dropped.
             debug_trace.logf("session", "event=acp_resume_rerun_ignored count={d} reason=native_log_has_no_journal", .{prompt_input.rerun_call_ids.len});
@@ -1716,6 +1761,12 @@ pub fn handlePromptWithInputId(
         }
         if (err == error.NonInteractivePermissionRequired) {
             ctx.applyRefusalStopReason();
+        } else if (err == error.ResumeQuestionUnanswered) {
+            // fx closed the request with its question, and the turn that holds
+            // them ends as closed, so a later continueRecovery in this process
+            // asks again, as one in a new process does.
+            endUnansweredResumeTurn(session);
+            return if (ctx.resume_question_failed) resumeQuestionFailed(.crash_loop) else resumeQuestionUnanswered(.crash_loop);
         } else if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
             // the turn as interrupted, as a cancel anywhere else does.
@@ -1936,6 +1987,40 @@ pub fn runSubagentChild(
         .hooks_trust_required = true,
         .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
+}
+
+/// `subagent_tool_host.DetachedCommandStop.stop_fn`: stops what a closed
+/// child's ended turn `turn_id` left in the background, as a parent's stop
+/// of a running turn does (`tool_runtime.stop_steering_detached_commands`).
+/// A child's turn ran with its session's tool context (`runSubagentChild`),
+/// so the stop builds the same one.
+pub fn stopClosedChildCommands(raw: ?*anyopaque, turn_id: u64) void {
+    const active: *server.ActiveSessionState = @ptrCast(@alignCast(raw.?));
+    const main_record = server.holdMain(active);
+    defer main_record.drop();
+    const alloc = main_record.alloc;
+    var turn_settings = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        break :blk TurnSettings.capture(alloc, active) catch |err| {
+            debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+            return;
+        };
+    };
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = main_record.host,
+        .session = active,
+        .turn = &turn_settings,
+        .session_id = active.session_id,
+        .updates = turnUpdates(alloc, active, active.session_id),
+    };
+    defer ctx.deinitPublishedToolCalls();
+    const tool_context = ctx.toolContextWithGrants(&.{}, active.permission_mode);
+    tool_runtime.stop_steering_detached_commands(tool_context, turn_id) catch |err| {
+        debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+    };
 }
 
 /// Gathers `session`'s project context again from its own workspace.
@@ -2654,6 +2739,119 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
     return session.session_rt.cacheWarmer();
 }
 
+/// Whether the session's main client takes fx's form questions, which the
+/// runner's copy question and a resumed request's question use
+/// (`AcpElicitationResponderContext.responder`).
+fn clientTakesQuestions(host: *server.Host, session: *server.ActiveSessionState) bool {
+    if (!host.cfg.allowsAcpMcp()) return false;
+    const main_record = server.holdMain(session);
+    defer main_record.drop();
+    return main_record.client_elicitation.supports(.form);
+}
+
+const resume_question_key = "resume";
+const resume_retry_choice = "Retry";
+const resume_cancel_choice = "Cancel";
+
+/// `AgentRuntimeDeps.ask_resume_retry`: asks the client a resumed request's
+/// question as the runner asks its copy question
+/// (`src/core/runner/setup_host.zig` prompt): one choice, Retry or Cancel,
+/// through `elicitation/create`. A `session/cancel` while it waits cancels,
+/// and so does any answer but Retry, one outside the form too. A client that
+/// cannot answer, or leaves (even when fx then stops the turn for the
+/// disconnect), leaves it unanswered. So does a client that is there but
+/// sends no answer, such as a JSON-RPC error: nobody chose, so the request
+/// stays for the next resume, as the copy question asks again after it
+/// fails (`src/core/runner/setup.zig` `prompt_failed`).
+fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.ResumeRetryChoice {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var responder_context: AcpElicitationResponderContext = .{
+        .acp = ctx,
+        .tool_call_id = "",
+        .operation_cancel_flag = &ctx.session.cancel_flag,
+    };
+    defer responder_context.deinit();
+    const responder = responder_context.responder() orelse return .unanswered;
+    if (!responder.capabilities.form) return .unanswered;
+    const requests = .{ .@"resume" = .{
+        .method = "elicitation/create",
+        .params = .{
+            .message = question,
+            .requestedSchema = .{
+                .type = "object",
+                .required = &[_][]const u8{"choice"},
+                .properties = .{ .choice = .{
+                    .type = "string",
+                    .@"enum" = &[_][]const u8{ resume_retry_choice, resume_cancel_choice },
+                } },
+            },
+        },
+    } };
+    const input = try std.json.Stringify.valueAlloc(arena, requests, .{});
+    const origin: tool_mcp_runtime.InputOrigin = .{
+        .wire = .modern_mcp,
+        .kind = .host,
+        .server_name = "",
+        .operation = .{ .tools_call = "" },
+        .connection_generation = 0,
+        .client_generation = 0,
+        .catalog_generation = 0,
+        .request_generation = 0,
+        .auth_generation = 0,
+        // As the TUI's question, it waits until the person answers or cancels.
+        .deadline_ms = std.math.maxInt(i64),
+        .lifecycle_cancel_flag = &ctx.session.cancel_flag,
+    };
+    const answer = responder.callback(responder.context, arena, origin, .{ .input_requests_json = input }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A stop with a client left is the person's: `session/cancel`. One after the last
+        // client's input ended is fx's own stop on disconnect, and nobody answered.
+        error.Cancelled => return if (server.noClientCanAnswer(ctx.session)) .unanswered else .cancel,
+        // The client answered with something the form does not offer
+        // (`mcp_elicitation.validateResponse`), which is an answer but Retry.
+        error.InvalidResponse, error.UnsupportedAction, error.LimitExceeded => {
+            debug_trace.logf("recovery", "resume question answer refused err={s} choice=cancel", .{@errorName(err)});
+            ctx.stop_reason = .cancelled;
+            return .cancel;
+        },
+        else => {
+            if (!server.noClientCanAnswer(ctx.session)) {
+                ctx.resume_question_failed = true;
+                debug_trace.logf("recovery", "resume question failed err={s} kept=request", .{@errorName(err)});
+            } else {
+                debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            }
+            return .unanswered;
+        },
+    };
+    const choice = try resumeRetryChoiceOf(arena, answer);
+    // The prompt then ends as a cancel does: `finalizeTurn` leaves a cancelled turn's reason as it is.
+    if (choice == .cancel) ctx.stop_reason = .cancelled;
+    return choice;
+}
+
+/// Retry only for an accepted form whose choice is Retry; any other answer
+/// cancels, as Esc does in the TUI.
+fn resumeRetryChoiceOf(arena: Allocator, answer: []const u8) !agent_runtime.ResumeRetryChoice {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .cancel,
+    };
+    if (root != .object) return .cancel;
+    const reply = root.object.get(resume_question_key) orelse return .cancel;
+    if (reply != .object) return .cancel;
+    const action = reply.object.get("action") orelse return .cancel;
+    if (action != .string or !std.mem.eql(u8, action.string, "accept")) return .cancel;
+    const content = reply.object.get("content") orelse return .cancel;
+    if (content != .object) return .cancel;
+    const choice = content.object.get("choice") orelse return .cancel;
+    if (choice != .string or !std.mem.eql(u8, choice.string, resume_retry_choice)) return .cancel;
+    return .retry;
+}
+
 /// The session's permission mode now. `selectSessionMode` writes it under
 /// `subagent_authority_mutex`, so this read takes that lock too and holds nothing else.
 /// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
@@ -2663,28 +2861,15 @@ fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
 }
 
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx));
+}
+
+fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
     const session = ctx.session;
-    session.capture_home = if (!ctx.session.workspace_capture)
-        null
-    else if (server.sessionsStore(ctx.host)) |store|
-        store.home
-    else
-        null;
-    var deps: agent_runtime.AgentRuntimeDeps = .{
+    return .{
         .ctx = @ptrCast(ctx),
-        .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
-        .report_usage = reportUsage,
-        .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
-        .render_assistant_text = false,
-        .tool_registry = ctx.toolRegistry(),
-        .context_registry = ctx.host.cfg.context_registry,
-        .context_enabled = ctx.session.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
-        // The web core's host keeps its steering queue, so the core asks it
-        // while a reply streams whether a steer should cut it short.
-        .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
@@ -2694,33 +2879,68 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
-        .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolActionCompleted,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
-        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
-        .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.v2 != null)
-            appendTurnPiece
-        else if (session.journal != null)
-            appendJournalToolIntent
-        else
-            null,
-        // ACP leaves a refused or failed turn out of the history, and the host
-        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
-        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
-        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
-        .session_log_turns = false,
-        .record_usage = if (session.v2 != null) recordUsage else null,
-        .cache_warmer = acpCacheWarmer(ctx.host, session),
-        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .propagate_grant = retainAcpGrant,
+        .emit_event = emitEvent,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .format_tool_execution_error = formatToolExecutionError,
+    };
+}
+
+fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
+    return .{
+        .observer = ctx.observer,
+        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.host.cfg.context_registry,
+        .context_enabled = ctx.session.context_enabled,
+        .cache_warmer = acpCacheWarmer(ctx.host, ctx.session),
+    };
+}
+
+/// ACP leaves a refused or failed turn out of the history, and the host
+/// that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+/// native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+/// (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
+fn acpSocketStore(session: *server.ActiveSessionState) libfx.socket.Store {
+    if (session.v2 != null) return .{ .session_log = .{
+        .append_turn_piece = appendTurnPiece,
+        .save_recovery_record = saveRecoveryRecord,
+        .record_usage = recordUsage,
+        .save_prompt_images = savePromptImages,
+        .host_ends_failed_turns = true,
+    } };
+    if (session.journal != null) return .{ .journal = appendJournalToolIntent };
+    return .none;
+}
+
+fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
+    const session = ctx.session;
+    return .{
+        .store = acpSocketStore(session),
+        .live_root_mode = acpSnapshotRootPermissionMode,
+        .catalog_failure = modelCatalogFailure,
+        .person = .{ .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null },
+        .route_recovery_status = saveRouteRecoveryStatus,
+        .steering = .{
+            // The web core's host keeps its steering queue, so the core asks it
+            // while a reply streams whether a steer should cut it short.
+            .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
+        },
+        .host_tools = publishDeferredToolCompletion,
+        .terminals = if (ctx.host.cfg.allowsNativeTools()) releaseAgentTerminalLease else null,
+        .reports = .{
+            .record_tool_call_rejected = recordToolCallRejected,
+            .record_tool_call_failed = recordToolCallFailed,
+        },
         .recovery_checkpoint = if (session.journal != null)
             .{
                 .set = setJournalProgress,
@@ -2728,25 +2948,23 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
             }
         else
             null,
-        .propagate_grant = retainAcpGrant,
-        // Bound on every turn: a member that does not list session.compaction still gets the done line.
-        .compaction_activity = .{
-            .begin = compactionBegin,
-            .running = compactionRunning,
-            .settle = compactionSettle,
+        .presentation = .{
+            .render_assistant_text = false,
+            .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
+            .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+            .resolve_command_placement = if (ctx.host.cfg.allowsNativeTools()) resolveCommandPlacement else null,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolActionCompleted,
+            .describe_tool_action_denied = describeToolActionDenied,
+            // Bound on every turn: a member that does not list session.compaction still gets the done line.
+            .compaction_activity = .{
+                .begin = compactionBegin,
+                .running = compactionRunning,
+                .settle = compactionSettle,
+            },
+            .report_usage = reportUsage,
         },
-        .emit_event = emitEvent,
-        .save_route_recovery_status = saveRouteRecoveryStatus,
-        .refresh_gateway_credential = refreshGatewayCredential,
-        .available_model_capabilities = availableModelCapabilities,
-        .resolve_model_capabilities = resolveModelCapabilities,
-        .model_catalog_failure = modelCatalogFailure,
-        .format_tool_execution_error = formatToolExecutionError,
-        .record_tool_call_rejected = recordToolCallRejected,
-        .record_tool_call_failed = recordToolCallFailed,
     };
-    if (ctx.host.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
-    return deps;
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending
@@ -3435,6 +3653,7 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
 }
 
@@ -3452,6 +3671,14 @@ fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: T
     );
 }
 
+/// Where a shell call runs: on this machine, in the remote sandbox, or in an
+/// isolated one. The card's title and the rows name a run that is not local.
+fn resolveCommandPlacement(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?types.CommandPlacement {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = try ctx.toolContext(arena);
+    return tool_admission.runCommandPlacement(tool_ctx.admissionInput(), arena, call);
+}
+
 fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
@@ -3460,6 +3687,7 @@ fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: Tool
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
 }
 
@@ -3471,6 +3699,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -3774,9 +4003,21 @@ fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !v
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const v2 = session.v2 orelse return;
-    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, .keep) catch |err| {
+    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
         debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
     };
+}
+
+/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
+/// recovery module's record on the open turn, so a request that a crash
+/// stopped resumes where it was (`tests/tla/recovery/Resume.tla`).
+fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session = ctx.session;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const v2 = session.v2 orelse return false;
+    return v2.saveRecovery(record);
 }
 
 /// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
@@ -4169,6 +4410,22 @@ test "a failed ACP prompt drops its open turn only on native fx acp, never over 
         .{ .minimal_kernel = false, .err = error.AccessDenied, .drops = true },
     };
     for (rows) |row| try std.testing.expectEqual(row.drops, dropsFailedV2Turn(row.minimal_kernel, row.err));
+}
+
+/// Ends the v2 turn that a resume question nobody answered left open, as a
+/// closed window ends it (`session_adapter.Session.endOpenTurnAsClosed`). The
+/// agent loop saved the turn with the question's record before it asked, so
+/// this process then finds the kept request as a new process finds it once its
+/// reopen ends the turn (`tests/tla/recovery/Resume.tla` KeptAfterFailedQuestion).
+fn endUnansweredResumeTurn(session: *server.ActiveSessionState) void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const v2 = session.v2 orelse return;
+    v2.endOpenTurnAsClosed() catch |err| {
+        debug_trace.logf("recovery", "resume question turn kept open err={s}", .{@errorName(err)});
+        return;
+    };
+    debug_trace.logf("recovery", "resume question turn ended reason=closed kept=request", .{});
 }
 
 /// Ends a journaled turn in the libfx journal as it ended in the session. One
@@ -4637,6 +4894,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
                 .resolved_display_target = started.resolved_display_target,
+                .command_placement = started.command_placement,
             });
         },
         .terminal => |terminal| {
@@ -4839,10 +5097,13 @@ fn requestAcpElicitation(
     const params = try mcp_elicitation.projectToAcpCreateParams(
         alloc,
         input_request,
-        .{ .session = .{
-            .session_id = responder.acp.session_id,
-            .tool_call_id = responder.tool_call_id,
-        } },
+        .{
+            .session = .{
+                .session_id = responder.acp.session_id,
+                // A host question fx asks between tool calls belongs to none.
+                .tool_call_id = if (responder.tool_call_id.len == 0) null else responder.tool_call_id,
+            },
+        },
         url_id,
         display_message,
         .{},
@@ -7780,6 +8041,156 @@ test "ACP deps validate malformed registered calls" {
         .arguments_json = "{\"url\":1}",
     });
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
+}
+
+/// ACP's socket as `agentRuntimeDeps` built it by hand before the shared
+/// builder. L15 changes no field of it.
+fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
+    const session = ctx.session;
+    var deps: agent_runtime.AgentRuntimeDeps = .{
+        .ctx = @ptrCast(ctx),
+        .observer = ctx.observer,
+        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .report_usage = reportUsage,
+        .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
+        .render_assistant_text = false,
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.host.cfg.context_registry,
+        .context_enabled = ctx.session.context_enabled,
+        .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeSteeringBoundary,
+        // The web core's host keeps its steering queue, so the core asks it
+        // while a reply streams whether a steer should cut it short.
+        .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
+        .append_runtime_context = appendRuntimeContext,
+        .append_static_context = appendStaticContext,
+        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
+        .snapshot_mcp_definition = snapshotMcpDefinition,
+        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
+        .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
+        .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+        .resolve_command_placement = if (ctx.host.cfg.allowsNativeTools()) resolveCommandPlacement else null,
+        .describe_tool_action = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
+        .describe_tool_action_denied = describeToolActionDenied,
+        .permission_target_for_call = permissionTargetForCall,
+        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
+        .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
+        .execute_tool_call = executeToolCall,
+        .publish_committed_file_handoff = publishCommittedFileHandoff,
+        .publish_deferred_tool_completion = publishDeferredToolCompletion,
+        .propagate_history_turn = propagateHistoryTurn,
+        .append_turn_piece = if (session.v2 != null)
+            appendTurnPiece
+        else if (session.journal != null)
+            appendJournalToolIntent
+        else
+            null,
+        // ACP leaves a refused or failed turn out of the history, and the host
+        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
+        .session_log_turns = false,
+        .save_recovery_record = if (session.v2 != null) saveRecoveryRecord else null,
+        .record_usage = if (session.v2 != null) recordUsage else null,
+        .cache_warmer = acpCacheWarmer(ctx.host, session),
+        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
+        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
+        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
+        .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .recovery_checkpoint = if (session.journal != null)
+            .{
+                .set = setJournalProgress,
+                .clear = clearJournalProgress,
+            }
+        else
+            null,
+        .propagate_grant = retainAcpGrant,
+        // Bound on every turn: a member that does not list session.compaction still gets the done line.
+        .compaction_activity = .{
+            .begin = compactionBegin,
+            .running = compactionRunning,
+            .settle = compactionSettle,
+        },
+        .emit_event = emitEvent,
+        .save_route_recovery_status = saveRouteRecoveryStatus,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .model_catalog_failure = modelCatalogFailure,
+        .format_tool_execution_error = formatToolExecutionError,
+        .record_tool_call_rejected = recordToolCallRejected,
+        .record_tool_call_failed = recordToolCallFailed,
+    };
+    if (ctx.host.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
+    return deps;
+}
+
+/// Fails when ACP's socket, or the shared builder's from ACP's parts, differs
+/// from the hand-built one.
+fn expectAcpSocketIsBuilders(ctx: *AcpContext) !void {
+    try libfx.socket.expectSameSocket(handBuiltAcpSocket(ctx), agentRuntimeDeps(ctx));
+    try libfx.socket.expectSameSocket(
+        handBuiltAcpSocket(ctx),
+        libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx)),
+    );
+}
+
+test "ACP's socket is the shared builder's, field for field, with no saved session, a v2 log, a libfx journal, both, captures on, and native tools on and off" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, home, .auto);
+    defer state.deinit();
+    const Silent = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    state.writer = frame_writer.Writer.initCallback(null, Silent.write);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = session.session_id, .updates = turnUpdates(alloc, session, session.session_id) };
+
+    for ([_]bool{ true, false }) |native_tools| {
+        test_host.cfg.allow_native_tools = native_tools;
+        try expectAcpSocketIsBuilders(&ctx);
+    }
+    test_host.cfg.allow_native_tools = true;
+    const without_log = agentRuntimeDeps(&ctx);
+
+    session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    try expectAcpSocketIsBuilders(&ctx);
+    // The comparison sees the session log.
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_log, agentRuntimeDeps(&ctx)));
+
+    session.capture_home = home;
+    defer session.capture_home = null;
+    try expectAcpSocketIsBuilders(&ctx);
+
+    session.journal = .{ .writer = &session.client_writer };
+    defer session.journal = null;
+    try expectAcpSocketIsBuilders(&ctx);
+
+    const v2 = session.v2;
+    session.v2 = null;
+    defer session.v2 = v2;
+    try expectAcpSocketIsBuilders(&ctx);
 }
 
 test "a content filter block after a kept failed turn keeps end_turn" {

@@ -1170,6 +1170,20 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
+    /// Applies a turn's tool lifecycle or phase `event` to the tool boundary
+    /// that steering reads, as `pushOwnedEvent` does, without queueing it.
+    /// For a turn whose events no main loop drains, as a subagent's own turn
+    /// in fx ask and fx acp: a parent's message then makes its running shell
+    /// command yield, as it does in the terminal app. `alloc` keeps the
+    /// running call ids until the call ends or `finishProcessing`.
+    pub fn noteToolBoundary(self: *WorkerRuntime, alloc: std.mem.Allocator, event: WorkerEvent) !void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const tool_transition = try self.prepareActiveToolTransitionLocked(alloc, event);
+        self.applyActiveToolTransitionLocked(tool_transition);
+        self.applyToolBoundaryPhaseLocked(event);
+    }
+
     /// Transfers already-owned events to the front of the queue on success.
     /// Every heap payload must have been allocated by `alloc`.
     pub fn prependOwnedEvents(
@@ -6167,6 +6181,53 @@ test "a parent's steer that a boundary takes shows as feedback with its raw text
     try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.items.len);
     try std.testing.expectEqualStrings("parent steer", runtime.worker_events.items[0].append_user_feedback);
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
+test "a parent's steer makes a direct turn's running shell command yield once the turn notes its tool" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    const started: WorkerEvent = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .call_id = "call_shell" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } };
+    // Another turn's call is not this turn's boundary.
+    try runtime.noteToolBoundary(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 40, .call_id = "call_old" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+    try std.testing.expectEqual(@as(usize, 0), runtime.active_tool_calls.count());
+    try runtime.noteToolBoundary(alloc, started);
+    try runtime.noteToolBoundary(alloc, started);
+    try std.testing.expectEqual(@as(usize, 1), runtime.active_tool_calls.count());
+    // Nothing is queued for a main loop.
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+
+    var prompt = try makePrompt(alloc, "parent steer", "model");
+    prompt.author = .parent;
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, prompt));
+    try std.testing.expect(runtime.tool_yield_requested.load(.seq_cst));
+
+    try runtime.noteToolBoundary(alloc, .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 41, .call_id = "call_shell" },
+        .outcome = .{ .kind = .completed, .summary = "completed" },
+    } } });
+    try std.testing.expectEqual(@as(usize, 0), runtime.active_tool_calls.count());
+    try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.items.len);
+    // A step that runs tools is a boundary too, until the next model step.
+    try runtime.noteToolBoundary(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 3, .phase = .running } });
+    try std.testing.expectEqual(@as(?u64, 3), runtime.tool_phase_step_id);
+    try runtime.noteToolBoundary(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 4, .phase = .thinking } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+    // A call that is still open when the turn finishes is freed with it.
+    try runtime.noteToolBoundary(alloc, started);
+    runtime.finishProcessing();
+    try std.testing.expectEqual(@as(usize, 0), runtime.active_tool_calls.count());
 }
 
 test "direct steering output allocation failure preserves feedback and cancellation discards it" {

@@ -289,9 +289,10 @@ pub const RequestRecovery = struct {
         return written;
     }
 
-    /// Closes this request for `closeActive`. Returns whether its clean
-    /// record was written.
-    fn close(self: *RequestRecovery) bool {
+    /// Closes this request for `closeActive`, or for a host that found nobody
+    /// to answer its question: the clean record keeps the question for the
+    /// next start. Returns whether its clean record was written.
+    pub fn close(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         if (!lockWithin(&self.mutex, close_wait_ms)) {
             // Its record stays as it was, so the next launch counts a death.
@@ -385,6 +386,16 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return !self.closed and self.record_live;
+    }
+
+    /// The resume question this request waits on (`recovery.resumeQuestionText`),
+    /// or null when it waits on none.
+    pub fn resumeQuestionText(self: *RequestRecovery) ?[]const u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.state.phase != .need_user) return null;
+        return recovery.resumeQuestionText(self.state.need orelse return null);
     }
 
     /// Whether fx closed this request for a closed window, leaving its turn
@@ -555,7 +566,8 @@ pub const RequestRecovery = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (!self.recovery_shown) return self.clearShownLocked();
+        // A closed request did not fail: its record waits for the next start.
+        if (!self.recovery_shown or self.closed) return self.clearShownLocked();
         self.recovery_shown = false;
         self.host_showing = false;
         const failed_status: types.RouteRecoveryStatus = .{

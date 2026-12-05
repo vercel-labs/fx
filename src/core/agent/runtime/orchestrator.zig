@@ -4962,7 +4962,7 @@ fn streamMainCompletion(
     user_hooks: ?*runtime_user_hooks.TurnHooks,
 ) !runtime_gateway_step.StreamResult {
     if (user_hooks) |turn_hooks| turn_hooks.preModelRequest(arena, request.model, request.messages.len);
-    var result = runtime_gateway_step.streamModelCompletion(deps.agent_stream_provider, arena, request) catch |err| {
+    const result = runtime_gateway_step.streamModelCompletion(deps.agent_stream_provider, arena, request) catch |err| {
         if (user_hooks) |turn_hooks| turn_hooks.postModelRequest(arena, request.model, @errorName(err), null, null);
         return err;
     };
@@ -4976,19 +4976,6 @@ fn streamMainCompletion(
             .failed => "failed",
         }, usage.input_tokens, usage.output_tokens);
     }
-    if (result != .completed) return result;
-    const confirm = deps.confirm_session_writer orelse return result;
-    confirm(deps.ctx) catch |err| switch (err) {
-        error.SessionPersistenceUncertain,
-        error.SessionWriterChanged,
-        error.SessionWriterParked,
-        error.SessionCommitFailed,
-        => {
-            result.deinit(arena);
-            return err;
-        },
-        else => debug_trace.logf("agent", "session writer check failed err={s}", .{@errorName(err)}),
-    };
     return result;
 }
 
@@ -6103,6 +6090,31 @@ fn continueOnPickedModel(
     if (try request_recovery.waitForSend() == null) return false;
     try applyContinuedSelection(deps, arena, job, capabilities);
     return true;
+}
+
+const ResumeAnswer = enum { sent, cancelled, unanswered };
+
+/// Waits for the answer to the question a resumed request asks before it goes
+/// out again. A host that asks the person itself (`ask_resume_retry`, as fx
+/// acp asks its client) answers on this thread; otherwise the host's continue
+/// flag or a cancel does, as the TUI's Enter and Esc do. A question nobody can
+/// answer closes the request as SIGTERM's close does, so the turn keeps it for
+/// a later resume (`tests/tla/recovery/Recovery.tla` Unanswered).
+fn answerResumeQuestion(deps: *const AgentRuntimeDeps, request_recovery: *runtime_request_recovery.RequestRecovery) !ResumeAnswer {
+    if (deps.ask_resume_retry) |ask| if (request_recovery.resumeQuestionText()) |question| {
+        const choice = try ask(deps.ctx, question);
+        debug_trace.logf("recovery", "resume question choice={s}", .{@tagName(choice)});
+        switch (choice) {
+            .retry => if (try request_recovery.userContinue() != null) return .sent,
+            .cancel => {},
+            .unanswered => {
+                _ = request_recovery.close();
+                return .unanswered;
+            },
+        }
+        return .cancelled;
+    };
+    return if (try request_recovery.waitForSend() != null) .sent else .cancelled;
 }
 
 /// Reports a failure that needs the user and waits for their answer.
@@ -8084,6 +8096,13 @@ fn processQueuedPromptInner(
             finish_trace.finish("yielded");
             return err;
         }
+        // So does a turn whose resumed request asked a question nobody could
+        // answer: fx closed the request, and its record keeps the question
+        // (`answerResumeQuestion`).
+        if (err == error.ResumeQuestionUnanswered) {
+            finish_trace.finish("question_unanswered");
+            return err;
+        }
         // A cancel that reached the loop as an error, such as one seen while
         // a request is built, ends the turn as every cancel does
         // (`tests/tla/compaction/CompactionCancel.tla` CancelEndsInterrupted).
@@ -9818,7 +9837,9 @@ fn processQueuedPromptLoop(
                 step_ctx,
                 request_recovery.sendRecord(),
             );
-            if (try request_recovery.waitForSend() == null) {
+            const answer = try answerResumeQuestion(deps, &request_recovery);
+            if (answer == .unanswered) return error.ResumeQuestionUnanswered;
+            if (answer == .cancelled) {
                 runtime_telemetry.traceCancelObserved(step_ctx, false);
                 try request_recovery.cancel();
                 try persistCancelledTurn(deps, finalization, job, "", completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);

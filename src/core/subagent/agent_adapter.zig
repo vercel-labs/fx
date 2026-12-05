@@ -32,12 +32,14 @@ const types = @import("../shared/types.zig");
 const io_mod = @import("../shared/io.zig");
 const domain = @import("domain.zig");
 const execution = @import("execution.zig");
+const managed_execution = @import("../execution/managed_execution.zig");
 const profiles = @import("../profiles/profiles.zig");
 const authority_mod = @import("authority.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
+const session_adapter = @import("../session/session_adapter.zig");
 const libfx = @import("../../libfx/lib.zig");
 
 const Allocator = std.mem.Allocator;
@@ -321,6 +323,9 @@ pub fn run(
     defer toolbox_arena_state.deinit();
     const arena_for_toolbox = toolbox_arena_state.allocator();
     const deps = runtimeDeps(&context);
+    // After the turn's end, which stops these commands when the parent
+    // stopped the turn, and before its work's end reaches the host.
+    defer keepSteeredTurn(config, turn.child_id, trace_context.turn_id);
     agent_runtime.processAgentPrompt(
         &turn.sessionRuntime().agent,
         &deps,
@@ -384,6 +389,23 @@ pub fn run(
         return mapped;
     };
     return finalRunOutcome(context.turn_outcome);
+}
+
+/// Leaves child `child_id`'s turn `turn_id` with its host when that turn
+/// ended with a command that steering moved to the background still running,
+/// so the child's close stops it, as the terminal app's close does
+/// (`tool_host.Runtime.keepSteeredTurn`).
+fn keepSteeredTurn(config: Config, child_id: ?[]const u8, turn_id: u64) void {
+    const id = child_id orelse return;
+    const registry = config.tool_context.managed_executions orelse return;
+    config.host.keepSteeredTurn(id, turn_id, .{ .context = registry, .marked_fn = steeringMarked }) catch |err| {
+        debug_trace.logf("subagent", "steered turn not kept child_id={s} turn_id={d} err={s} dropped=close_command_stop", .{ id, turn_id, @errorName(err) });
+    };
+}
+
+fn steeringMarked(raw: *anyopaque, turn_id: u64) bool {
+    const registry: *managed_execution.Runtime = @ptrCast(@alignCast(raw));
+    return registry.hasSteeringDetached(turn_id);
 }
 
 fn finalRunOutcome(outcome: ?types.TurnPresentationOutcome) error{ProviderFailed}!execution.RunOutcome {
@@ -553,16 +575,27 @@ fn childSocketConfig(context: *Context) libfx.socket.SocketConfig {
 }
 
 fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
+    const parent_resolver = context.config.tool_context.model_capability_resolver;
     return .{
         .store = .{ .child_log = recordUsage },
+        .catalog_failure = if (parent_resolver != null and parent_resolver.?.catalog_failure_fn != null) childModelCatalogFailure else null,
         .live_root_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
         .route_recovery_status = saveRouteRecoveryStatus,
         .child = .{
             .live_tool_authority = context.turn.liveToolAuthorityProvider(),
             .tool_activity_recorder = context.turn.toolActivityRecorder(),
         },
+        // A parent's stop ends the commands that its message moved to the
+        // background, as the terminal app's stop does.
+        .steering = .{
+            .turn_ends_by_explicit_cancel = turnEndsByExplicitCancel,
+            .stop_steering_detached_commands = stopSteeringDetachedCommands,
+        },
         .terminals = releaseAgentTerminalLease,
         .presentation = .{
+            // A child has no terminal: its text reaches its parent and its log
+            // as written, as a turn of fx acp does.
+            .render_assistant_text = false,
             .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
             .resolve_command_placement = resolveCommandPlacement,
             .describe_tool_action = describeToolAction,
@@ -571,6 +604,15 @@ fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
             .report_usage = reportUsage,
         },
     };
+}
+
+/// The parent's catalog failure, read through the capability resolver the
+/// child shares with it, so the child's image route names the same cause.
+fn childModelCatalogFailure(raw: *anyopaque) ?model_capabilities.CatalogFailureCategory {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const resolver = context.config.tool_context.model_capability_resolver orelse return null;
+    const failure = resolver.catalog_failure_fn orelse return null;
+    return failure(resolver.ctx);
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -714,10 +756,13 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
 }
 
 /// A subagent's socket as `runtimeDeps` built it by hand before the shared
-/// builder. L15 changes no field of it.
+/// builder, with the fixes since: the parent's catalog failure (X96),
+/// assistant text left unrendered (X97), and the stop of commands that
+/// steering moved to the background (X98).
 fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
+        .render_assistant_text = false,
         .observer = context.config.tool_context.observer,
         .agent_stream_provider = context.config.tool_context.agent_stream_provider,
         .tool_registry = context.config.tool_context.tool_registry,
@@ -728,6 +773,8 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
+        .turn_ends_by_explicit_cancel = turnEndsByExplicitCancel,
+        .stop_steering_detached_commands = stopSteeringDetachedCommands,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .snapshot_root_permission_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
@@ -759,6 +806,10 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .model_catalog_failure = if (context.config.tool_context.model_capability_resolver) |resolver|
+            if (resolver.catalog_failure_fn != null) childModelCatalogFailure else null
+        else
+            null,
     };
 }
 
@@ -772,73 +823,102 @@ fn expectChildSocketIsBuilders(context: *Context) !void {
     );
 }
 
-test "a subagent's socket is the shared builder's, field for field, for a turn that captures its workspace and one that does not" {
-    const authority = @import("authority.zig");
+/// A child turn's context over a test parent's child session, for tests of
+/// the child's socket. Init it in place: the context points into it.
+const TestChildTurn = struct {
+    parent: child_state.TestParent,
+    host: *tool_host.Runtime,
+    child: *session_adapter.Session,
+    turn: execution.TurnContext,
+    admission: domain.AdmissionSnapshot,
+    output_context: u8 = 0,
+    cancel: std.atomic.Value(bool) = .init(false),
+    parent_cancel: std.atomic.Value(bool) = .init(false),
+    context: Context,
+
     const Fixture = struct {
-        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
-            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
     };
-    const alloc = std.testing.allocator;
-    var parent: child_state.TestParent = undefined;
-    try parent.init(alloc);
-    defer parent.deinit();
-    const root = parent.home;
-    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
-    defer host.deinit();
-    const child = try parent.openChild("socket-child", &.{});
-    defer child.close();
-    var turn = try execution.TurnContext.init(alloc, child, 0);
-    defer turn.deinit();
-    var admission = try domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "parent-model", .effort = .auto });
-    defer admission.deinit(alloc);
-    var output_context: u8 = 0;
-    var cancel = std.atomic.Value(bool).init(false);
-    var parent_cancel = std.atomic.Value(bool).init(false);
-    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
-    var context = Context{
-        .config = .{
-            .host = host,
-            .tool_context = .{
-                .workspace_root = root,
-                .ignored_list_entries = &.{},
-                .max_list_entries = 100,
-                .max_read_file_bytes = 65536,
-                .max_read_file_lines = 400,
-                .max_read_file_line_len = 2000,
-                .max_command_output_bytes = 65536,
-                .api_key = "",
-                .model = "parent-model",
-                .provider = .grok,
-                .gateway_retry_count = 1,
-                .gateway_chat_url = "",
-                .agent_step_limit = 8,
-                .permission_mode = .ask,
-                .permission_grants = &.{},
-                .permission_rules = .{},
-                .worker = turn.workerRuntime(),
-                .session = turn.sessionRuntime(),
+
+    fn init(self: *TestChildTurn, alloc: Allocator) !void {
+        self.* = undefined;
+        self.output_context = 0;
+        self.cancel = .init(false);
+        self.parent_cancel = .init(false);
+        try self.parent.init(alloc);
+        errdefer self.parent.deinit();
+        self.host = try tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
+        errdefer self.host.deinit();
+        self.child = try self.parent.openChild("socket-child", &.{});
+        errdefer self.child.close();
+        self.turn = try execution.TurnContext.init(alloc, self.child, 0);
+        errdefer self.turn.deinit();
+        self.admission = try domain.captureAdmission(alloc, .{ .parent_id = self.parent.parent.id(), .source_id = self.parent.parent.id(), .model = "parent-model", .effort = .auto });
+        const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+        self.context = .{
+            .config = .{
+                .host = self.host,
+                .tool_context = .{
+                    .workspace_root = self.parent.home,
+                    .ignored_list_entries = &.{},
+                    .max_list_entries = 100,
+                    .max_read_file_bytes = 65536,
+                    .max_read_file_lines = 400,
+                    .max_read_file_line_len = 2000,
+                    .max_command_output_bytes = 65536,
+                    .api_key = "",
+                    .model = "parent-model",
+                    .provider = .grok,
+                    .gateway_retry_count = 1,
+                    .gateway_chat_url = "",
+                    .agent_step_limit = 8,
+                    .permission_mode = .ask,
+                    .permission_grants = &.{},
+                    .permission_rules = .{},
+                    .worker = self.turn.workerRuntime(),
+                    .session = self.turn.sessionRuntime(),
+                    .context_registry = registry,
+                    .output_chunk_ctx = &self.output_context,
+                    .on_output_chunk = Fixture.output,
+                    .cancel_flag = &self.parent_cancel,
+                },
+                .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
+                .system_prompt = "",
                 .context_registry = registry,
-                .output_chunk_ctx = &output_context,
-                .on_output_chunk = Fixture.output,
-                .cancel_flag = &parent_cancel,
+                .context_enabled = true,
             },
-            .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
-            .system_prompt = "",
-            .context_registry = registry,
-            .context_enabled = true,
-        },
-        .turn = &turn,
-        .admission = admission,
-        .cancel = &cancel,
-        .subagent_id = 1,
-    };
+            .turn = &self.turn,
+            .admission = self.admission,
+            .cancel = &self.cancel,
+            .subagent_id = 1,
+        };
+    }
+
+    fn deinit(self: *TestChildTurn, alloc: Allocator) void {
+        self.admission.deinit(alloc);
+        self.turn.deinit();
+        self.child.close();
+        self.host.deinit();
+        self.parent.deinit();
+    }
+};
+
+test "a subagent's socket is the shared builder's, field for field, for a turn that captures its workspace and one that does not" {
+    const alloc = std.testing.allocator;
+    var fixture: TestChildTurn = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const root = fixture.parent.home;
+    const turn = &fixture.turn;
+    const context = &fixture.context;
 
     // A turn that does not capture the workspace.
     try std.testing.expect(!turn.capturesWorkspace());
-    try expectChildSocketIsBuilders(&context);
-    const without_capture = runtimeDeps(&context);
+    try expectChildSocketIsBuilders(context);
+    const without_capture = runtimeDeps(context);
     // A child's turn reports its tool calls to its parent and saves only its
     // usage in its own log: its turns reach the parent.
     try std.testing.expect(without_capture.live_tool_authority != null);
@@ -846,6 +926,8 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
     try std.testing.expect(without_capture.record_usage != null);
     try std.testing.expect(without_capture.append_turn_piece == null);
     try std.testing.expect(!without_capture.session_log_turns);
+    // A child renders no terminal text: nobody reads it.
+    try std.testing.expect(!without_capture.render_assistant_text);
     // The comparison sees the child's parts.
     var other = without_capture;
     other.tool_activity_recorder = null;
@@ -859,9 +941,44 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
         turn.workspace_capture = .{ .home = root, .path = root };
         defer turn.workspace_capture = null;
         try std.testing.expect(turn.capturesWorkspace());
-        try expectChildSocketIsBuilders(&context);
-        try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, runtimeDeps(&context)));
+        try expectChildSocketIsBuilders(context);
+        try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, runtimeDeps(context)));
     }
+}
+
+test "a subagent's image route reads the catalog failure its parent's capability resolver reads" {
+    const alloc = std.testing.allocator;
+    var fixture: TestChildTurn = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const ParentResolver = struct {
+        fn resolve(_: *anyopaque, _: Allocator, _: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
+            return .{};
+        }
+        fn catalogDown(_: *anyopaque) ?model_capabilities.CatalogFailureCategory {
+            return .transport;
+        }
+    };
+    var parent_context: u8 = 0;
+    // The parent's catalog cannot connect, and its resolver says so.
+    fixture.context.config.tool_context.model_capability_resolver = .{
+        .ctx = &parent_context,
+        .resolve_fn = ParentResolver.resolve,
+        .catalog_failure_fn = ParentResolver.catalogDown,
+    };
+    const deps = runtimeDeps(&fixture.context);
+    // The image route reads this before it decides, and again for the cause
+    // of an image it cannot send (`orchestrator.zig` streamTurn), as it does
+    // for the root.
+    const failure = deps.model_catalog_failure orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?model_capabilities.CatalogFailureCategory, .transport), failure(deps.ctx));
+
+    // A parent whose resolver cannot tell leaves the child unable to tell, so
+    // its capability drops stay quiet (`deps.zig` model_catalog_failure).
+    fixture.context.config.tool_context.model_capability_resolver.?.catalog_failure_fn = null;
+    try std.testing.expect(runtimeDeps(&fixture.context).model_catalog_failure == null);
+    fixture.context.config.tool_context.model_capability_resolver = null;
+    try std.testing.expect(runtimeDeps(&fixture.context).model_catalog_failure == null);
 }
 
 fn takeChildSteeringBoundary(
@@ -878,6 +995,16 @@ fn takeChildSteeringBoundary(
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.release_agent_terminal_lease(context.toolContext(), session_id);
+}
+
+fn turnEndsByExplicitCancel(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().turnEndsByExplicitCancel(turn_id);
+}
+
+fn stopSteeringDetachedCommands(raw: *anyopaque, turn_id: u64) !void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_runtime.stop_steering_detached_commands(context.toolContext(), turn_id);
 }
 
 fn refreshGatewayCredential(
@@ -1314,9 +1441,18 @@ fn captureHttpError(
 fn emitLiveEvent(raw: *anyopaque, event: agent_runtime.TurnEvent) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (event) {
-        .worker => |worker| switch (worker) {
-            .tool_lifecycle => |lifecycle| try pushLiveToolLifecycle(raw, lifecycle),
-            else => context.turn.appendLiveEvent(worker),
+        .worker => |worker| {
+            // The turn's own worker sees its running tool, so a parent's
+            // message makes a running shell command yield, as in the
+            // terminal app (`WorkerRuntime.noteToolBoundary`).
+            switch (worker) {
+                .tool_lifecycle, .turn_phase_update => try context.turn.workerRuntime().noteToolBoundary(std.heap.c_allocator, worker),
+                else => {},
+            }
+            switch (worker) {
+                .tool_lifecycle => |lifecycle| try pushLiveToolLifecycle(raw, lifecycle),
+                else => context.turn.appendLiveEvent(worker),
+            }
         },
         .text => |emission| try pushLiveText(raw, emission),
         // A subagent's live view shows neither reasoning nor notices meant

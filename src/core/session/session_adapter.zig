@@ -4026,6 +4026,35 @@ pub const Session = struct {
         self.continues_yielded = false;
     }
 
+    /// Ends the open turn as a closed window does, through the manager's
+    /// `endOpenTurnAsClosed`, and keeps the session open. The turn then reads
+    /// as interrupted, so `interruptedRequest` finds it in this process, as a
+    /// new process finds a turn a crash left. A host calls this for a turn it
+    /// gives up with nobody's answer, such as fx acp's resume question after
+    /// an error reply. Its captures stay with their token, as for any turn
+    /// that ends. Refused with InvalidTransition, and a trace line, when no
+    /// turn is open.
+    pub fn endOpenTurnAsClosed(self: *Session) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (!self.turn_open) {
+            debug_trace.logf("session", "event=sessions_v2_end_open_turn_refused session={s} reason=no_open_turn", .{self.id()});
+            return error.InvalidTransition;
+        }
+        _ = self.handle.endOpenTurnAsClosed() catch |err| {
+            debug_trace.logf("session", "event=sessions_v2_end_open_turn_refused session={s} err={s}", .{ self.id(), @errorName(err) });
+            return err;
+        };
+        debug_trace.logf("session", "event=sessions_v2_open_turn_ended session={s} turn={d} reason=closed", .{ self.id(), self.last_turn });
+        self.turn_open = false;
+        self.turn_stale = false;
+        self.open_extends = false;
+        self.open_continued = false;
+        self.open_cut_copy = false;
+        self.turn_token = 0;
+        self.clearStreamed();
+    }
+
     /// Closes the open turn as superseded, which readers drop whole; the
     /// next write starts the turn afresh, with its start captures again
     /// (D98).
@@ -8838,6 +8867,38 @@ fn childSeed(model: []u8, instructions: []const u8) Seed {
     return seed;
 }
 
+test "a second writer of a saved session is refused by the store itself, and the first writer goes on (D38)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = testing.allocator;
+    var model = "test-model".*;
+    const first = try Session.create(alloc, &t.store, "/w", .acp, testSeed(&model));
+    var first_open = true;
+    defer if (first_open) first.close();
+    try first.commitTurn(assistantTurn("first prompt", "first reply"), types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, first.id());
+    defer alloc.free(id);
+
+    // Another process: its own store over the same home. No host check is
+    // needed: the store refuses it while the first writer holds the session.
+    var other = try Store.open(alloc, t.home);
+    defer other.deinit(alloc);
+    try testing.expectError(error.SessionBusy, Session.resumeSessionWithoutWaiting(alloc, &other, .{ .id = id }, "/w", .acp));
+    try testing.expectError(error.SessionBusy, Session.resumeSession(alloc, &other, .{ .id = id }, "/w", .acp));
+
+    // The first writer still writes, and once it lets go the other one opens
+    // the session with both turns.
+    try first.commitTurn(assistantTurn("second prompt", "second reply"), types.ConversationLanguage.default());
+    first.close();
+    first_open = false;
+    const second = try Session.resumeSessionWithoutWaiting(alloc, &other, .{ .id = id }, "/w", .acp);
+    defer second.close();
+    var restored = try second.restore(alloc);
+    defer restored.deinit(alloc);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+}
+
 test "a child opens under the id its parent names, and its parent folds its lines (D22, D34)" {
     var t: TestHome = undefined;
     try t.init();
@@ -9213,6 +9274,24 @@ test "a running tool call is saved once, and resume answers it as possibly run" 
     try testing.expectEqualStrings("bash", step.tool_results[0].tool_name);
     try testing.expectEqual(types.PersistedToolStatus.failure, step.tool_results[0].status);
     try testing.expectEqualStrings(unfinished_tool_output, step.tool_results[0].output);
+}
+
+test "a turn a host ends as closed is found in the same process, with its newest record, as a reopen finds it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const user: types.UserTurn = .{ .text = @constCast("go") };
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x22) });
+    try testing.expect(try s.saveRecovery(.{ .save = @splat(0x33) }));
+    // While the turn is open, it is no interrupted request.
+    try testing.expectEqual(@as(?Session.InterruptedRequest, null), try s.interruptedRequest());
+    try s.endOpenTurnAsClosed();
+    const found = (try s.interruptedRequest()).?;
+    try testing.expectEqual(@as([32]u8, @splat(0x33)), found.record.?);
+    try testing.expectError(error.InvalidTransition, s.endOpenTurnAsClosed());
 }
 
 test "a send's record rides with the turn's first write, and a reopen finds the newest" {

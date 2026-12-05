@@ -70,6 +70,9 @@ pub const Store = union(enum) {
     /// A subagent's own log, which saves only each reply's usage: the
     /// child's turns reach its parent.
     child_log: Hook("record_usage"),
+    /// The libfx journal, which keeps the turn's pieces in its host and
+    /// ends a turn that fails with no reply itself (`turn_progress_cleared`).
+    journal: Hook("append_turn_piece"),
 };
 
 pub const SessionLog = struct {
@@ -77,6 +80,9 @@ pub const SessionLog = struct {
     save_recovery_record: Hook("save_recovery_record"),
     record_usage: Hook("record_usage"),
     save_prompt_images: Hook("save_prompt_images"),
+    /// The host ends a turn that fails with no reply itself, as `fx acp`
+    /// does with `dropFailedV2Turn`, so the engine leaves that turn open.
+    host_ends_failed_turns: bool = false,
 };
 
 /// What a host whose person answers asks them, and the composer it hands a
@@ -88,6 +94,7 @@ pub const PersonHooks = struct {
     stored_sign_in_resumed: Field("stored_sign_in_resumed") = null,
     restore_failed_prompt: Field("restore_failed_prompt") = null,
     withdraw_accepted_input: Field("withdraw_accepted_input") = null,
+    ask_resume_retry: Field("ask_resume_retry") = null,
 };
 
 pub const SteeringHooks = struct {
@@ -151,13 +158,13 @@ pub const HostOptions = struct {
     /// Null keeps the socket's own `release_agent_terminal_lease`.
     terminals: ?Field("release_agent_terminal_lease") = null,
     reports: ReportHooks = .{},
+    /// The libfx journal's progress record. It is apart from `store`
+    /// because a session can hold a journal and a v2 log at once.
+    recovery_checkpoint: Field("recovery_checkpoint") = null,
     presentation: Presentation,
 };
 
-/// The host's socket. It reads only its arguments. Two fields stay unset:
-/// `confirm_session_writer`, which no host sets since the v1 session store
-/// went, and `recovery_checkpoint`, which only ACP's libfx journal sets and
-/// which comes with ACP's move onto the builder.
+/// The host's socket. It reads only its arguments.
 pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
     var socket: Socket = .{
         .ctx = core.ctx,
@@ -203,6 +210,7 @@ pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
         .stored_sign_in_resumed = opts.person.stored_sign_in_resumed,
         .restore_failed_prompt = opts.person.restore_failed_prompt,
         .withdraw_accepted_input = opts.person.withdraw_accepted_input,
+        .ask_resume_retry = opts.person.ask_resume_retry,
         .wait_for_handoff_mail = opts.steering.wait_for_handoff_mail,
         .turn_ends_by_explicit_cancel = opts.steering.turn_ends_by_explicit_cancel,
         .stop_steering_detached_commands = opts.steering.stop_steering_detached_commands,
@@ -215,6 +223,7 @@ pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
         .record_tool_call_rejected = opts.reports.record_tool_call_rejected,
         .record_tool_call_failed = opts.reports.record_tool_call_failed,
         .begin_route_recovery_request = opts.reports.begin_route_recovery_request,
+        .recovery_checkpoint = opts.recovery_checkpoint,
 
         .render_assistant_text = opts.presentation.render_assistant_text,
         .flush_assistant_stream_per_content_chunk = opts.presentation.flush_assistant_stream_per_content_chunk,
@@ -237,10 +246,11 @@ pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
             socket.save_recovery_record = log.save_recovery_record;
             socket.record_usage = log.record_usage;
             socket.save_prompt_images = log.save_prompt_images;
-            socket.session_log_turns = true;
+            socket.session_log_turns = !log.host_ends_failed_turns;
         },
         .host_pieces => |append| socket.append_turn_piece = append,
         .child_log => |record| socket.record_usage = record,
+        .journal => |append| socket.append_turn_piece = append,
     }
     if (opts.terminals) |release| socket.release_agent_terminal_lease = release;
     return socket;

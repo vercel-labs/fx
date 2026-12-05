@@ -183,6 +183,18 @@ pub const DailyLimitChoice = enum {
     cancel,
 };
 
+/// The person's answer to a resumed request's question, such as the crash
+/// loop's (`recovery.resumeQuestionText`).
+pub const ResumeRetryChoice = enum {
+    /// Send the request again.
+    retry,
+    /// End the turn as cancelled.
+    cancel,
+    /// Nobody can answer now. fx closes the request as SIGTERM's close does,
+    /// so the turn keeps it, with its question, for a later resume.
+    unanswered,
+};
+
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
@@ -380,10 +392,6 @@ pub const AgentRuntimeDeps = struct {
     /// turn had not reached yet before the action runs (D98). Never fails
     /// the call.
     reach_workspace: ?*const fn (ctx: *anyopaque, dir: []const u8, tool_name: []const u8) void = null,
-    /// Confirms, without writing, that this process still owns the saved
-    /// session after a main-model completion and before its tool calls run.
-    /// Another process may have taken the session over.
-    confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
     /// The front end's one sink for every `TurnEvent`. The event is lent to
     /// it for the call, so it copies what it keeps
@@ -413,6 +421,10 @@ pub const AgentRuntimeDeps = struct {
     /// Asks the user what to do when a provider's daily limit is reached, and
     /// blocks until they answer. Only the TUI sets it.
     ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
+    /// Asks the person `question` before a resumed request goes out again,
+    /// and blocks until they answer, as fx acp asks its client. Null: the
+    /// host's continue flag answers, as the TUI's Enter does.
+    ask_resume_retry: ?*const fn (ctx: *anyopaque, question: []const u8) anyerror!ResumeRetryChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.

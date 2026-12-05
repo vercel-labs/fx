@@ -749,6 +749,17 @@ Four keys add fx's details to standard ACP messages. Each has a capability of th
 | `truncated` | The output was larger than fx keeps in the call's text; the saved output holds all of it |
 | `outputFile`, `stdoutFile`, `stderrFile` | The names under which fx saved the whole output, and each stream, in the session's own store. They are names, not paths |
 
+#### A resumed request that crashed fx twice
+
+A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. While it asks, `sh.fx/modelResponseRecovery` reports `need_user` with `need` `crash_loop` and the `message` `This request crashed fx twice`, without the keys that fx's terminal app names. Retry sends the request. A `session/cancel` also withdraws the open `elicitation/create` with `$/cancel_request`, as for an MCP server's question. What every other reply does:
+
+| The client's reply | What fx does |
+| --- | --- |
+| Cancel, any other answer, such as a decline or a choice that the form does not offer, or a `session/cancel` | The prompt ends with `cancelled`, and the request ends for good, as Esc does in fx's terminal app, so a later `continueRecovery` fails with `-32602`, "No interrupted turn to resume". |
+| A JSON-RPC error to the `elicitation/create` | It is no answer, so nobody chose: the prompt fails with `-32602`, "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.". fx ends the turn as a closed window ends it, as when the asked client leaves, so the turn stays interrupted with its request and its question. The next `continueRecovery`, in the same fx acp process or a new one, asks the same question again, since a failed question is no crash, as fx's question before a remote copy asks again after it fails. |
+| None, because no client of the session lists `elicitation.form` | fx doesn't ask. The prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. |
+| None, because the asked client leaves before it answers, with or without `sh.fx/keepTurnOnDisconnect` | fx keeps the request with its question, and the next `continueRecovery` asks again. |
+
 ### Keys a client sends
 
 fx reads three keys from any client, with no capability: `sh.fx/alwaysLoaded` on an MCP server the client supplies, `sh.fx/profileMcpServers` in the params of `session/new`, and `sh.fx/terminalUi` in the params of `initialize`. A client that doesn't know them doesn't send them.

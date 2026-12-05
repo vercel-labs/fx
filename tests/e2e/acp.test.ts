@@ -65,6 +65,7 @@ import {
   tokenPassCatalog,
   turnSettled,
 } from "./tmux-helpers";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, childSteeringStopFailure, startChildSteeringGateway } from "./child-steering";
 import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
@@ -2150,6 +2151,24 @@ function acpRulesBlock(folder: string, rules: string): string {
 
 function acpRulesReminder(folder: string): string {
   return `<scoped-rules-reminder from="${folder}/AGENTS.md" scope="${folder}">The rules fx added earlier for this folder still apply.</scoped-rules-reminder>`;
+}
+
+/// Starts a client with a full-access session for the script of
+/// `child-steering.ts`, with a trace of the child's worker, tools and shell.
+async function childSteeringClient(
+  root: ReturnType<typeof createIsolatedRoot>,
+  gateway: ReturnType<typeof startChildSteeringGateway>["gateway"],
+  tracePath: string,
+) {
+  const client = await AcpClient.create({
+    cwd: root.workspace,
+    env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,worker,tool,subagent,shell" },
+  });
+  await client.request("initialize", { protocolVersion: 1 }, 1);
+  await client.request("session/new", { mcpServers: [] }, 2);
+  await client.readLine(); // consume session/update notification
+  await client.request("session/set_mode", { modeId: "full-access" }, 3);
+  return client;
 }
 
 async function startAutoSession(client: AcpClient, hooks = false) {
@@ -5515,6 +5534,776 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP continueRecovery after a crash in a retry's wait resumes the request where it was, as the TUI's reopen does",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-resume-retry-wait-");
+      const prompt = "ACP retry-wait prompt";
+      let waited = false;
+      const gateway = startDynamicFakeGateway(async () => {
+        if (!waited) {
+          waited = true;
+          return retryAfterUnavailable(60);
+        }
+        return finalText("ACP_RESUMED_AFTER_WAIT");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const proc = nodeSpawn(FX_BIN, ["acp"], {
+          cwd: root.workspace,
+          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        client = new AcpClient(proc);
+        const sessionId = await startAutoSession(client);
+        sendPrompt(client, 40, prompt);
+        // The request waits a minute for its retry.
+        for (;;) {
+          const message = await client.readLine() as any;
+          const recovery = message.params?.update?._meta?.["sh.fx/modelResponseRecovery"];
+          if (recovery?.state === "waiting") break;
+        }
+        expect(gateway.requests).toHaveLength(1);
+        const exited = client.waitForExit();
+        proc.kill("SIGKILL");
+        await exited;
+        expect(proc.signalCode).toBe("SIGKILL");
+
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 10);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+        expect(loaded.error).toBeUndefined();
+        client.send({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "session/prompt",
+          params: { sessionId, prompt: [], _meta: { "sh.fx/continueRecovery": true } },
+        });
+        const messages: any[] = [];
+        let resumed: any = null;
+        while (resumed === null) {
+          const message = await client.readLine() as any;
+          if (message.id === 12) resumed = message;
+          else messages.push(message);
+        }
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        // The status line the TUI shows on reopen, in the same words
+        // (tui-gateway-stream-lifecycle.test.ts).
+        const statuses = messages
+          .map((message) => message.params?.update?._meta?.["sh.fx/modelResponseRecovery"])
+          .filter((recovery) => recovery?.message !== undefined)
+          .map((recovery) => recovery.message as string);
+        expect(statuses).toContain("Resuming the interrupted request · attempt 2");
+        expect(occurrenceCount(JSON.stringify(messages), "ACP_RESUMED_AFTER_WAIT")).toBeGreaterThan(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  // A request that fx acp is sending when it stops: SIGTERM, as an editor sends to close its
+  // agent, or SIGKILL. Each stop is followed by a new fx acp, `session/load` and continueRecovery,
+  // and the next send waits too, until the gateway's `held` sends are spent.
+  async function stopWhileSending(signal: "SIGTERM" | "SIGKILL", stops: number) {
+    const root = createIsolatedRoot(`fx-acp-${signal.toLowerCase()}-while-sending-`);
+    let held = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      if (held < stops) {
+        held += 1;
+        return new Promise<Response>(() => {});
+      }
+      return finalText("ACP_SENT_AFTER_THE_STOPS");
+    });
+    const env = fakeGatewayEnv(root, gateway);
+    let sessionId = "";
+    // Reads the client until the gateway has had `count` sends, or until a status asks the person
+    // about crashes; returns which came first.
+    const sendOrQuestion = async (client: AcpClient, count: number) => {
+      const deadline = Date.now() + TIMEOUT;
+      while (Date.now() < deadline) {
+        if (gateway.requests.length >= count) return { sent: true, recovery: null as any };
+        let message: any;
+        try {
+          message = await client.readLine(100);
+        } catch {
+          continue;
+        }
+        const recovery = message.params?.update?._meta?.["sh.fx/modelResponseRecovery"];
+        if (typeof recovery?.message === "string" && recovery.message.includes("crashed fx")) return { sent: false, recovery };
+      }
+      throw new Error(`no send ${count} and no crash question`);
+    };
+    // A client that lists `elicitation.form` takes fx's questions, and `answer` answers them. With
+    // `keep`, it also lists `sh.fx/keepTurnOnDisconnect`.
+    const resume = async (
+      id: number,
+      options: { form?: boolean; keep?: boolean; answer?: (params: any, id: number) => object | undefined } = {},
+    ) => {
+      const client = await AcpClient.create({ cwd: root.workspace, env });
+      if (options.answer) client.setElicitationHandler(options.answer);
+      const capabilities = {
+        ...(options.form ? { elicitation: { form: {} } } : {}),
+        ...(options.keep ? { _meta: { "sh.fx/keepTurnOnDisconnect": {} } } : {}),
+      };
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: capabilities }, 10);
+      const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+      expect(loaded.error).toBeUndefined();
+      client.send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId, prompt: [], _meta: { "sh.fx/continueRecovery": true } } });
+      return client;
+    };
+    const stop = async (client: AcpClient) => {
+      const exited = client.waitForExit();
+      client.kill(signal);
+      await exited;
+      expect(client.signalCode).toBe(signal);
+    };
+    return { root, gateway, sendOrQuestion, resume, stop, setSession: (id: string) => { sessionId = id; }, sessionId: () => sessionId };
+  }
+
+  // An editor stops its agent with SIGTERM. Like the TUI's close
+  // (tui-gateway-stream-lifecycle.test.ts, "three SIGTERMs ..."), fx acp then saves the request it
+  // is sending as closed, not crashed, so three closes in a row never reach the crash question
+  // (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion).
+  test(
+    "ACP: three SIGTERMs while a request is on the wire count as closes, so continueRecovery sends it again with no crash question",
+    async () => {
+      const run = await stopWhileSending("SIGTERM", 3);
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({ cwd: run.root.workspace, env: fakeGatewayEnv(run.root, run.gateway) });
+        run.setSession(await startAutoSession(client));
+        sendPrompt(client, 40, "ACP request closed three times");
+        for (let close = 1; close <= 3; close += 1) {
+          if (close > 1) client = await run.resume(12);
+          expect((await run.sendOrQuestion(client, close)).sent).toBe(true);
+          await run.stop(client);
+        }
+        client = await run.resume(12);
+        const messages: any[] = [];
+        let resumed: any = null;
+        while (resumed === null) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 12) resumed = message;
+          else messages.push(message);
+        }
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        expect(run.gateway.requests).toHaveLength(4);
+        const statuses = messages
+          .map((message) => message.params?.update?._meta?.["sh.fx/modelResponseRecovery"]?.message)
+          .filter((text) => typeof text === "string");
+        expect(statuses.some((text) => text.startsWith("Resuming the interrupted request · attempt "))).toBe(true);
+        expect(statuses.some((text) => text.includes("crashed fx"))).toBe(false);
+        expect(occurrenceCount(JSON.stringify(messages), "ACP_SENT_AFTER_THE_STOPS")).toBeGreaterThan(0);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // Two deaths with a send on the wire reach the recovery module's crash question
+  // (`tests/tla/recovery/Recovery.tla` CrashLoopAsks). As the TUI asks it, fx acp asks its client
+  // through `elicitation/create`: one choice, Retry or Cancel, with the TUI's text without its keys
+  // (src/protocol/spec/sh-fx.md, `sh.fx/continueRecovery`).
+  async function killedTwice(run: Awaited<ReturnType<typeof stopWhileSending>>) {
+    const client = await AcpClient.create({ cwd: run.root.workspace, env: fakeGatewayEnv(run.root, run.gateway) });
+    run.setSession(await startAutoSession(client));
+    sendPrompt(client, 40, "ACP request killed twice");
+    let current = client;
+    for (let kill = 1; kill <= 2; kill += 1) {
+      if (kill > 1) current = await run.resume(12);
+      expect((await run.sendOrQuestion(current, kill)).sent).toBe(true);
+      await run.stop(current);
+    }
+  }
+
+  // Reads `client` until the response with `id`, and returns it with the questions fx asked and
+  // every other message.
+  async function untilResponse(client: AcpClient, id: number, questions: any[], messages: any[] = []) {
+    for (;;) {
+      const message = await client.readLine(TIMEOUT) as any;
+      if (message.id === id && message.method === undefined) return { response: message, questions, messages };
+      messages.push(message);
+    }
+  }
+
+  // Reads `client` until fx asks `asked`'s first question.
+  async function untilAsked(client: AcpClient, asked: any[], messages: any[]) {
+    const deadline = Date.now() + TIMEOUT;
+    while (asked.length === 0 && Date.now() < deadline) {
+      try {
+        messages.push(await client.readLine(100));
+      } catch {}
+    }
+    expect(asked).toHaveLength(1);
+  }
+
+  const crashQuestion = (params: any) => {
+    expect(params.message).toBe("fx asks: This request crashed fx twice");
+    expect(params.requestedSchema.properties.choice.enum).toEqual(["Retry", "Cancel"]);
+  };
+
+  // An ACP client has no keys, so the crash question's status reaches it in the question's own
+  // words, without the TUI's "Enter to retry, Esc to cancel".
+  const expectKeylessStatus = (messages: any[]) => {
+    const statuses = messages
+      .map((message) => message.params?.update?._meta?.["sh.fx/modelResponseRecovery"])
+      .filter((recovery) => recovery?.need === "crash_loop");
+    expect(statuses.length).toBeGreaterThan(0);
+    for (const status of statuses) expect(status.message).toBe("This request crashed fx twice");
+    const text = JSON.stringify(messages);
+    expect(text.includes("Enter to")).toBe(false);
+    expect(text.includes("Esc to")).toBe(false);
+  };
+
+  test(
+    "ACP: after two kills while a request is on the wire, continueRecovery asks Retry or Cancel, and Retry sends it",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Retry" } };
+        } });
+        const { response, messages } = await untilResponse(client, 12, questions);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("end_turn");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expectKeylessStatus(messages);
+        expect(run.gateway.requests).toHaveLength(3);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP: after two kills, Cancel to the crash question ends the prompt cancelled and sends nothing",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Cancel" } };
+        } });
+        const { response, messages } = await untilResponse(client, 12, questions);
+        expect(response.result.stopReason).toBe("cancelled");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expectKeylessStatus(messages);
+        expect(run.gateway.requests).toHaveLength(2);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // An answer that is neither Retry nor Cancel is still the person's answer, and any answer but
+  // Retry cancels (src/protocol/spec/sh-fx.md, "A resumed request that crashed fx twice").
+  test(
+    "ACP: after two kills, an answer outside Retry and Cancel ends the prompt cancelled and ends the request for good",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Banana" } };
+        } });
+        const { response } = await untilResponse(client, 12, questions);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("cancelled");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expect(run.gateway.requests).toHaveLength(2);
+        await client.close();
+
+        client = await run.resume(13, { form: true, answer: () => ({ action: "accept", content: { choice: "Retry" } }) });
+        const later = await untilResponse(client, 13, []);
+        expect(later.response.error).toEqual({ code: -32602, message: "No interrupted turn to resume" });
+        expect(run.gateway.requests).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // A JSON-RPC error reply is no answer: nobody chose, so fx keeps the request with its question,
+  // as the runner's copy question asks again after it fails, and the next continueRecovery asks again.
+  test(
+    "ACP: after two kills, an error reply to the crash question fails the prompt with -32602, and the next continueRecovery asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let erring: AcpClient | null = null;
+        erring = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          erring!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        client = erring;
+        const { response } = await untilResponse(client, 12, asked);
+        expect(response.error).toEqual({
+          code: -32602,
+          message: "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.",
+        });
+        expect(asked).toHaveLength(1);
+        crashQuestion(asked[0]);
+        expect(run.gateway.requests).toHaveLength(2);
+        await client.close();
+
+        const questions: any[] = [];
+        client = await run.resume(13, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Retry" } };
+        } });
+        const later = await untilResponse(client, 13, questions);
+        expect(later.response.error).toBeUndefined();
+        expect(later.response.result.stopReason).toBe("end_turn");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+        await client.close();
+        client = null;
+        expect(await replayInNewProcess(run)).toEqual({ prompts: ["ACP request killed twice"], replied: true });
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // The newest recovery record in the session's log (`src/core/recovery/recovery.zig`, "The
+  // record"): byte 1 is its phase (3 asks the person), byte 3 its need (6 is the crash question),
+  // byte 7 the abrupt deaths it has counted.
+  const newestRecord = (run: Awaited<ReturnType<typeof stopWhileSending>>) => {
+    const records = logLinesWithCopies(run.root.home, run.sessionId()).filter((line) => line.type === "recovery");
+    const bytes = Buffer.from((records.at(-1) as any).data.record, "hex");
+    return { phase: bytes[1], need: bytes[3], deaths: bytes[7] };
+  };
+
+  // How the newest turn in the session's log ended, or "open".
+  const newestTurnEnd = (run: Awaited<ReturnType<typeof stopWhileSending>>) => {
+    const ends = logLinesWithCopies(run.root.home, run.sessionId())
+      .filter((line) => line.kind === "turn_started" || line.kind === "turn_committed" || line.kind === "turn_interrupted");
+    const last = ends.at(-1)!;
+    return last.kind === "turn_started" ? "open" : last.kind === "turn_committed" ? "committed" : last.reason;
+  };
+
+  const continueRecovery = (client: AcpClient, run: Awaited<ReturnType<typeof stopWhileSending>>, id: number) =>
+    client.send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId: run.sessionId(), prompt: [], _meta: { "sh.fx/continueRecovery": true } } });
+
+  // A new process loads the session and reads it back: the prompts it replays, and whether the
+  // reply that Retry got is there. The request is one turn, so its prompt comes back once.
+  const replayInNewProcess = async (run: Awaited<ReturnType<typeof stopWhileSending>>) => {
+    const reader = await AcpClient.create({ cwd: run.root.workspace, env: fakeGatewayEnv(run.root, run.gateway) });
+    try {
+      await reader.request("initialize", { protocolVersion: 1 }, 50);
+      reader.send({ jsonrpc: "2.0", id: 51, method: "session/load", params: { sessionId: run.sessionId(), cwd: run.root.workspace, mcpServers: [] } });
+      const loaded = await untilResponse(reader, 51, []);
+      expect(loaded.response.error).toBeUndefined();
+      return { prompts: userChunkTexts(loaded.messages), replied: JSON.stringify(loaded.messages).includes("ACP_SENT_AFTER_THE_STOPS") };
+    } finally {
+      await reader.close();
+    }
+  };
+
+  const failedQuestion = {
+    code: -32602,
+    message: "This request crashed fx twice: the question could not be shown or answered. Resume it again to be asked again.",
+  };
+
+  // An editor keeps fx acp running, so the next continueRecovery comes to the same process. After
+  // an error reply, the process sees the request as a fresh process sees it: the turn the question
+  // left ends as closed, as when the client leaves while asked, and the question comes back.
+  test(
+    "ACP: after two kills, an error reply to the crash question keeps the request in the same process, and continueRecovery on the same connection asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let erring = true;
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          if (!erring) return { action: "accept", content: { choice: "Retry" } };
+          client!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        const first = await untilResponse(client, 12, asked);
+        expect(first.response.error).toEqual(failedQuestion);
+        const endAfterError = newestTurnEnd(run);
+
+        erring = false;
+        continueRecovery(client, run, 13);
+        const second = await untilResponse(client, 13, asked);
+        expect(second.response.error).toBeUndefined();
+        expect(second.response.result.stopReason).toBe("end_turn");
+        expect(asked).toHaveLength(2);
+        crashQuestion(asked[1]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+        expect(endAfterError).toBe("closed");
+        await client.close();
+        client = null;
+        expect(await replayInNewProcess(run)).toEqual({ prompts: ["ACP request killed twice"], replied: true });
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP: after two kills and an error reply to the crash question, a new session/load in the same process, then continueRecovery, asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let erring = true;
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          if (!erring) return { action: "accept", content: { choice: "Retry" } };
+          client!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        expect((await untilResponse(client, 12, asked)).response.error).toEqual(failedQuestion);
+
+        erring = false;
+        const loaded = await client.request("session/load", { sessionId: run.sessionId(), cwd: run.root.workspace, mcpServers: [] }, 14) as any;
+        expect(loaded.error).toBeUndefined();
+        continueRecovery(client, run, 15);
+        const later = await untilResponse(client, 15, asked);
+        expect(later.response.error).toBeUndefined();
+        expect(later.response.result.stopReason).toBe("end_turn");
+        expect(asked).toHaveLength(2);
+        crashQuestion(asked[1]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // A failed question is no crash: the request keeps the two deaths it had, so the same question
+  // comes back each time, with the same choices (`tests/tla/recovery/Recovery.tla` CrashLoopAsks).
+  test(
+    "ACP: after two kills, two error replies in a row to the crash question in the same process keep its count and choices, and then Retry sends it",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        let errors = 2;
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push(params);
+          if (errors === 0) return { action: "accept", content: { choice: "Retry" } };
+          errors -= 1;
+          client!.send({ jsonrpc: "2.0", id, error: { code: -32603, message: "the client could not show the form" } });
+          return undefined;
+        } });
+        expect((await untilResponse(client, 12, asked)).response.error).toEqual(failedQuestion);
+        expect(newestRecord(run)).toEqual({ phase: 3, need: 6, deaths: 2 });
+        continueRecovery(client, run, 13);
+        expect((await untilResponse(client, 13, asked)).response.error).toEqual(failedQuestion);
+        expect(newestRecord(run)).toEqual({ phase: 3, need: 6, deaths: 2 });
+
+        continueRecovery(client, run, 14);
+        const last = await untilResponse(client, 14, asked);
+        expect(last.response.error).toBeUndefined();
+        expect(last.response.result.stopReason).toBe("end_turn");
+        expect(asked).toHaveLength(3);
+        for (const question of asked) crashQuestion(question);
+        expect(asked[1]).toEqual(asked[0]);
+        expect(asked[2]).toEqual(asked[0]);
+        expect(run.gateway.requests).toHaveLength(3);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // An answer stays final in the same process too: an answer outside the form and a cancel while
+  // asked end the request for good (`tests/tla/recovery/Resume.tla` CancelNeverResumes).
+  test(
+    "ACP: after two kills, an answer outside Retry and Cancel or session/cancel while asked ends the request for good in the same process too",
+    async () => {
+      for (const ending of ["Banana", "session/cancel"] as const) {
+        const run = await stopWhileSending("SIGKILL", 2);
+        let client: AcpClient | null = null;
+        try {
+          await killedTwice(run);
+          const asked: any[] = [];
+          client = await run.resume(12, { form: true, answer: (params) => {
+            asked.push(params);
+            return ending === "Banana" ? { action: "accept", content: { choice: "Banana" } } : undefined;
+          } });
+          const messages: any[] = [];
+          if (ending === "session/cancel") {
+            await untilAsked(client, asked, messages);
+            client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: run.sessionId() } });
+          }
+          const first = await untilResponse(client, 12, asked, messages);
+          expect(first.response.result.stopReason).toBe("cancelled");
+          expect(newestTurnEnd(run)).toBe("cancel");
+
+          continueRecovery(client, run, 13);
+          const later = await untilResponse(client, 13, asked);
+          expect(later.response.error).toEqual({ code: -32602, message: "No interrupted turn to resume" });
+          expect(asked).toHaveLength(1);
+          expect(run.gateway.requests).toHaveLength(2);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          run.gateway.stop();
+          rmSync(run.root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 8,
+  );
+
+  // A client that takes no questions is refused before the agent loop runs, so no turn opens and
+  // nothing is left to end: the same connection is refused the same way again.
+  test(
+    "ACP: after two kills, a client that takes no questions is refused again on the same connection, and no turn opens",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const turnsStarted = () => logLinesWithCopies(run.root.home, run.sessionId()).filter((line) => line.kind === "turn_started").length;
+        const started = turnsStarted();
+        client = await run.resume(12);
+        const refused = "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.";
+        expect((await untilResponse(client, 12, [])).response.error).toEqual({ code: -32602, message: refused });
+        continueRecovery(client, run, 13);
+        expect((await untilResponse(client, 13, [])).response.error).toEqual({ code: -32602, message: refused });
+        expect(turnsStarted()).toBe(started);
+        expect(run.gateway.requests).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "ACP: after two kills, a client that takes no questions gets -32602 at once, and a later client that does is asked and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        client = await run.resume(12);
+        const { response } = await untilResponse(client, 12, []);
+        expect(response.error.code).toBe(-32602);
+        expect(response.error.message).toBe("This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.");
+        expect(run.gateway.requests).toHaveLength(2);
+        await client.close();
+
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Retry" } };
+        } });
+        const later = await untilResponse(client, 12, questions);
+        expect(later.response.result.stopReason).toBe("end_turn");
+        expect(questions).toHaveLength(1);
+        expect(run.gateway.requests).toHaveLength(3);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // A client that leaves while asked answers nothing: fx closes the request as SIGTERM's close
+  // does, so the session keeps it with its question (`tests/tla/recovery/Recovery.tla` Unanswered).
+  test(
+    "ACP: after two kills, a client that leaves while asked keeps the request, and a later continueRecovery asks again and can Retry",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          asked.push(params);
+          return undefined;
+        } });
+        const deadline = Date.now() + TIMEOUT;
+        while (asked.length === 0 && Date.now() < deadline) {
+          try {
+            await client.readLine(100);
+          } catch {}
+        }
+        expect(asked).toHaveLength(1);
+        const exited = client.waitForExit();
+        client.endStdin();
+        await exited;
+        expect(run.gateway.requests).toHaveLength(2);
+
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Retry" } };
+        } });
+        const { response } = await untilResponse(client, 12, questions);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("end_turn");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expect(run.gateway.requests).toHaveLength(3);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // `session/cancel` while the crash question is open is the person's Esc: the prompt ends
+  // cancelled, and fx withdraws its open `elicitation/create` with `$/cancel_request`, as it does
+  // for an MCP server's question ("session/cancel withdraws a pending MCP elicitation ...").
+  test(
+    "ACP: after two kills, session/cancel while the crash question is open ends the prompt cancelled and withdraws the question",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: { params: any; id: number }[] = [];
+        client = await run.resume(12, { form: true, answer: (params, id) => {
+          asked.push({ params, id });
+          return undefined;
+        } });
+        const messages: any[] = [];
+        await untilAsked(client, asked, messages);
+        crashQuestion(asked[0]!.params);
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: run.sessionId() } });
+        const { response } = await untilResponse(client, 12, [], messages);
+        expect(response.result.stopReason).toBe("cancelled");
+        const withdrawn = messages.filter((message) => message.method === "$/cancel_request");
+        expect(withdrawn.map((message) => message.params.requestId)).toEqual([asked[0]!.id]);
+        expectKeylessStatus(messages);
+        expect(run.gateway.requests).toHaveLength(2);
+        await client.close();
+
+        // As Esc at the TUI's crash question, the cancel ends the request for good: the prompt
+        // stays in the session, and nothing is left to resume.
+        client = await run.resume(13, { form: true, answer: () => ({ action: "accept", content: { choice: "Retry" } }) });
+        const later = await untilResponse(client, 13, []);
+        expect(later.response.error).toEqual({ code: -32602, message: "No interrupted turn to resume" });
+        expect(savedText(run.root.home, run.sessionId())).toContain("ACP request killed twice");
+        expect(run.gateway.requests).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  // A client that lists `sh.fx/keepTurnOnDisconnect` keeps a running turn when it leaves, but fx
+  // never waits on a gone client's answer (src/protocol/spec/sh-fx.md, "Keeping turns after a
+  // disconnect"). So the crash question goes unanswered, fx exits, and the request is kept with its
+  // question for the next continueRecovery.
+  test(
+    "ACP: after two kills, a client that keeps its turn on disconnect and leaves while asked keeps the request, and a later continueRecovery asks again",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        await killedTwice(run);
+        const asked: any[] = [];
+        client = await run.resume(12, { form: true, keep: true, answer: (params) => {
+          asked.push(params);
+          return undefined;
+        } });
+        await untilAsked(client, asked, []);
+        crashQuestion(asked[0]);
+        client.endStdin();
+        expect(await client.waitForExit(TIMEOUT)).toBe(0);
+        expect(client.stderr).toBe("");
+        expect(run.gateway.requests).toHaveLength(2);
+
+        const questions: any[] = [];
+        client = await run.resume(12, { form: true, answer: (params) => {
+          questions.push(params);
+          return { action: "accept", content: { choice: "Retry" } };
+        } });
+        const { response } = await untilResponse(client, 12, questions);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("end_turn");
+        expect(questions).toHaveLength(1);
+        crashQuestion(questions[0]);
+        expect(run.gateway.requests).toHaveLength(3);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-save-fails-");
@@ -8159,6 +8948,64 @@ describe("acp: model-independent", () => {
       }
     },
     LIVE_TIMEOUT,
+  );
+
+  // A root turn's steer waits while a tool call runs (src/protocol/spec/sh-fx.md "Steers"), so
+  // it moves no command to the background, and session/cancel stops the running command as it
+  // stops any tool call: within 10 s, as a stop does in the TUI
+  // (tui-gateway-stream-lifecycle.test.ts, "a parent's stop of a subagent turn stops the command
+  // its steering moved to the background").
+  test(
+    "ACP: a steer leaves a root turn's running command in place, and session/cancel stops that command within 10 s",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-root-steer-stop-");
+      const pidPath = join(root.workspace, "root-command.pid");
+      const tracePath = join(root.root, "trace.log");
+      const steer = "ROOT_STEER_FEEDBACK: check the config while it runs.";
+      let aliveWhenSteered: boolean | null = null;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes("ROOT_STEER_FEEDBACK")) {
+          aliveWhenSteered = processAlive(Number(readFileSync(pidPath, "utf8").trim()));
+          return finalText("ROOT_STEER_DONE");
+        }
+        return fakeShellRun("rootsteer-shell", `printf %s $$ > ${JSON.stringify(pidPath)}; exec sleep 90`, { yield_time_ms: 60_000, timeout_ms: 600_000 });
+      });
+      let pid = 0;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,worker,tool,shell,acp" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(client, 40, "Run the long command.");
+        await waitForCondition("the command's pid", () => existsSync(pidPath) && readFileSync(pidPath, "utf8").trim() !== "", TIMEOUT);
+        pid = Number(readFileSync(pidPath, "utf8").trim());
+        sendSteeringPrompt(client, 41, steer);
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+        const cancelledAt = Date.now();
+        await waitForCondition("the command's end after the cancel", () => !processAlive(pid), 10_000);
+        expect(Date.now() - cancelledAt).toBeLessThan(10_000);
+
+        const { responses } = await readUntilResponses(client, [40, 41]);
+        expect(responses.get(40)!.result.stopReason).toBe("cancelled");
+        // The steer waited for the command, so it ran as the next turn, after the command ended.
+        expect(responses.get(41)!.result._meta["sh.fx/steeringDelivery"]).toBe("next_turn");
+        expect(aliveWhenSteered).toBe(false);
+        // No command moved to the background, so none needed a steering-detached stop.
+        expect(readFileSync(tracePath, "utf8")).not.toContain("stopping steering-detached command");
+        expect(client.stderr).not.toContain("panic");
+      } finally {
+        await client?.close();
+        if (pid > 0 && processAlive(pid)) process.kill(pid, "SIGKILL");
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
   );
 
   test(
@@ -17916,6 +18763,94 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // A parent's message to a working subagent is steering, as in the TUI
+  // (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop of a subagent
+  // turn stops the command its steering moved to the background"): the
+  // subagent's running command returns to its model with the steering notice
+  // and goes on running in the background.
+  test(
+    "ACP: a parent's message makes its subagent's running command yield",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-steered-yield-");
+      const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL);
+      try {
+        client = await childSteeringClient(root, run.gateway, join(root.root, "trace.log"));
+        const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+        expect(run.state.steeredChildBody).toContain("steering_notice");
+        expect(run.state.steeredChildBody).toContain(CHILD_STEERING_FEEDBACK);
+        expect(run.state.aliveWhenSteered).toBe(true);
+        expect(run.state.childCalls).toBe(2);
+        expect(client.stderr).not.toContain("panic");
+      } finally {
+        await client?.close();
+        run.cleanup();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // As in the TUI (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop
+  // of a subagent turn stops the command its steering moved to the
+  // background"), the parent's stop of the steered turn stops the command,
+  // while the parent's turn still runs.
+  test(
+    "ACP: a parent's stop of a subagent turn stops the command its steering moved to the background",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-steered-stop-");
+      const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL);
+      const tracePath = join(root.root, "trace.log");
+      try {
+        client = await childSteeringClient(root, run.gateway, tracePath);
+        const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+        expect(run.state.steeredChildBody).toContain("steering_notice");
+        expect(run.state.aliveWhenSteered).toBe(true);
+        expect(run.state.stoppedAfterStop).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace.match(/stopping steering-detached command session_id=\S+ turn_id=\d+ reason=turn_cancelled/g) ?? []).toHaveLength(1);
+        expect(client.stderr).not.toContain("panic");
+      } finally {
+        await client?.close();
+        run.cleanup();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A child whose turn after the parent's message ends on its own leaves the
+  // command that message moved to the background running. The TUI's close of
+  // that child ends it within the same bound as a stop, and so does fx acp's.
+  for (const ending of ["finish", "fail"] as const) {
+    test(
+      `ACP: a parent's close of a subagent whose turn ${ending === "finish" ? "finished" : "failed"} after its message stops the command its steering moved to the background`,
+      async () => {
+        const root = createIsolatedRoot(`fx-acp-child-steered-close-${ending}-`);
+        const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL, ending);
+        try {
+          client = await childSteeringClient(root, run.gateway, join(root.root, "trace.log"));
+          const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+          expect(run.state.steeredChildBody).toContain("steering_notice");
+          expect(run.state.aliveWhenSteered).toBe(true);
+          // Measured in the parent's turn, after the close, while fx acp runs.
+          expect(run.state.stoppedAfterStop, childSteeringStopFailure(run.state)).toBe(true);
+          expect(client.stderr).not.toContain("panic");
+        } finally {
+          await client?.close();
+          run.cleanup();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",

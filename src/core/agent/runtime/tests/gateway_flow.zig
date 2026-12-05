@@ -13220,44 +13220,6 @@ test "Codex 401 replay keeps payload and semantic recovery unchanged for the cap
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
-test "a lost session writer stops the turn before the completion's tool calls run" {
-    const alloc = std.testing.allocator;
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &.{toolCall("unsaved-tool", "read_file", "{\"path\":\"a.txt\"}")} },
-        .{ .content = "never requested" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.session_writer_error = error.SessionWriterParked;
-    var fixture = PromptFixture{};
-
-    try std.testing.expectError(error.SessionWriterParked, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_writer_checks);
-    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-}
-
-test "a session writer check that fails for another reason does not stop the turn" {
-    const alloc = std.testing.allocator;
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &.{toolCall("saved-tool", "read_file", "{\"path\":\"a.txt\"}")} },
-        .{ .content = "Done." },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.session_writer_error = error.AccessDenied;
-    var fixture = PromptFixture{};
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
-    try std.testing.expectEqual(@as(usize, 2), hooks.session_writer_checks);
-    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-}
-
 test "Codex 401 account change makes no second provider request" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

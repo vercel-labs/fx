@@ -19,6 +19,8 @@
 #   filter-asks-early   the first blocked reply asks, with no resend       FilterBounded
 #   cannot-ask-resends  fx ask resends a request that needs the user       CannotAskEnds
 #   asking-host-resends the TUI resends without the user's answer          AskingHostWaits
+#   unanswered-drops    fx acp drops a request whose crash question nobody
+#                       can answer                                         AskingHostWaits
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
@@ -54,6 +56,8 @@
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
 #   fail-open           a turn that failed for good left open              CancelNeverResumes
+#   unanswered-open     fx acp left the turn of an unanswered question     KeptAfterFailedQuestion
+#                       open, so the same process cannot resume it
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel, with
@@ -126,6 +130,7 @@ Recovery recovery-mutation-filter-unbounded FilterBounded
 Recovery recovery-mutation-filter-asks-early FilterBounded
 Recovery recovery-mutation-cannot-ask-resends CannotAskEnds
 Recovery recovery-mutation-asking-host-resends AskingHostWaits
+Recovery recovery-mutation-unanswered-drops AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
@@ -155,6 +160,7 @@ Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopAsks
 Resume resume-mutation-fail-open CancelNeverResumes
+Resume resume-mutation-unanswered-open KeptAfterFailedQuestion
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting

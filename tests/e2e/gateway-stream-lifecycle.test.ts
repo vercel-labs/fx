@@ -37,6 +37,7 @@ import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, childSteeringStopFailure, startChildSteeringGateway } from "./child-steering";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -18785,3 +18786,82 @@ test("symlink retarget mid-step explains why read_file did not run and lets the 
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 20_000);
+
+async function runAskChildSteering(root: FixtureRoot, gateway: GatewayFixture, tracePath: string) {
+  return runFx(["ask", "--json", "--full-access", CHILD_STEERING_PROMPT], {
+    cwd: root.workspace,
+    env: { ...fixtureEnv(root, gateway, tracePath), FX_SOUND: "0", FX_TRACE_SCOPES: "agent,worker,tool,subagent,shell" },
+    timeoutMs: 60_000,
+  });
+}
+
+// A parent's message to a working subagent is steering, as in the TUI
+// (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop of a subagent turn
+// stops the command its steering moved to the background"): the subagent's
+// running command returns to its model with the steering notice and goes on
+// running in the background.
+test("fx ask: a parent's message makes its subagent's running command yield", async () => {
+  const root = createFixtureRoot("ask-child-steered-yield");
+  const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), MODEL);
+  try {
+    const result = await runAskChildSteering(root, run.gateway, join(root.root, "trace.log"));
+    expect(result.stderr).not.toContain("panic");
+    expect(result.code).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain(CHILD_STEERING_DONE);
+    expect(run.state.steeredChildBody).toContain("steering_notice");
+    expect(run.state.steeredChildBody).toContain(CHILD_STEERING_FEEDBACK);
+    expect(run.state.aliveWhenSteered).toBe(true);
+    expect(run.state.childCalls).toBe(2);
+  } finally {
+    run.cleanup();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+// As in the TUI (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop of
+// a subagent turn stops the command its steering moved to the background"),
+// the parent's stop of the steered turn stops the command, while fx ask still
+// runs.
+test("fx ask: a parent's stop of a subagent turn stops the command its steering moved to the background", async () => {
+  const root = createFixtureRoot("ask-child-steered-stop");
+  const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), MODEL);
+  const tracePath = join(root.root, "trace.log");
+  try {
+    const result = await runAskChildSteering(root, run.gateway, tracePath);
+    expect(result.stderr).not.toContain("panic");
+    expect(result.code).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain(CHILD_STEERING_DONE);
+    expect(run.state.steeredChildBody).toContain("steering_notice");
+    expect(run.state.aliveWhenSteered).toBe(true);
+    expect(run.state.stoppedAfterStop).toBe(true);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace.match(/stopping steering-detached command session_id=\S+ turn_id=\d+ reason=turn_cancelled/g) ?? []).toHaveLength(1);
+  } finally {
+    run.cleanup();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);
+
+// A child whose turn after the parent's message ends on its own leaves the
+// command that message moved to the background running. The TUI's close of
+// that child ends it within the same bound as a stop, and so does fx ask's,
+// before fx ask exits.
+for (const ending of ["finish", "fail"] as const) {
+  test(`fx ask: a parent's close of a subagent whose turn ${ending === "finish" ? "finished" : "failed"} after its message stops the command its steering moved to the background`, async () => {
+    const root = createFixtureRoot(`ask-child-steered-close-${ending}`);
+    const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), MODEL, ending);
+    try {
+      const result = await runAskChildSteering(root, run.gateway, join(root.root, "trace.log"));
+      expect(result.stderr).not.toContain("panic");
+      expect(result.code).toBe(0);
+      expect(parseAskJson(result.stdout).output).toContain(CHILD_STEERING_DONE);
+      expect(run.state.steeredChildBody).toContain("steering_notice");
+      expect(run.state.aliveWhenSteered).toBe(true);
+      // Measured in the parent's turn, after the close, while fx ask runs.
+      expect(run.state.stoppedAfterStop, childSteeringStopFailure(run.state)).toBe(true);
+    } finally {
+      run.cleanup();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+}

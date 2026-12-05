@@ -451,7 +451,7 @@ pub const ActiveSessionState = struct {
     /// The saved session; null on the wasm host, which keeps `wasm_state`.
     v2: ?*session_adapter.Session = null,
     /// The home of the session store while workspace captures are on, set
-    /// as each prompt starts; null when they are off (D98).
+    /// when the session opens; null when they are off (D98).
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
@@ -2077,6 +2077,12 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
+    session.capture_home = if (!session.workspace_capture)
+        null
+    else if (sessionsStore(state.host)) |store|
+        store.home
+    else
+        null;
     session.web_search_runtime = web_search_runtime.Runtime.init(.{ .provider = state.host.cfg.provider_set.gateway.fx_search });
     if (binding) |staged| {
         session.own_workspace = .{};
@@ -3053,6 +3059,8 @@ fn enableSubagentHostV2(active: *ActiveSessionState, v2: *session_adapter.Sessio
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     active.subagent_host.?.authority_resolver.toolbox_behind = &active.toolbox_behind;
     active.subagent_host.?.report_sink = .{ .context = active, .post_fn = postAcpReport };
+    // A close stops what its child's ended turns left in the background, as the TUI's close does.
+    active.subagent_host.?.detached_command_stop = .{ .context = active, .stop_fn = prompt_handler.stopClosedChildCommands };
     active.subagent_v2_children = children;
     // What a restart left owed reaches the session as its next turns.
     active.subagent_host.?.resumeReports(v2);
@@ -14502,6 +14510,34 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqualSlices(u64, &.{joined}, pending.ids);
+}
+
+test "a session opens with its store's home as its capture home while workspace captures are on, and with none while they are off" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.store = try session_adapter.Store.open(alloc, home);
+    for ([_]bool{ true, false }) |captures| {
+        var state = ServerState{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
+            .connection_id = 1,
+        };
+        defer state.deinit();
+        state.workspace_capture = captures;
+        const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-capture", null), null);
+        if (captures) {
+            try std.testing.expectEqualStrings(test_host.store.?.home, session.capture_home orelse return error.TestExpectedCaptureHome);
+        } else {
+            try std.testing.expect(session.capture_home == null);
+        }
+    }
 }
 
 /// A saved v2 session with one committed turn and an open one, for the lock tests below.

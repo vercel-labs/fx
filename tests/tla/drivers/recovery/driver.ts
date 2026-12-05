@@ -3,7 +3,8 @@
 //
 // TLC writes the model's state graph. The driver walks to every edge of the
 // graph along a shortest path, so every model transition is checked at least
-// once, and then follows seeded random paths. Each model step becomes
+// once, then walks on past each crash question nobody answered (Unanswered),
+// and then follows seeded random paths. Each model step becomes
 // operations on lab.zig, which runs the real module and plays fx's part
 // around it. After every step the module's state, its plan, the status it
 // shows, and the saved record must match the model's next state. Steps that
@@ -94,10 +95,10 @@ function buildLab(moduleSource: string, out: string, name: string): string {
   return bin;
 }
 
-async function loadGraph(out: string): Promise<Graph> {
-  const dir = join(out, "graph");
+async function loadGraph(out: string, bug = "none"): Promise<Graph> {
+  const dir = join(out, bug === "none" ? "graph" : `graph-${bug}`);
   const cfg = ["INIT Init", "NEXT Next", "CONSTANTS", `    MaxFaults = ${options.faults}`,
-    "    Ladder = 3", `    Bug = "none"`, ""].join("\n");
+    "    Ladder = 3", `    Bug = "${bug}"`, ""].join("\n");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), cfg);
   const run = await runTlc(dir, "Recovery", "Driver.cfg", ["Recovery.tla"], join(TLA_ROOT, "recovery"),
@@ -128,9 +129,13 @@ async function loadGraph(out: string): Promise<Graph> {
     if (/style\s*=\s*filled/.test(rest!)) inits.push(id!);
   }
   if (inits.length !== 3) fail(2, `the graph has ${inits.length} initial states, not one for each kind of host`);
-  console.log(`graph: ${states.size} states, ${run.durationMs} ms`);
+  console.log(`graph${bug === "none" ? "" : ` with ${bug}`}: ${states.size} states, ${run.durationMs} ms`);
   return { states, next, inits };
 }
+
+// The self-check's fx that ends an unanswered crash question as a cancel
+// does, as the model's planted defect unanswered_drops does.
+let dropsUnanswered = false;
 
 // The operations one model step becomes. `Respond` answers as the world
 // stands, in the model's order: no network, then trouble only the user can
@@ -160,6 +165,9 @@ function opsFor(label: string, s: Model): Op[] {
     case "TimerFires": return [{ op: "wait" }];
     case "Crash": return [{ op: "exit" }];
     case "Close": return [{ op: "event", name: "closing" }, { op: "exit" }];
+    // fx acp's question had nobody to answer: fx closes the request as a close does.
+    case "Unanswered":
+      return dropsUnanswered ? [{ op: "event", name: "user_cancel" }] : [{ op: "event", name: "closing" }, { op: "exit" }];
     case "Relaunch": return [{ op: "start", resume: true }];
     case "Yield": return [{ op: "event", name: "closing" }, { op: "exit" }];
     case "Continue": return [{ op: "start", resume: true, continues: true }];
@@ -240,6 +248,31 @@ function edgeWalks(graph: Graph): Walk[] {
       for (const hop of hops) steps.push({ ...hop, ops: opsFor(hop.label, graph.states.get(hop.from)!) });
       walks.push({ steps });
     }
+  }
+  return walks;
+}
+
+// What follows an unanswered crash question, in order: the next start asks it
+// again (Relaunch, or Continue after a yield), nobody answers again while the
+// faults allow it, the start after that asks again, and the user's Retry
+// sends. An edge walk stops at the Unanswered edge, so these walks take that
+// edge on purpose and go on past it (`tests/tla/recovery/Recovery.tla`
+// Unanswered).
+const afterUnanswered = [["Relaunch", "Continue"], ["Unanswered"], ["Relaunch", "Continue"], ["UserActs"]];
+
+function unansweredWalks(graph: Graph): Walk[] {
+  const walks: Walk[] = [];
+  for (const walk of edgeWalks(graph)) {
+    const last = walk.steps[walk.steps.length - 1]!;
+    if (last.label !== "Unanswered") continue;
+    let at = last.to;
+    for (const labels of afterUnanswered) {
+      const edge = (graph.next.get(at) ?? []).find((candidate) => labels.includes(candidate.label) && candidate.to !== at);
+      if (!edge) continue;
+      walk.steps.push({ label: edge.label, from: at, to: edge.to, ops: opsFor(edge.label, graph.states.get(at)!) });
+      at = edge.to;
+    }
+    walks.push(walk);
   }
   return walks;
 }
@@ -343,8 +376,10 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("blocks in a row", t.filterRun,
         real.streak_kind === "content_filter" ? Math.min(real.streak, FilterResends + 1) : 0);
       // A relaunch that asks first asks about the crash loop, unless the
-      // request was already waiting for the user.
-      if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user" && s.phase !== "need_user") {
+      // request was already waiting for the user. After a crash question
+      // nobody answered, it asks that question again.
+      const afterUnansweredStep = i > 0 && walk.steps[i - 1]!.label === "Unanswered";
+      if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user" && (s.phase !== "need_user" || afterUnansweredStep)) {
         expect("need", "crash_loop", real.need);
       }
     });
@@ -367,10 +402,13 @@ const started = performance.now();
 const module = join(REPO_ROOT, "src", "core", "recovery", "recovery.zig");
 const lab = buildLab(module, out, "recovery_lab");
 const graph = await loadGraph(out);
-const walks = [...edgeWalks(graph), ...randomWalks(graph, options.seed)];
+const unanswered = unansweredWalks(graph);
+if (unanswered.length === 0) fail(2, "the graph has no Unanswered step to walk past");
+const walks = [...edgeWalks(graph), ...unanswered, ...randomWalks(graph, options.seed)];
 const results = runLab(lab, walks, out, "recovery_lab");
 const outcome = check(walks, graph, results, false);
 let ok = report("module", walks, outcome);
+console.log(`walks past an unanswered crash question: ${unanswered.length}, ${unanswered.reduce((sum, walk) => sum + walk.steps.length, 0)} steps`);
 const coverage = [...outcome.seen.entries()].sort((a, b) => b[1] - a[1]).map(([label, count]) => `${label} ${count}`).join(", ");
 console.log(`steps per action: ${coverage}`);
 
@@ -464,7 +502,19 @@ if (options.selfCheck) {
   // A tampered expectation: the mapping reads waiting as working.
   const tamperCaught = check(walks, graph, results, true).mismatches.length > 0;
   console.log(`self-check: tampered expectation ${tamperCaught ? "rejected" : "NOT rejected"}`);
-  ok = ok && mutantsCaught && tamperCaught;
+  // The model's planted defect unanswered_drops, both ways: the model with
+  // it against fx, and an fx that has it against the model.
+  const dropsGraph = await loadGraph(out, "unanswered_drops");
+  const dropsWalks = unansweredWalks(dropsGraph);
+  const dropsModelCaught = dropsWalks.length > 0 &&
+    check(dropsWalks, dropsGraph, runLab(lab, dropsWalks, out, "recovery_lab_drops_model"), false).mismatches.length > 0;
+  console.log(`self-check: model that ends an unanswered crash question as a cancel ${dropsModelCaught ? "rejected" : "NOT rejected"}`);
+  dropsUnanswered = true;
+  const droppingWalks = unansweredWalks(graph);
+  dropsUnanswered = false;
+  const dropsFxCaught = check(droppingWalks, graph, runLab(lab, droppingWalks, out, "recovery_lab_drops_fx"), false).mismatches.length > 0;
+  console.log(`self-check: fx that ends an unanswered crash question as a cancel ${dropsFxCaught ? "rejected" : "NOT rejected"}`);
+  ok = ok && mutantsCaught && tamperCaught && dropsModelCaught && dropsFxCaught;
 }
 
 console.log(`${ok ? "ok" : "FAIL"} in ${Math.round(performance.now() - started)} ms; output in ${out}`);
