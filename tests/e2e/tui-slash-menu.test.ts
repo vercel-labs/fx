@@ -3228,10 +3228,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let pane = await session.waitForText("/help", 5_000);
+      // Typing "/help" shows it in the composer and the command menu first,
+      // so wait for the catalog that Enter opens, and for it to close.
+      let pane = await session.waitForPane((value) => value.includes("tab category") && value.includes("/help"), 5_000);
       expect(pane).toContain("/help");
       expect(pane).not.toContain("● /help");
       await session.sendKeys("Escape");
+      await session.waitForPane((value) => !value.includes("tab category"), 5_000);
 
       await session.resizeWindow(60, 7, 500);
       await session.sendText("/settings");

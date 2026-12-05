@@ -81,10 +81,10 @@ class NoReach:
 class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`, and none declares a container-level variable, mutable
-    global state, when `globals` is set: above each file's first top-level
-    test when `until_test` is set, and in its code only, outside comments and
-    strings, when `code_only` is set. The files and folders `allowed`, each
-    of which must be in the tree, may hold them."""
+    global state, when `globals` is set: before each file's first top-level
+    test, on its line too, when `until_test` is set, and in its code only,
+    outside comments and strings, when `code_only` is set. The files and
+    folders `allowed`, each of which must be in the tree, may hold them."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
@@ -126,6 +126,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
             ("src/ui", "src/main.zig"),
             "An agent reaches no screen through the files it imports:",
         ),
+    ),
+    "child-env": (
+        FrontDoor("src/core/child_env", "child_env.zig", "Only src/core/child_env/child_env.zig may be imported from outside the child_env module:"),
+        OwnImports("src/core/child_env", "The child_env module may import only std and its own files:"),
     ),
     "compactor": (
         FrontDoor("src/core/compactor", "compactor.zig", "Only src/core/compactor/compactor.zig may be imported from outside the compactor:"),
@@ -469,13 +473,18 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     tree.load(sources, code=rule.code_only)
     for source in sources:
         facts = tree.facts_of(source, code=rule.code_only)
-        lines = tree.text(source).split("\n")
-        # The code view keeps every line break, so its lines are the file's.
-        searched = facts.code.split("\n") if rule.code_only and facts.code is not None else lines
-        end = facts.tests[0][0] - 1 if rule.until_test and facts.tests else len(lines)
-        hits = {number for number, line in enumerate(searched[:end], start=1) if any(pattern.search(line) for pattern in patterns)}
+        text = tree.text(source)
+        lines = text.split("\n")
+        # The code view keeps every byte in its place, so its bytes and lines
+        # are the file's.
+        searched = (facts.code if rule.code_only and facts.code is not None else text).encode("utf-8", "surrogateescape")
+        # Above the tests is every byte before the first top-level test, so
+        # code on its line before it counts too.
+        end = facts.tests_start if rule.until_test and facts.tests_start is not None else len(searched)
+        above = searched[:end].decode("utf-8", "surrogateescape").split("\n")
+        hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
-            hits |= {number for number in facts.globals if number <= end}
+            hits |= {line for line, start in facts.globals if start < end}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
 

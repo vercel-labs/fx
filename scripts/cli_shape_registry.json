@@ -535,6 +535,7 @@
     }
   },
   "not_env": {
+    "FX_AGENT": "Set for a subagent's commands and terminals; fx never reads it",
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Ultra plan sessions, not an env var",
@@ -545,7 +546,7 @@
     "FX_OAUTH_SESSION_V1": "Keychain service name for the fx OAuth session, not an env var",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
     "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
-    "FX_SESSION_ID": "Set for each hook process; fx never reads it",
+    "FX_SESSION_ID": "Set for agent commands, terminals, and hook processes; fx never reads it",
     "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var"
   },
   "external_env": [

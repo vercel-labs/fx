@@ -685,7 +685,8 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             try c.out.writeAll(preview_text);
         } else {
             // A closed stderr loses only the preview: the install still runs, unless the terminal
-            // hung up, and the check below stops the command then (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+            // hung up, and the check below stops the command then (`tests/e2e/mods.test.ts` "fx mod on a terminal
+            // that hung up before the command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
             c.err.writeAll(preview_text) catch {};
             // Flush now, so a terminal shows the preview before the buffered result line.
             c.err.flush() catch {};
@@ -770,6 +771,8 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     var any_failed = false;
     var any_changed = false;
     for (listing.mods) |item| {
+        // Only a write finds a hang-up, and a batch result is written after its mod. So check before the next mod changes anything.
+        if (c.errHungUp()) return error.TerminalHungUp;
         switch (try runSingleUpdate(c, arena, root, item.name, yes, true)) {
             .ok, .shell_pending => {},
             .changed => any_changed = true,
@@ -811,7 +814,8 @@ noinline fn runSingleUpdate(
                         try writeUpdatePreview(c.out, preview_text, diff);
                     } else {
                         // A closed stderr loses only the preview: the update still runs, unless the terminal
-                        // hung up, and the check below stops the command then (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+                        // hung up, and the check below stops the command then (`tests/e2e/mods.test.ts` "fx mod on a terminal
+                        // that hung up before the command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
                         writeUpdatePreview(c.err, preview_text, diff) catch {};
                         // Flush now, so a terminal shows the preview before the buffered result line.
                         c.err.flush() catch {};

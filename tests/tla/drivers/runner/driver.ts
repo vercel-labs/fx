@@ -483,6 +483,7 @@ function setupCfg(s: SetupObs): string {
     "CONSTANTS",
     `    Calls = {${calls.map(str).join(", ")}}`,
     `    SubCalls = {${subs.map(str).join(", ")}}`,
+    `    GetFailureCalls = {}`,
     `    Repos = {${repos.map(str).join(", ")}}`,
     `    Requests = ${set(calls.map((c) => s.calls[c]!.req))}`,
     `    RuleChoices = ${set(calls.map((c) => s.calls[c]!.rule))}`,

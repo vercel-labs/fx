@@ -159,6 +159,7 @@ test {
     _ = @import("core/auth/sign_in_trace.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
@@ -429,6 +430,7 @@ test {
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/journal.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
+    _ = @import("core/runner/vercel/setup_retry.zig");
     _ = @import("core/runner/vercel/stream.zig");
     _ = @import("core/runner/vercel/sync.zig");
     _ = @import("core/runner/vercel/transport.zig");

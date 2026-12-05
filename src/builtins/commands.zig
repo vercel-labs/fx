@@ -239,7 +239,7 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
 /// `--global` names ~/.fx/mcp.json, the default, and `--project` the
 /// project's .mcp.json.
 pub const mcp_scope_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--global", .description = "Use ~/.fx/mcp.json, the default" },
+    .{ .flag = "--global", .description = "Use mcp.json in the fx profile (~/.fx, or $FX_HOME), the default" },
     .{ .flag = "--profile", .description = "", .replacement = "use --global" },
     .{ .flag = "--project", .description = "Use the project's .mcp.json" },
 };

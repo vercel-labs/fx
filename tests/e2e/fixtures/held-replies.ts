@@ -1,5 +1,6 @@
-// Replies a fake model server holds, which its stop ends. Shared by the fake
-// gateway in tmux-helpers.ts and the custom provider fixture.
+// Replies a test server holds, which its stop ends. Used by the fake gateway in
+// tmux-helpers.ts, the custom provider fixture, and the tests and drivers that
+// run their own Bun.serve with a reply that waits on the test.
 
 /** `reply`, or a fresh 503 if `endPending(pending)` runs first. */
 export function untilStopped(pending: Set<() => void>, reply: Promise<Response>, why: string): Promise<Response> {

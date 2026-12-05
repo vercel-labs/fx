@@ -221,13 +221,14 @@ test "processQueuedPrompt projects lifecycle session identity to the provider" {
     );
 }
 
-/// Runs one fake Claude turn with a cache warmer attached. The caller
-/// destroys the warmer.
+/// Runs one fake Claude turn with a cache warmer attached, as a subagent of
+/// `parent_session_id` when it is set. The caller destroys the warmer.
 fn runWarmedTurn(
     gateway: *FakeGateway,
     hooks: *FakeAgentRuntimeDeps,
     config: runtime_config.Config,
     job: worker_runtime.QueuedPrompt,
+    parent_session_id: ?[]const u8,
 ) !*cache_warmer.Warmer {
     const warmer = try cache_warmer.Warmer.create();
     errdefer warmer.destroy();
@@ -238,6 +239,10 @@ fn runWarmedTurn(
         config.workspace_root,
     );
     lifecycle.scope.session_id = "session-warm";
+    if (parent_session_id) |parent| {
+        lifecycle.scope.kind = .subagent;
+        lifecycle.parent_session_id = parent;
+    }
     try test_support.runFakePromptWithLifecycle(gateway, hooks, config, job, lifecycle);
     return warmer;
 }
@@ -250,7 +255,7 @@ test "a completed Claude request arms cache warming with exactly its body" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job());
+    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), fixture.job(), null);
     defer warmer.destroy();
 
     try std.testing.expect(warmer.state.armed);
@@ -288,28 +293,48 @@ test "the next request disarms cache warming and saves the usage of its pings" {
     try std.testing.expectEqual(@as(?types.Usage, null), warmer.takeUsage());
 }
 
-test "requests from other models and from subagents are not kept warm" {
+test "requests from other models are not kept warm" {
     const alloc = std.testing.allocator;
-    inline for (.{ "openai/gpt-6.1-sol", "subagent" }) |case| {
-        const completions = [_]FakeCompletion{.{ .content = "ok" }};
-        var gateway = FakeGateway.init(alloc, &completions);
-        defer gateway.deinit();
-        var hooks = FakeAgentRuntimeDeps.init(alloc);
-        defer hooks.deinit();
-        var fixture = PromptFixture{};
-        var config = fixture.config();
-        var job = fixture.job();
-        if (comptime std.mem.eql(u8, case, "subagent")) {
-            config.origin = .subagent;
-        } else {
-            job.model = @constCast(case);
-        }
-        const warmer = try runWarmedTurn(&gateway, &hooks, config, job);
-        defer warmer.destroy();
-        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-        try std.testing.expect(!warmer.state.armed);
-        try std.testing.expect(warmer.task == null);
-    }
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("openai/gpt-6.1-sol");
+    const warmer = try runWarmedTurn(&gateway, &hooks, fixture.config(), job, null);
+    defer warmer.destroy();
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expect(!warmer.state.armed);
+    try std.testing.expect(warmer.task == null);
+}
+
+// A subagent the parent sends work to often waits minutes for its next
+// message; re-writing its cache then costs as much as the parent's. Its own
+// session's warmer keeps it warm, and the pings name the subagent and its
+// parent.
+test "a subagent's request is kept warm by its own session's warmer" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.origin = .subagent;
+    const warmer = try runWarmedTurn(&gateway, &hooks, config, fixture.job(), "session-parent");
+    defer warmer.destroy();
+
+    try std.testing.expect(warmer.state.armed);
+    const armed = warmer.armed.?;
+    const expected = (try cache_warmer.pingBody(alloc, gateway.request_bodies.items[0])).?;
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, armed.ping_body);
+    try std.testing.expectEqualStrings("session-warm", armed.session_id.?);
+    try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, armed.trace_kind);
+    try std.testing.expectEqualStrings("session-parent", armed.parent_session_id.?);
 }
 
 test "terminal assistant completion continues with steering admitted during the response" {
@@ -5382,6 +5407,49 @@ test "steering that joins after a compaction goes out as its own first try, not 
     try std.testing.expectEqual(@as(?u32, null), steered_call.recovered_on_try);
 }
 
+test "the save before a compaction keeps the text a cut-off attempt wrote" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const partial = [_][]const u8{"PARTIAL_BEFORE_DROP"};
+    // The first attempt writes part of its reply and loses its connection,
+    // and its resend is refused for its size, so the step compacts.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "DONE_AFTER_COMPACTION" },
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // A crash during the compaction resumes from that save, so it keeps the
+    // text the screen showed.
+    var compaction_saves: usize = 0;
+    for (hooks.recovery_checkpoints.items) |checkpoint| {
+        if (checkpoint.cause != .compaction_prepared) continue;
+        compaction_saves += 1;
+        try std.testing.expectEqualStrings("PARTIAL_BEFORE_DROP", checkpoint.assistant_source);
+    }
+    try std.testing.expect(compaction_saves > 0);
+}
+
 test "steering at the next attempt drops the resend that a cut-off tool start asked for" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5847,6 +5915,68 @@ test "steering that stops a reply on the wire joins its step, so a one-step turn
 
     try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_MID_REPLY");
     try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_REPLY", "STEER_MID_REPLY" });
+}
+
+test "two steers that each stop a reply on the wire both join its step, so a one-step turn answers them" {
+    const alloc = std.testing.allocator;
+    const first = [_][]const u8{"STEER_ONE"};
+    const second = [_][]const u8{"STEER_TWO"};
+    // Each of the first two replies streams a start, then steering stops it.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"PARTIAL_ONE"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        .{ .chunks = &.{"PARTIAL_TWO"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &first;
+    hooks.second_immediate_steering_messages = &second;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 3, "STEER_TWO");
+    try expectBodyContainsInOrder(&gateway, 2, &.{ "PARTIAL_ONE", "STEER_ONE", "PARTIAL_TWO", "STEER_TWO" });
+}
+
+test "steering that comes after a reply the step kept starts the next step" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_REPLY"};
+    // The reply completes, and steering sets the cancel after it.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 2;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "FIRST_REPLY_DONE", "STEER_AFTER_REPLY" });
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The step spent its reply, so the steering is the second step.
+    try std.testing.expectEqual(@as(usize, 2), steps.starts);
+    try std.testing.expectEqual(@as(usize, 2), steps.ends);
+    try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
 /// A host's instrumentation that sets the cancel as the first step starts,

@@ -1185,6 +1185,38 @@ test "team from user defaultTeamId resolves when CLI config is absent" {
     try testing.expectEqualStrings("GET /v2/teams/team_def HTTP/1.1", env.server.line(1));
 }
 
+const status_503: test_server.Reply = .{ .status = "503 Service Unavailable", .body = "{}" };
+
+test "a user check answered 503 once is sent again, and setup goes on and gets ready" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const env = try TestEnv.create(alloc, &.{ status_503, user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try expectReady(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    try testing.expectEqualStrings("GET /v2/user HTTP/1.1", env.server.line(0));
+    try testing.expectEqualStrings("GET /v2/user HTTP/1.1", env.server.line(1));
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+}
+
+test "a user check answered 503 twice refuses with the step and the status after two sends" {
+    const alloc = testing.allocator;
+    const env = try TestEnv.create(alloc, &.{status_503}, &.{});
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    switch (try env.run(arena.allocator(), env.repo_a, "session-a", 5)) {
+        .refused => |texts| try testing.expect(std.mem.find(u8, texts.model, e9_prefix ++ "user: HTTP 503") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    env.server.close();
+    try testing.expectEqual(@as(usize, 2), env.server.servedCount());
+    try testing.expectEqual(@as(usize, 0), env.scripted.prompts);
+}
+
 test "team from explicit slug overrides CLI config and defaultTeamId" {
     const alloc = testing.allocator;
     const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};

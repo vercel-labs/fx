@@ -5817,7 +5817,7 @@ test "an empty fuzz document previews as nothing and matches its commit" {
     try fuzzProvisionalPreviews({}, &smith);
 }
 
-/// A saved input as `fuzzProvisionalPreviews` reads it, each value as 8 little-endian bytes: the number of
+/// A saved input as `fuzzProvisionalPreviews` reads it, each value an `int` read (`fuzz_seed.sequence`): the number of
 /// pieces, each piece's index in `fuzz_preview_pieces`, the length of each split (the last one takes the rest),
 /// and the cut. `source`, `splits` and `cut` are what it names, with the last split written out.
 const PreviewSeed = struct { source: []const u8, splits: []const usize, cut: usize, input: []const u8 };
@@ -5846,12 +5846,9 @@ fn previewSeed(comptime pieces: []const []const u8, comptime splits: []const u16
         for (lengths) |len| values = values ++ [_]u64{len};
         if (cut > source.len) @compileError("the cut falls inside the document");
         values = values ++ [_]u64{cut};
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, i| std.mem.writeInt(u64, bytes[i * 8 ..][0..8], value, .little);
-        const input = bytes;
         const text = source[0..source.len].*;
         const split_lengths = lengths[0..lengths.len].*;
-        break :encoded .{ .source = &text, .splits = &split_lengths, .cut = cut, .input = &input };
+        break :encoded .{ .source = &text, .splits = &split_lengths, .cut = cut, .input = @import("fuzz_seed").sequence(values) };
     };
 }
 

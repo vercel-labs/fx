@@ -5,11 +5,13 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 
-from scripts import check_libfx_boundary
+from scripts import check_libfx_boundary, zig_facts
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -314,6 +316,27 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
                 status = check_libfx_boundary.main(["--repo", str(root)])
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:2 imports loopdir/x.zig, which cannot be read", stderr.getvalue())
+
+    def test_a_root_or_an_import_that_is_not_a_regular_file_fails_with_its_name(self) -> None:
+        # The deep review of #4260: a named pipe as an entry point hung the
+        # check, and one as an import, like a folder, was skipped.
+        cases = {
+            "a named pipe as an entry point": ("src/wasm_core_main.zig", os.mkfifo, "libfx boundary check: src/wasm_core_main.zig: is not a regular file"),
+            "a named pipe as an import": ("src/acp/server.zig", os.mkfifo, "libfx boundary check: src/wasm_core_main.zig:1 imports acp/server.zig, which is not a regular file"),
+            "a folder as an import": ("src/acp/server.zig", os.mkdir, "libfx boundary check: src/wasm_core_main.zig:1 imports acp/server.zig, which is not a regular file"),
+        }
+        # Built here, so each run below has only its own time limit.
+        zig_facts.tool()
+        for case, (path, make, message) in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_tree(root, {name: text for name, text in ROOTS.items() if name != path})
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                make(root / path)
+                command = [sys.executable, "-B", "-m", "scripts.check_libfx_boundary", "--repo", str(root)]
+                result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertEqual(message + "\n", result.stderr)
 
     def run_main(self, files: dict[str, str | bytes]) -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as tmp:
