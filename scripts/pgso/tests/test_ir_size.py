@@ -2467,3 +2467,189 @@ class ColdMemopsTests(LlvmCase):
         cold_body = cleaned.split("define void @cold_weak")[1].split("}")[0]
         self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
         self.assertNotIn("call ptr @memcpy(", cold_body)
+
+
+@unittest.skipUnless(AVAILABLE and (LLVM_BIN / "lli").is_file(), "pinned LLVM 22 with libLLVM and lli is not installed")
+class TailMergeStringsTests(LlvmCase):
+    def exit_code(self, bitcode: pathlib.Path) -> int:
+        result = subprocess.run(
+            [str(LLVM_BIN / "lli"), "--force-interpreter", str(bitcode)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual("", result.stderr)
+        return result.returncode
+
+    def test_merges_exact_cstring_suffixes_and_transitive_chains_preserving_nul(self) -> None:
+        ir = (
+            '@s_long = private unnamed_addr constant [12 x i8] c"hello_world\\00", align 1\n'
+            '@s_mid = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_short = private unnamed_addr constant [2 x i8] c"d\\00", align 1\n'
+            '@s_dup1 = private unnamed_addr constant [6 x i8] c"other\\00", align 1\n'
+            '@s_dup2 = private unnamed_addr constant [6 x i8] c"other\\00", align 1\n'
+            "define internal i32 @cstr_sum(ptr %p) {\n"
+            "entry:\n"
+            "  br label %loop\n"
+            "loop:\n"
+            "  %i = phi i64 [ 0, %entry ], [ %next, %body ]\n"
+            "  %acc = phi i32 [ 0, %entry ], [ %acc2, %body ]\n"
+            "  %at = getelementptr inbounds i8, ptr %p, i64 %i\n"
+            "  %b = load i8, ptr %at, align 1\n"
+            "  %done = icmp eq i8 %b, 0\n"
+            "  br i1 %done, label %exit, label %body\n"
+            "body:\n"
+            "  %bz = zext i8 %b to i32\n"
+            "  %acc2 = add i32 %acc, %bz\n"
+            "  %next = add i64 %i, 1\n"
+            "  br label %loop\n"
+            "exit:\n"
+            "  %len = trunc i64 %i to i32\n"
+            "  %out = add i32 %acc, %len\n"
+            "  ret i32 %out\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i32 @cstr_sum(ptr @s_long)\n"
+            "  %b = call i32 @cstr_sum(ptr @s_mid)\n"
+            "  %c = call i32 @cstr_sum(ptr @s_short)\n"
+            "  %d = call i32 @cstr_sum(ptr @s_dup1)\n"
+            "  %e = call i32 @cstr_sum(ptr @s_dup2)\n"
+            "  %t1 = add i32 %a, %b\n"
+            "  %t2 = add i32 %t1, %c\n"
+            "  %t3 = add i32 %t2, %d\n"
+            "  %t4 = add i32 %t3, %e\n"
+            "  %res = and i32 %t4, 255\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("tail_chain", ir)
+        result, output = self.run_pass("tail-merge-strings", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("tail-merge-strings", summary["pass"])
+        self.assertEqual(3, summary["merged_cstrings"], summary)
+        self.assertEqual(14, summary["saved_cstring_bytes"], summary)
+
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("@s_long =", cleaned)
+        self.assertNotIn("@s_mid =", cleaned)
+        self.assertNotIn("@s_short =", cleaned)
+        self.assertIn("getelementptr inbounds (i8, ptr @s_long, i64 6)", cleaned)
+        self.assertIn("getelementptr inbounds (i8, ptr @s_long, i64 10)", cleaned)
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
+    def test_preserves_pointer_identity_alignment_sections_aliases_and_nul_terminators(self) -> None:
+        ir = (
+            '@s_super = private unnamed_addr constant [12 x i8] c"hello_world\\00", align 1\n'
+            '@s_non_nul_super = private unnamed_addr constant [11 x i8] c"hello_world", align 1\n'
+            '@s_sig = internal constant [6 x i8] c"world\\00", align 1\n'
+            '@s_local = internal local_unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_cmp = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_p2i = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_used = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@s_sec = private unnamed_addr constant [6 x i8] c"world\\00", section "__TEXT,__custom", align 1\n'
+            '@s_align = private unnamed_addr constant [6 x i8] c"world\\00", align 4\n'
+            '@s_aliased = private unnamed_addr constant [6 x i8] c"world\\00", align 1\n'
+            '@alias_to_str = internal alias [6 x i8], ptr @s_aliased\n'
+            '@s_nul_only = private unnamed_addr constant [4 x i8] c"xyz\\00", align 1\n'
+            '@s_non_nul_xyz = private unnamed_addr constant [6 x i8] c"abcxyz", align 1\n'
+            '@llvm.used = appending global [1 x ptr] [ptr @s_used], section "llvm.metadata"\n'
+            "define i32 @main() {\n"
+            "  %a = load i8, ptr @s_super, align 1\n"
+            "  %b = load i8, ptr @s_non_nul_super, align 1\n"
+            "  %c = load i8, ptr @s_sig, align 1\n"
+            "  %d = load i8, ptr @s_local, align 1\n"
+            "  %eq = icmp eq ptr @s_cmp, @s_sig\n"
+            "  %iv = ptrtoint ptr @s_p2i to i64\n"
+            "  %e = load i8, ptr @s_used, align 1\n"
+            "  %f = load i8, ptr @s_sec, align 1\n"
+            "  %g = load i8, ptr @s_align, align 4\n"
+            "  %h = load i8, ptr @alias_to_str, align 1\n"
+            "  %j = load i8, ptr @s_nul_only, align 1\n"
+            "  %k = load i8, ptr @s_non_nul_xyz, align 1\n"
+            "  %z0 = zext i1 %eq to i32\n"
+            "  %z1 = trunc i64 %iv to i32\n"
+            "  %s0 = add i8 %a, %b\n"
+            "  %s1 = add i8 %c, %d\n"
+            "  %s2 = add i8 %e, %f\n"
+            "  %s3 = add i8 %g, %h\n"
+            "  %s4 = add i8 %j, %k\n"
+            "  %t0 = add i8 %s0, %s1\n"
+            "  %t1 = add i8 %s2, %s3\n"
+            "  %t2 = add i8 %t0, %t1\n"
+            "  %t3 = add i8 %t2, %s4\n"
+            "  %t4 = zext i8 %t3 to i32\n"
+            "  %r0 = add i32 %t4, %z0\n"
+            "  %r1 = add i32 %r0, %z1\n"
+            "  ret i32 %r1\n"
+            "}\n"
+        )
+        source = self.assemble("tail_guards", ir)
+        result, output = self.run_pass("tail-merge-strings", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["merged_cstrings"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in (
+            "@s_sig =",
+            "@s_local =",
+            "@s_cmp =",
+            "@s_p2i =",
+            "@s_used =",
+            "@s_sec =",
+            "@s_align =",
+            "@s_aliased =",
+            "@s_nul_only =",
+        ):
+            self.assertIn(kept, cleaned)
+
+    def test_merges_non_nul_byte_arrays_and_rewrites_table_initializers(self) -> None:
+        ir = (
+            '@s_cstr = private unnamed_addr constant [12 x i8] c"hello_world\\00", align 1\n'
+            '@s_slice = private unnamed_addr constant [5 x i8] c"world", align 1\n'
+            '@s_bytes_long = private unnamed_addr constant [6 x i8] c"abcxyz", align 1\n'
+            '@s_bytes_short = private unnamed_addr constant [3 x i8] c"xyz", align 1\n'
+            "@tbl = internal constant [2 x { ptr, i64 }] [{ ptr, i64 } { ptr @s_slice, i64 5 }, { ptr, i64 } { ptr @s_bytes_short, i64 3 }], align 8\n"
+            "define internal i32 @slice_sum(ptr %p, i64 %len) {\n"
+            "entry:\n"
+            "  br label %loop\n"
+            "loop:\n"
+            "  %i = phi i64 [ 0, %entry ], [ %next, %body ]\n"
+            "  %acc = phi i32 [ 0, %entry ], [ %acc2, %body ]\n"
+            "  %done = icmp eq i64 %i, %len\n"
+            "  br i1 %done, label %exit, label %body\n"
+            "body:\n"
+            "  %at = getelementptr inbounds i8, ptr %p, i64 %i\n"
+            "  %b = load i8, ptr %at, align 1\n"
+            "  %bz = zext i8 %b to i32\n"
+            "  %acc2 = add i32 %acc, %bz\n"
+            "  %next = add i64 %i, 1\n"
+            "  br label %loop\n"
+            "exit:\n"
+            "  ret i32 %acc\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i32 @slice_sum(ptr @s_cstr, i64 11)\n"
+            "  %b = call i32 @slice_sum(ptr @s_bytes_long, i64 6)\n"
+            "  %p0 = load ptr, ptr @tbl, align 8\n"
+            "  %c = call i32 @slice_sum(ptr %p0, i64 5)\n"
+            "  %e1 = getelementptr inbounds { ptr, i64 }, ptr @tbl, i64 1\n"
+            "  %p1 = load ptr, ptr %e1, align 8\n"
+            "  %d = call i32 @slice_sum(ptr %p1, i64 3)\n"
+            "  %t1 = add i32 %a, %b\n"
+            "  %t2 = add i32 %t1, %c\n"
+            "  %t3 = add i32 %t2, %d\n"
+            "  %res = and i32 %t3, 255\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("tail_non_nul", ir)
+        result, output = self.run_pass("tail-merge-strings", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["merged_byte_arrays"], summary)
+        self.assertEqual(8, summary["saved_byte_array_bytes"], summary)
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@s_slice =", cleaned)
+        self.assertNotIn("@s_bytes_short =", cleaned)
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
