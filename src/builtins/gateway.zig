@@ -3407,16 +3407,19 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
     };
 }
 
-// Temporary, until AI Gateway's catalog lists gemini-4-neon's real output
-// limit: it lists the context window instead, which bounds every request at
-// 32,768 tokens and cuts long replies short. Remove this when the catalog
-// value is below the context window.
-const neon_model_id = "google/gemini-4-neon";
-const neon_output_tokens: u32 = 65_536;
+// TEMPORARY FIX until AI Gateway fixes its model list; remove with FXC-3195.
+// The list gives gemini-4-neon an output limit equal to its context window
+// (1,000,000), which fx reads as unknown and bounds at 32,768 tokens. Neon's
+// real limit is 65,536 in its real 1,000,000-token window; any other listing
+// keeps the catalog's value.
+const temporary_neon_model_id = "google/gemini-4-neon";
+const temporary_neon_output_tokens: u32 = 65_536;
+const temporary_neon_context_tokens: u32 = 1_000_000;
 
 fn catalogOutputTokens(id: []const u8, context_window: u32, max_tokens: u32) u32 {
     const fills_window = context_window > 0 and max_tokens >= context_window;
-    if (fills_window and std.mem.eql(u8, id, neon_model_id)) return neon_output_tokens;
+    const real_window = context_window >= temporary_neon_context_tokens;
+    if (fills_window and real_window and std.mem.eql(u8, id, temporary_neon_model_id)) return temporary_neon_output_tokens;
     return max_tokens;
 }
 
@@ -3822,6 +3825,23 @@ test "temporary: gemini-4-neon keeps the gateway catalog's limit once it is belo
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
     try std.testing.expectEqual(@as(u32, 60_000), catalog.items[0].max_tokens);
+}
+
+test "temporary: gemini-4-neon in a smaller listed window keeps the gateway catalog's limit" {
+    const json_text =
+        \\{"object":"list","data":[
+        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000}
+        \\]}
+    ;
+
+    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
+    defer freeModelCatalog(std.testing.allocator, &catalog);
+
+    try std.testing.expectEqual(@as(u32, 100_000), catalog.items[0].max_tokens);
+    try std.testing.expectEqual(@as(?u32, 12_500), model_capabilities.requestOutputTokens(.{
+        .context_window = catalog.items[0].context_window,
+        .max_output_tokens = catalog.items[0].max_tokens,
+    }));
 }
 
 test "gateway catalog recognizes structured reasoning without a reasoning tag" {
