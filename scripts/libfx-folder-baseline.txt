@@ -279,7 +279,6 @@ src/libfx/tools/tool_dispatch.zig -> src/core/monitor/monitor.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/runner/runner.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/terminal/client.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/terminal/contracts.zig
-src/libfx/tools/tool_dispatch.zig -> src/core/workspace/change_tracker.zig
 src/libfx/tools/tool_dispatch.zig -> src/core/workspace/workspace_access.zig
 src/libfx/tools/tool_dispatch.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/tools/tool_dispatch.zig -> src/host/tools/web_fetch_runtime.zig

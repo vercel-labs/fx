@@ -2091,7 +2091,6 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .permission_mode = ctx.permission_mode,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.access_scope,
-        .change_tracker = ctx.tracker,
         .skills_dir = ctx.skills_dir,
         .skill_locations = ctx.skill_locations,
         .toolbox_mcp_servers = ctx.toolbox_mcp_servers,
