@@ -17,7 +17,7 @@ import pathlib
 import re
 from collections.abc import Sequence
 
-from scripts import unit_test_shards
+from scripts import unit_test_shards, zig_text
 from scripts.pgso import linux
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
@@ -355,7 +355,7 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     files = {namespace: len(found) for namespace, found in names.items()}
     issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
     imports_path = src / unit_test_shards.IMPORTS_FILE
-    if not issues and imports_path.read_text(encoding="utf-8", errors="surrogateescape") != unit_test_shards.imports_text(files):
+    if not issues and zig_text.read(imports_path) != unit_test_shards.imports_text(files):
         issues.append(
             f"src/{unit_test_shards.IMPORTS_FILE} is out of date; "
             f"run python3 -m scripts.unit_test_shards imports > src/{unit_test_shards.IMPORTS_FILE}"

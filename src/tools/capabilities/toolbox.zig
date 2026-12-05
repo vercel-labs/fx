@@ -826,7 +826,7 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
     var context: u8 = 0;
     const with_mcp: tool_dispatch.DispatchContext = .{
         .allocator = std.testing.allocator,
-        .mcp_call_capability = .{ .context = &context, .agent = "", .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
+        .mcp_call_capability = .{ .context = &context, .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
     };
     const Case = struct { ctx: tool_dispatch.DispatchContext, args: []const u8, says: []const []const u8 };
     const cases = [_]Case{
@@ -961,7 +961,7 @@ const BallastFixture = struct {
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
     var unused: u8 = 0;
     const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
-    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = "", .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
+    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
 
     fn fill(arena: Allocator) Allocator.Error!void {
         @memset(try arena.alloc(u8, ballast_bytes), 'b');

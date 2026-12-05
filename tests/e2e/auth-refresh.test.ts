@@ -141,6 +141,10 @@ function startFakeOAuth(
   });
   return {
     issuerUrl: `http://127.0.0.1:${server.port}${issuerPath}`,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     requests,
     stop() {
       server.stop(true);
@@ -327,6 +331,10 @@ function startFakeSubscription(
     userinfoRequests,
     modelRequests,
     env,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     stop() {
       server.stop(true);
       endPending(pending);
@@ -1187,11 +1195,12 @@ async function inSharedLogin(
 ): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), `fx-shared-login-${name}-`));
   const hooks: { hold?: SharedHold } = {};
-  const world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
+  let world: SharedLoginWorld | undefined;
   try {
+    world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
     await run(world, hooks);
   } finally {
-    world.stop();
+    world?.stop();
     rmSync(home, { recursive: true, force: true });
   }
 }
@@ -2192,3 +2201,76 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
     TIMEOUT,
   );
 }
+
+// A hook that holds its caller until the test ends, and says when it started.
+function holdForever() {
+  const reached = Promise.withResolvers<void>();
+  return {
+    reached: reached.promise,
+    hook: async () => {
+      reached.resolve();
+      await new Promise<void>(() => {});
+    },
+  };
+}
+
+// Sends one token request that `reached` says the server holds, then stops
+// the server: the held reply must end, and the client must see the
+// connection close rather than an answer.
+async function expectStopEndsHeldReply(
+  server: { heldReplyCount(): number; stop(): void },
+  url: string,
+  reached: Promise<void>,
+) {
+  let stopped = false;
+  try {
+    const call = fetch(url, { method: "POST", body: "grant_type=refresh_token&refresh_token=held" }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await reached;
+    expect(server.heldReplyCount()).toBe(1);
+    server.stop();
+    stopped = true;
+    expect(server.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+  } finally {
+    if (!stopped) server.stop();
+  }
+}
+
+test("the fake OAuth issuer's stop ends a token reply its hook still holds", async () => {
+  const held = holdForever();
+  const issuer = startFakeOAuth(["held-access"], "", held.hook);
+  await expectStopEndsHeldReply(issuer, `${issuer.issuerUrl}/oauth/token`, held.reached);
+});
+
+test("the fake subscription server's stop ends a token reply its hook still holds", async () => {
+  const held = holdForever();
+  const subscription = startFakeSubscription("grok", "held-access", held.hook);
+  await expectStopEndsHeldReply(subscription, subscription.env.FX_TEST_GROK_TOKEN_URL!, held.reached);
+});
+
+test("the shared-login issuer's stop ends a token reply its beforeAnswer hook still holds", async () => {
+  const held = holdForever();
+  const home = mkdtempSync(join(tmpdir(), "fx-held-shared-login-"));
+  try {
+    const world = startSharedLoginWorld({ home, issuer: { beforeAnswer: held.hook } });
+    await expectStopEndsHeldReply(world, `${world.issuerUrl}/oauth/token`, held.reached);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the shared-login world's stop ends an fx login model reply its hold still holds on the gateway", async () => {
+  const held = holdForever();
+  const home = mkdtempSync(join(tmpdir(), "fx-held-shared-login-gateway-"));
+  try {
+    const world = startSharedLoginWorld({ home, hold: held.hook });
+    await expectStopEndsHeldReply(world, world.gateway.chatUrl, held.reached);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

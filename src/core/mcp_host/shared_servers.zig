@@ -8,6 +8,7 @@
 //! handles count up from 1 and stay far below 2^31 in one process, so the two
 //! never meet in the runtime's `calls` map.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -87,17 +88,17 @@ pub const Shared = struct {
     gpa: Allocator,
     options: Options,
     client: owner_client.Client,
-    slots: std.ArrayList(Slot) = .empty,
+    slots: collections.List(Slot) = .empty,
     /// The owner's id for a call, to its server.
     calls: std.array_hash_map.Auto(u32, usize) = .empty,
     next_id: u32 = 1,
     /// Events built from the frame being taken; they share `arena`.
-    pending: std.ArrayList(engine.Event) = .empty,
+    pending: collections.List(engine.Event) = .empty,
     arena: std.heap.ArenaAllocator,
     disconnected: bool = false,
     /// Keys the owner refused, as their server names, owned here: the runtime
     /// takes each one and runs that server in the session.
-    refused: std.ArrayList([]u8) = .empty,
+    refused: collections.List([]u8) = .empty,
 
     pub fn init(options: Options) Error!Shared {
         var client = owner_client.Client.init(options.io, options.gpa, options.fx_home, options.spawn_owner, options.wake) catch |err| switch (err) {
@@ -697,7 +698,7 @@ fn dupOrNull(gpa: Allocator, text: ?[]const u8) ?[]u8 {
 /// The engine config as the owner's register message carries it.
 fn wireConfig(a: Allocator, config: engine.Config) Allocator.Error!wire.ServerConfig {
     const stdio = config.transport.stdio;
-    var env: std.ArrayList(wire.ServerConfig.Entry) = .empty;
+    var env: collections.List(wire.ServerConfig.Entry) = .empty;
     if (stdio.environ_map) |map| {
         var it = map.iterator();
         while (it.next()) |entry| try env.append(a, .{ .name = try a.dupe(u8, entry.key_ptr.*), .value = try a.dupe(u8, entry.value_ptr.*) });

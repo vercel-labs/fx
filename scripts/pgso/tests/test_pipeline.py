@@ -171,6 +171,54 @@ class PgsoPipelineTests(unittest.TestCase):
         with self.assertRaises(PgsoError):
             validate_temporal_link_map(link_map, self.root / "other.o", ("_alpha",))
 
+    def test_link_map_accepts_apple_ld_deduplicated_ordered_symbols(self) -> None:
+        obj = self.paths.profile_use_object
+        # Local folded symbol (l_dup_b at rank 1) promotes surviving atom (l_dup_a at rank 3)
+        # ahead of l_mid (rank 2); Apple ld emits a 0-byte [0] alias and marks [1] <<dead>>.
+        promoted_map = (
+            f"# Object files:\n[  0] linker synthesized\n[  1] {obj}\n"
+            "# Sections:\n0x1000 0x48 __TEXT __text\n"
+            "# Symbols:\n"
+            "0x1000 0x20 [  1] _main\n"
+            "0x1020 0x18 [  1] l_dup_a\n"
+            "0x1020 0x00 [  0] l_dup_b\n"
+            "0x1038 0x10 [  1] l_mid\n"
+            "# Dead Stripped Symbols:\n"
+            "<<dead>> 0x18 [  1] l_dup_b\n"
+        )
+        self.assertEqual(
+            {"ordered_sections": 3, "ordered_bytes": 0x48, "linker_removed_symbols": ["l_dup_b"]},
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_dup_b", "l_mid", "l_dup_a")),
+        )
+        # Folded ordered symbol merged into an unordered surviving atom stays removed.
+        self.assertEqual(
+            {"ordered_sections": 2, "ordered_bytes": 0x30, "linker_removed_symbols": ["l_dup_b"]},
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_dup_b", "l_mid")),
+        )
+        # Folded earlier global symbol whose surviving later symbol stayed at its own rank.
+        unpromoted_map = (
+            f"# Object files:\n[  0] linker synthesized\n[  1] {obj}\n"
+            "# Sections:\n0x1000 0x48 __TEXT __text\n"
+            "# Symbols:\n"
+            "0x1000 0x20 [  1] _main\n"
+            "0x1020 0x10 [  1] _mid\n"
+            "0x1030 0x18 [  1] _dup_a\n"
+            "0x1030 0x00 [  0] _dup_b\n"
+            "# Dead Stripped Symbols:\n"
+            "<<dead>> 0x18 [  1] _dup_b\n"
+        )
+        self.assertEqual(
+            {"ordered_sections": 3, "ordered_bytes": 0x48, "linker_removed_symbols": ["_dup_b"]},
+            validate_temporal_link_map(unpromoted_map, obj, ("_main", "_dup_b", "_mid", "_dup_a")),
+        )
+        # Genuine misordering of non-folded symbols is still rejected.
+        with self.assertRaises(PgsoError):
+            validate_temporal_link_map(promoted_map, obj, ("_main", "l_mid", "l_dup_a"))
+        # A [0] alias without a matching [1] <<dead>> record is not accepted as folded.
+        stray_alias_map = promoted_map.split("# Dead Stripped Symbols:\n", 1)[0]
+        with self.assertRaises(PgsoError):
+            validate_temporal_link_map(stray_alias_map, obj, ("_main", "l_dup_b", "l_mid", "l_dup_a"))
+
     def test_link_map_and_minos_fields_stay_on_their_line(self) -> None:
         obj = self.paths.profile_use_object
         good = (
@@ -241,12 +289,13 @@ class PgsoPipelineTests(unittest.TestCase):
         self.assertIn(str(self.paths.logs / "candidate-order.txt"), command)
         for flag in (
             "-order_file",
-            "-no_deduplicate",
+            "-deduplicate",
             "-no_function_starts",
             "-no_compact_unwind",
             "-map",
         ):
             self.assertIn(flag, command)
+        self.assertNotIn("-no_deduplicate", command)
         original = candidate_link_argv(self.toolchain, self.paths)
         probe = candidate_runtime_probe_argv(self.toolchain, self.paths)
         self.assertEqual(original, tuple(arg for arg in probe if arg != "-###"))

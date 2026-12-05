@@ -45,7 +45,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -5068,24 +5068,17 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
     const output = JSON.parse(result.stdout);
     expect(existsSync(join(fixture.workspace, "stopped.txt"))).toBe(false);
     expect(output.output).toContain("MAIN_STOPPED");
-    // The stop refused the waiting request before it ended the turn: the trace
-    // names the request it refused, and the unit test proves the worker read
-    // the reason. The stop ends the child's turn only after the refusal, so a
-    // child that reads the refusal first saves it as the call's result; either
-    // way the call is refused with the stop's reason and nothing runs
-    // (`tests/tla/subagent/ParentApproval.tla` Stop).
+    // The stop cancelled the child's turn and only then refused the waiting
+    // request: the trace names the request it refused, and the unit tests in
+    // tool_host.zig prove the cancel came first. So the child's turn ended
+    // cancelled, the call never returned a result, and nothing ran
+    // (`tests/tla/subagent/ParentApproval.tla` StopSavesCancelled).
     expect(readFileSync(trace, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
     const lines = childLines(fixture.home, output.session_id);
-    const childLog = logLines(fixture.home, lines[0].child);
-    expect(JSON.stringify(childLog)).toContain("call_child_shell");
-    expect(childLog.some((line) => line.kind === "turn_interrupted")).toBe(true);
-    for (const line of childLog as any[]) {
-      if (line.kind !== "item" || line.type !== "tool_result") continue;
-      expect(line.data.call_id).toBe("call_child_shell");
-      expect(line.data.status).toBe("failure");
-      expect(line.data.preview).toContain("tool_permission_denied");
-      expect(line.data.permission_feedback).toEqual(["Your parent stopped you before answering this request. Do not retry it."]);
-    }
+    const childLog = JSON.stringify(logLines(fixture.home, lines[0].child));
+    expect(childLog).toContain("call_child_shell");
+    expect(childLog).toContain("turn_interrupted");
+    expect(childLog).not.toContain("tool_result");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -5998,7 +5991,8 @@ test("fx sessions and fx session show sessions by workspace and page them", asyn
 async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const files = existsSync(dir) ? (readdirSync(dir, { recursive: true }) as string[]) : [];
+    // A folder renamed in the middle of the listing lists nothing this time.
+    const files = unlessGone(() => readdirSync(dir, { recursive: true }) as string[], []);
     for (const name of files) {
       if (savedFileHas(join(dir, name), needle)) return;
     }
@@ -6007,16 +6001,10 @@ async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT
   throw new Error(`no saved file ever contained ${needle}`);
 }
 
-/// Whether the file at `path` contains `needle`. fx writes a blob under a
-/// temporary name and then renames it, so a file listed a moment ago can be
-/// gone: it has nothing to read, and the next listing has its new name.
+/// Whether the file at `path` contains `needle`. A file that is gone has
+/// nothing to read (`unlessGone`).
 function savedFileHas(path: string, needle: string): boolean {
-  try {
-    return statSync(path).isFile() && readFileSync(path, "utf8").includes(needle);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw err;
-  }
+  return unlessGone(() => statSync(path).isFile() && readFileSync(path, "utf8").includes(needle), false);
 }
 
 test("waiting for saved text skips a file that is gone by the time it is read", async () => {
@@ -6033,6 +6021,57 @@ test("waiting for saved text skips a file that is gone by the time it is read", 
     await waited;
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saved text skips a blob that is gone by the time it is read", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-blob-gone-"));
+  try {
+    // A link to nothing is listed but cannot be read, as a blob's temporary
+    // file is once fx has renamed it.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), "SAVED_LOG\n");
+    writeFileSync(join(dir, "blobs", "saved"), "SAVED_BLOB");
+    symlinkSync(join(dir, "blobs", "renamed-away"), join(dir, "blobs", ".pending.0000.tmp"));
+    const text = savedText(home, "session");
+    expect(text).toContain("SAVED_LOG");
+    expect(text).toContain("SAVED_BLOB");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the saved-text helpers still fail on an error that is not a gone file", async () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-text-loop-"));
+  try {
+    // Two links to each other cannot be read for another reason than a
+    // rename, even by root, so neither helper may skip them.
+    const dir = sessionDir(home, "session");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), "SAVED_LOG\n");
+    symlinkSync(join(dir, "blobs", "loop-b"), join(dir, "blobs", "loop-a"));
+    symlinkSync(join(dir, "blobs", "loop-a"), join(dir, "blobs", "loop-b"));
+    expect(() => savedText(home, "session")).toThrow(/ELOOP/);
+    await expect(waitForSavedText(dir, "never-saved", 2_000)).rejects.toThrow(/ELOOP/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("waiting for saved text goes on while its folder is gone", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-saved-text-folder-gone-"));
+  try {
+    // fx renames a session's folder as it publishes or deletes it, so the
+    // folder can be gone when the wait lists it.
+    const dir = join(root, "session");
+    const waited = waitForSavedText(dir, "fx-compactor-v1", 2_000);
+    await Bun.sleep(200);
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    writeFileSync(join(dir, "blobs", "saved"), "fx-compactor-v1");
+    await waited;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -6571,6 +6610,75 @@ test("fx session <id>/<agent> reads a subagent by the name its parent gave it", 
     expect(JSON.parse(direct.stdout).code).toBe("SessionNotFound");
 
     expect(logBytesOf(fixture, [id, childId])).toEqual(before);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+/// What the shell call `call` printed, from the request that carries its result.
+function shellOutput(bodies: string[], call: string): string | undefined {
+  for (const body of bodies) {
+    for (const message of JSON.parse(body).prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (part.toolCallId === call) return JSON.parse(part.output.value).output_delta;
+      }
+    }
+  }
+  return undefined;
+}
+
+test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
+  const fixture = createFixture("fx-v2-current-");
+  // Main's command and then its subagent's each read their own session.
+  const readCurrent = (call: string) =>
+    fakeGatewayToolCall(call, "shell", { request: { action: "run", command: `"${FX_BIN}" session current --json` } });
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) return body.includes('"reviewer-current"') ? fakeGatewayFinalText("REVIEWER_READ") : readCurrent("reviewer-current");
+    if (isReportTurn(body)) return fakeGatewayFinalText("REPORT_SEEN");
+    if (body.includes('"main-message"')) return fakeGatewayFinalText("MAIN_SENT");
+    if (body.includes('"main-current"')) {
+      return fakeGatewayToolCall("main-message", "subagent", { request: { action: "message", agent: "reviewer", message: "Read your own session." } });
+    }
+    return readCurrent("main-current");
+  }, { classifierDecision: "clear" });
+  try {
+    const asked = await ask(fixture, gateway, ["Read this session, then delegate."]);
+    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
+    const id: string = JSON.parse(asked.stdout).session_id;
+    const childId: string = childLines(fixture.home, id)[0].child;
+    const bodies = gateway.requests.map((request: any) => request.body as string);
+
+    const mainRead = shellOutput(bodies, "main-current");
+    expect(mainRead).toBeDefined();
+    expect(JSON.parse(mainRead!)).toMatchObject({ kind: "session_detail", id });
+    const reviewerRead = shellOutput(bodies, "reviewer-current");
+    expect(reviewerRead).toBeDefined();
+    expect(JSON.parse(reviewerRead!)).toMatchObject({ kind: "session_detail", id: childId, address: `${id}/reviewer` });
+
+    // The same variables set by hand name the same sessions.
+    const byHand = (extra: Record<string, string>) =>
+      runFx(["session", "current", "--json"], { cwd: fixture.workspace, env: { ...env(fixture, gateway), ...extra }, timeoutMs: TIMEOUT });
+    const chat = await byHand({ FX_SESSION_ID: id });
+    expect(chat.code).toBe(0);
+    expect(JSON.parse(chat.stdout)).toMatchObject({ kind: "session_detail", id });
+    const reviewer = await byHand({ FX_SESSION_ID: id, FX_AGENT: "reviewer" });
+    expect(reviewer.code).toBe(0);
+    expect(JSON.parse(reviewer.stdout)).toMatchObject({ id: childId, address: `${id}/reviewer` });
+
+    // Outside fx, no variable names a session.
+    const message = "FX_SESSION_ID is not set, so this command does not run in an fx session; use fx session last or fx session <id>";
+    const outside = await command(fixture, gateway, ["session", "current", "--json"]);
+    expect(outside.code).toBe(1);
+    expect(JSON.parse(outside.stdout)).toMatchObject({ kind: "session", code: "NotInFxSession", error: message });
+    const outsideText = await command(fixture, gateway, ["session", "current"]);
+    expect(outsideText.code).toBe(1);
+    expect(outsideText.stderr).toBe(`fx session: ${message}\n`);
+    // `last` keeps its meaning.
+    const last = await command(fixture, gateway, ["session", "last", "--json"]);
+    expect(last.code).toBe(0);
+    expect(JSON.parse(last.stdout).id).toBe(id);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });

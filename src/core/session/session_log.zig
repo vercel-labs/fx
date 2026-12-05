@@ -1343,17 +1343,22 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// The turn's request went out again as try `try_number`, a send the
-    /// recovery module made on its own: the turn's newest turn call, when it
-    /// failed, shows `retrying (try N)` in Ctrl+O. The send's own record may
+    /// recovery module made on its own after the failure the status line
+    /// named `cause`: the turn's newest turn call, when it failed, shows
+    /// `<cause> · retrying (try N)` in Ctrl+O. The send's own record may
     /// never have settled, as when fx died with it on the wire, so its
-    /// `resent_as_try` cannot say so.
-    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32) void {
+    /// `resent_as_try` cannot say so. `cause` is borrowed and copied.
+    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32, cause: ?[]const u8) !void {
         var index = self.model_calls.items.len;
         while (index > 0) {
             index -= 1;
             const record = &self.model_calls.items[index];
             if (record.purpose != .turn) continue;
-            if (record.outcome == .failed and record.next_try == null) record.next_try = try_number;
+            if (record.outcome != .failed or record.next_try != null) return;
+            const copy = if (cause) |words| try self.alloc.dupe(u8, words) else null;
+            if (record.retry_cause) |old| self.alloc.free(old);
+            record.retry_cause = copy;
+            record.next_try = try_number;
             return;
         }
     }

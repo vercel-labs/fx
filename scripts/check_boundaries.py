@@ -35,7 +35,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts import zig_facts
+from scripts import zig_facts, zig_text
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
@@ -108,6 +108,25 @@ class NameFrontDoor:
     message: str
 
 
+@dataclass(frozen=True)
+class StartDoor:
+    """Production code in `sources` starts a process only through the door:
+    no call that spawns, runs, execs, or forks (Zig's call facts) outside the
+    files `allowed`, except one in a top-level test, one with an argument in
+    std.testing, one in a function whose name ends in ForTest, and one in a
+    function that `exceptions` names, as (file, function, reason). Each named
+    file must be in the tree."""
+
+    sources: str
+    message: str
+    allowed: tuple[str, ...] = ()
+    exceptions: tuple[tuple[str, str, str], ...] = ()
+
+
+# The follow-up that moves the short helpers still outside the process door.
+PROCESS_DOOR_NEXT = "moves to the process door in FXC-3189"
+
+
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals (`globals`).
 ACTS = (
@@ -116,7 +135,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -198,6 +217,49 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             own=False,
             paths=("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
+        ),
+    ),
+    "process-door": (
+        StartDoor(
+            "src",
+            "Every child fx starts goes through the process door, src/core/shared/process_group.zig (spawn, runChild, "
+            "run, spawnOutliving): from a close's save no child starts, and a close stops every child the door lists "
+            "(tests/tla/recovery/HeadlessClose.tla CloseStop, NoStepAfterClose). Start the child there, not with "
+            "std.process or a raw spawn, exec, or fork:",
+            allowed=(
+                "src/core/shared/process_group.zig",
+                # The posix_spawn shim that the door's spawns reach on macOS.
+                "src/core/shared/darwin_process_spawn.zig",
+            ),
+            exceptions=(
+                ("src/core/app/app_entry_runtime.zig", "replaceProcessDefault", "an exec of fx itself, which starts no child"),
+                ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap", "runs in the foreground supervisor's own process, not fx's"),
+                ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),
+                ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
+                ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
+                ("src/builtins/skills.zig", "installFromGitHub", PROCESS_DOOR_NEXT),
+                ("src/core/app/trace_report.zig", "processMemorySnapshot", PROCESS_DOOR_NEXT),
+                ("src/core/cli/doctor_probes.zig", "spawn", PROCESS_DOOR_NEXT),
+                ("src/core/github/github_publish.zig", "runPublishCommand", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native.zig", "runClipboardCopy", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native.zig", "run_clipboard_process", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native.zig", "run_clipboard_read", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "loadFromChild", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "runInteractiveStore", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "storeValueMac", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "runMcpKeychainChild", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "storeMcpValueMacControlled", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "deleteMcpValueMac", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/native_keychain.zig", "deleteServiceItem", PROCESS_DOOR_NEXT),
+                ("src/core/hosts/url_opener.zig", "launchActual", PROCESS_DOOR_NEXT),
+                ("src/core/images/image_attachments.zig", "runBoundedChild", PROCESS_DOOR_NEXT),
+                ("src/core/notifications/sound.zig", "spawnSoundProcess", PROCESS_DOOR_NEXT),
+                ("src/core/rex_rename/rex_cli.zig", "run", PROCESS_DOOR_NEXT),
+                ("src/core/rex_rule/rex_cli.zig", "capture", PROCESS_DOOR_NEXT),
+                ("src/core/upgrade/upgrade_helpers.zig", "extractTarGz", PROCESS_DOOR_NEXT),
+                ("src/ui/shell_runtime.zig", "tmuxScreenIsClear", PROCESS_DOOR_NEXT),
+                ("src/ui/shell_runtime.zig", "runTmuxHistoryClear", PROCESS_DOOR_NEXT),
+            ),
         ),
     ),
     "recovery": (
@@ -353,11 +415,11 @@ class Tree:
         return list(sources)
 
     def text(self, path: str) -> str:
-        """The text of the file `path` with its line breaks as written, and
-        bytes that are not UTF-8 kept as they are. It is read when asked, so
-        the check never holds the whole tree's text at once."""
+        """The text of the file `path`, as `zig_text.read` gives it. It is
+        read when asked, so the check never holds the whole tree's text at
+        once."""
         try:
-            return (self.root / path).read_bytes().decode("utf-8", "surrogateescape")
+            return zig_text.read(self.root / path)
         except OSError as error:
             raise CheckError(f"cannot read {path}: {error.strerror or error}") from None
 
@@ -519,6 +581,27 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     return found
 
 
+def start_door(tree: Tree, rule: StartDoor) -> list[str]:
+    for place in rule.allowed:
+        tree.need(place)
+    excepted: dict[str, set[str]] = {}
+    for path, function, _reason in rule.exceptions:
+        tree.need(path)
+        excepted.setdefault(path, set()).add(function)
+    sources = [source for source in tree.sources(rule.sources) if source not in rule.allowed]
+    tree.load(sources)
+    found = []
+    for source in sources:
+        lines = tree.text(source).split("\n")
+        for call in tree.facts_of(source).starts:
+            if call.in_test or call.testing:
+                continue
+            if call.function is not None and (call.function.endswith("ForTest") or call.function in excepted.get(source, ())):
+                continue
+            found.append(f"{display(source)}:{call.line}: {display(lines[call.line - 1].strip())}")
+    return found
+
+
 def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
     """Each broken rule of the boundary `name`, with its message and findings."""
     broken = []
@@ -532,6 +615,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken += [(rule.message, direct), (rule.step_message, one_step)]
         elif isinstance(rule, NameFrontDoor):
             broken.append((rule.message, name_front_door(tree, rule)))
+        elif isinstance(rule, StartDoor):
+            broken.append((rule.message, start_door(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

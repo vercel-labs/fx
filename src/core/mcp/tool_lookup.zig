@@ -9,6 +9,7 @@
 //! non-printing characters become visible escapes), and every part is
 //! bounded. Pure: it formats bytes it is given.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -146,7 +147,7 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
     }
     try out.writeAll("\nArguments, as one JSON object:\n");
     const required = input.object.get("required");
-    var lines: std.ArrayList([]const u8) = .empty;
+    var lines: collections.List([]const u8) = .empty;
     var width: usize = 0;
     var listed: usize = 0;
     var it = properties.?.object.iterator();

@@ -4,6 +4,7 @@
 //! NoHookFromChangedFile).
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -68,11 +69,11 @@ const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_a
 /// Everything the trust file holds. Owns its memory; free it with deinit.
 pub const Store = struct {
     /// Real paths of the folders the person trusted.
-    folders: std.ArrayList([]u8) = .empty,
-    approved: std.ArrayList(Approval) = .empty,
+    folders: collections.List([]u8) = .empty,
+    approved: collections.List(Approval) = .empty,
     /// One entry per workspace and hook id.
-    disabled: std.ArrayList(Disabled) = .empty,
-    legacy: std.ArrayList(LegacyEntry) = .empty,
+    disabled: collections.List(Disabled) = .empty,
+    legacy: collections.List(LegacyEntry) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
         for (self.folders.items) |folder| alloc.free(folder);

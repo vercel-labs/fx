@@ -1204,6 +1204,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
+            // A busy terminal that took only part of the last write gets no
+            // new frame until it can take bytes again; the requests stay, and
+            // the loop keeps reading keys.
+            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
+                if (!app.shell.terminalTakesBytes()) return;
+            }
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;

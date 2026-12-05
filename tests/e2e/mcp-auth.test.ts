@@ -1288,6 +1288,28 @@ describe("MCP login", () => {
     expect(auth.revocations).toBe(2);
   }, 60_000);
 
+  test("a kept MCP sign-out record fx cannot read is reported once, at the next fx mcp logout", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    writeFileSync(keptSignOuts(root), "{invalid-json", { mode: 0o600 });
+    chmodSync(keptSignOuts(root), 0o600);
+    const env = v2Env(root);
+    const first = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(first.stdout).toBe("fixture wasn't signed in.\n");
+    expect(first.stderr).toBe(
+      "fx: 1 earlier MCP sign-out was dropped before fx could revoke it; it may stay active until it expires.\n",
+    );
+    expect(first.code).toBe(0);
+    expect(auth.revocations).toBe(0);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+
+    const second = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(second.stdout).toBe("fixture wasn't signed in.\n");
+    expect(second.stderr).toBe("");
+    expect(second.code).toBe(0);
+  }, 60_000);
+
   // A terminal that hangs up ends the wait quietly with 129, as fx login does (FXC-2532).
   test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
     upstream = startModernMcpHttpFixture("json");
