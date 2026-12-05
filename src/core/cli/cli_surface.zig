@@ -1242,11 +1242,11 @@ const OwnOutput = struct {
     fn commandError(self: *const OwnOutput, err: anyerror) anyerror {
         if (err != error.WriteFailed and err != error.BrokenPipe) return err;
         if (self.reader_gone.load(.acquire)) {
-            debug_trace.logf("core", "command output reader went away err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "command output reader went away err={t}", .{err});
             return error.OutputReaderGone;
         }
         if (err != error.WriteFailed or !self.failed.load(.acquire)) return err;
-        debug_trace.logf("core", "command output write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command output write failed err={t}", .{err});
         return error.OutputWriteFailed;
     }
 };
@@ -2357,8 +2357,8 @@ fn runNonInteractiveWithDeps(
                     .failure => |failure| {
                         debug_trace.logf(
                             "auth",
-                            "logout credential preference clear failed err={s}",
-                            .{@errorName(failure.err)},
+                            "logout credential preference clear failed err={t}",
+                            .{failure.err},
                         );
                         try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
                         return .handled_failure;
@@ -2451,7 +2451,7 @@ fn runNonInteractiveWithDeps(
                 defer attempt.deinit(alloc);
                 switch (attempt) {
                     .failure => |failure| {
-                        debug_trace.logf("config", "teams credential source save failed err={s}", .{@errorName(failure.err)});
+                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
                         try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
                         return .handled_failure;
                     },

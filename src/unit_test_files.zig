@@ -127,6 +127,7 @@ test {
     _ = @import("core/app/input_paste_runtime.zig");
     _ = @import("core/app/input_selection_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
+    _ = @import("core/app/launch_effort_runtime.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
@@ -453,6 +454,7 @@ test {
     _ = @import("core/runner/vercel/sync.zig");
     _ = @import("core/runner/vercel/transport.zig");
     _ = @import("core/session/artifact_digest.zig");
+    _ = @import("core/session/cancel_marker.zig");
     _ = @import("core/session/command_replay_store.zig");
     _ = @import("core/session/history_snapshot.zig");
     _ = @import("core/session/js_host_prompt_history.zig");
@@ -500,7 +502,6 @@ test {
     _ = @import("core/shared/entity_spans.zig");
     _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
-    _ = @import("core/shared/packed_words.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/gateway_error_format.zig");
     _ = @import("core/shared/history_range.zig");
@@ -526,6 +527,7 @@ test {
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");
     _ = @import("core/shared/os_errors.zig");
+    _ = @import("core/shared/packed_words.zig");
     _ = @import("core/shared/poll_once.zig");
     _ = @import("core/shared/process_group.zig");
     _ = @import("core/shared/profile_paths.zig");

@@ -6976,7 +6976,7 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PublicationFaultSink.write };
         app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
         Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent()) catch |err| {
-            if (err != error.WriteFailed and err != error.DocumentAppendInterrupted) return err;
+            if (err != error.WriteFailed) return err;
         };
         app.shell.test_frame_sink = null;
         try std.testing.expect(sink.calls > 0 and sink.failed);
