@@ -398,6 +398,9 @@ const AgentTextEnd = enum {
     line_break,
     blank_line,
 
+    /// The line breaks that end text with a blank line.
+    const blank_line_breaks = "\n\n".len;
+
     /// How the text ends once `text` follows text that ended at `end`. Text
     /// streams in chunks, so a chunk of line breaks alone adds to the line
     /// breaks before it. Line breaks before any text show nothing.
@@ -709,8 +712,11 @@ const AcpContext = struct {
         const content = std.mem.trimStart(u8, plain, "\n");
         const leading = plain[0 .. plain.len - content.len];
         // Line breaks alone start no paragraph: they only add to how the text
-        // ends. A notice drops the line breaks it starts with, so it sits one
-        // blank line after the text before it, however its host framed it.
+        // ends. fx sets the line breaks around its notice itself, so the
+        // notice sits one blank line from the text around it, however the
+        // agent loop framed it: a notice drops the line breaks it starts
+        // with, ends with at most a blank line, and a part of only line
+        // breaks sends no more than the text needs for a blank line.
         const lead = if (content.len == 0)
             ""
         else if (part == .notice)
@@ -719,7 +725,13 @@ const AcpContext = struct {
             self.text_end.after(leading).paragraphBreak()
         else
             "";
-        const body = if (content.len > 0 and part == .notice) content else plain;
+        const body = switch (part) {
+            .text => plain,
+            .notice => if (content.len == 0)
+                plain[0..@min(plain.len, self.text_end.paragraphBreak().len)]
+            else
+                content[0..@min(content.len, std.mem.trimEnd(u8, content, "\n").len + AgentTextEnd.blank_line_breaks)],
+        };
         const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
         defer if (lead.len > 0) self.alloc.free(chunk);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
@@ -7198,7 +7210,10 @@ test "fx's notice that a client without notices reads as text is its own paragra
         .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\nthe reply" } }, .joined = notice ++ "\n\nthe reply" },
         .{ .steps = &.{ .{ .reply = "ok" }, .{ .operational = ultrafast } }, .joined = "ok\n\n" ++ ultrafast },
         .{ .steps = &.{ .{ .reply = "cut reply" }, .{ .operational = "\n" }, .{ .operational = "Asking the model to continue." }, .{ .operational = "\n" }, .{ .reply = "continued reply" } }, .joined = "cut reply\n\nAsking the model to continue.\n\ncontinued reply" },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .operational = "\n" }, .{ .operational = "Asking the model to continue." }, .{ .operational = "\n" }, .{ .reply = "continued reply" } }, .joined = "a line\n\nAsking the model to continue.\n\ncontinued reply" },
         .{ .steps = &.{ .{ .operational = "Asking it to continue." }, .{ .operational = "\n" }, .{ .reply = "the reply" } }, .joined = "Asking it to continue.\n\nthe reply" },
+        .{ .steps = &.{ .{ .operational = "\n" }, .{ .operational = "Asking it to continue." } }, .joined = "Asking it to continue." },
+        .{ .steps = &.{ .{ .system = "a notice\n\n\n" }, .{ .reply = "the reply" } }, .joined = "a notice\n\nthe reply" },
         .{ .steps = &.{ .{ .reply = "partial reply" }, .{ .restarted = restarted }, .{ .reply = "restarted reply" } }, .joined = "partial reply\n\n↻ Restarted the answer\n\nrestarted reply" },
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .restarted = restarted } }, .joined = "a line\n\n↻ Restarted the answer\n\n" },
     };
