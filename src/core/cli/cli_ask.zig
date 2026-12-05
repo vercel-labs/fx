@@ -1347,6 +1347,7 @@ const AskContext = struct {
             .tenant = self.gateway_team,
             .endpoint = self.cfg.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
+            .gateway_routing = .on(self.provider, self.provider_order, self.provider_strict),
             .cancel_flag = self.cancelFlag(),
         });
     }
@@ -2585,6 +2586,7 @@ fn maybeStartAskTitleTask(
         .credential_source = ctx.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
+        .gateway_routing = .on(ctx.provider, ctx.provider_order, ctx.provider_strict),
     }) catch return null;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});

@@ -5,6 +5,7 @@ const auto_classifier_context = @import("auto_classifier_context.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
@@ -671,6 +672,9 @@ pub const ProviderInput = struct {
     /// Resolved review-model override (`review_model` setting or
     /// FX_REVIEW_MODEL). Empty means the provider's compiled default.
     reviewer_model: []const u8 = "",
+    /// The session's AI Gateway routing; a gateway review sends what
+    /// `GatewayRouting.apply` gives a side request.
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
