@@ -529,6 +529,18 @@ pub fn prepareCredential(
     );
 }
 
+/// `prepareCredential` for a credential the caller already read with
+/// `credentials.resolveForProvider` in `.refresh_if_needed` mode, as ACP's
+/// startup does, so the store is not read a second time. Takes
+/// `resolution.credential`; the caller owns the result.
+pub fn prepareReadCredential(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    resolution: *credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    return prepareResolvedCredential(alloc, provider, io_mod.milliTimestamp(), resolution);
+}
+
 fn prepareResolvedCredential(
     alloc: Allocator,
     provider: model_provider.ProviderId,
