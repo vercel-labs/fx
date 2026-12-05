@@ -13,7 +13,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import unit_test_shards as shards
-from scripts import zig_facts
+from scripts import zig_facts, zig_text
 from scripts.tests.workflow_text import workflow_files
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -227,17 +227,35 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual([], shards.problems({"a": 1}, 1, names))
         self.assertEqual(["", "", "x"], shards._named_tests_in('test "" {}\ntest "" {}\ntest x {}\n'))
 
+    def test_a_description_is_checked_as_zig_names_it_with_its_escapes_decoded(self) -> None:
+        # The ship gate of #4360: a description kept as written, with
+        # `\x2e` for each dot, hid a test that another folder's filter also
+        # selects, so it compiled and ran in two shards.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "core" / "one").mkdir(parents=True)
+            (src / "core" / "two").mkdir()
+            (src / "core" / "one" / "a.zig").write_text('test "x core\\x2etwo\\x2e y" {}\n', encoding="utf-8")
+            (src / "core" / "two" / "b.zig").write_text('test "b" {}\n', encoding="utf-8")
+            names = shards.test_names(src)
+        self.assertEqual(["x core.two. y"], names["core/one/a"])
+        found = shards.problems({namespace: len(tests) for namespace, tests in names.items()}, 2, names)
+        self.assertEqual(1, len(found), found)
+        self.assertIn("test 'core.one.a.test.x core.two. y' is selected by shards [0, 1]", found[0])
+        self.assertEqual(['a"b', "c\\", "\u00e9\t"], shards._named_tests_in('test "a\\"b" {}\ntest "c\\\\" {}\ntest "\\u{e9}\\t" {}\n'))
+
     def test_the_planner_names_the_tests_zig_parses(self) -> None:
         # Zig's own parser (scripts/zig_facts.py) reads each file, and the
-        # planner must name the same top-level tests in the same order: a
-        # description as written between its quotes, or an identifier. Zig
-        # runs only in this test; the planner reads with its one pattern.
+        # planner must name the same top-level tests in the same order, as
+        # Zig names them: a description with its escapes decoded, or an
+        # identifier. Zig runs only in this test; the planner reads with its
+        # one pattern.
         corpus = {
             "empty_first.zig": 'test "" {}\n',
             "empty_later.zig": 'const a = 1;\ntest "" {}\ntest "" {}\n',
             "identifier.zig": 'fn f() void {}\ntest f {}\ntest "x" {}\n',
             "decl.zig": "const Foo = struct {};\ntest Foo {}\n",
-            "escapes.zig": 'test "a\\"b" {}\ntest "c\\\\" {}\n',
+            "escapes.zig": 'test "a\\"b" {}\ntest "c\\\\" {}\ntest "core\\x2eone\\x2e\\u{e9}\\t\\n" {}\n',
             "crlf.zig": 'test "a" {}\r\ntest "b" {}\r\n',
             "crlf_before_name.zig": 'test\r\n"a" {}\n',
             "cr_before_name.zig": 'test\r"a" {}\n',
@@ -258,7 +276,7 @@ class UnitTestShardTests(unittest.TestCase):
         for name, source in corpus.items():
             with self.subTest(file=name):
                 self.assertIsNone(facts[name].error)
-                parsed = [token[1:-1] if token.startswith('"') else token for _, _, token in facts[name].tests if token is not None]
+                parsed = [token for _, _, token in facts[name].tests if token is not None]
                 # Each file holds a named test, so the case compares names.
                 self.assertTrue(parsed, f"Zig found no named test in {name}")
                 self.assertEqual(parsed, shards._named_tests_in(source))
@@ -435,7 +453,7 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_the_real_imports_file_names_no_gone_file_and_skips_other_builds(self) -> None:
         self.assertEqual([], shards.imports_problems())
-        text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
+        text = zig_text.read(REPO_ROOT / "src" / shards.IMPORTS_FILE)
         for namespace in shards.OUTSIDE_FX_TESTS:
             with self.subTest(namespace):
                 # A stale entry would hide a file's tests from every shard.
@@ -443,7 +461,7 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertTrue(path.is_file())
                 self.assertTrue(shards._named_tests(path))
                 self.assertNotIn(f'@import("{namespace}.zig")', text)
-        main = (REPO_ROOT / "src" / "main.zig").read_text(encoding="utf-8")
+        main = zig_text.read(REPO_ROOT / "src" / "main.zig")
         self.assertRegex(main, r'(?m)^test \{\n(?:    .*\n)*?    _ = @import\("unit_test_files\.zig"\);')
 
     def test_the_command_prints_build_options_and_checks_the_tree(self) -> None:
@@ -585,7 +603,7 @@ class UnitTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             src = fake_src(root, {"core/mcp/mcp_json": 3})
-            build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+            build_zig = zig_text.read(REPO_ROOT / "build.zig")
             ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
             found = shards.outside_problems(
                 {"core/mcp/mcp_json": "nothing: no file imports it"},
@@ -818,7 +836,7 @@ class UnitTestShardTests(unittest.TestCase):
     def test_a_commented_out_build_zig_snippet_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = session_manager_src(pathlib.Path(tmp))
-            for line in SESSION_BUILD_ZIG.splitlines():
+            for line in zig_text.lines(SESSION_BUILD_ZIG):
                 with self.subTest(line=line):
                     build_zig = SESSION_BUILD_ZIG.replace(line, "// " + line)
                     found = shards.outside_problems(
@@ -911,7 +929,7 @@ class UnitTestShardTests(unittest.TestCase):
     def test_removing_the_real_hook_test_step_line_fails_for_hook_only_files(self) -> None:
         # The non-hook line `session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);`
         # contains the hook snippet, so a removed `test_step` line must still fail.
-        build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+        build_zig = zig_text.read(REPO_ROOT / "build.zig")
         hook_step = "    test_step.dependOn(&run_session_manager_hook_tests.step);\n"
         self.assertEqual(1, build_zig.count(hook_step))
         changed = {

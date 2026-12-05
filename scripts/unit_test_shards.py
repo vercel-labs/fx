@@ -40,7 +40,7 @@ import sys
 from collections import defaultdict
 
 from scripts import zig_facts, zig_text
-from scripts.zig_imports import WHITESPACE, display
+from scripts.zig_imports import WHITESPACE, display, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -127,10 +127,13 @@ def _named_tests(path: pathlib.Path) -> list[str]:
 
 
 def _named_tests_in(text: str) -> list[str]:
-    """The name of each named test in Zig source `text`: a description as
-    written between its quotes, which may be empty, or an identifier."""
+    """The name of each named test in Zig source `text`, as Zig names the
+    test: a description with its escapes decoded (`zig_imports.string_value`),
+    which may be empty, or an identifier. The name is what a shard's filter
+    matches, so `problems` checks the one Zig compiles."""
     searched = "\n" + text if text[:1] in _TEST_LINE_STARTS else text
-    return [described or identifier for described, identifier in _NAMED_TEST.findall(searched)]
+    # A description without a backslash holds no escape, so it is its own text.
+    return [string_value(described) if "\\" in described else described or identifier for described, identifier in _NAMED_TEST.findall(searched)]
 
 
 # The characters that Python's str.splitlines() takes as a line break and Zig

@@ -11,7 +11,7 @@
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
 //!      "tests": [[FIRST, LAST, NAME], ...], each top-level test: its lines,
-//!                                          and its name token as written,
+//!                                          and its name as Zig names it,
 //!                                          HEX, or null for an unnamed test
 //!      "tests_start": START or null,     the byte the first one starts at
 //!      "globals": [[LINE, START], ...],    each container-level var
@@ -146,6 +146,19 @@ const Source = struct {
             error.OutOfMemory => return error.OutOfMemory,
             // Zig rejects the quoted name when it compiles the file; read it as written.
             error.InvalidLiteral => slice,
+        };
+    }
+
+    /// The name a test's name token gives it, as Zig names the test: a
+    /// string's text with its escapes decoded, or an identifier's name. A
+    /// string Zig rejects, which fails the build, reads as written between
+    /// its quotes.
+    fn testName(source: *const Source, token: Ast.TokenIndex) Allocator.Error![]const u8 {
+        if (source.tree.tokenTag(token) != .string_literal) return source.name(token);
+        const slice = source.tree.tokenSlice(token);
+        return std.zig.string_literal.parseAlloc(source.gpa, slice) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => slice[1 .. slice.len - 1],
         };
     }
 
@@ -394,7 +407,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     for (source.tests.items, 0..) |found, n| {
         if (n > 0) try out.writeByte(',');
         try out.print("[{d},{d},", .{ source.line(found.first), source.line(found.last) });
-        if (found.name) |name| try writeHex(out, tree.tokenSlice(name)) else try out.writeAll("null");
+        if (found.name) |name| try writeHex(out, try source.testName(name)) else try out.writeAll("null");
         try out.writeByte(']');
     }
     try out.writeAll("],\"tests_start\":");

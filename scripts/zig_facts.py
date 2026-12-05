@@ -56,9 +56,9 @@ class Facts:
     path: str
     error: str | None
     imports: tuple[tuple[int, str], ...] = ()
-    # The first and last lines of each top-level test and its name token as
-    # written, a string with its quotes or an identifier, or None for an
-    # unnamed test; and the byte the first test starts at.
+    # The first and last lines of each top-level test and its name as Zig
+    # names it, a string's text with its escapes decoded or an identifier's
+    # name, or None for an unnamed test; and the byte the first test starts at.
     tests: tuple[tuple[int, int, str | None], ...] = ()
     tests_start: int | None = None
     # Each container-level var: its line, and the byte its declaration
