@@ -3248,6 +3248,19 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
 
 fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // A wait, or a status that names no agent, concerns every subagent this
+    // run has, so its row names them as its host lists them now, as the
+    // TUI's does: `waiting for reviewer, builder`.
+    if (try tool_presentation.subagentRoster(call)) |roster| {
+        const subagent_host = ctx.subagent_host orelse return null;
+        return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={s}", .{ call.id, @errorName(err) });
+                break :blk null;
+            },
+        };
+    }
     return tool_presentation.resolveTerminalDisplayTarget(
         arena,
         ctx.toolRegistry(),
