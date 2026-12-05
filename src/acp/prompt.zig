@@ -10381,9 +10381,9 @@ test "a subagent call's preview reaches only the client that lists sh.fx/toolPre
     ++ "\n", only_tool_call);
     try std.testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"preview":{"kind":"failed","errorCode":"child_busy","subagent":{"ok":false}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"preview":{"kind":"failed","errorCode":"child_busy","subagent":{"ok":false}}}}}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
-        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"preview":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"preview":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}}
     ++ "\n", owner);
 }
 

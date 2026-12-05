@@ -522,6 +522,16 @@
             "resultText": { "description": "The call's result as fx's terminal keeps it for the card's row and its full view, or its first part when resultTextContinues is set. Left out when that result is empty.", "type": "string" }
           },
           "required": ["kind"]
+        },
+        "preview": {
+          "description": "For a subagent call that ran together with others, what its finished result says, on a tool_call_update of its own before the call's outcome, which replaces it. The client words the row itself.",
+          "type": "object",
+          "properties": {
+            "kind": { "description": "completed or failed. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 },
+            "errorCode": { "description": "The result's error_code, as the result writes it. fx's terminal words a failed row by child_busy, feedback_capacity, operation_conflict, override_after_create, child_cancelled, child_interrupted and child_lost; other codes may come, and a client words a row whose code it doesn't know as a plain failure.", "type": "string", "minLength": 1 },
+            "subagent": { "description": "What the result says, with the same fields as outcome.subagent.", "type": "object" }
+          },
+          "required": ["kind"]
         }
       }
     }

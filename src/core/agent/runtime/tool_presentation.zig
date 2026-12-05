@@ -1637,9 +1637,17 @@ pub fn publishSubagentCompletionPreview(
         renderedSubagentSummary(hooks, arena, base_line, status)
     else
         base_line;
+    var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
+    subagent.status = result.subagent_completion;
+    const says_something = subagent.ok != null or subagent.roster != null or subagent.delivery != null or subagent.pending or subagent.status != null;
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .text = line,
+        .subagent_preview = .{
+            .kind = if (result.status == .success) .completed else .failed,
+            .error_code = try tooling_presentation.subagentErrorCode(arena, result.model_output),
+            .subagent = if (says_something) subagent else null,
+        },
     } } } });
     return true;
 }

@@ -763,6 +763,8 @@ When the call ends, a `tool_call_update` of its own carries `outcome`, how the c
 
 A result text that one message of 6 MiB cannot hold goes in parts, as a file change's review does: the outcome holds the first part in `resultText`, each later `tool_call_update` of its own holds the next part in `resultTextPart`, and each part but the last has `resultTextContinues` set. fx cuts the text between characters. A client joins the parts in order.
 
+When subagent calls run together, fx's terminal shows each one's finished result on its row before fx settles the call's end. A `tool_call_update` of its own carries the same facts in `preview`, and the call's `outcome` replaces it later: `kind`, `completed` or `failed`; `errorCode`, the result's `error_code` as the result writes it; and `subagent`, with the fields of the outcome's `subagent`. fx's terminal words a failed row by the error code when `ok` is false: `child_busy` (the subagent is busy), `feedback_capacity`, `operation_conflict` or `override_after_create` (the message was not sent), and `child_cancelled`, `child_interrupted` or `child_lost` (the subagent was interrupted). Other codes may come, and a client words a row whose code it doesn't know as a plain failure.
+
 fx sends no presentation when it replays a saved session with `session/load`.
 
 ```json

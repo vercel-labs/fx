@@ -830,6 +830,16 @@ pub const TurnUpdates = struct {
     /// update pass `diff.max_review_wire_bytes` goes on in later updates of their own, in
     /// `resultTextPart`, cut between characters, and each part but the last says
     /// `resultTextContinues`, as a file change's review does. A call without a card sends nothing.
+    /// Sends a card's `preview` to each member that lists `sh.fx/toolPresentation`. A call
+    /// without a card sends nothing.
+    pub fn sendToolPreview(self: *TurnUpdates, tool_call_id: []const u8, preview: acp_types.ToolPreview) !void {
+        if (!self.hasPresentedCard(tool_call_id)) return;
+        var update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer update.deinit();
+        try acp_types.writeToolPreviewUpdate(&update.writer, tool_call_id, preview);
+        try self.deliverPresented(update.written());
+    }
+
     pub fn sendToolOutcome(self: *TurnUpdates, tool_call_id: []const u8, outcome: acp_types.ToolOutcome, path: ?[]const u8) !void {
         if (!self.hasPresentedCard(tool_call_id)) return;
         const room = self.partRoom(tool_call_id);

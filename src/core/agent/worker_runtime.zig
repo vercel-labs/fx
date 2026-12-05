@@ -5924,9 +5924,16 @@ pub fn dupeToolLifecycleEvent(
             const call_id = try alloc.dupe(u8, progress.id.call_id);
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
+            errdefer alloc.free(text);
+            const preview: ?types.SubagentPreview = if (progress.subagent_preview) |source| copy: {
+                const error_code = if (source.error_code) |code| try alloc.dupe(u8, code) else null;
+                errdefer if (error_code) |code| alloc.free(code);
+                break :copy .{ .kind = source.kind, .error_code = error_code, .subagent = try dupeSubagentFacts(alloc, source.subagent) };
+            } else null;
             break :blk .{ .progress = .{
                 .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
                 .text = text,
+                .subagent_preview = preview,
             } };
         },
         .terminal => |terminal| blk: {
@@ -6006,6 +6013,10 @@ pub fn freeToolLifecycleEvent(
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
             alloc.free(@constCast(progress.text));
+            if (progress.subagent_preview) |preview| {
+                if (preview.error_code) |code| alloc.free(@constCast(code));
+                freeSubagentFacts(alloc, preview.subagent);
+            }
         },
         .terminal => |terminal| {
             alloc.free(@constCast(terminal.id.call_id));

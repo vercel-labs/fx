@@ -33,7 +33,7 @@
 // subagent call that starts lander, whose work never ends by itself, then a status call that
 // concerns every subagent, whose card names lander as its display target, then a call that
 // stops lander, so it owes no report (each subagent call's outcome says what its result
-// says), two status calls in one step for subagents that do not exist, which run together
+// says), two stop calls in one step for subagents that do not exist, which run together
 // and fail, so each shows its result before its end (its preview says what the result
 // says), a read of a file that a shell call in the same step makes in a folder whose
 // instructions fx has not read yet, which fx does not run (its outcome says why), and a
@@ -140,9 +140,10 @@ async function replies(landerWorking: Promise<void>) {
     },
     // Stops lander's work, which then owes no report: a report is no turn hook point's (see above).
     helpers.fakeGatewayToolCall(STOP_ID, "subagent", { action: "stop", agent: "lander" }),
-    // One step: two status calls for subagents that do not exist, which run together and fail.
+    // One step: two stop calls for subagents that do not exist, which run together and fail.
+    // fx groups subagent calls by the subagent their `request` names.
     helpers.fakeGatewaySse([
-      ...GHOST_IDS.map((id, index) => ({ type: "tool-call", toolCallId: id, toolName: "subagent", input: { action: "status", agent: `ghost${index + 1}` } })),
+      ...GHOST_IDS.map((id, index) => ({ type: "tool-call", toolCallId: id, toolName: "subagent", input: { request: { action: "stop", agent: `ghost${index + 1}` } } })),
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]),
     // One step: a shell call makes a file in the scoped folder, then a read of it, which fx does
@@ -422,7 +423,7 @@ try {
   // lander as its display target, on both sides, so the lists compare them.
   for (const [side, list] of [["fx acp", acp], ["the TUI", tui]] as const) {
     const said = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.outcome?.subagent).filter((value) => value !== undefined);
-    // Lander's start, the status call and the stop say ok; the two status calls for subagents
+    // Lander's start, the status call and the stop say ok; the two stop calls for subagents
     // that do not exist do not.
     if (said.length !== 5 || said.slice(0, 3).some((value) => value.ok !== true) || said.slice(3).some((value) => value.ok !== false)) {
       failed = true;
@@ -442,7 +443,7 @@ try {
       failed = true;
       console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}, not denied, notExecuted, scopedInstructionsPending`);
     } else console.log(`${side}: the read fx did not run ends with ${JSON.stringify(why)}`);
-    // The two status calls that ran together show what their results say before their ends.
+    // The two stop calls that ran together show what their results say before their ends.
     const previews = list.map((message) => message.params?.update?._meta?.["sh.fx/toolCall"]?.preview).filter((value) => value !== undefined);
     if (previews.length !== 2 || previews.some((value) => value.kind !== "failed" || value.subagent?.ok !== false)) {
       failed = true;

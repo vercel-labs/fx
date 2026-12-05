@@ -459,6 +459,30 @@ pub const ToolOutcome = struct {
     result_text: ?[]const u8 = null,
 };
 
+/// What a finished `subagent` call's result says when fx's terminal shows it before fx
+/// settles the call's end, for a client that lists `sh.fx/toolPresentation`.
+pub const ToolPreview = struct {
+    /// `completed` or `failed`.
+    kind: []const u8,
+    /// The result's `error_code`, as the result writes it.
+    error_code: ?[]const u8 = null,
+    subagent: ?ToolSubagent = null,
+};
+
+/// The update that carries a card's `preview`.
+pub fn writeToolPreviewUpdate(w: *std.Io.Writer, tool_call_id: []const u8, preview: ToolPreview) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"preview\":{\"kind\":");
+    try writeJsonStr(preview.kind, w);
+    if (preview.error_code) |code| {
+        try w.writeAll(",\"errorCode\":");
+        try writeJsonStr(code, w);
+    }
+    if (preview.subagent) |subagent| try writeToolSubagent(w, subagent);
+    try w.writeAll("}}}}");
+}
+
 /// What a web fetch got.
 pub const ToolFetch = struct {
     url: []const u8,

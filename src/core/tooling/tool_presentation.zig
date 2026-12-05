@@ -739,6 +739,20 @@ pub fn subagentResultFacts(alloc: Allocator, output: []const u8) Allocator.Error
     return facts;
 }
 
+/// A `subagent` call's result's `error_code`, as the result writes it, or null
+/// when it writes none. The code lives in `alloc`.
+pub fn subagentErrorCode(alloc: Allocator, output: []const u8) Allocator.Error!?[]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    if (result != .object) return null;
+    const code = tool_args.optionalStringArg(result.object, "error_code") orelse return null;
+    return try alloc.dupe(u8, code);
+}
+
 /// Only structured child terminal failures change the failure label.
 pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";
