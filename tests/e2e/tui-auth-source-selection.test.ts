@@ -11299,10 +11299,56 @@ tmuxTest(
 );
 
 tmuxTest(
+  "leaving /login while its team list loads redraws the provider rows when the late list is dropped, with no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-redraw-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teamsDelayMs: 2_000,
+      teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) => pane.includes("oauth") && pane.includes("api-key"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("loading teams...", TIMEOUT);
+
+    // Left leaves the team column before its list arrives. No other key is
+    // sent: the late list is dropped, and the provider rows replace the
+    // loading line on their own.
+    await session.sendKeys("Left");
+    await session.waitForPane(
+      (pane) =>
+        pane.includes("vercel") &&
+        pane.includes("codex") &&
+        pane.includes("grok") &&
+        !pane.includes("loading teams..."),
+      TIMEOUT,
+    );
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "keys in /login while its team list loads act on no row and fx keeps running",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-keys-"));
     stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
@@ -11311,7 +11357,9 @@ tmuxTest(
     });
     writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
 
-    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      FX_TRACE_SCOPES: "auth,provider",
+    });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/login");
     await session.waitForPane(
@@ -11355,6 +11403,10 @@ tmuxTest(
     await session.sendKeys("Escape");
     await session.sendKeys("C-u");
     await session.waitForComposer(TIMEOUT);
+    // Each ignored key names itself in the trace, so a dropped key is visible.
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("provider picker ignored navigate reason=loading_teams");
+    expect(trace).toContain("provider picker ignored tab reason=loading_teams");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
