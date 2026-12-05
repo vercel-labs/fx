@@ -1343,9 +1343,24 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a Grok refresh frees each token once on fuzzed replies" {
-    try std.testing.fuzz({}, fuzzRefreshReply, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").grok_refresh_reply.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const yes = comptime fuzz_seed.value(bool, true);
+    const no = comptime fuzz_seed.value(bool, false);
+    // A reply is its kind (0 raw bytes, else a token reply), whether it rotates the refresh token and
+    // how it gives a lifetime, then which account the user info names.
+    const seeds = [_][]const u8{
+        "",
+        // Bytes that are not JSON.
+        fuzz_seed.encode(&.{ .{ .int = 0 }, .{ .bytes = "not json" }, yes }),
+        // A rotated refresh token and a lifetime of an hour.
+        fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes }),
+        // No rotation, and a lifetime below zero.
+        fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 1 }, fuzz_seed.value(i64, -1), yes }),
+        // A rotated token whose lifetime added to now nearly overflows, for another account.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), no }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);
+    try std.testing.fuzz({}, fuzzRefreshReply, .{ .corpus = &(seeds ++ @import("fuzz_corpus").grok_refresh_reply.*) });
 }
 
 test "Grok browser authorization URL uses PKCE without device authentication" {

@@ -612,6 +612,11 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_PERMISSION_MODE",
   // A developer's provider choice would send a test to a login it did not set up.
   "FX_PROVIDER",
+  // A developer's routing and reviewer model would beat the ones a test's
+  // settings file sets.
+  "FX_PROVIDER_ORDER",
+  "FX_PROVIDER_STRICT",
+  "FX_REVIEW_MODEL",
   "FX_HOME",
   // A developer's terminal recording would start on every test's fx, and the
   // bridge of the fx session that started their tmux server would point

@@ -906,7 +906,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
     .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
-    .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = "summarize context into a fresh window", .presentation_category = .session },
+    .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = command_specs.compact_description, .presentation_category = .session },
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "browse and update settings", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .credits, .command = "/credits", .aliases = &.{"/balance"}, .help_entry = "/credits (/balance)", .completion_description = "show gateway credits balance", .presentation_category = .account, .requires_prompt_credential = true },
     .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard when supported", .presentation_category = .media },

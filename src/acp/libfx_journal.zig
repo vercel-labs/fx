@@ -58,9 +58,11 @@ pub const Journal = struct {
     /// Which step of the pending resume answers the calls the crash left
     /// running, when it left any. The host may have the resume run them again.
     pending_resume_answered: ?usize = null,
-    /// Set when a turn starts: its first progress carries the prompt, or the
-    /// resolution of a resumed turn, and must be stored before the model
-    /// sees it. Also set when the next progress places inputs.
+    /// Whether fx waits for the host to store the next progress before the
+    /// request it saves. Each reason sets it: a turn's prompt (`startTurn`),
+    /// inputs the progress places (`notePlaced`), and a resume count whose
+    /// store a cancel refused (`storeResumedWithNextProgress`). Only that
+    /// progress clears it (`appendProgress`), so no reason drops another.
     barrier_next_progress: bool = false,
     /// Inputs taken for the next model request; its progress places them.
     /// Owned by the session's allocator.
@@ -194,6 +196,14 @@ pub const Journal = struct {
         if (ids.len == 0) return;
         try self.placed_next.ensureUnusedCapacity(alloc, ids.len);
         for (ids) |id| self.placed_next.appendAssumeCapacity(try alloc.dupe(u8, id));
+        if (!self.inputs_durable) self.barrier_next_progress = true;
+    }
+
+    /// Starts a turn: its first progress carries the prompt, or the
+    /// resolution of a resumed turn, so fx waits for the host to store it
+    /// before the model sees it, unless the host stored the prompt before it
+    /// handed it in.
+    pub fn startTurn(self: *Journal) void {
         if (!self.inputs_durable) self.barrier_next_progress = true;
     }
 
@@ -1326,6 +1336,69 @@ test "a journal noteResumed appends a barrier turn_resumed event with its count"
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"events\":[{\"v\":5,\"seq\":1,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{\"crashes\":2}}]") != null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"barrier\":true") != null);
     try std.testing.expectEqual(@as(u64, 2), session.cursor.next_seq);
+}
+
+test "a turn's first progress waits for the host unless the host stored the prompt first" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+    for ([_]bool{ false, true }) |inputs_durable| {
+        var capture: TestCapture = .{};
+        defer capture.frames.deinit(alloc);
+        var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+        var session: Journal = .{ .writer = &writer, .inputs_durable = inputs_durable };
+        defer session.deinit(alloc);
+
+        session.startTurn();
+        const unstored = try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
+        try std.testing.expectEqual(!inputs_durable, unstored != null);
+    }
+}
+
+test "a resume whose count a cancel kept from the host waits for the progress before its first request" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+    // A host that stores inputs first holds the prompt, but not the count.
+    for ([_]bool{ false, true }) |inputs_durable| {
+        var capture: TestCapture = .{};
+        defer capture.frames.deinit(alloc);
+        var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+        var session: Journal = .{ .writer = &writer, .inputs_durable = inputs_durable };
+        defer session.deinit(alloc);
+
+        // As `src/acp/prompt.zig` resumes: the count, a store a cancel
+        // refused, and then the turn starts.
+        const mark = try session.noteResumed(alloc, "session", 1);
+        try std.testing.expectEqual(@as(u64, 1), mark.seq);
+        session.storeResumedWithNextProgress();
+        session.startTurn();
+        const sent = capture.frames.items.len;
+        try std.testing.expectEqual(@as(?Unstored, .{ .seq = 2 }), try session.appendProgress(alloc, alloc, "session", progress, "fake/model"));
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[sent..], "\"barrier\":true") != null);
+    }
+}
+
+test "only the journal's own methods set whether the next progress waits for the host" {
+    // A direct write can drop a reason another step set
+    // (`Journal.barrier_next_progress`), as a turn's start once dropped a
+    // resume count's.
+    const sources = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "prompt.zig", .text = @embedFile("prompt.zig") },
+        .{ .name = "server.zig", .text = @embedFile("server.zig") },
+        .{ .name = "libfx_hooks.zig", .text = @embedFile("libfx_hooks.zig") },
+        .{ .name = "libfx_steering.zig", .text = @embedFile("libfx_steering.zig") },
+    };
+    for (sources) |source| {
+        var lines = std.mem.splitScalar(u8, source.text, '\n');
+        var number: usize = 0;
+        while (lines.next()) |line| {
+            number += 1;
+            if (std.mem.find(u8, line, ".barrier_next_progress = ") == null) continue;
+            std.debug.print("{s}:{d} sets the journal's barrier directly: {s}\n", .{ source.name, number, line });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "a resumed turn that stopped between steps carries no confirmed-tool prompt" {

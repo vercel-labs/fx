@@ -965,6 +965,33 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
+    async () => {
+      const order = ["openai", "anthropic"];
+      let exit: { dead: boolean; status: number | null } = { dead: false, status: null };
+      const bodies = await withHost(answerByLetter, { settings: { provider_order: order }, remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B launched");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+        // The close frees the launched instance's worker, with its list.
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_C after the close");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_C", 30_000);
+        await quitWith(session, "/quit");
+        exit = session.paneStatus();
+      });
+      expect(exit).toEqual({ dead: true, status: 0 });
+      expect(bodies.map(letterOf)).toEqual(["B", "C"]);
+      for (const body of bodies) expect(JSON.parse(body).providerOptions?.gateway?.order).toEqual(order);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an instance /launch adds records the repository at its turn's start and end with experimental.workspace_capture",
     async () => {
       await withHost(answerByLetter, { settings: { experimental: { workspace_capture: true } } }, async ({ home, workspace, session }) => {

@@ -379,9 +379,22 @@ fn fuzzStoredExpiry(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a stored subscription expiry reads as expired or live on fuzzed values" {
-    try std.testing.fuzz({}, fuzzStoredExpiry, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").subscription_expiry.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // An expiry is how it is drawn (0 any value, 1 near the least i64, 2 near the most, else near zero)
+    // and what that reads, then now.
+    const seeds = [_][]const u8{
+        "",
+        // Exactly the margin, read at zero.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, fuzz_seed.ranged(i64, expiry_skew_ms), fuzz_seed.ranged(i64, 0) }),
+        // A date in 2100, read half a margin before it.
+        fuzz_seed.encode(&.{ .{ .int = 0 }, fuzz_seed.value(i64, 4102444800000), fuzz_seed.ranged(i64, 4102444800000 - expiry_skew_ms / 2) }),
+        // Near the least i64, read a second in.
+        fuzz_seed.encode(&.{ .{ .int = 1 }, fuzz_seed.ranged(i64, 5), fuzz_seed.ranged(i64, 1000) }),
+        // Near the most i64, read at the end of time.
+        fuzz_seed.encode(&.{ .{ .int = 2 }, fuzz_seed.ranged(i64, 2 * expiry_skew_ms), fuzz_seed.ranged(i64, std.math.maxInt(i64)) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzStoredExpiry, &seeds);
+    try std.testing.fuzz({}, fuzzStoredExpiry, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subscription_expiry.*) });
 }
 
 test "subscription session refuses to save an account ID it could not load" {

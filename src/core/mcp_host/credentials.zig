@@ -863,19 +863,19 @@ test "the store and refresh locks' wait rules hold for fuzzed stamps and times" 
     const wait = call_budget_ms + hold_slack_ms;
     // The start, how long after it now is, the store lock's stamp (by how it is drawn), the refresh
     // step, and the refresh lock's stamp.
-    try std.testing.fuzz({}, fuzzLockWait, .{
-        .corpus = &([_][]const u8{
-            "",
-            // A stamp a moment old while the waiter is still inside the wait, and no refresh stamp.
-            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, call_budget_ms), .{ .int = 3 }, fuzz_seed.ranged(i64, 10), fuzz_seed.ranged(i64, 5_000), .{ .int = 0 } }),
-            // A stamp taken after the start but long ago, and a refresh stamp from just now.
-            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, 4 * wait), .{ .int = 2 }, fuzz_seed.ranged(i64, call_budget_ms), fuzz_seed.ranged(i64, 1_000), .{ .int = 3 }, fuzz_seed.ranged(i64, 0) }),
-            // Stamps at the ends of i64, read as they are.
-            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1 << 40), fuzz_seed.ranged(i64, wait), .{ .int = 1 }, fuzz_seed.value(i64, std.math.maxInt(i64)), fuzz_seed.ranged(i64, 60_000), .{ .int = 1 }, fuzz_seed.value(i64, std.math.minInt(i64)) }),
-            // No store stamp, now exactly a wait after the start, and a refresh stamp from before it.
-            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 0), fuzz_seed.ranged(i64, wait), .{ .int = 0 }, fuzz_seed.ranged(i64, 2_000), .{ .int = 2 }, fuzz_seed.ranged(i64, -4_000) }),
-        } ++ @import("fuzz_corpus").mcp_store_lock_wait.*),
-    });
+    const seeds = [_][]const u8{
+        "",
+        // A stamp a moment old while the waiter is still inside the wait, and no refresh stamp.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, call_budget_ms), .{ .int = 3 }, fuzz_seed.ranged(i64, 10), fuzz_seed.ranged(i64, 5_000), .{ .int = 0 } }),
+        // A stamp taken after the start but long ago, and a refresh stamp from just now.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, 4 * wait), .{ .int = 2 }, fuzz_seed.ranged(i64, call_budget_ms), fuzz_seed.ranged(i64, 1_000), .{ .int = 3 }, fuzz_seed.ranged(i64, 0) }),
+        // Stamps at the ends of i64, read as they are.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1 << 40), fuzz_seed.ranged(i64, wait), .{ .int = 1 }, fuzz_seed.value(i64, std.math.maxInt(i64)), fuzz_seed.ranged(i64, 60_000), .{ .int = 1 }, fuzz_seed.value(i64, std.math.minInt(i64)) }),
+        // No store stamp, now exactly a wait after the start, and a refresh stamp from before it.
+        fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 0), fuzz_seed.ranged(i64, wait), .{ .int = 0 }, fuzz_seed.ranged(i64, 2_000), .{ .int = 2 }, fuzz_seed.ranged(i64, -4_000) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzLockWait, &seeds);
+    try std.testing.fuzz({}, fuzzLockWait, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_store_lock_wait.*) });
 }
 
 test "the Keychain store's lock is stamped when taken and before each call, and a waiter that has waited 12 s behind a frozen holder gives up" {

@@ -277,7 +277,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
 }
 
 const theme_values = settings_keys.find("theme").?.description;
-const resource_name_values = "1 to 100 letters, digits, -, _, or .";
+const resource_name_values = "1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed";
 
 const secret_prefix = "experimental.";
 
@@ -1351,7 +1351,15 @@ test "a sandbox name that is not a Vercel name is refused with the rule" {
     try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_team", .value = "acme corp" }, &problem));
     const message = try formatWriteProblem(alloc, "sandbox_team", "acme corp", problem, "fx config");
     defer alloc.free(message);
-    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .)", message);
+    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)", message);
+
+    for ([_][]const u8{ ".", ".." }) |dots| {
+        var dots_problem: WriteProblem = .none;
+        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = dots }, &dots_problem));
+        const dots_message = try formatWriteProblem(alloc, "sandbox_project", dots, dots_problem, "fx config");
+        defer alloc.free(dots_message);
+        try std.testing.expect(std.mem.find(u8, dots_message, "the names . and .. are not allowed") != null);
+    }
 }
 
 fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) !void {
