@@ -5,7 +5,6 @@ import io
 import json
 import pathlib
 import posixpath
-import re
 import tempfile
 import unittest
 from unittest import mock
@@ -29,8 +28,7 @@ from scripts.fuzz_nightly import (
     recover_inputs,
     report,
 )
-from scripts import zig_facts
-from scripts.zig_imports import WHITESPACE
+from scripts import unit_test_shards, zig_facts
 
 TARGET = Target(
     name="sse_framing",
@@ -155,9 +153,8 @@ class RegistryTests(unittest.TestCase):
         # `zig build fuzz` keeps each test whose name contains a registered
         # name, and confirm_reproducer replays raw candidates that way, so any
         # other test it keeps can fail on a harmless candidate and be blamed.
-        # Only the white space Zig reads between `test` and its name.
-        named_test = re.compile(rf'^[ \t]*test{WHITESPACE}+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
-        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
+        # The test names the unit test shards read, from every file in src/.
+        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in unit_test_shards._named_tests(path)]
         for target in load_targets():
             with self.subTest(target=target.name):
                 self.assertEqual([target.test], [name for name in names if target.test in name])

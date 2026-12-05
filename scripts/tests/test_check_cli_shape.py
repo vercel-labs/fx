@@ -477,6 +477,23 @@ class CheckCliShapeTests(unittest.TestCase):
         self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.18 drops the old spellings")
 
+    def test_the_versions_are_read_from_the_bytes_of_their_files(self) -> None:
+        # The deep review of #4337: check_removal read main.zig and
+        # command_specs.zig with read_text(), which fails on a byte that is not
+        # UTF-8, where the check reads every other Zig file as its bytes.
+        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.run_check()
+        for path in (check_cli_shape.MAIN, check_cli_shape.COMMAND_SPECS):
+            target = self.root / path
+            target.write_bytes(b"// \xff\n" + target.read_bytes())
+        self.assertOnly(check_cli_shape.Checker(self.root).run(), "removal", "fx 0.0.17 drops the old spellings")
+
+    def test_a_problem_prints_the_names_it_quotes_safely(self) -> None:
+        # A message quotes names from the source: a control byte or a byte
+        # that is not UTF-8 there is printed as \xNN.
+        problem = check_cli_shape.Problem("src/a.zig", 3, "names", 'key "a\x1b[2J\udcff" is not snake_case')
+        self.assertEqual('src/a.zig:3: [names] key "a\\x1b[2J\\xff" is not snake_case', problem.render())
+
     def test_acp_set_config_option_id_needs_a_run_options_row(self) -> None:
         self.edit(check_cli_shape.ACP_SERVER, '"model")) {}\n', '"model")) {}\n    if (std.mem.eql(u8, config_id, "fast")) {}\n')
         self.assertOnly(self.run_check(), "names", 'ACP set_config_option takes "fast"')

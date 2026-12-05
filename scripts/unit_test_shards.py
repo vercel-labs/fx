@@ -16,8 +16,8 @@ the copy in git; the full `zig build test` reaches every file without it.
 test build, or a file without named tests, or imports anything outside its
 list, since the module boundary checks skip this file. Files whose tests run
 in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
-in src/ that Python takes as a line break and Zig does not, such as U+2028,
-since this script reads tests line by line.
+in src/ that Python's str.splitlines() takes as a line break and Zig does
+not, such as U+2028.
 
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
@@ -39,7 +39,7 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts import zig_facts
+from scripts import zig_facts, zig_text
 from scripts.zig_imports import WHITESPACE, display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -113,84 +113,85 @@ OUTSIDE_FX_TESTS = {
 # would rescan every blank line after each line start, which is quadratic. The
 # pattern starts with the line feed before the line, so the regex engine jumps
 # from line feed to line feed; with `^` in its place it tries every byte, which
-# is three times slower. A test on the first line has no line feed before it.
-_NAMED_TEST_BODY = rf'[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))'
-_NAMED_TEST = re.compile("\n" + _NAMED_TEST_BODY)
-_FIRST_LINE_TEST = re.compile(_NAMED_TEST_BODY)
+# is three times slower. The first line of a file reads as every other line
+# does, through a line feed put in front of the file.
+_NAMED_TEST = re.compile(rf'\n[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))')
+# What the pattern reads first after its line feed. A file that starts with
+# none of them holds no test on its first line, so it is searched as it is,
+# without a copy of its text.
+_TEST_LINE_STARTS = (" ", "\t", "t")
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
-    return _named_tests_in(path.read_bytes().decode("utf-8", "replace"))
+    return _named_tests_in(zig_text.read(path))
 
 
 def _named_tests_in(text: str) -> list[str]:
-    first = _FIRST_LINE_TEST.match(text)
-    pairs = ([first.groups()] if first else []) + _NAMED_TEST.findall(text, first.end() if first else 0)
-    return [described or identifier for described, identifier in pairs]
+    """The name of each named test in Zig source `text`: a description as
+    written between its quotes, which may be empty, or an identifier."""
+    searched = "\n" + text if text[:1] in _TEST_LINE_STARTS else text
+    return [described or identifier for described, identifier in _NAMED_TEST.findall(searched)]
 
 
 # The characters that Python's str.splitlines() takes as a line break and Zig
-# accepts in a comment or a string, by their UTF-8 bytes. This script,
-# check_cli_shape, and the fuzz registry test read src/ line by line, so their
-# lines are Zig's only while no file holds one. Zig itself rejects the others
-# that str.splitlines() breaks at, a vertical tab, a form feed, and \x1c to
-# \x1e, anywhere, and a carriage return in a comment or a string.
+# accepts in a comment or a string. Every script here reads src/ through
+# scripts/zig_text.py, which cuts lines only at a line feed; `check` keeps
+# these out of src/ too, so a reader that used str.splitlines() or read_text()
+# would still number its lines as Zig does. Zig itself rejects the others that
+# str.splitlines() breaks at, a vertical tab, a form feed, and \x1c to \x1e,
+# anywhere, and a carriage return in a comment or a string.
 _NOT_ZIG_LINE_BREAKS = {
-    "\u0085".encode(): "a next line character (U+0085)",
-    "\u2028".encode(): "a line separator (U+2028)",
-    "\u2029".encode(): "a paragraph separator (U+2029)",
+    "\u0085": "a next line character (U+0085)",
+    "\u2028": "a line separator (U+2028)",
+    "\u2029": "a paragraph separator (U+2029)",
 }
-# Zig also takes a carriage return between tokens as white space, where this
-# script's reader would take the next line for the same line.
-_LONE_CARRIAGE_RETURN = re.compile(rb"\r(?!\n)")
-_LINE_FEED = b"\n"
+# Zig also takes a carriage return between tokens as white space, where
+# read_text() would make it a line feed.
+_LONE_CARRIAGE_RETURN = re.compile(r"\r(?!\n)")
 
 
-def _line_breaks(shown: str, data: bytes) -> list[str]:
-    """Names each place in the file `shown`, whose bytes are `data`, that
-    holds a character Python takes as a line break and Zig does not, by its
-    line as Zig counts lines."""
+def _line_breaks(shown: str, text: str) -> list[str]:
+    """Names each place in the file `shown`, whose text is `text`, that holds
+    a character Python takes as a line break and Zig does not, by its line as
+    Zig counts lines."""
     places = []
     # The three characters are beyond ASCII, so most files need no search
     # for them; a carriage return needs one fast search in each file.
-    if not data.isascii():
-        places += [(at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in data for at in _offsets(data, needle)]
-    if b"\r" in data:
-        places += [(match.start(), "a carriage return that no line feed follows") for match in _LONE_CARRIAGE_RETURN.finditer(data)]
+    if not text.isascii():
+        places += [(at, name) for needle, name in _NOT_ZIG_LINE_BREAKS.items() if needle in text for at in _offsets(text, needle)]
+    if "\r" in text:
+        places += [(match.start(), "a carriage return that no line feed follows") for match in _LONE_CARRIAGE_RETURN.finditer(text)]
     found = []
     line, counted = 1, 0
     # Each line is counted from the place before, so many places in one file
     # cost one pass over it.
     for at, name in sorted(places):
-        line += data.count(_LINE_FEED, counted, at)
+        line += text.count("\n", counted, at)
         counted = at
         found.append(
             f"{shown}:{line}: holds {name}, which Python takes as a line break and Zig does not, "
-            "so the checks that read src/ line by line would misnumber the lines after it; remove it"
+            "so a reader of src/ that used str.splitlines() or read_text() would misnumber the lines after it; remove it"
         )
     return found
 
 
-def _offsets(data: bytes, needle: bytes) -> list[int]:
-    """Each place `needle` starts in `data`."""
+def _offsets(text: str, needle: str) -> list[int]:
+    """Each place `needle` starts in `text`."""
     places = []
-    at = data.find(needle)
+    at = text.find(needle)
     while at != -1:
         places.append(at)
-        at = data.find(needle, at + 1)
+        at = text.find(needle, at + 1)
     return places
 
 
 def _file_tests(path: pathlib.Path, shown: str, line_breaks: list[str] | None) -> list[str]:
     """The named tests of the file `path`, read once; with `line_breaks`, it
     also adds the file's places that Python and Zig count as lines unlike.
-    Its own function, so neither the bytes nor the text outlive the file."""
-    data = path.read_bytes()
+    Its own function, so the text does not outlive the file."""
+    text = zig_text.read(path)
     if line_breaks is not None:
-        line_breaks += _line_breaks(shown, data)
-    text = data.decode("utf-8", "replace")
-    # Only the text is held while it is searched, as read_text() held it.
-    del data
+        line_breaks += _line_breaks(shown, text)
     return _named_tests_in(text)
 
 
@@ -206,7 +207,7 @@ def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) ->
         shown = f"src/{path.relative_to(src).as_posix()}"
         if namespace in OUTSIDE_FX_TESTS:
             if line_breaks is not None:
-                line_breaks += _line_breaks(shown, path.read_bytes())
+                line_breaks += _line_breaks(shown, zig_text.read(path))
             continue
         found = _file_tests(path, shown, line_breaks)
         if found:
@@ -338,11 +339,11 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
     # The file keeps its bytes, so a line that is not UTF-8 is named, not a crash.
-    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    text = zig_text.read(path)
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
     found = []
-    bad_lines = [number for number, line in enumerate(text.splitlines(), 1) if not _ALLOWED_LINE.match(line)]
+    bad_lines = [number for number, line in enumerate(zig_text.lines(text), 1) if not _ALLOWED_LINE.match(line)]
     if bad_lines or len(_ANY_IMPORT.findall(text)) != len(listed):
         where = f" (line {bad_lines[0]})" if bad_lines else ""
         found.append(f"src/{IMPORTS_FILE} has an import or a line outside its list{where}: {fix}")
@@ -426,7 +427,7 @@ def outside_problems(
 ) -> list[str]:
     """Proves every OUTSIDE_FX_TESTS entry names a real build that CI shard 0's
     `zig build test` runs and that reaches that file."""
-    build_text = BUILD_ZIG.read_text(encoding="utf-8") if build_zig_text is None else build_zig_text
+    build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
