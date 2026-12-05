@@ -8,6 +8,7 @@
 //! and removing files are the edges.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -138,7 +139,7 @@ const Wire = struct {
 pub fn encode(alloc: Allocator, record: Record) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(Wire{
+    try json_encode.value(Wire{
         .version = format_version,
         .updated_ms = record.updated_ms,
         .sessions = record.sessions,

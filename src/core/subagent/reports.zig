@@ -2,6 +2,7 @@
 //! parent receives. Pure: the host decides with these and owns every effect.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const child_state = @import("child_state.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -218,7 +219,7 @@ pub fn messageText(alloc: Allocator, agent: []const u8, child_id: []const u8, te
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.writeAll(message_header) catch return error.OutOfMemory;
-    std.json.Stringify.value(.{
+    json_encode.value(.{
         .agent = agent,
         .child_id = child_id,
         .message = body,
@@ -245,7 +246,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
     errdefer out.deinit();
     // An allocating writer fails only when it cannot grow.
     out.writer.writeAll(header) catch return error.OutOfMemory;
-    std.json.Stringify.value(.{
+    json_encode.value(.{
         .agent = report.agent,
         .child_id = report.child_id,
         .work_id = report.work_id,

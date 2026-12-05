@@ -35,6 +35,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -4641,7 +4642,7 @@ pub const Session = struct {
         const sa = scratch.allocator();
         var total = self.usage orelse try self.savedUsage(sa);
         total.add(reply);
-        const value = try std.json.Stringify.valueAlloc(sa, total, .{});
+        const value = try json_encode.valueAlloc(sa, total, .{});
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
     }
@@ -8218,7 +8219,7 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
     const sender = (try agent_frame.reportSender(a, text)) orelse return null;
     defer sender.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(ChildReportData{ .child = sender.value.child_id, .work_id = sender.value.work_id }, .{}, &out.writer);
+    try json_encode.value(ChildReportData{ .child = sender.value.child_id, .work_id = sender.value.work_id }, .{}, &out.writer);
     return out.written();
 }
 
@@ -8412,7 +8413,7 @@ fn encodeCancelledCommand(a: Allocator, event: Event) !?[]u8 {
     if (call_id.len == 0 or call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(CancelledCommandData{ .call_id = call_id }, .{}, &out.writer);
+    try json_encode.value(CancelledCommandData{ .call_id = call_id }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8484,7 +8485,7 @@ fn encodeCancelledWait(a: Allocator, event: Event) !?[]u8 {
     };
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(CancelledWaitData{ .call_id = call_id, .subagents = names }, .{ .emit_null_optional_fields = false }, &out.writer);
+    try json_encode.value(CancelledWaitData{ .call_id = call_id, .subagents = names }, .{ .emit_null_optional_fields = false }, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8537,7 +8538,7 @@ fn encodeSubagentStarted(a: Allocator, event: Event) !?[]u8 {
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(SubagentStartedData{ .call_id = result.call_id }, .{}, &out.writer);
+    try json_encode.value(SubagentStartedData{ .call_id = result.call_id }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8592,7 +8593,7 @@ fn encodeOpenedRecord(a: Allocator, event: Event) !?[]u8 {
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(OpenedRecordData{ .call_id = result.call_id, .kind = @tagName(record.kind), .target = record.target }, .{}, &out.writer);
+    try json_encode.value(OpenedRecordData{ .call_id = result.call_id, .kind = @tagName(record.kind), .target = record.target }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8650,7 +8651,7 @@ fn encodeToolDisplayOutput(a: Allocator, event: Event) !?[]u8 {
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(ToolDisplayOutputData{ .call_id = result.call_id, .display_output = display }, .{}, &out.writer);
+    try json_encode.value(ToolDisplayOutputData{ .call_id = result.call_id, .display_output = display }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8721,7 +8722,7 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     try session_event.validateCommittedFileReview(result.call_id, lifecycle_id, rows);
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(FileReview{ .call_id = result.call_id, .lifecycle_id = lifecycle_id, .rows = rows }, .{}, &out.writer);
+    try json_encode.value(FileReview{ .call_id = result.call_id, .lifecycle_id = lifecycle_id, .rows = rows }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8926,10 +8927,10 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
         .user => |user| {
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            try std.json.Stringify.value(try WireUser.of(scratch.allocator(), user), .{}, &out.writer);
+            try json_encode.value(try WireUser.of(scratch.allocator(), user), .{}, &out.writer);
         },
-        .steering => |steering| try std.json.Stringify.value(session_event.ConversationText{ .text = steering.text }, .{}, &out.writer),
-        inline else => |payload| try std.json.Stringify.value(payload, .{}, &out.writer),
+        .steering => |steering| try json_encode.value(session_event.ConversationText{ .text = steering.text }, .{}, &out.writer),
+        inline else => |payload| try json_encode.value(payload, .{}, &out.writer),
     }
     return out.toOwnedSlice();
 }
@@ -9464,7 +9465,7 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try std.json.Stringify.value(Saved{
+    try json_encode.value(Saved{
         .provider = preferences.provider,
         .model = preferences.model,
         .effort = preferences.effort.label(),
@@ -11256,7 +11257,7 @@ fn historyJson(a: Allocator, history: []types.HistoryTurn) ![]u8 {
         .interrupted => |*entry| entry.user.sent_at_ms = 0,
         .compacted_summary => {},
     };
-    return std.json.Stringify.valueAlloc(a, history, .{});
+    return json_encode.valueAlloc(a, history, .{});
 }
 
 /// The one turn a session replays to, as JSON. Caller owns it.
@@ -12713,7 +12714,7 @@ fn restoredKept(t: *TestHome, a: Allocator, id: []const u8) !Kept {
         .assistant => |turn| turn.execution.tool_steps,
         .compacted_summary => return error.TestUnexpectedResult,
     };
-    return .{ .turns = restored.history.len, .steps = try std.json.Stringify.valueAlloc(a, steps, .{}) };
+    return .{ .turns = restored.history.len, .steps = try json_encode.valueAlloc(a, steps, .{}) };
 }
 
 /// Continues the yielded turn `id` as T3, whose first write is `extends`,
@@ -16423,7 +16424,7 @@ test "a model call record keeps its request estimate through the session log" {
         .request_estimate = .{ .serialized_bytes = 4000, .text_tokens = 900, .estimated_input_tokens = 950, .image_identity = identity },
     };
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(record, .{}, &out.writer);
+    try json_encode.value(record, .{}, &out.writer);
     const decoded = (try decodeModelCall(a, out.written())) orelse return error.TestUnexpectedResult;
     const estimate = decoded.request_estimate orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 4000), estimate.serialized_bytes);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_encode = @import("../core/shared/json_encode.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const types = @import("../core/shared/types.zig");
@@ -245,7 +246,7 @@ fn requestArguments(arena: std.mem.Allocator, arguments_json: []const u8) std.me
     };
     if (parsed != .object or parsed.object.count() != 1 or parsed.object.get("request") == null) return null;
     const request = (try tool_args.unwrapRequest(arena, parsed.object)) orelse return null;
-    return try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = request }, .{});
+    return try json_encode.valueAlloc(arena, std.json.Value{ .object = request }, .{});
 }
 
 /// An id fx can store and admit as a call's own: the same rules

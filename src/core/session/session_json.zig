@@ -242,12 +242,214 @@ pub fn parseLegacySummaryStreaming(
     };
 }
 
+pub const ChunkedScanner = struct {
+    alloc: Allocator,
+    scanner: std.json.Scanner,
+    source: *std.Io.Reader,
+    buf: [4096]u8 = undefined,
+    eof: bool = false,
+
+    pub fn init(alloc: Allocator, source: *std.Io.Reader) ChunkedScanner {
+        return .{
+            .alloc = alloc,
+            .scanner = std.json.Scanner.initStreaming(alloc),
+            .source = source,
+        };
+    }
+
+    pub fn deinit(self: *ChunkedScanner) void {
+        self.scanner.deinit();
+    }
+
+    fn refill(self: *ChunkedScanner) !void {
+        if (self.eof) return error.UnexpectedEndOfInput;
+        const n = self.source.readSliceShort(&self.buf) catch |err| return err;
+        if (n == 0) {
+            self.scanner.endInput();
+            self.eof = true;
+        } else {
+            self.scanner.feedInput(self.buf[0..n]);
+        }
+    }
+
+    pub fn next(self: *ChunkedScanner) !std.json.Token {
+        while (true) {
+            return self.scanner.next() catch |err| switch (err) {
+                error.BufferUnderrun => {
+                    try self.refill();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    pub fn peekNextTokenType(self: *ChunkedScanner) !std.json.TokenType {
+        while (true) {
+            return self.scanner.peekNextTokenType() catch |err| switch (err) {
+                error.BufferUnderrun => {
+                    try self.refill();
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    pub fn nextAllocMax(
+        self: *ChunkedScanner,
+        alloc: Allocator,
+        when: std.json.AllocWhen,
+        max_value_len: usize,
+    ) !std.json.Token {
+        const token_type = try self.peekNextTokenType();
+        switch (token_type) {
+            .number, .string => {
+                var value_list: std.ArrayList(u8) = .empty;
+                errdefer value_list.deinit(alloc);
+                while (true) {
+                    const tok = try self.next();
+                    switch (tok) {
+                        .partial_number, .partial_string => |slice| {
+                            if (slice.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, slice);
+                        },
+                        .partial_string_escaped_1 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .partial_string_escaped_2 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .partial_string_escaped_3 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .partial_string_escaped_4 => |b| {
+                            if (b.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, &b);
+                        },
+                        .number, .string => |slice| {
+                            if (value_list.items.len == 0 and when == .alloc_if_needed) {
+                                if (slice.len > max_value_len) return error.ValueTooLong;
+                                return tok;
+                            }
+                            if (slice.len > max_value_len - value_list.items.len) return error.ValueTooLong;
+                            try value_list.appendSlice(alloc, slice);
+                            return if (token_type == .number)
+                                .{ .allocated_number = try value_list.toOwnedSlice(alloc) }
+                            else
+                                .{ .allocated_string = try value_list.toOwnedSlice(alloc) };
+                        },
+                        else => return error.SyntaxError,
+                    }
+                }
+            },
+            else => return self.next(),
+        }
+    }
+
+    pub fn skipValue(self: *ChunkedScanner) !void {
+        var depth: usize = 0;
+        while (true) {
+            const tok = try self.next();
+            switch (tok) {
+                .object_begin, .array_begin => depth += 1,
+                .object_end, .array_end => {
+                    if (depth == 0) return error.SyntaxError;
+                    depth -= 1;
+                    if (depth == 0) return;
+                },
+                .partial_number,
+                .partial_string,
+                .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => {},
+                .end_of_document => return error.UnexpectedEndOfInput,
+                else => {
+                    if (depth == 0) return;
+                },
+            }
+        }
+    }
+
+    /// Reads one complete JSON value from the stream into a temporary buffer
+    /// owned by the scanner's allocator (preserving the caller's arena/fixed
+    /// buffer headroom) and parses it with the shared slice-based
+    /// `std.json.Value` parser so no second `Value.jsonParse` instantiation is
+    /// generated for a streaming reader.
+    pub fn parseValueLeaky(
+        self: *ChunkedScanner,
+        arena: Allocator,
+        options: std.json.ParseOptions,
+    ) !std.json.Value {
+        _ = try self.peekNextTokenType();
+        const scratch_alloc = self.alloc;
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(scratch_alloc);
+        var chunk_start = self.scanner.cursor;
+        var depth: usize = 0;
+        while (true) {
+            const tok = self.scanner.next() catch |err| switch (err) {
+                error.BufferUnderrun => {
+                    if (chunk_start < self.scanner.input.len) {
+                        try raw.appendSlice(scratch_alloc, self.scanner.input[chunk_start..]);
+                    }
+                    try self.refill();
+                    // On EOF, `refill` calls `endInput()` without loading a new
+                    // chunk; advance `chunk_start` past the already-captured
+                    // input so the post-loop tail does not duplicate bytes.
+                    chunk_start = if (self.eof) self.scanner.input.len else 0;
+                    continue;
+                },
+                else => return err,
+            };
+            switch (tok) {
+                .object_begin, .array_begin => depth += 1,
+                .object_end, .array_end => {
+                    if (depth == 0) return error.SyntaxError;
+                    depth -= 1;
+                    if (depth == 0) break;
+                },
+                .partial_number,
+                .partial_string,
+                .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => {},
+                .end_of_document => return error.UnexpectedEndOfInput,
+                else => {
+                    if (depth == 0) break;
+                },
+            }
+        }
+        const tail = self.scanner.input[chunk_start..self.scanner.cursor];
+        const slice: []const u8 = if (raw.items.len == 0)
+            tail
+        else blk: {
+            try raw.appendSlice(scratch_alloc, tail);
+            break :blk raw.items;
+        };
+        const trimmed = std.mem.trimStart(u8, slice, ":, \t\r\n");
+        var resolved = options;
+        if (resolved.allocate == null or resolved.allocate.? == .alloc_if_needed) {
+            // `raw` is freed on return, so parsed strings must not borrow from it.
+            resolved.allocate = .alloc_always;
+        }
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, resolved);
+    }
+};
+
 fn parseLegacySummaryStreamingImpl(
     comptime LegacySummary: type,
     alloc: Allocator,
     source: *std.Io.Reader,
 ) !LegacySummary {
-    var reader = std.json.Reader.init(alloc, source);
+    var reader = ChunkedScanner.init(alloc, source);
     defer reader.deinit();
     try expectToken(try reader.next(), .object_begin);
 
@@ -1171,7 +1373,7 @@ fn summaryComplete(
 }
 
 fn readStringOwned(
-    reader: *std.json.Reader,
+    reader: *ChunkedScanner,
     alloc: Allocator,
     max_len: usize,
 ) ![]u8 {
@@ -1187,7 +1389,7 @@ fn readStringOwned(
 }
 
 fn readOptionalStringOwned(
-    reader: *std.json.Reader,
+    reader: *ChunkedScanner,
     alloc: Allocator,
     max_len: usize,
 ) !?[]u8 {
@@ -1203,7 +1405,7 @@ fn readOptionalStringOwned(
     };
 }
 
-fn readI64Token(reader: *std.json.Reader, alloc: Allocator) !i64 {
+fn readI64Token(reader: *ChunkedScanner, alloc: Allocator) !i64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -1214,7 +1416,7 @@ fn readI64Token(reader: *std.json.Reader, alloc: Allocator) !i64 {
     return std.fmt.parseInt(i64, raw, 10) catch error.InvalidSessionFormat;
 }
 
-fn readU64Token(reader: *std.json.Reader, alloc: Allocator) !u64 {
+fn readU64Token(reader: *ChunkedScanner, alloc: Allocator) !u64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -2141,6 +2343,61 @@ test "legacy exact and summary readers preserve resource exhaustion" {
             &source,
         ),
     );
+}
+
+test "ChunkedScanner.parseValueLeaky handles EOF root numbers and tight FixedBufferAllocator headroom" {
+    const alloc = std.testing.allocator;
+    // Root numbers ending at EOF (including 4 KB boundary) must not duplicate bytes.
+    for ([_]struct { text: []const u8, expected: i64 }{
+        .{ .text = "12345", .expected = 12345 },
+        .{ .text = "0", .expected = 0 },
+        .{ .text = "-42", .expected = -42 },
+    }) |case| {
+        var r: std.Io.Reader = .fixed(case.text);
+        var cs = ChunkedScanner.init(alloc, &r);
+        defer cs.deinit();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const val = try cs.parseValueLeaky(arena.allocator(), .{});
+        try std.testing.expectEqual(case.expected, val.integer);
+    }
+
+    // 4093 spaces + "123456" straddles the 4 KB chunk boundary and ends at EOF.
+    const padded = try alloc.alloc(u8, 4093 + 6);
+    defer alloc.free(padded);
+    @memset(padded[0..4093], ' ');
+    @memcpy(padded[4093..], "123456");
+    {
+        var r: std.Io.Reader = .fixed(padded);
+        var cs = ChunkedScanner.init(alloc, &r);
+        defer cs.deinit();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const val = try cs.parseValueLeaky(arena.allocator(), .{});
+        try std.testing.expectEqual(@as(i64, 123456), val.integer);
+    }
+
+    // Multi-chunk 4.5 KB object inside an 8 KB FixedBufferAllocator must fit without OOM.
+    var obj_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer obj_buf.deinit();
+    try obj_buf.writer.writeAll("{");
+    const long_val = try alloc.alloc(u8, 700);
+    defer alloc.free(long_val);
+    @memset(long_val, 'a');
+    for (0..6) |i| {
+        if (i > 0) try obj_buf.writer.writeByte(',');
+        try obj_buf.writer.print("\"k{d}\":\"{s}\"", .{ i, long_val });
+    }
+    try obj_buf.writer.writeAll("}");
+    {
+        var r: std.Io.Reader = .fixed(obj_buf.written());
+        var cs = ChunkedScanner.init(alloc, &r);
+        defer cs.deinit();
+        var fixed_storage: [8 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&fixed_storage);
+        const val = try cs.parseValueLeaky(fixed.allocator(), .{ .max_value_len = 1024, .allocate = .alloc_always });
+        try std.testing.expectEqual(@as(usize, 6), val.object.count());
+    }
 }
 
 test "FXC-2254: parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {

@@ -6,6 +6,7 @@
 //! (`src/core/app/app_monitor_runtime.zig`).
 
 const std = @import("std");
+const json_encode = @import("../../core/shared/json_encode.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -296,7 +297,7 @@ fn runShell(ctx: tool_dispatch.DispatchContext, shell_args: []const u8) tool_dis
 fn shellArguments(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+    json_encode.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 

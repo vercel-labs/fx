@@ -3,6 +3,7 @@
 //! reached only through `Rex`, so tests run with a fake and no process.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -169,7 +170,7 @@ fn stringList(a: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8)
 
 fn saveState(a: std.mem.Allocator, path: []const u8, state: State) !void {
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(.{
+    try json_encode.value(.{
         .added = state.added,
         .gave_up = state.gave_up,
         .created_init = state.created_init,

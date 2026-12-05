@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const collections = @import("../shared/collections.zig");
 const domain = @import("domain.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -988,7 +989,7 @@ fn withMembers(arena: Allocator, json: []const u8, members: []const u8) ![]const
 fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     // An allocating writer fails only when it cannot grow.
-    std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+    json_encode.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 

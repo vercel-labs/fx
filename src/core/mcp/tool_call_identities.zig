@@ -8,6 +8,7 @@
 //! the client system prompt; an unreadable record is dropped.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
@@ -121,7 +122,7 @@ pub const Record = struct {
     fn writeEntry(w: *std.Io.Writer, name: []const u8, identity: Identity) error{OutOfMemory}!void {
         text_utils.writeJsonCompact(name, w) catch return error.OutOfMemory;
         w.writeByte(':') catch return error.OutOfMemory;
-        std.json.Stringify.value(.{
+        json_encode.value(.{
             .server = identity.server,
             .tool = identity.tool,
             .title = identity.title,

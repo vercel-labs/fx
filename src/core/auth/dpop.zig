@@ -4,6 +4,7 @@
 //! and the signature noise all come in as arguments.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const base64_decode = @import("../shared/base64_decode.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
@@ -170,7 +171,7 @@ fn jsonAlloc(alloc: std.mem.Allocator, value: anytype) Error![]u8 {
     errdefer out.deinit();
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     // The allocating writer fails only when it cannot allocate.
-    std.json.Stringify.value(value, options, &out.writer) catch return error.OutOfMemory;
+    json_encode.value(value, options, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 

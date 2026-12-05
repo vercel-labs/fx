@@ -24,6 +24,7 @@
 //! for a login's refresh, `tests/tla/mcp_host/RefreshLease.tla`.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -457,7 +458,7 @@ const Doc = struct {
     /// this store: those read a version-2 document as empty and write over
     /// it. A profile server's entry has no workspace field.
     fn encode(d: *const Doc, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try std.json.Stringify.value(.{ .version = 2, .servers = d.entries.items }, .{ .emit_null_optional_fields = false }, w);
+        try json_encode.value(.{ .version = 2, .servers = d.entries.items }, .{ .emit_null_optional_fields = false }, w);
     }
 
     fn find(d: *const Doc, key: Key) ?usize {

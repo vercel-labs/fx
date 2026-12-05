@@ -4,6 +4,7 @@
 //! imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const json_encode = @import("../../shared/json_encode.zig");
 const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -931,7 +932,7 @@ fn encodeJson(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
 /// `encodeJson` with null optional fields left out, as the Vercel API expects.
 pub fn encodeJsonOmitNulls(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+    json_encode.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -1353,7 +1354,7 @@ pub fn writePending(ctx: *Context, write: PendingWrite) Error!void {
     if (!validRunIdHex(write.run_id)) return refuse(ctx, "pending", 0, "the run id is not valid");
     const stamp = try stampName(ctx.alloc, write.run_id);
     var out: std.Io.Writer.Allocating = .init(ctx.alloc);
-    std.json.Stringify.value(PendingJson{ .stamp = stamp, .started_ms = write.started_ms, .baseline = write.baseline }, .{}, &out.writer) catch return error.OutOfMemory;
+    json_encode.value(PendingJson{ .stamp = stamp, .started_ms = write.started_ms, .baseline = write.baseline }, .{}, &out.writer) catch return error.OutOfMemory;
     var dir = io_mod.openOrCreateVerifiedPrivateDir(ctx.state_dir, pending_dir) catch |err| return refuseError(ctx, "pending", err);
     defer dir.close();
     io_mod.durableReplaceVerified(ctx.alloc, &dir, write.run_id, out.written()) catch |err| return refuseError(ctx, "pending", err);

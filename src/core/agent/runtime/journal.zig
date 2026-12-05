@@ -50,6 +50,7 @@
 //! belongs to the turn it arrives in; a follow-up waits for the turn that
 //! runs it.
 const std = @import("std");
+const json_encode = @import("../../shared/json_encode.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -259,7 +260,7 @@ pub const Cursor = struct {
             },
             .input_accepted => |input| {
                 try writer.writeAll(",\"data\":");
-                try std.json.Stringify.value(.{ .id = input.id, .kind = @tagName(input.kind), .text = input.text }, .{}, writer);
+                try json_encode.value(.{ .id = input.id, .kind = @tagName(input.kind), .text = input.text }, .{}, writer);
             },
             .input_withdrawn => |id| {
                 try writer.writeAll(",\"data\":");

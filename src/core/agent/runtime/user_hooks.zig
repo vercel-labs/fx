@@ -2,6 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const json_encode = @import("../../shared/json_encode.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
@@ -951,9 +952,9 @@ fn writeToolCallsJson(
     for (calls, 0..) |call, index| {
         if (index > 0) try writer.writeAll(",");
         try writer.writeAll("{\"tool_name\":");
-        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.name, .{}));
+        try writer.writeAll(try json_encode.valueAlloc(arena, call.name, .{}));
         try writer.writeAll(",\"tool_use_id\":");
-        try writer.writeAll(try std.json.Stringify.valueAlloc(arena, call.id, .{}));
+        try writer.writeAll(try json_encode.valueAlloc(arena, call.id, .{}));
         try writer.writeAll(",\"tool_input\":");
         try writer.writeAll(try batchToolInput(arena, call));
         try writer.writeAll("}");
@@ -1518,7 +1519,7 @@ fn toolboxWithArguments(arena: std.mem.Allocator, outer_json: []const u8, update
         },
     };
     try outer.object.put(arena, "arguments", updated_value);
-    return std.json.Stringify.valueAlloc(arena, outer, .{});
+    return json_encode.valueAlloc(arena, outer, .{});
 }
 
 fn surfaceOf(lifecycle: runtime_lifecycle.LifecycleContext) hooks_engine.Surface {

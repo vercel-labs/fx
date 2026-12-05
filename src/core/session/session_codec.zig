@@ -3,6 +3,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const image_data = @import("../images/image_data.zig");
 const session = @import("session.zig");
+const session_json = @import("session_json.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
@@ -1667,7 +1668,7 @@ const DecodedStateTail = struct {
 
 fn decodeHistory(
     alloc: Allocator,
-    json_reader: *std.json.Reader,
+    json_reader: *session_json.ChunkedScanner,
     limits: DecodeLimits,
 ) ![]session.HistoryTurn {
     try expectKey(json_reader, alloc, "history");
@@ -1683,7 +1684,7 @@ fn decodeHistory(
         }
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const value = try std.json.Value.jsonParse(arena.allocator(), json_reader, .{
+        const value = try json_reader.parseValueLeaky(arena.allocator(), .{
             .max_value_len = limits.max_value_bytes,
             .allocate = .alloc_always,
             .parse_numbers = false,
@@ -1698,7 +1699,7 @@ fn decodeHistory(
 
 fn decodeStateTail(
     alloc: Allocator,
-    json_reader: *std.json.Reader,
+    json_reader: *session_json.ChunkedScanner,
     limits: DecodeLimits,
 ) !DecodedStateTail {
     try expectKey(json_reader, alloc, "total_input_tokens");
@@ -1734,7 +1735,7 @@ fn decodeStateTail(
             }
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
-            const value = try std.json.Value.jsonParse(arena.allocator(), json_reader, .{
+            const value = try json_reader.parseValueLeaky(arena.allocator(), .{
                 .max_value_len = limits.max_value_bytes,
                 .allocate = .alloc_always,
                 .parse_numbers = false,
@@ -1759,7 +1760,7 @@ fn decodeStateTail(
             if (recovery_checkpoint != null) return error.InvalidSessionFormat;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
-            const value = try std.json.Value.jsonParse(arena.allocator(), json_reader, .{
+            const value = try json_reader.parseValueLeaky(arena.allocator(), .{
                 .max_value_len = limits.max_value_bytes,
                 .allocate = .alloc_always,
                 .parse_numbers = false,
@@ -1781,7 +1782,7 @@ fn decodeStateTail(
 }
 
 fn decodeStateImpl(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimits) !DurableSessionState {
-    var json_reader = std.json.Reader.init(alloc, source);
+    var json_reader = session_json.ChunkedScanner.init(alloc, source);
     defer json_reader.deinit();
 
     try expectToken(try json_reader.next(), .object_begin);
@@ -1807,7 +1808,7 @@ fn decodeStateImpl(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimit
     var preferences = preferences: {
         var buffer: [8 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-        const value = std.json.Value.jsonParse(fixed.allocator(), &json_reader, .{
+        const value = json_reader.parseValueLeaky(fixed.allocator(), .{
             .max_value_len = 1024,
             .allocate = .alloc_always,
         }) catch |err| switch (err) {
@@ -4278,7 +4279,7 @@ fn dupeHistory(alloc: Allocator, history: []const session.HistoryTurn) ![]sessio
     return copy;
 }
 
-fn expectKey(reader: *std.json.Reader, alloc: Allocator, expected: []const u8) !void {
+fn expectKey(reader: *session_json.ChunkedScanner, alloc: Allocator, expected: []const u8) !void {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 64);
     defer freeToken(alloc, token);
     const actual = switch (token) {
@@ -4289,7 +4290,7 @@ fn expectKey(reader: *std.json.Reader, alloc: Allocator, expected: []const u8) !
     if (!std.mem.eql(u8, actual, expected)) return error.InvalidSessionFormat;
 }
 
-fn readStringOwned(reader: *std.json.Reader, alloc: Allocator, max_len: usize) ![]u8 {
+fn readStringOwned(reader: *session_json.ChunkedScanner, alloc: Allocator, max_len: usize) ![]u8 {
     const token = try reader.nextAllocMax(alloc, .alloc_always, max_len);
     return switch (token) {
         .allocated_string => |value| value,
@@ -4301,7 +4302,7 @@ fn readStringOwned(reader: *std.json.Reader, alloc: Allocator, max_len: usize) !
     };
 }
 
-fn readI64(reader: *std.json.Reader, alloc: Allocator) !i64 {
+fn readI64(reader: *session_json.ChunkedScanner, alloc: Allocator) !i64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -4312,7 +4313,7 @@ fn readI64(reader: *std.json.Reader, alloc: Allocator) !i64 {
     return std.fmt.parseInt(i64, raw, 10) catch error.InvalidSessionFormat;
 }
 
-fn readU64(reader: *std.json.Reader, alloc: Allocator) !u64 {
+fn readU64(reader: *session_json.ChunkedScanner, alloc: Allocator) !u64 {
     const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
     defer freeToken(alloc, token);
     const raw = switch (token) {
@@ -4323,7 +4324,7 @@ fn readU64(reader: *std.json.Reader, alloc: Allocator) !u64 {
     return std.fmt.parseUnsigned(u64, raw, 10) catch error.InvalidSessionFormat;
 }
 
-fn readBool(reader: *std.json.Reader) !bool {
+fn readBool(reader: *session_json.ChunkedScanner) !bool {
     return switch (try reader.next()) {
         .true => true,
         .false => false,

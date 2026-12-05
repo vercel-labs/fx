@@ -1,6 +1,7 @@
 //! Saves each auto-mode safety review request and the reviewer's answer on this machine when FX_DEBUG_REVIEW_RECORD=1, so real reviews can be replayed. WebAssembly builds never record, so this code is compiled out there. fx never reads or uploads these files. They hold the exact request, which can include the action's full text and the tool results the reviewer saw.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
@@ -153,7 +154,7 @@ fn appendIn(io: std.Io, dir: std.Io.Dir, file_name: []const u8, send: Send, at_m
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var line: std.Io.Writer.Allocating = .init(arena.allocator());
-    try std.json.Stringify.value(Line{
+    try json_encode.value(Line{
         .v = format_version,
         .at_ms = at_ms,
         .target_call_id = send.target_call_id,

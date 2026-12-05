@@ -7,6 +7,7 @@
 //! `tests/tla/usage/UsageModel.tla`.
 
 const std = @import("std");
+const json_encode = @import("../core/shared/json_encode.zig");
 const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
@@ -184,7 +185,7 @@ const Wire = struct {
 pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
     var out: Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try std.json.Stringify.value(Wire{
+    try json_encode.value(Wire{
         .schema_version = schema_version,
         .identity = &identity,
         .today = entry.today,

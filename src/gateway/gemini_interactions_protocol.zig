@@ -3,6 +3,7 @@
 //! The transport owns the connection, headers, deadlines, and credentials;
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
+const json_encode = @import("../core/shared/json_encode.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -711,7 +712,7 @@ const Reducer = struct {
         if (non_null(step, "arguments")) |args| {
             if (args != .object) return error.InvalidEvent;
             if (args.object.keys().len != 0) {
-                const encoded = try std.json.Stringify.valueAlloc(self.alloc, args, .{});
+                const encoded = try json_encode.valueAlloc(self.alloc, args, .{});
                 tool.start_input = encoded;
                 if (encoded.len > self.limits.arguments_bytes) return error.ArgumentsTooLarge;
             }

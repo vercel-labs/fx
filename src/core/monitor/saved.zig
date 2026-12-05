@@ -7,6 +7,7 @@
 //! file means no monitors were running.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -170,7 +171,7 @@ pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
     out.writer.writeAll("fx restarted, and these monitors ended with it. After a crash a command may still run, so check before you start one again. Start them again with the monitor tool if you still need them:\n") catch return error.OutOfMemory;
     for (entries) |entry| {
         out.writer.writeAll("- ") catch return error.OutOfMemory;
-        std.json.Stringify.value(.{ .label = entry.label, .command = entry.command }, .{}, &out.writer) catch return error.OutOfMemory;
+        json_encode.value(.{ .label = entry.label, .command = entry.command }, .{}, &out.writer) catch return error.OutOfMemory;
         out.writer.writeByte('\n') catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();

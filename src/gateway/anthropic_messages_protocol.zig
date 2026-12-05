@@ -5,6 +5,7 @@
 //! beyond the reader it is handed. Tool selection, history checks, and limits
 //! follow the Chat Completions codec (`chat_completions_protocol.zig`).
 const std = @import("std");
+const json_encode = @import("../core/shared/json_encode.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -722,7 +723,7 @@ const Reducer = struct {
             // The input normally streams as deltas after an empty start; a
             // server may send it whole here instead.
             if (input.object.keys().len != 0) {
-                const encoded = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+                const encoded = try json_encode.valueAlloc(self.alloc, input, .{});
                 tool.start_input = encoded;
                 if (structured and encoded.len > self.limits.content_bytes) return error.ContentTooLarge;
                 if (!structured and encoded.len > self.limits.arguments_bytes) return error.ArgumentsTooLarge;

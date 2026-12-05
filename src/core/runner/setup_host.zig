@@ -6,6 +6,7 @@
 //! The slot's mutex is never held across a REST call, a prompt, or a write.
 
 const std = @import("std");
+const json_encode = @import("../shared/json_encode.zig");
 const vercel = @import("vercel/vercel.zig");
 const setup = @import("setup.zig");
 const consent = @import("consent.zig");
@@ -608,7 +609,7 @@ fn prompt(call: Call, key: []const u8, message: []const u8, schema: std.json.Val
         .{ .key = "params", .value = params },
     });
     const requests = try objectOf(call.arena, &.{.{ .key = key, .value = request }});
-    const input = std.json.Stringify.valueAlloc(call.arena, requests, .{}) catch return error.OutOfMemory;
+    const input = json_encode.valueAlloc(call.arena, requests, .{}) catch return error.OutOfMemory;
     const origin: tool_mcp_runtime.InputOrigin = .{
         .wire = host_wire,
         .kind = .host,
@@ -641,7 +642,7 @@ fn entryFor(arena: std.mem.Allocator, key: []const u8, answer: []const u8) std.m
         else => return "{}",
     };
     const entry = object.get(key) orelse return "{}";
-    return std.json.Stringify.valueAlloc(arena, entry, .{}) catch return error.OutOfMemory;
+    return json_encode.valueAlloc(arena, entry, .{}) catch return error.OutOfMemory;
 }
 
 fn parseReply(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!Parsed {
