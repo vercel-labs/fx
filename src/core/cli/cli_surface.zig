@@ -5842,15 +5842,15 @@ const LogoutWaitLine = struct {
     }
 };
 
-/// Revokes the provider's sign-outs that earlier logouts kept because it did
-/// not confirm them (`pending_revocation`). A refused retry keeps them for the
-/// next one and prints nothing: the logout that kept them already warned.
 /// Ends `fx login` before its first request when its terminal hung up, with
 /// the same check each sign-in starts with.
 fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
 }
 
+/// Revokes the provider's sign-outs that earlier logouts kept because it did
+/// not confirm them (`pending_revocation`). A refused retry keeps them for the
+/// next one and prints nothing: the logout that kept them already warned.
 fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
     const transport = cfg.gateway_provider.oauth_transport;
     switch (provider) {
