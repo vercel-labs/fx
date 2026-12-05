@@ -275,6 +275,17 @@ class CheckLibfxFolderTests(unittest.TestCase):
         ]
         self.assertEqual(["src/libfx/socket.zig -> src/core/config/config.zig"], lines)
 
+    def test_a_planted_embed_of_a_host_file_fails(self) -> None:
+        code, err, _ = self.run_check(
+            {"src/libfx/socket.zig": 'test "x" {\n    _ = @embedFile("../core/config/config.zig");\n}\n'}
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 embeds src/core/config/config.zig", err)
+
+    def test_an_embed_inside_libfx_passes(self) -> None:
+        code, err, _ = self.run_check({"src/libfx/socket.zig": 'const own = @embedFile("recovery/own.zig");\n'})
+        self.assertEqual(0, code, err)
+
     def test_the_repository_passes(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):

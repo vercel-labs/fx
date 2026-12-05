@@ -20,6 +20,8 @@ L18c) and agent profiles (plan row L18e) through their sockets, and the MCP
 engine in src/mcp/ uses the MCP core, never the other way (plan row L18f), so
 no code under src/libfx/, product or test, imports them, whatever the
 baseline says.
+A file under src/libfx/ embeds (@embedFile) only files under src/libfx/,
+product or test code: libfx's module refuses a file outside its folder.
 Only the pairs in CLOSED_STILL_ALLOWED stay, each until the slice it names
 removes the import and the entry in one commit; an entry whose import is gone
 fails, so the list only shrinks.
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import posixpath
 import re
 import sys
 from dataclasses import dataclass
@@ -61,6 +64,8 @@ CLOSED: dict[str, str] = {
 # The imports of a closed folder that stay until their slice removes them.
 # The slice that removes the last entry leaves this list empty.
 CLOSED_STILL_ALLOWED: dict[str, str] = {}
+# A file read into another at build time, by a path from the reading file.
+EMBED = re.compile(r'@embedFile\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
@@ -107,6 +112,7 @@ class Report:
     stale_pending: list[str]
     closed: list[HostImport]
     stale_closed: list[str]
+    embeds: list[HostImport]
 
 
 def read_lines(repo: pathlib.Path, path: str) -> list[str]:
@@ -247,6 +253,20 @@ def closed_imports(repo: pathlib.Path) -> list[HostImport]:
     return [HostImport(source, found.line, found.target) for source, found in libfx_imports(repo) if found.target.startswith(tuple(CLOSED))]
 
 
+def outside_embeds(repo: pathlib.Path) -> list[HostImport]:
+    """Each @embedFile in a file under src/libfx/ of a file outside src/libfx/, test code included."""
+    found = []
+    for source in src_files(repo):
+        if not (source.startswith(LIBFX) and source.endswith(".zig")):
+            continue
+        code = "\n".join(code_of(line) for line in (repo / source).read_text(encoding="utf-8").splitlines())
+        for match in EMBED.finditer(code):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(source), string_value(match.group(1))))
+            if not target.startswith(LIBFX):
+                found.append(HostImport(source, code.count("\n", 0, match.start()) + 1, target))
+    return found
+
+
 def report(repo: pathlib.Path, still_allowed: dict[str, str]) -> Report:
     pending = read_pending(repo)
     imports = host_imports(repo, pending)
@@ -262,6 +282,7 @@ def report(repo: pathlib.Path, still_allowed: dict[str, str]) -> Report:
         stale_pending(repo, pending),
         [found for found in closed if f"{found.source} -> {found.target}" not in still_allowed],
         sorted(set(still_allowed) - closed_pairs),
+        outside_embeds(repo),
     )
 
 
@@ -282,8 +303,12 @@ def main(argv: list[str] | None = None, still_allowed: dict[str, str] = CLOSED_S
         print(f"wrote {count} lines to {BASELINE}", file=sys.stderr)
         return 0
     found = report(args.repo, still_allowed)
-    if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending and not found.closed and not found.stale_closed:
+    if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending and not found.closed and not found.stale_closed and not found.embeds:
         return 0
+    if found.embeds:
+        print(f"Files under {LIBFX} embed only files under {LIBFX}; libfx's module refuses a file outside its folder:", file=sys.stderr)
+        for item in found.embeds:
+            print(f"  {item.source}:{item.line} embeds {item.target}", file=sys.stderr)
     for folder, reached in CLOSED.items():
         items = [item for item in found.closed if item.target.startswith(folder)]
         if not items:
