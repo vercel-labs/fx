@@ -199,7 +199,7 @@ const Content = struct {
             break :blk true;
         } else blk: {
             if (jsonrpc.exceedsValueDepth(value)) break :blk false;
-            std.json.Stringify.value(value, .{}, &out) catch break :blk false;
+            jsonrpc.writeJsonValue(value, &out) catch break :blk false;
             break :blk true;
         };
         if (!success or out.buffered().len > self.remaining) {
@@ -260,7 +260,36 @@ const Content = struct {
 
 fn field(writer: *std.json.Stringify, name: []const u8, value: anytype) !void {
     try writer.objectField(name);
-    try writer.write(value);
+    try writeValue(writer, value);
+}
+
+/// Writes `value`, and a string or an optional one through
+/// `jsonrpc.writeJsonStr`, so the event's frame stays valid UTF-8.
+fn writeValue(writer: *std.json.Stringify, value: anytype) !void {
+    const T = @TypeOf(value);
+    if (comptime isText(T)) return writer.write(jsonrpc.FrameString{ .bytes = value });
+    switch (@typeInfo(T)) {
+        .optional => |optional| if (comptime isText(optional.child)) {
+            if (value) |text| return writer.write(jsonrpc.FrameString{ .bytes = text });
+            return writer.write(null);
+        },
+        else => {},
+    }
+    return writer.write(value);
+}
+
+fn isText(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |pointer| switch (pointer.size) {
+            .slice => pointer.child == u8,
+            .one => switch (@typeInfo(pointer.child)) {
+                .array => |array| array.child == u8,
+                else => false,
+            },
+            else => false,
+        },
+        else => false,
+    };
 }
 
 const WireEvent = struct {
@@ -441,7 +470,7 @@ const WireEvent = struct {
                 if (content.enabled) {
                     try writer.objectField("answers");
                     try writer.beginArray();
-                    for (value.answers[0..@min(value.answers.len, max_entries)]) |answer| try writer.write(content.text(answer, content.allot(answer)));
+                    for (value.answers[0..@min(value.answers.len, max_entries)]) |answer| try writeValue(writer, content.text(answer, content.allot(answer)));
                     content.truncated = content.truncated or value.answers.len > max_entries;
                     try writer.endArray();
                 }
@@ -524,6 +553,39 @@ test "libfx hook content is opt in bounded and excludes opaque provider state" {
     try std.testing.expectEqual(@as(usize, max_content_bytes), budget.text(long, budget.allot(long)).?.len);
     try std.testing.expect(budget.truncated);
     try std.testing.expectEqual(@as(usize, 0), budget.text("extra", budget.allot("extra")).?.len);
+}
+
+test "a libfx hook event writes a text that is not UTF-8 as valid UTF-8, with \\xNN for each bad byte" {
+    const alloc = std.testing.allocator;
+    var bridge: Bridge = undefined;
+    // Only the serialization fields are used by this test.
+    bridge.session_id = "fixture-session";
+    bridge.root_session_id = "fixture-session";
+    bridge.parent_session_id = null;
+    bridge.source_session_id = null;
+    bridge.work_id = null;
+    bridge.alloc = alloc;
+    bridge.turn_id = "fixture-turn";
+    bridge.config = .{ .capture_content = true };
+    @memset(&bridge.execution_id, 'a');
+    const message = types.ChatMessage{ .role = .tool, .content = "edited d\xffr/x.txt", .tool_name = "edit\xe2\x82" };
+    const wire = WireEvent{ .bridge = &bridge, .step = 1, .event = .{ .model_start = .{ .id = 1, .purpose = .agent, .request = .{
+        .model = "fixture\x80",
+        .messages = &.{message},
+        .tool_choice = .none,
+        .provider_options = .{},
+    } } } };
+    const encoded = try std.json.Stringify.valueAlloc(alloc, wire, .{});
+    defer alloc.free(encoded);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(encoded));
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+    defer parsed.deinit();
+    const data = parsed.value.object.get("data").?.object;
+    try std.testing.expectEqualStrings("fixture\\x80", data.get("model").?.string);
+    const captured = data.get("messages").?.array.items[0].object;
+    // The content budget keeps only the valid UTF-8 prefix of a captured text.
+    try std.testing.expectEqualStrings("edited d", captured.get("content").?.string);
+    try std.testing.expectEqualStrings("edit\\xe2\\x82", captured.get("toolName").?.string);
 }
 
 test "libfx model capture reserves the newest messages before instructions" {
