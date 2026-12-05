@@ -307,8 +307,8 @@ fn fetch(
         switch (next) {
             .done => return fetchedOf(step, sent),
             .send_again => |again| {
-                traceSendAgain(link.trace, step, sends + 1);
                 if (!waitUnlessCanceled(link.cancel_flag, again.wait_ms)) return .canceled;
+                traceSendAgain(link.trace, step, sends + 1);
                 deadline_ms = again.deadline_ms;
             },
         }
@@ -1019,9 +1019,11 @@ test "a sign-in failure is never sent again, even when the next answer would pas
 /// and before the wait for the next one.
 const CancelOn503 = struct {
     cancel: *std.atomic.Value(bool),
+    capture: *credentials.CaptureTrace,
 
     fn line(context: ?*anyopaque, text: []const u8) void {
         const self: *CancelOn503 = @ptrCast(@alignCast(context.?));
+        self.capture.trace().write(text);
         if (std.mem.endsWith(u8, text, "status 503")) self.cancel.store(true, .seq_cst);
     }
 
@@ -1039,7 +1041,7 @@ test "a cancel after a temporary failure ends the call canceled, and nothing mor
     var cancel = std.atomic.Value(bool).init(false);
     var capture: credentials.CaptureTrace = .{};
     var link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
-    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel };
+    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel, .capture = &capture };
     link.trace = cancel_on_503.trace();
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
@@ -1047,6 +1049,24 @@ test "a cancel after a temporary failure ends the call canceled, and nothing mor
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < setup_retry.retry_wait_ms);
     server.close();
     try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+}
+
+test "a cancel during the pause traces no second send, because none goes out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var server: test_server.Server = .{ .replies = &.{ status_503, user_reply } };
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var link = try shortDeadlineLink(&origin_buffer, &server, &cancel, &capture);
+    var cancel_on_503: CancelOn503 = .{ .cancel = &cancel, .capture = &capture };
+    link.trace = cancel_on_503.trace();
+    try std.testing.expect((try getUser(arena_state.allocator(), link)) == .canceled);
+    server.close();
+    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, status 503") != null);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "send 2") == null);
 }
 
 test "only a lost connection or a timeout counts as no answer" {
