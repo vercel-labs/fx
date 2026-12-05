@@ -446,7 +446,7 @@ pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CodexModelNotSelected => "no Codex model is selected; run `fx provider codex` to choose one, " ++ for_this_run,
         error.GrokModelNotSelected => "no Grok model is selected; run `fx provider grok` to choose one, " ++ for_this_run,
-        error.ConfiguredModelNotSelected => profile_paths.displayText("no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, choose one with /model in a session, " ++ for_this_run),
+        error.ConfiguredModelNotSelected => profile_paths.displayText("no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, " ++ for_this_run),
         else => null,
     };
 }
@@ -677,6 +677,16 @@ pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ConfiguredProviderChanged => profile_paths.displayText("This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."),
         error.ConfiguredProviderRemoved => profile_paths.displayText("This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session."),
+        else => null,
+    };
+}
+
+/// fx's words when `/provider` picks a custom connection that changed or went
+/// away in the settings after fx loaded them, or null for any other error.
+pub fn switchConnectionNotice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.ConfiguredProviderChanged => profile_paths.displayText("This custom connection changed in ~/.fx/settings.json after fx started: its protocol, base_url, or auth. Restart fx to use it."),
+        error.ConfiguredProviderRemoved => profile_paths.displayText("This custom connection is no longer in ~/.fx/settings.json or an installed mod. Restart fx to update the list."),
         else => null,
     };
 }
@@ -5694,7 +5704,9 @@ test "modelNotSelectedMessage names the provider and both ways to recover" {
     try std.testing.expect(std.mem.find(u8, codex, "`fx provider codex`") != null);
     try std.testing.expect(std.mem.find(u8, codex, "--model or FX_MODEL") != null);
     try std.testing.expect(std.mem.find(u8, modelNotSelectedMessage(error.GrokModelNotSelected).?, "`fx provider grok`") != null);
-    try std.testing.expect(std.mem.find(u8, modelNotSelectedMessage(error.ConfiguredModelNotSelected).?, "\"models\" in ~/.fx/settings.json") != null);
+    const configured = modelNotSelectedMessage(error.ConfiguredModelNotSelected).?;
+    try std.testing.expect(std.mem.find(u8, configured, "\"models\" in ~/.fx/settings.json") != null);
+    try std.testing.expect(std.mem.find(u8, configured, "/model") == null);
     try std.testing.expect(modelNotSelectedMessage(error.OutOfMemory) == null);
 }
 
@@ -5997,6 +6009,51 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     const workspaces = parsed.value.object.get("workspaces").?.object;
     const entry = workspaces.get(workspace).?.object;
     try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
+}
+
+test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an entry it leaves empty goes away" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    // `fx hook trust` with no per-server choice leaves the folder's entry as the flag alone.
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer approved.deinit(alloc);
+    try std.testing.expect(approved == .outcome);
+
+    var revoked = attemptProjectMcpMutationInHome(alloc, home, workspace, .revoke_all);
+    defer revoked.deinit(alloc);
+    try std.testing.expect(revoked == .outcome);
+    try std.testing.expect(revoked.outcome != .unchanged);
+
+    var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(!loaded.choices.enable_all);
+
+    // The empty entry is gone, and the file stays one the store reads and writes.
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{});
+    defer file.close(io_mod.getIo());
+    const raw = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("workspaces") == null);
+
+    var again = attemptProjectMcpMutationInHome(alloc, home, workspace, .revoke_all);
+    defer again.deinit(alloc);
+    try std.testing.expect(again == .outcome);
+    try std.testing.expect(again.outcome == .unchanged);
+    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    defer trusted_again.deinit(alloc);
+    try std.testing.expect(trusted_again == .outcome);
 }
 
 test "shortcuts are read from the profile top level only" {

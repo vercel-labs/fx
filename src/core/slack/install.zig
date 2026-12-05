@@ -307,11 +307,14 @@ fn decode(alloc: Allocator, bytes: []const u8) !Installation {
     return record;
 }
 
+/// The most bytes of a saved installation.json the fuzz test reads. A longer one reads as empty.
+const fuzz_input_buffer_bytes = 8192;
+
 /// A fuzzed `installation.json`: it loads or is refused, and one that loads
 /// writes back as fx saves it, with every text a JSON string, to bytes that
 /// load the same.
 fn fuzzDecode(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [fuzz_input_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -349,8 +352,8 @@ test "a saved Slack installation loads or is refused on fuzzed bytes, and what l
     });
 }
 
-test "every saved input of the slack_installation fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").slack_installation);
+test "every saved input of the slack_installation fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").slack_installation, fuzz_input_buffer_bytes);
 }
 
 test "a saved Slack installation loads only as fx writes it" {

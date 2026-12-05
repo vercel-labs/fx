@@ -311,11 +311,14 @@ fn oneRow(comptime cost: f64) []const report.ModelRow {
     return &.{.{ .model = "anthropic/claude-opus-5.5", .totals = .{ .request_count = 2, .total_cost = cost } }};
 }
 
+/// The most bytes of a cache file the fuzz test reads. A longer one reads as empty.
+const fuzz_input_buffer_bytes = 8192;
+
 /// A fuzzed cache file: it decodes or reads as absent, and an entry that
 /// decodes encodes, with every text a JSON string, to bytes that decode to
 /// the same entry.
 fn fuzzDecode(_: void, smith: *testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [fuzz_input_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const id: Identity = @splat('a');
     var decoded = decode(testing.allocator, id, buffer[0..len]) orelse return;
@@ -354,8 +357,8 @@ test "a usage cache file decodes or reads as absent on fuzzed bytes, and what de
     });
 }
 
-test "every saved input of the usage_cache fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").usage_cache);
+test "every saved input of the usage_cache fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").usage_cache, fuzz_input_buffer_bytes);
 }
 
 test "merge keeps the newer part of each half" {

@@ -501,14 +501,21 @@ pub fn traceTeamCheck(index: usize, team: Team, tries: u8) void {
     const row = index + 1;
     switch (team.state) {
         .usable, .unchecked => {},
-        .refused => |refused| sign_in_trace.record(.team_check, true, "team={d} outcome=refused reason={t} http_status={d} tries={d}", .{ row, refused.reason, refused.http_status, tries }),
-        .busy => |busy| sign_in_trace.record(.team_check, true, "team={d} outcome=busy reason=passing http_status={d} tries={d}", .{ row, busy.http_status, tries }),
-        .needs_team_sign_in => |needs| sign_in_trace.record(.team_check, true, "team={d} outcome={s} reason={s} http_status=0 tries=0", .{
+        .refused => |refused| recordTeamCheck("team={d} outcome=refused reason={t} http_status={d} tries={d}", .{ row, refused.reason, refused.http_status, tries }),
+        .busy => |busy| recordTeamCheck("team={d} outcome=busy reason=passing http_status={d} tries={d}", .{ row, busy.http_status, tries }),
+        .needs_team_sign_in => |needs| recordTeamCheck("team={d} outcome={s} reason={s} http_status=0 tries=0", .{
             row,
             if (needs.saml) "needs_sso" else "needs_sign_in",
             limitedReason(team.listed.limited_by),
         }),
     }
+}
+
+/// Writes one `traceTeamCheck` row to the sign-in ring and to the debug
+/// trace, so `fx teams`, which has no `/trace`, keeps it in `FX_TRACE_LOG`.
+fn recordTeamCheck(comptime fmt: []const u8, args: anytype) void {
+    sign_in_trace.record(.team_check, true, fmt, args);
+    debug_trace.logf("auth", "team check " ++ fmt, args);
 }
 
 fn limitedReason(limited_by: team_readiness.LimitedBy) []const u8 {

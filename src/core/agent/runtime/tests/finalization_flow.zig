@@ -18,7 +18,6 @@ const runtime_lifecycle = @import("../lifecycle.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const runtime_user_hooks = @import("../user_hooks.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
-const hooks_engine = @import("../../../../hooks/hooks.zig");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 
@@ -1289,7 +1288,7 @@ const UserStopFixture = struct {
         defer alloc.free(file_path);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-        try self.trustHooks(alloc, hooks_json);
+        try self.trustHooks(alloc);
         var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
             .enabled = true,
             .home = self.home,
@@ -1300,22 +1299,11 @@ const UserStopFixture = struct {
         return runtime;
     }
 
-    /// Trusts every hook in `hooks_json`, as `fx hook trust --all` does, so the runtime runs them. The digests
-    /// come from the trust API, and the file keeps the trust it already has.
-    fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator, hooks_json: []const u8) !void {
-        var parsed = try hooks_engine.config.parse(alloc, hooks_json, .{ .layer = .profile, .workspace_root = self.workspace });
-        defer parsed.deinit(alloc);
-        const trust_file = try hooks_host.trust.path(alloc, self.home);
-        defer alloc.free(trust_file);
-        var store = try hooks_host.trust.load(alloc, trust_file);
-        defer store.deinit(alloc);
-        for (parsed.hooks) |*hook| {
-            var named = try hooks_host.trust.namedFiles(alloc, hook.command, self.workspace, self.home);
-            defer named.deinit(alloc);
-            const value = try hooks_host.trust.digest(alloc, hook, self.workspace, named.files);
-            try store.add(alloc, value, hook.id);
-        }
-        try hooks_host.trust.save(alloc, trust_file, &store);
+    /// Approves the fixture's hook files, as `fx hook trust` does, so the runtime runs their hooks.
+    fn trustHooks(self: *const UserStopFixture, alloc: std.mem.Allocator) !void {
+        var listed = try hooks_host.folder_trust.review(alloc, .{ .home = self.home, .workspace_root = self.workspace });
+        defer listed.deinit();
+        _ = try hooks_host.folder_trust.apply(alloc, self.home, &listed, false);
     }
 };
 

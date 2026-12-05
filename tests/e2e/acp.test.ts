@@ -220,10 +220,10 @@ function tokenPassCreditsReply(hasPass: boolean) {
     : null;
 }
 
-// Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. An ACP session
-// runs only trusted hooks, so a test that expects a hook to run trusts it before the session starts.
+// Trusts the workspace, as a person does with `fx hook trust`. An ACP session runs a folder's hooks only
+// once the folder is trusted, so a test that expects a hook to run trusts it before the session starts.
 async function trustProjectHooks(root: ReturnType<typeof createIsolatedRoot>) {
-  const result = await runFx(["hook", "trust", "--all"], {
+  const result = await runFx(["hook", "trust"], {
     cwd: root.workspace,
     env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
     timeoutMs: TIMEOUT,
@@ -7474,7 +7474,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an ACP session tells the client once that hooks wait for trust, as a notice",
+    "an ACP session tells the client once that the folder's hooks wait for its trust, as a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-waiting-");
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
@@ -7505,7 +7505,7 @@ describe("acp: model-independent", () => {
         const first = await runPrompt(client, "Say hello.", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
         expect(noticeTitles(first)).toEqual([
-          "1 hook waits for trust and does not run. Run fx hook list to review it.",
+          `This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder: run fx hook trust in ${realpathSync(root.workspace)}.`,
         ]);
 
         const second = await runPrompt(client, "Say hello again.", TIMEOUT);

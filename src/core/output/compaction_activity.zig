@@ -25,7 +25,12 @@ pub const Feedback = struct {
 
 pub fn failure(err: anyerror, stage: Stage, cancelled: bool) Feedback {
     return .{
-        .outcome = if (err == error.Cancelled or (cancelled and err == error.Aborted)) .cancelled else .failed,
+        .outcome = if (err == error.NothingToCompact)
+            .no_op
+        else if (err == error.Cancelled or (cancelled and err == error.Aborted))
+            .cancelled
+        else
+            .failed,
         .stage = stage,
         .publication = if (err == error.SessionPersistenceUncertain) .uncertain else .not_published,
         .err = err,
