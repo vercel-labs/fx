@@ -1,20 +1,20 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const mcp_health = @import("../libfx/mcp/mcp.zig").health;
 const project_config = @import("../libfx/mcp/mcp.zig").project_config;
 const workspace_config = @import("../libfx/mcp/mcp.zig").workspace_config;
 const mcp_host = @import("../core/mcp_host/host.zig");
 const config_file = @import("../core/mcp_host/config_file.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
 const build_options = @import("build_options");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const profile_paths = @import("../core/shared/profile_paths.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const profile_paths = @import("shared").profile_paths;
+const text_utils = @import("shared").text_utils;
 const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
 
 const Allocator = std.mem.Allocator;

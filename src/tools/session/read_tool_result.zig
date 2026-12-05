@@ -1,17 +1,17 @@
 const std = @import("std");
-const result_store = @import("../../core/session/result_store.zig");
-const command_replay_store = @import("../../core/session/command_replay_store.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const json_depth = @import("../../core/shared/json_depth.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const result_store = @import("../../libfx/session/session.zig").result_store;
+const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
+const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
+const io_mod = @import("shared").io;
+const json_depth = @import("shared").json_depth;
+const model_context_encoding = @import("shared").model_context_encoding;
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 const compactor = @import("../../libfx/compactor/compactor.zig");
-const read_result_presentation = @import("../../core/tooling/tooling.zig").read_tool_result_presentation;
-const types = @import("../../core/shared/types.zig");
+const read_result_presentation = @import("../../libfx/tools/tools.zig").read_tool_result_presentation;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 
@@ -182,7 +182,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| {
             return formatReadFailureResult(ctx, input.handle, err);
         };
-        errdefer @import("../../core/shared/types.zig").freeToolImages(ctx.allocator, images);
+        errdefer @import("shared").types.freeToolImages(ctx.allocator, images);
         return .{ .rich = .{
             .text = try ctx.allocator.dupe(u8, "Stored tool images attached to this result. They are sent to the model with your next request when this model accepts image input; when they cannot be sent, that request notes why and what to do instead."),
             .images = images,
@@ -795,7 +795,7 @@ test "large web_search result is previewed and available through read_tool_resul
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
     var output: std.ArrayList(u8) = .empty;
@@ -831,7 +831,7 @@ test "persisted provider search results remain readable" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    const dir = try @import("shared").io.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
 
     const handle = try result_store.storeLargeResult(alloc, dir, "legacy_provider_call", "perplexity_search", "historical provider search result");

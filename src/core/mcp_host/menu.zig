@@ -6,8 +6,8 @@
 //! TLA+ model: `tests/tla/mcp_host/HostLifecycle.tla`.
 
 const std = @import("std");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const fuzzy_match = @import("shared").fuzzy_match;
+const text_utils = @import("shared").text_utils;
 const runtime = @import("runtime.zig");
 const login_words = @import("login_words.zig");
 

@@ -1,4 +1,4 @@
-// Walks fx's cache-warming planner (src/core/agent/runtime/cache_warming.zig)
+// Walks fx's cache-warming planner (src/libfx/agent/runtime/cache_warming.zig)
 // along its model, tests/tla/cache_warming/CacheWarming.tla.
 //
 // TLC writes the model's state graph. Most of its variables describe the
@@ -346,7 +346,7 @@ function report(name: string, walks: Walk[], outcome: ReturnType<typeof check>):
 
 const out = outDir("cache-warming-driver");
 const started = performance.now();
-const module = join(REPO_ROOT, "src", "core", "agent", "runtime", "cache_warming.zig");
+const module = join(REPO_ROOT, "src", "libfx", "agent", "runtime", "cache_warming.zig");
 const lab = buildLab(module, out, "cache_warming_lab");
 const graph = await loadGraph(out);
 const edgeSet = edgeWalks(graph);

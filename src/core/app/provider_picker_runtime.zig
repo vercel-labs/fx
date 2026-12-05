@@ -18,10 +18,10 @@ const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
 const picker_state = @import("../input/picker_state.zig");
-const list_window = @import("../shared/list_window.zig");
+const list_window = @import("shared").list_window;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const provider_runtime = @import("provider_runtime.zig");
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;

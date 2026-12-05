@@ -4,7 +4,7 @@
 //! the push succeeds. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 const indexer = @import("../../indexer/indexer.zig");
 const config_write = @import("../config_write.zig");
 const sandbox = @import("sandbox.zig");

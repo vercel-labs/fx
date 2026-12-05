@@ -1,7 +1,7 @@
 const std = @import("std");
 const display_width = @import("display_width.zig");
 const text_utils = @import("text_utils.zig");
-const token_pass = @import("../gateway/token_pass.zig");
+const token_pass = @import("token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;

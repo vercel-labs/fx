@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../../shared/io.zig");
+const io_mod = @import("shared").io;
 const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");

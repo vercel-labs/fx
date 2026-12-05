@@ -1,6 +1,6 @@
 #!/bin/sh
 # Model-check session title generation and the model list under a shared
-# sign-in (src/core/session/session_title_generation.zig,
+# sign-in (src/libfx/session/session_title_generation.zig,
 # src/core/app/model_cache_runtime.zig) with TLC and require each config's
 # expected verdict.
 #

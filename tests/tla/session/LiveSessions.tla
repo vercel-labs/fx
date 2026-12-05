@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* `fx sessions --live`: the sessions some fx process has open right now,  *)
 (* and what each one and its subagents are doing (`listLive` in            *)
-(* src/core/session/session_adapter.zig).                                  *)
+(* src/libfx/session/session_adapter.zig).                                  *)
 (*                                                                         *)
 (* A process that has a session open holds an exclusive flock on the      *)
 (* session's lock file, and the kernel frees it when the process ends,     *)

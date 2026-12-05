@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const managed_execution = @import("../core/execution/managed_execution.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const io_mod = @import("../core/shared/io.zig");
-const host_target = @import("../core/hosts/target.zig");
+const io_mod = @import("shared").io;
+const host_target = @import("shared").target;
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
+const runtime_lifecycle = @import("../libfx/agent/agent.zig").runtime_lifecycle;
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 
@@ -43,47 +43,49 @@ const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
-const token_pass = @import("../core/gateway/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mode_registry = @import("../core/modes/mode_registry.zig");
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
-const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
+const session_codec = @import("../libfx/session/session.zig").session_codec;
+const session_log = @import("../libfx/session/session.zig").session_log;
+const session_store = @import("../libfx/session/session.zig").session_store;
+const session_adapter = @import("../libfx/session/session.zig").session_adapter;
 const turn_capture = @import("../core/workspace/turn_capture.zig");
-const session_runtime = @import("../core/session/session.zig");
-const session_title_generation = @import("../core/session/session_title_generation.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const session_runtime = @import("../libfx/session/session.zig");
+const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
+const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
-const subagent_tool_host = @import("../core/subagent/tool_host.zig");
-const subagent_reports = @import("../core/subagent/reports.zig");
-const subagent_child_state = @import("../core/subagent/child_state.zig");
-const subagent_authority = @import("../core/subagent/authority.zig");
-const types = @import("../core/shared/types.zig");
+const subagent_tool_host = @import("../host/subagent/tool_host.zig");
+const subagent_reports = @import("../libfx/subagent/subagent.zig").reports;
+const subagent_child_state = @import("../libfx/subagent/subagent.zig").child_state;
+const subagent_authority = @import("../libfx/subagent/subagent.zig").authority;
+const types = @import("shared").types;
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
 const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
-const host_attachments = @import("../core/hosts/host_attachments.zig");
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const agent_checkpoint = @import("../libfx/agent/agent.zig").runtime_checkpoint;
+const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
+const libfx_steer_requests = @import("../protocol/libfx/libfx_steer_requests.zig");
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../libfx/agent/agent.zig").runtime_journal;
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
+const libfx_journal_requests = @import("../protocol/libfx/libfx_journal_requests.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
@@ -91,7 +93,7 @@ const workspace_binding = @import("workspace_binding.zig");
 const configured_providers = @import("configured_providers.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const process_host = @import("process_host/process_host.zig");
-const session_store_paths = @import("../core/session/session_store_paths.zig");
+const session_store_paths = @import("../libfx/session/session.zig").session_store_paths;
 
 // Session holding lives in session_holding.zig; these names keep their spelling for every caller.
 const holding = @import("session_holding.zig");
@@ -155,7 +157,7 @@ const AcpMethod = enum {
     session_prompt,
     session_set_config_option,
     session_set_mode,
-    libfx_checkpoint,
+    libfx_journal_requests,
     libfx_restore,
     libfx_new,
     libfx_steer,
@@ -183,7 +185,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "session/prompt")) return .session_prompt;
         if (std.mem.eql(u8, method, "session/set_config_option")) return .session_set_config_option;
         if (std.mem.eql(u8, method, "session/set_mode")) return .session_set_mode;
-        if (std.mem.eql(u8, method, sh_fx.method.session_checkpoint)) return .libfx_checkpoint;
+        if (std.mem.eql(u8, method, sh_fx.method.session_checkpoint)) return .libfx_journal_requests;
         if (std.mem.eql(u8, method, sh_fx.method.session_restore)) return .libfx_restore;
         if (std.mem.eql(u8, method, sh_fx.method.session_new)) return .libfx_new;
         if (std.mem.eql(u8, method, sh_fx.method.session_steer)) return .libfx_steer;
@@ -224,7 +226,7 @@ const AcpMethod = enum {
             .session_list,
             .session_delete,
             .session_prompt,
-            .libfx_checkpoint,
+            .libfx_journal_requests,
             .libfx_restore,
             .libfx_snapshot,
             .libfx_journal_open,
@@ -237,7 +239,7 @@ const AcpMethod = enum {
 
     fn isLibfx(self: AcpMethod) bool {
         return switch (self) {
-            .libfx_checkpoint, .libfx_restore, .libfx_new, .libfx_steer, .libfx_withdraw, .libfx_handoff, .libfx_yield, .libfx_follow_up, .libfx_snapshot, .libfx_journal_open, .libfx_journal_images => true,
+            .libfx_journal_requests, .libfx_restore, .libfx_new, .libfx_steer, .libfx_withdraw, .libfx_handoff, .libfx_yield, .libfx_follow_up, .libfx_snapshot, .libfx_journal_open, .libfx_journal_images => true,
             else => false,
         };
     }
@@ -1272,7 +1274,7 @@ test "ACP provider routes are host-managed only when configured and never leak i
 pub fn streamProviderFor(
     providers: provider_set.Set,
     provider: model_provider.ProviderId,
-) @import("../core/agent/stream_provider.zig").Provider {
+) @import("../libfx/agent/agent.zig").stream_provider.Provider {
     return providers.select(provider).agent_stream_or_unavailable();
 }
 
@@ -2595,6 +2597,8 @@ fn enableSubagentHostV2(active: *ActiveSessionState, v2: *session_adapter.Sessio
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     active.subagent_host.?.authority_resolver.toolbox_behind = &active.toolbox_behind;
     active.subagent_host.?.report_sink = .{ .context = active, .post_fn = postAcpReport };
+    // A close stops what its child's ended turns left in the background, as the TUI's close does.
+    active.subagent_host.?.detached_command_stop = .{ .context = active, .stop_fn = prompt_handler.stopClosedChildCommands };
     active.subagent_v2_children = children;
     // What a restart left owed reaches the session as its next turns.
     active.subagent_host.?.resumeReports(v2);
@@ -3984,7 +3988,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
             .session_delete => sessions.handleDeleteWasmSession(state, alloc, msg),
             .session_set_config_option => handleSetConfigOption(state, alloc, msg),
             .session_set_mode => handleSetMode(state, alloc, msg),
-            .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
+            .libfx_journal_requests => handleKernelCheckpoint(state, alloc, msg),
             .libfx_restore => handleKernelRestore(state, alloc, msg),
             .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
             .libfx_steer => handleKernelSteer(state, alloc, msg),
@@ -4011,7 +4015,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
         .session_status => sessions.handleSessionStatus(state, alloc, msg),
         .session_set_config_option => handleSetConfigOption(state, alloc, msg),
         .session_set_mode => handleSetMode(state, alloc, msg),
-        .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
+        .libfx_journal_requests => handleKernelCheckpoint(state, alloc, msg),
         .libfx_restore => handleKernelRestore(state, alloc, msg),
         .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
         .libfx_steer => handleKernelSteer(state, alloc, msg),
@@ -4177,24 +4181,16 @@ fn activeLibfxSession(
     return findSession(state, session_id.string);
 }
 
-/// Queues libfx steering. A journaled input is recorded as accepted under
-/// the session write mutex, which every progress that places an input also
-/// takes, so its acceptance always reaches the host first.
-fn queueLibfxSteering(
-    state: *ServerState,
-    alloc: Allocator,
-    active: *ActiveSessionState,
-    text: []const u8,
-    input_id: ?[]const u8,
-) !void {
-    const id = input_id orelse return active.turn.steering.enqueue(state.alloc, text);
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    try active.turn.steering.enqueueInput(state.alloc, text, id);
-    const journal = if (active.journal) |*value| value else return;
-    journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
-        _ = active.turn.steering.withdraw(state.alloc, id);
-        return err;
+/// The steering state of one libfx session, for the requests in `libfx_steer_requests.zig`.
+fn steeringView(state: *ServerState, active: *ActiveSessionState) libfx_steer_requests.SteeringSession {
+    return .{
+        .alloc = state.alloc,
+        .steering = &active.turn.steering,
+        .journal = if (active.journal) |*journal| journal else null,
+        .write_mutex = &active.session_write_mutex,
+        .cancel_flag = &active.turn.cancel_flag,
+        .yield_requested = &active.turn.yield_requested,
+        .session_id = active.session_id,
     };
 }
 
@@ -4221,14 +4217,7 @@ fn handleKernelWithdraw(
         .code = ErrorCode.invalid_params,
         .message = "Invalid input id",
     });
-    const withdrawn = withdrawn: {
-        active.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer active.session_write_mutex.unlock(io_mod.getIo());
-        // The journal records the withdraw before the steer leaves memory, so a failed append keeps it queued.
-        if (!active.turn.steering.hasInput(id.string)) break :withdrawn false;
-        if (active.journal) |*journal| try journal.append(alloc, active.session_id, .{ .input_withdrawn = id.string });
-        break :withdrawn active.turn.steering.withdraw(state.alloc, id.string);
-    };
+    const withdrawn = try libfx_steer_requests.withdraw(steeringView(state, active), alloc, id.string);
     try state.writer.writeResponse(alloc, msg.id, if (withdrawn) "{\"result\":\"withdrawn\"}" else "{\"result\":\"already_placed\"}");
 }
 
@@ -4246,9 +4235,7 @@ fn handleKernelHandoff(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    if (active.turn.steering.requestHandoff(&active.turn.cancel_flag)) {
-        debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
-    }
+    libfx_steer_requests.handoff(steeringView(state, active));
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -4268,17 +4255,10 @@ fn handleKernelYield(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const journaled = journaled: {
-        active.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer active.session_write_mutex.unlock(io_mod.getIo());
-        break :journaled active.journal != null;
-    };
-    if (!journaled) return state.writer.writeError(alloc, msg.id, .{
+    libfx_steer_requests.yield(steeringView(state, active)) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = sh_fx.method.session_yield ++ " needs a journal to keep the turn in",
     });
-    active.turn.yield_requested.store(true, .seq_cst);
-    debug_trace.logf("acp", "libfx yield requested", .{});
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -4744,115 +4724,81 @@ fn steeringPromptText(
     return text.toOwnedSlice(alloc);
 }
 
-/// The host's `checkpointMeta` in libfx `params`, borrowed from them: what a
-/// checkpoint records about the agent that saves it. Params without one
-/// record none; null when it is malformed.
-fn checkpointMetaParam(params: std.json.Value) ?agent_checkpoint.Meta {
-    const value = params.object.get("checkpointMeta") orelse return .{};
-    return agent_checkpoint.metaFromJson(value) catch null;
-}
-
-const invalid_checkpoint_meta: jsonrpc.RpcError = .{
-    .code = ErrorCode.invalid_params,
-    .message = "Invalid checkpoint meta",
-};
-
-/// `_sh.fx/session/checkpoint`: saves the state of a session that has no
-/// running turn as the bytes of one binary attachment, which the host stores.
+/// `_sh.fx/session/checkpoint` (`libfx_journal_requests.checkpoint`).
 fn handleKernelCheckpoint(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid checkpoint params",
-    });
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const unavailable: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_request,
-        .message = "Checkpoint is unavailable",
-    };
-    const meta = checkpointMetaParam(parsed.value) orelse return state.writer.writeError(alloc, msg.id, invalid_checkpoint_meta);
-    const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, unavailable);
-    const bytes = active.session_rt.agent.checkpoint(alloc, meta) catch
-        return state.writer.writeError(alloc, msg.id, unavailable);
-    defer alloc.free(bytes);
-    // The checkpoint leaves as raw bytes beside the response frame.
-    const attachment = store.put(bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.AttachmentStoreFull => return state.writer.writeError(alloc, msg.id, unavailable),
-    };
-    var response: [64]u8 = undefined;
-    const written = try std.mem.print(&response, "{{\"checkpointAttachment\":{d}}}", .{attachment});
-    try state.writer.writeResponse(alloc, msg.id, written);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid checkpoint params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.checkpoint(alloc, found.session, found.parsed.value));
 }
 
-/// `_sh.fx/session/restore`: loads a session's state from a checkpoint
-/// attachment into the session that `_sh.fx/session/new` created.
+/// `_sh.fx/session/restore` (`libfx_journal_requests.restore`).
 fn handleKernelRestore(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid restore params",
-    });
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const reference = parsed.value.object.get("checkpointAttachment") orelse
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Missing checkpoint",
-        });
-    const invalid: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid checkpoint",
-    };
-    const attachment = host_attachments.idFromJson(reference) orelse
-        return state.writer.writeError(alloc, msg.id, invalid);
-    const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-    const bytes = store.take(alloc, attachment, agent_checkpoint.max_checkpoint_bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-        error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Checkpoint is too large",
-        }),
-    };
-    defer alloc.free(bytes);
-    // A journaled session's history changes only through its journal.
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "A journaled session cannot restore a checkpoint",
-    });
-    const saved = active.session_rt.agent.restoreCheckpoint(alloc, bytes) catch |err|
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            // The host reports a newer checkpoint as it reports a newer journal.
-            .message = if (err == error.UnsupportedCheckpointVersion)
-                "Checkpoint was written by a newer fx"
-            else
-                "Invalid or non-fresh checkpoint",
-        });
-    defer saved.free(alloc);
-    if (saved.isEmpty()) return state.writer.writeResponse(alloc, msg.id, "null");
-    // What the checkpoint recorded about the agent that saved it, for the
-    // host to compare with its own.
-    var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
-    try response.writer.writeAll("{\"checkpointMeta\":");
-    try saved.writeJson(&response.writer);
-    try response.writer.writeByte('}');
-    try state.writer.writeResponse(alloc, msg.id, response.written());
+    var found = (try findJournalSession(state, alloc, msg, "Invalid restore params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.restore(alloc, found.session, found.parsed.value));
 }
 
-/// Opens a new libfx session's journal from the events its host stored,
-/// passed as one JSON array attachment. No attachment is an empty journal.
+/// A libfx journal request's params and the view of its session.
+const FoundJournalSession = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    session: libfx_journal_requests.JournalSession,
+};
+
+/// Parses a checkpoint, restore, snapshot or journal request and finds its
+/// session. Null when it writes the error instead: `invalid_params` when the
+/// params do not parse, or the unknown session. The caller frees `parsed`.
+fn findJournalSession(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *const jsonrpc.Message,
+    comptime invalid_params: []const u8,
+) !?FoundJournalSession {
+    var parsed = libfxSessionId(alloc, msg) catch {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = invalid_params,
+        });
+        return null;
+    };
+    const active = activeLibfxSession(state, parsed.value) orelse {
+        defer parsed.deinit();
+        try state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
+        return null;
+    };
+    return .{ .parsed = parsed, .session = .{
+        .agent = &active.session_rt.agent,
+        .runtime = &active.session_rt,
+        .journal = &active.journal,
+        .write_mutex = &active.session_write_mutex,
+        .attachments = state.host.cfg.host_attachments,
+        .staged_images = &active.staged_images,
+        .staging_needed = &active.staging_needed,
+        .staging_limits = .{
+            .max_images = max_staged_images,
+            .max_bytes = max_staged_image_bytes,
+            .max_image_bytes = image_attachments.max_image_bytes,
+        },
+    } };
+}
+
+/// Writes a journal method's answer and frees it.
+fn writeJournalAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, answer: libfx_journal_requests.Answer) !void {
+    defer answer.deinit(alloc);
+    switch (answer) {
+        .result => |body| try state.writer.writeResponse(alloc, id, body),
+        .failed => |err| try state.writer.writeError(alloc, id, err),
+    }
+}
+
+/// `_sh.fx/journal/open` (`libfx_journal_requests.openJournal`).
 fn handleKernelJournalOpen(
     state: *ServerState,
     alloc: Allocator,
@@ -4864,191 +4810,9 @@ fn handleKernelJournalOpen(
         .code = ErrorCode.invalid_params,
         .message = "The journal needs the sh.fx/journal capability in clientCapabilities._meta",
     });
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal params",
-    });
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const invalid: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal",
-    };
-    const too_large: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Journal is too large",
-    };
-    var events: ?[]u8 = null;
-    defer if (events) |bytes| alloc.free(bytes);
-    if (parsed.value.object.get("journalAttachment")) |reference| {
-        const attachment = host_attachments.idFromJson(reference) orelse
-            return state.writer.writeError(alloc, msg.id, invalid);
-        const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-        events = store.take(alloc, attachment, libfx_journal.max_load_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-            error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        };
-    }
-
-    var snapshot: ?[]u8 = null;
-    defer if (snapshot) |bytes| alloc.free(bytes);
-    if (parsed.value.object.get("snapshotAttachment")) |reference| {
-        const attachment = host_attachments.idFromJson(reference) orelse
-            return state.writer.writeError(alloc, msg.id, invalid);
-        const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-        snapshot = store.take(alloc, attachment, journal_events.max_snapshot_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-            error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        };
-    }
-
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Journal is already open",
-    });
-    // A host that stores every input before handing it in, as libfx's
-    // session executor does, needs no wait before a request carries one.
-    const inputs_durable = if (parsed.value.object.get("inputsDurable")) |value| switch (value) {
-        .bool => |durable| durable,
-        else => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Invalid journal params",
-        }),
-    } else false;
-    // A host with an image store stores each prompt image before it sends
-    // it, so the journal names stored images instead of holding their bytes.
-    const image_store = if (parsed.value.object.get("imageStore")) |value| switch (value) {
-        .bool => |enabled| enabled,
-        else => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Invalid journal params",
-        }),
-    } else false;
-    const window = imageWindowParam(parsed.value.object.get("imageWindow")) orelse return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal params",
-    });
-    var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &active.staged_images };
-    defer images.deinit();
-    const journal, const opened = libfx_journal.open(
-        alloc,
-        state.alloc,
-        &state.writer,
-        &active.session_rt,
-        events orelse "[]",
-        snapshot,
-        inputs_durable,
-        &images,
-        image_store,
-        window,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The host stages them from its store, then opens again.
-        error.ImagesMissing => {
-            var needed: StagedTotals = .{ .images = active.staged_images.images.count(), .bytes = active.staged_images.bytes };
-            for (images.missing.values()) |size| {
-                needed.images +|= 1;
-                needed.bytes +|= size;
-            }
-            active.staging_needed = needed;
-            return writeImagesNeeded(state, alloc, msg.id, images.missing.keys());
-        },
-        error.AgentNotFresh => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = "A journal opens only on a new session",
-        }),
-        error.UnsupportedJournalVersion => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Journal was written by a newer fx",
-        }),
-        error.OutOfOrderJournalEvent => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Journal events are out of order",
-        }),
-        error.JournalTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        error.JournalTooManyTurns => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = std.fmt.comptimePrint("Journal holds more than {d} turns", .{journal_events.max_history_turns}),
-        }),
-        error.InvalidJournal => return state.writer.writeError(alloc, msg.id, invalid),
-    };
-    defer opened.checkpoint_meta.free(alloc);
-    active.journal = journal;
-    // The history holds its own copies of every staged image it named.
-    active.staged_images.clear(state.alloc);
-    active.staging_needed = .{};
-    // The host runs the follow-ups the journal held, after any resume.
-    const follow_ups = active.journal.?.takeFollowUps();
-    defer journal_events.freePendingInputs(state.alloc, follow_ups);
-    var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
-    try response.writer.print("{{\"turns\":{d},\"resumable\":{s}", .{
-        opened.turns,
-        if (opened.resumable) "true" else "false",
-    });
-    // The open turn stopped at the host's time, not in a crash.
-    if (opened.yielded) try response.writer.writeAll(",\"yielded\":true");
-    if (!opened.checkpoint_meta.isEmpty()) {
-        try response.writer.writeAll(",\"checkpointMeta\":");
-        try opened.checkpoint_meta.writeJson(&response.writer);
-    }
-    // The host's ids for the open turn and the last one, so a retried prompt
-    // can continue or skip its turn instead of running it twice.
-    if (opened.open_turn_id.slice()) |id| {
-        try response.writer.writeAll(",\"openTurnId\":");
-        try writeJsonStr(id, &response.writer);
-    }
-    if (opened.last_turn_id.slice()) |id| {
-        try response.writer.writeAll(",\"lastTurnId\":");
-        try writeJsonStr(id, &response.writer);
-    }
-    // The calls the open turn left running, which the host may have the
-    // resume run again instead of leaving them to the model.
-    const running = active.journal.?.ambiguousCalls();
-    if (running.len > 0) {
-        try response.writer.writeAll(",\"runningCalls\":[");
-        for (running, 0..) |call, index| {
-            if (index > 0) try response.writer.writeByte(',');
-            try response.writer.writeAll("{\"id\":");
-            try writeJsonStr(call.id, &response.writer);
-            try response.writer.writeAll(",\"name\":");
-            try writeJsonStr(call.name, &response.writer);
-            try response.writer.writeAll(",\"arguments\":");
-            try writeJsonStr(call.arguments_json, &response.writer);
-            try response.writer.writeByte('}');
-        }
-        try response.writer.writeByte(']');
-    }
-    try response.writer.writeAll(",\"followUps\":[");
-    for (follow_ups, 0..) |follow_up, index| {
-        if (index > 0) try response.writer.writeByte(',');
-        try response.writer.writeAll("{\"id\":");
-        try writeJsonStr(follow_up.id, &response.writer);
-        try response.writer.writeAll(",\"text\":");
-        try writeJsonStr(follow_up.text, &response.writer);
-        try response.writer.writeByte('}');
-    }
-    try response.writer.writeAll("]}");
-    try state.writer.writeResponse(alloc, msg.id, response.written());
-}
-
-/// Answers an open whose saved history names images the host has not
-/// staged: every such name, so one round of staging serves the next open.
-fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, names: []const session_codec.ImageName) !void {
-    var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
-    try response.writer.writeAll("{\"imagesNeeded\":[");
-    for (names, 0..) |name, index| {
-        if (index > 0) try response.writer.writeByte(',');
-        try response.writer.print("\"{s}\"", .{&name});
-    }
-    try response.writer.writeAll("]}");
-    try state.writer.writeResponse(alloc, id, response.written());
+    var found = (try findJournalSession(state, alloc, msg, "Invalid journal params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.openJournal(alloc, state.alloc, &state.writer, found.session, found.parsed.value));
 }
 
 /// The most images, and image bytes, a host may stage for one open: those of
@@ -5061,183 +4825,28 @@ fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Request
 const max_staged_images = (session_codec.ImageWindow{}).max_images + image_attachments.max_libfx_prompt_images;
 const max_staged_image_bytes = (session_codec.ImageWindow{}).max_bytes + image_attachments.max_libfx_prompt_images_bytes;
 
-const StagedTotals = struct { images: usize = 0, bytes: usize = 0 };
+const StagedTotals = libfx_journal_requests.StagedTotals;
 
-/// The image window an open asks for, `{images, bytes}`, each at most the
-/// default: a host may keep fewer images, never more than an open stages.
-/// Null when the value is not one.
-fn imageWindowParam(value: ?std.json.Value) ?session_codec.ImageWindow {
-    const defaults: session_codec.ImageWindow = .{};
-    const object = switch (value orelse return defaults) {
-        .object => |object| object,
-        else => return null,
-    };
-    var window = defaults;
-    var iterator = object.iterator();
-    while (iterator.next()) |entry| {
-        const limit = switch (entry.value_ptr.*) {
-            .integer => |integer| std.math.cast(usize, integer) orelse return null,
-            else => return null,
-        };
-        if (limit == 0) return null;
-        if (std.mem.eql(u8, entry.key_ptr.*, "images")) {
-            window.max_images = @min(limit, defaults.max_images);
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "bytes")) {
-            window.max_bytes = @min(limit, defaults.max_bytes);
-        } else return null;
-    }
-    return window;
-}
-
-/// Stages images from the host's store for the journal the session opens
-/// next. `images` is `[{name, attachment}]`; each attachment holds the bytes
-/// whose SHA-256 is the name.
+/// `_sh.fx/journal/stage_images` (`libfx_journal_requests.stageImages`).
 fn handleKernelJournalImages(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    const invalid: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal images",
-    };
-    const too_large: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Journal images are too large",
-    };
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, invalid);
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-    const list = parsed.value.object.get("images") orelse return state.writer.writeError(alloc, msg.id, invalid);
-    if (list != .array or list.array.items.len == 0) return state.writer.writeError(alloc, msg.id, invalid);
-
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Journal is already open",
-    });
-    for (list.array.items) |item| {
-        if (item != .object) return state.writer.writeError(alloc, msg.id, invalid);
-        const name_value = item.object.get("name") orelse return state.writer.writeError(alloc, msg.id, invalid);
-        if (name_value != .string) return state.writer.writeError(alloc, msg.id, invalid);
-        const name = session_codec.imageName(name_value.string) orelse return state.writer.writeError(alloc, msg.id, invalid);
-        const reference = item.object.get("attachment") orelse return state.writer.writeError(alloc, msg.id, invalid);
-        const attachment = host_attachments.idFromJson(reference) orelse return state.writer.writeError(alloc, msg.id, invalid);
-        if (active.staged_images.images.count() >= @max(max_staged_images, active.staging_needed.images)) return state.writer.writeError(alloc, msg.id, too_large);
-        const bytes = store.take(state.alloc, attachment, image_attachments.max_image_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-            error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        };
-        if (bytes.len > @max(max_staged_image_bytes, active.staging_needed.bytes) -| active.staged_images.bytes) {
-            state.alloc.free(bytes);
-            return state.writer.writeError(alloc, msg.id, too_large);
-        }
-        active.staged_images.add(state.alloc, name, bytes) catch |err| {
-            state.alloc.free(bytes);
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.ImageNameMismatch => state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_params,
-                    .message = "Image does not match its name",
-                }),
-            };
-        };
-    }
-    const written = try alloc.print("{{\"staged\":{d}}}", .{active.staged_images.images.count()});
-    defer alloc.free(written);
-    try state.writer.writeResponse(alloc, msg.id, written);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid journal images")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.stageImages(alloc, state.alloc, found.session, found.parsed.value));
 }
 
-/// A snapshot of the session for its journal to store, when it is quiet (no
-/// turn open and no follow-up waiting) or at a turn that yielded with nothing
-/// waiting for it, which the snapshot then carries. `null` otherwise; the
-/// host asks again after a later turn. The snapshot covers every event
-/// through `atSeq`.
+/// `_sh.fx/journal/snapshot` (`libfx_journal_requests.snapshot`).
 fn handleKernelSnapshot(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid snapshot params",
-    });
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Snapshot is unavailable",
-    });
-    const meta = checkpointMetaParam(parsed.value) orelse return state.writer.writeError(alloc, msg.id, invalid_checkpoint_meta);
-    const none = "{\"snapshotAttachment\":null}";
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    const journal = if (active.journal) |*value| value else return state.writer.writeResponse(alloc, msg.id, none);
-    const yielded = journal.yieldedQuiet();
-    if (!journal.quiet() and !yielded) return state.writer.writeResponse(alloc, msg.id, none);
-    // A session past a snapshot's bounds gets none until compaction brings it
-    // back within them; the host learns why. Images the host stored are
-    // named, not held.
-    const stored = journal.storedImages();
-    const encoded = if (stored) |names|
-        active.session_rt.agent.checkpointNamingImages(alloc, meta, names)
-    else
-        active.session_rt.agent.checkpoint(alloc, meta);
-    const checkpoint = encoded catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.CheckpointTooLarge => return writeSnapshotSkipped(state, alloc, msg.id, if (active.session_rt.agent.history.items.len > journal_events.max_history_turns) .too_many_turns else .too_large),
-        else => return writeSnapshotSkipped(state, alloc, msg.id, .invalid),
-    };
-    defer alloc.free(checkpoint);
-    const at_seq = journal.cursor.next_seq - 1;
-    var open_turn: std.Io.Writer.Allocating = .init(alloc);
-    defer open_turn.deinit();
-    var open_turn_names_images = false;
-    if (yielded) {
-        if (stored) |names| {
-            open_turn_names_images = try journal_events.writeOpenTurnNamingImages(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, names);
-        } else {
-            try journal_events.writeOpenTurn(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?);
-            // An image the session dropped is written by name even here.
-            open_turn_names_images = session_codec.checkpointNamesImages(journal.pending_resume.?, null, null);
-        }
-    }
-    const snapshot_bytes = if (yielded and session_codec.executionUsesNotesSchema(journal.pending_resume.?.execution))
-        journal_events.encodeSnapshotWithNotes(alloc, at_seq, journal.cursor.turn, journal.last_turn_id.slice(), open_turn.written(), checkpoint)
-    else if (open_turn_names_images)
-        journal_events.encodeSnapshotNamingImages(alloc, at_seq, journal.cursor.turn, journal.last_turn_id.slice(), open_turn.written(), checkpoint)
-    else
-        journal_events.encodeSnapshot(alloc, at_seq, journal.cursor.turn, journal.last_turn_id.slice(), if (yielded) open_turn.written() else null, checkpoint);
-    const bytes = snapshot_bytes catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SnapshotTooLarge => return writeSnapshotSkipped(state, alloc, msg.id, .too_large),
-    };
-    defer alloc.free(bytes);
-    // A snapshot travels back as one host attachment.
-    if (bytes.len > journal_events.max_snapshot_bytes) return writeSnapshotSkipped(state, alloc, msg.id, .too_large);
-    const attachment = store.put(bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.AttachmentStoreFull => return state.writer.writeResponse(alloc, msg.id, none),
-    };
-    if (yielded) journal.noteOpenTurnSnapshot();
-    const written = try alloc.print("{{\"snapshotAttachment\":{d},\"atSeq\":{d}}}", .{ attachment, at_seq });
-    defer alloc.free(written);
-    try state.writer.writeResponse(alloc, msg.id, written);
-}
-
-/// Why a session past a snapshot's bounds gets none.
-const SnapshotSkip = enum { too_large, too_many_turns, invalid };
-
-fn writeSnapshotSkipped(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, reason: SnapshotSkip) !void {
-    debug_trace.logf("session", "event=libfx_snapshot_skipped reason={s}", .{@tagName(reason)});
-    const body = try alloc.print("{{\"snapshotAttachment\":null,\"skipped\":\"{s}\"}}", .{@tagName(reason)});
-    defer alloc.free(body);
-    try state.writer.writeResponse(alloc, id, body);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid snapshot params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.snapshot(alloc, found.session, found.parsed.value));
 }
 
 /// Records a follow-up the host queued behind the running turn, so a journal
@@ -5306,7 +4915,7 @@ fn handleKernelSteer(
             .message = "Invalid input id",
         }),
     } else null;
-    queueLibfxSteering(state, alloc, active, text.string, input_id) catch |err| {
+    libfx_steer_requests.steer(steeringView(state, active), alloc, text.string, input_id) catch |err| {
         return state.writer.writeError(alloc, msg.id, .{
             .code = switch (err) {
                 error.SteeringQueueFull, error.SteeringNotActive => ErrorCode.invalid_request,
@@ -5324,11 +4933,6 @@ fn handleKernelSteer(
             },
         });
     };
-    // While the model streams a reply, the steer cuts it short, as in the fx
-    // CLI. The turn shows the steer when a boundary places it.
-    if (active.turn.steering.claimInterrupt(&active.turn.cancel_flag)) {
-        debug_trace.logf("acp", "libfx steer interrupts the streaming reply bytes={d}", .{text.string.len});
-    }
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -6528,7 +6132,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
     state.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
 }
 
-const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
+const FakeAwakeClock = @import("shared").awake_clock_testing.FakeAwakeClock;
 const HeldCredits = @import("../core/gateway/credits_lookup_testing.zig").HeldCredits;
 
 /// A server signed in with an AI Gateway key whose team has no saved Token
@@ -8157,7 +7761,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 });
             };
             pointWebSearchAtSession(session);
-            break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
+            break :blk if (std.mem.eql(u8, old_model, value)) true else dropSpeedsOnModelChange(state, alloc, msg, session);
         };
         // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
@@ -8168,7 +7772,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Invalid provider",
             });
-        const target = parsed_provider.bind(state.configuredProviders()) catch
+        const target = model_provider.bind(parsed_provider, state.configuredProviders()) catch
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
         if (!target.eql(session.provider)) {
@@ -8768,6 +8372,26 @@ fn dropUnsupportedSpeeds(
     return true;
 }
 
+/// A real model change turns Fast and Ultrafast off, as the TUI's typed /model does, even when the new model
+/// offers them. The caller skips it when the model is unchanged. The PreModelSwitch check already decided the
+/// change, so it asks no ConfigChange of its own. Returns false after writing the error response.
+fn dropSpeedsOnModelChange(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+) !bool {
+    if (session.ultrafast_mode) {
+        debug_trace.logf("acp", "ultrafast mode turned off: model changed to {s}", .{session.model});
+        if (!try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+    }
+    if (session.fast_mode) {
+        debug_trace.logf("acp", "fast mode turned off: model changed to {s}", .{session.model});
+        if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
+    }
+    return true;
+}
+
 test "ACP ultrafast disable applies to volatile SDK sessions without a durable store" {
     var test_host = testHost(std.testing.allocator);
     defer test_host.deinit();
@@ -9216,7 +8840,7 @@ test "ACP method parser classifies request dispatch methods" {
     try std.testing.expectEqual(AcpMethod.session_prompt, AcpMethod.parse("session/prompt"));
     try std.testing.expectEqual(AcpMethod.session_set_config_option, AcpMethod.parse("session/set_config_option"));
     try std.testing.expectEqual(AcpMethod.session_set_mode, AcpMethod.parse("session/set_mode"));
-    try std.testing.expectEqual(AcpMethod.libfx_checkpoint, AcpMethod.parse("_sh.fx/session/checkpoint"));
+    try std.testing.expectEqual(AcpMethod.libfx_journal_requests, AcpMethod.parse("_sh.fx/session/checkpoint"));
     try std.testing.expectEqual(AcpMethod.libfx_restore, AcpMethod.parse("_sh.fx/session/restore"));
     try std.testing.expectEqual(AcpMethod.libfx_new, AcpMethod.parse("_sh.fx/session/new"));
     try std.testing.expectEqual(AcpMethod.libfx_steer, AcpMethod.parse("_sh.fx/session/steer"));
@@ -9233,7 +8857,7 @@ test "ACP method parser classifies request dispatch methods" {
     try std.testing.expectEqual(AcpMethod.unknown, AcpMethod.parse("libfx/yield"));
     try std.testing.expectEqual(AcpMethod.unknown, AcpMethod.parse("session/remove"));
     try std.testing.expectEqual(AcpMethod.unknown, AcpMethod.parse("workspace/unknown"));
-    try std.testing.expect(AcpMethod.libfx_checkpoint.isLibfx());
+    try std.testing.expect(AcpMethod.libfx_journal_requests.isLibfx());
     try std.testing.expect(AcpMethod.libfx_restore.isLibfx());
     try std.testing.expect(AcpMethod.libfx_new.isLibfx());
     try std.testing.expect(AcpMethod.libfx_steer.isLibfx());
@@ -13845,6 +13469,483 @@ const DiscardTestFrames = struct {
     fn write(_: ?*anyopaque, _: []const u8) !void {}
 };
 
+/// A libfx host's attachment store for the checkpoint, restore and snapshot
+/// pins: one table with ids from 1, and a switch that fills it.
+const PinAttachments = struct {
+    alloc: Allocator,
+    payloads: std.ArrayList(?[]u8) = .empty,
+    full: bool = false,
+
+    fn store(self: *PinAttachments) host_attachments.Store {
+        return .{ .context = self, .take_fn = take, .put_fn = put };
+    }
+
+    fn take(raw: ?*anyopaque, alloc: Allocator, id: host_attachments.Id, max_bytes: usize) host_attachments.TakeError![]u8 {
+        const self: *PinAttachments = @ptrCast(@alignCast(raw.?));
+        if (id == 0 or id > self.payloads.items.len) return error.AttachmentUnavailable;
+        const bytes = self.payloads.items[id - 1] orelse return error.AttachmentUnavailable;
+        if (bytes.len > max_bytes) return error.AttachmentTooLarge;
+        self.payloads.items[id - 1] = null;
+        defer self.alloc.free(bytes);
+        return alloc.dupe(u8, bytes);
+    }
+
+    fn put(raw: ?*anyopaque, bytes: []const u8) host_attachments.PutError!host_attachments.Id {
+        const self: *PinAttachments = @ptrCast(@alignCast(raw.?));
+        if (self.full) return error.AttachmentStoreFull;
+        const copy = try self.alloc.dupe(u8, bytes);
+        errdefer self.alloc.free(copy);
+        try self.payloads.append(self.alloc, copy);
+        return @intCast(self.payloads.items.len);
+    }
+
+    /// The payload at `id`, which the test reads without taking it.
+    fn peek(self: *const PinAttachments, id: host_attachments.Id) []const u8 {
+        return self.payloads.items[id - 1].?;
+    }
+
+    fn deinit(self: *PinAttachments) void {
+        for (self.payloads.items) |bytes| if (bytes) |held| self.alloc.free(held);
+        self.payloads.deinit(self.alloc);
+    }
+};
+
+const PinFrames = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, line: []const u8) !void {
+        const self: *PinFrames = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, line);
+    }
+};
+
+/// A libfx host's server with an attachment store, for the pins of the
+/// journal methods. It points into itself, so it stays where `init` put it.
+const JournalPinFixture = struct {
+    frames: PinFrames = .{},
+    attachments: PinAttachments,
+    host: Host,
+    state: ServerState,
+
+    fn init(self: *JournalPinFixture, alloc: Allocator) void {
+        self.* = .{ .attachments = .{ .alloc = alloc }, .host = testHost(alloc), .state = undefined };
+        self.host.cfg.minimal_kernel = true;
+        self.host.cfg.host_attachments = self.attachments.store();
+        self.state = .{
+            .alloc = alloc,
+            .host = &self.host,
+            .writer = frame_writer.Writer.initCallback(&self.frames, PinFrames.write),
+            .initialized = true,
+        };
+    }
+
+    fn deinit(self: *JournalPinFixture) void {
+        self.state.deinit();
+        self.host.deinit();
+        self.attachments.deinit();
+        self.frames.bytes.deinit(std.testing.allocator);
+    }
+
+    fn open(self: *JournalPinFixture, session_id: []const u8) !*ActiveSessionState {
+        return openSession(&self.state, try acceptedInputTestSession(self.state.alloc, session_id, null), null);
+    }
+
+    /// Sends `method` with `params` through the dispatch, and checks the exact frame it answers with.
+    fn expectAnswer(self: *JournalPinFixture, method: []const u8, params: ?[]const u8, expected: []const u8) !void {
+        defer self.frames.bytes.clearRetainingCapacity();
+        var msg = jsonrpc.Message{ .id = .{ .integer = 9 }, .method = method, .params_raw = params };
+        try dispatch(&self.state, std.testing.allocator, &msg);
+        try std.testing.expectEqualStrings(expected, self.frames.bytes.items);
+    }
+};
+
+/// Appends `count` turns whose answer is `answer_len` bytes to `agent`'s history.
+fn appendPinTurns(alloc: Allocator, agent: anytype, count: usize, answer_len: usize) !void {
+    for (0..count) |_| {
+        const user = try alloc.dupe(u8, "hello");
+        errdefer alloc.free(user);
+        const answer = try alloc.alloc(u8, answer_len);
+        errdefer alloc.free(answer);
+        @memset(answer, 'w');
+        try agent.history.append(alloc, .{ .assistant = .{ .user = .{ .text = user }, .assistant = answer } });
+    }
+}
+
+fn clearPinTurns(alloc: Allocator, agent: anytype) void {
+    for (agent.history.items) |turn| types.freeHistoryTurn(alloc, turn);
+    agent.history.clearRetainingCapacity();
+}
+
+test "_sh.fx/session/checkpoint answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    try appendPinTurns(alloc, &session.session_rt.agent, 1, 5);
+    const method = sh_fx.method.session_checkpoint;
+
+    try fixture.expectAnswer(method, null, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint params\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    try fixture.expectAnswer(method, "{}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Unknown session\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":5}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint meta\"}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Checkpoint is unavailable\"}}\n");
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    fixture.attachments.full = true;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Checkpoint is unavailable\"}}\n");
+    fixture.attachments.full = false;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":{\"libfxVersion\":\"1.2.3\",\"model\":\"m\"}}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"checkpointAttachment\":1}}\n");
+
+    // The attachment holds the session's checkpoint, with the meta it was given.
+    const expected = try agent_checkpoint.encode(alloc, session.session_rt.agent.history.items, session.session_rt.agent.turn_usage, .{ .libfx_version = "1.2.3", .model = "m" });
+    defer alloc.free(expected);
+    try std.testing.expectEqualSlices(u8, expected, fixture.attachments.peek(1));
+}
+
+test "_sh.fx/session/restore answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    _ = try fixture.open("s-empty-meta");
+    const method = sh_fx.method.session_restore;
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("hello") }, .assistant = @constCast("world") } }};
+    const with_meta = try agent_checkpoint.encode(alloc, &history, .{}, .{ .libfx_version = "1.2.3", .tool_schema_hash = "h", .model = "m" });
+    defer alloc.free(with_meta);
+    const without_meta = try agent_checkpoint.encode(alloc, &history, .{}, .{});
+    defer alloc.free(without_meta);
+    const newer = try alloc.dupe(u8, with_meta);
+    defer alloc.free(newer);
+    @memset(newer[4..6], 0xff);
+    const store = fixture.attachments.store();
+
+    try fixture.expectAnswer(method, null, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid restore params\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\",\"checkpointAttachment\":1}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Missing checkpoint\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":\"1\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":99}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint\"}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":1}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint\"}}\n");
+    fixture.host.cfg.host_attachments = store;
+
+    const too_large = try alloc.alloc(u8, agent_checkpoint.max_checkpoint_bytes + 1);
+    defer alloc.free(too_large);
+    @memset(too_large, 0);
+    try std.testing.expectEqual(@as(host_attachments.Id, 1), try store.put(too_large));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":1}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Checkpoint is too large\"}}\n");
+
+    // A journaled session's history changes only through its journal.
+    session.journal = .{ .writer = &fixture.state.writer };
+    try std.testing.expectEqual(@as(host_attachments.Id, 2), try store.put(with_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":2}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"A journaled session cannot restore a checkpoint\"}}\n");
+    session.journal = null;
+
+    try std.testing.expectEqual(@as(host_attachments.Id, 3), try store.put("not a checkpoint"));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":3}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid or non-fresh checkpoint\"}}\n");
+    try std.testing.expectEqual(@as(host_attachments.Id, 4), try store.put(newer));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":4}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Checkpoint was written by a newer fx\"}}\n");
+
+    try std.testing.expectEqual(@as(host_attachments.Id, 5), try store.put(with_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":5}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"checkpointMeta\":{\"libfxVersion\":\"1.2.3\",\"toolSchemaHash\":\"h\",\"model\":\"m\"}}}\n");
+    try std.testing.expectEqual(@as(usize, 1), session.session_rt.agent.history.items.len);
+    // The session is no longer fresh.
+    try std.testing.expectEqual(@as(host_attachments.Id, 6), try store.put(with_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":6}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid or non-fresh checkpoint\"}}\n");
+
+    try std.testing.expectEqual(@as(host_attachments.Id, 7), try store.put(without_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-empty-meta\",\"checkpointAttachment\":7}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null}\n");
+}
+
+test "_sh.fx/journal/snapshot answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    const agent = &session.session_rt.agent;
+    try appendPinTurns(alloc, agent, 1, 5);
+    const method = sh_fx.method.journal_snapshot;
+    const none = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":null}}\n";
+
+    try fixture.expectAnswer(method, null, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid snapshot params\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Snapshot is unavailable\"}}\n");
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":[]}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint meta\"}}\n");
+    // No journal, then a journal with no event yet: not quiet.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    session.journal = .{ .writer = &fixture.state.writer };
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    session.journal.?.cursor.next_seq = 4;
+    session.journal.?.progress_open = true;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    session.journal.?.progress_open = false;
+
+    fixture.attachments.full = true;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    fixture.attachments.full = false;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":{\"model\":\"m\"}}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":1,\"atSeq\":3}}\n");
+    const checkpoint = try agent.checkpoint(alloc, .{ .model = "m" });
+    defer alloc.free(checkpoint);
+    const cursor = session.journal.?.cursor;
+    const expected = try journal_events.encodeSnapshot(alloc, 3, cursor.turn, session.journal.?.last_turn_id.slice(), null, checkpoint);
+    defer alloc.free(expected);
+    try std.testing.expectEqualSlices(u8, expected, fixture.attachments.peek(1));
+
+    // A session past a snapshot's bounds gets none, and the answer says why.
+    try appendPinTurns(alloc, agent, agent_checkpoint.max_history_turns, 1);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":null,\"skipped\":\"too_many_turns\"}}\n");
+    clearPinTurns(alloc, agent);
+    try appendPinTurns(alloc, agent, 1, agent_checkpoint.max_checkpoint_bytes);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":null,\"skipped\":\"too_large\"}}\n");
+    try std.testing.expectEqual(@as(usize, 1), fixture.attachments.payloads.items.len);
+}
+
+/// The journal events `events` as the JSON array a host stores, from seq 1.
+fn pinJournalEvents(alloc: Allocator, events: []const journal_events.Event, stored: ?*const session_codec.StoredImages) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var cursor: journal_events.Cursor = .{};
+    try out.writer.writeByte('[');
+    for (events, 0..) |event, index| {
+        if (index > 0) try out.writer.writeByte(',');
+        cursor = if (stored) |names| try cursor.writeNamingImages(&out.writer, event, names) else try cursor.write(&out.writer, event);
+    }
+    try out.writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+fn pinOpenTurn() session_codec.RecoveryCheckpoint {
+    return .{
+        .turn_id = 2,
+        .user = .{ .text = @constCast("open prompt") },
+        .assistant_source = @constCast(""),
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("fake/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 0,
+    };
+}
+
+/// Puts `bytes` in the fixture's store and returns the params that name it as `field`.
+fn pinAttachmentParams(fixture: *JournalPinFixture, session_id: []const u8, field: []const u8, bytes: []const u8, extra: []const u8) ![]u8 {
+    const id = try fixture.attachments.store().put(bytes);
+    return std.testing.allocator.print("{{\"sessionId\":\"{s}\",\"{s}\":{d}{s}}}", .{ session_id, field, id, extra });
+}
+
+fn expectPinOpen(fixture: *JournalPinFixture, session_id: []const u8, events: []const u8, extra: []const u8, expected: []const u8) !void {
+    const params = try pinAttachmentParams(fixture, session_id, "journalAttachment", events, extra);
+    defer std.testing.allocator.free(params);
+    try fixture.expectAnswer(sh_fx.method.journal_open, params, expected);
+}
+
+test "_sh.fx/journal/open answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    const used = try fixture.open("s-used");
+    used.session_rt.agent.fresh = false;
+    const method = sh_fx.method.journal_open;
+    const invalid_params = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid journal params\"}}\n";
+    const invalid = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid journal\"}}\n";
+    const too_large = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal is too large\"}}\n";
+
+    // An open journal writes frames only a client that lists sh.fx/journal reads.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"The journal needs the sh.fx/journal capability in clientCapabilities._meta\"}}\n");
+    fixture.state.extensions = sh_fx.Set.initMany(&.{.journal});
+    try fixture.expectAnswer(method, null, invalid_params);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+
+    // The attachments.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"journalAttachment\":\"1\"}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"journalAttachment\":99}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"snapshotAttachment\":0}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"snapshotAttachment\":99}", invalid);
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"journalAttachment\":1}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"snapshotAttachment\":1}", invalid);
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    const big = try alloc.alloc(u8, @max(libfx_journal.max_load_bytes, journal_events.max_snapshot_bytes) + 1);
+    defer alloc.free(big);
+    @memset(big, ' ');
+    try expectPinOpen(&fixture, "s-pin", big, "", too_large);
+    {
+        const params = try pinAttachmentParams(&fixture, "s-pin", "snapshotAttachment", big, "");
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, too_large);
+    }
+
+    // The flags and the image window.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"inputsDurable\":\"yes\"}", invalid_params);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"imageStore\":1}", invalid_params);
+    for ([_][]const u8{ "[]", "{\"images\":0}", "{\"bytes\":-1}", "{\"images\":\"4\"}", "{\"frames\":4}" }) |window| {
+        const params = try alloc.print("{{\"sessionId\":\"s-pin\",\"imageWindow\":{s}}}", .{window});
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, invalid_params);
+    }
+
+    // What the events can be.
+    try expectPinOpen(&fixture, "s-pin", "not a journal", "", invalid);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("hello") }, .assistant = @constCast("world") } }};
+    const committed = try pinJournalEvents(alloc, &.{.{ .turn_committed = history[0] }}, null);
+    defer alloc.free(committed);
+    const newer = try std.mem.replaceOwned(u8, alloc, committed, "\"v\":1,", "\"v\":99,");
+    defer alloc.free(newer);
+    try expectPinOpen(&fixture, "s-pin", newer, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal was written by a newer fx\"}}\n");
+    const out_of_order = try std.mem.replaceOwned(u8, alloc, committed, "\"seq\":1,", "\"seq\":2,");
+    defer alloc.free(out_of_order);
+    try expectPinOpen(&fixture, "s-pin", out_of_order, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal events are out of order\"}}\n");
+    {
+        var many: [journal_events.max_history_turns + 1]journal_events.Event = undefined;
+        for (&many) |*event| event.* = .{ .turn_committed = history[0] };
+        const events = try pinJournalEvents(alloc, &many, null);
+        defer alloc.free(events);
+        try expectPinOpen(&fixture, "s-pin", events, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal holds more than 1024 turns\"}}\n");
+    }
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-used\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"A journal opens only on a new session\"}}\n");
+
+    // A journal with a finished turn, a follow-up no turn ran, and an open turn that left a call running.
+    const call = [_]types.ToolCall{.{ .id = "call-1", .name = "shell", .arguments_json = "{\"cmd\":\"ls\"}" }};
+    const open_events = try pinJournalEvents(alloc, &.{
+        .{ .turn_committed = history[0] },
+        .{ .input_accepted = .{ .id = "in-1", .text = "then add tests", .kind = .follow_up } },
+        .{ .turn_progress = .{ .checkpoint = pinOpenTurn(), .model = "fake/model", .turn_id = "t-open" } },
+        .{ .tool_intent = &call },
+    }, null);
+    defer alloc.free(open_events);
+    try expectPinOpen(&fixture, "s-pin", open_events, ",\"inputsDurable\":true,\"imageWindow\":{\"images\":3,\"bytes\":1000}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":1,\"resumable\":true,\"openTurnId\":\"t-open\",\"runningCalls\":[{\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}],\"followUps\":[{\"id\":\"in-1\",\"text\":\"then add tests\"}]}}\n");
+    try std.testing.expect(session.journal.?.inputs_durable);
+    try std.testing.expectEqual(@as(usize, 3), session.journal.?.image_window.max_images);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Journal is already open\"}}\n");
+
+    // No attachment is an empty journal.
+    _ = try fixture.open("s-empty");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-empty\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":0,\"resumable\":false,\"followUps\":[]}}\n");
+
+    // A yielded open turn says so.
+    const yielded_events = try pinJournalEvents(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = pinOpenTurn(), .model = "fake/model", .turn_id = "t-yield" } },
+        .turn_yielded,
+    }, null);
+    defer alloc.free(yielded_events);
+    _ = try fixture.open("s-yield");
+    try expectPinOpen(&fixture, "s-yield", yielded_events, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":0,\"resumable\":true,\"yielded\":true,\"openTurnId\":\"t-yield\",\"followUps\":[]}}\n");
+}
+
+test "_sh.fx/journal/stage_images answers each request with the same bytes, and the open that needs them" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    fixture.state.extensions = sh_fx.Set.initMany(&.{.journal});
+    const session = try fixture.open("s-pin");
+    const method = sh_fx.method.journal_stage_images;
+    const invalid = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid journal images\"}}\n";
+    const too_large = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal images are too large\"}}\n";
+
+    // A journal whose one turn names an image the host stored.
+    const shot = "\x89PNG\r\n\x1a\nstaged shot";
+    var name = session_codec.imageNameOf(shot);
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, name);
+    var images = [_]types.ImageAttachment{.{ .id = 1, .path = @constCast("inline://image"), .media_type = @constCast("image/png"), .snapshot_sha256 = &name, .inline_data = @constCast(shot) }};
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("look"), .images = &images }, .assistant = @constCast("ok") } };
+    const events = try pinJournalEvents(alloc, &.{.{ .turn_committed = turn }}, &stored);
+    defer alloc.free(events);
+    const needed = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{{\"imagesNeeded\":[\"{s}\"]}}}}\n", .{&name});
+    defer alloc.free(needed);
+    try expectPinOpen(&fixture, "s-pin", events, ",\"imageStore\":true", needed);
+    try std.testing.expect(session.journal == null);
+
+    try fixture.expectAnswer(method, null, invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\",\"images\":[]}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{}]}", invalid);
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":{}}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[1]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{\"attachment\":1}]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{\"name\":7,\"attachment\":1}]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{\"name\":\"not-a-name\",\"attachment\":1}]}", invalid);
+    const named = struct {
+        fn params(name_text: []const u8, attachment: []const u8) ![]u8 {
+            return std.testing.allocator.print("{{\"sessionId\":\"s-pin\",\"images\":[{{\"name\":\"{s}\",\"attachment\":{s}}}]}}", .{ name_text, attachment });
+        }
+    }.params;
+    inline for (.{ "\"1\"", "0", "99" }) |attachment| {
+        const params = try named(&name, attachment);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, invalid);
+    }
+    {
+        const over = try alloc.alloc(u8, image_attachments.max_image_bytes + 1);
+        defer alloc.free(over);
+        @memset(over, 1);
+        const id = try fixture.attachments.store().put(over);
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, too_large);
+    }
+    {
+        const id = try fixture.attachments.store().put("other bytes");
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Image does not match its name\"}}\n");
+    }
+    // Past the staging limits: the image count, then the bytes.
+    {
+        const id = try fixture.attachments.store().put(shot);
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        var filler: usize = 0;
+        while (session.staged_images.images.count() < max_staged_images) : (filler += 1) {
+            var text: [24]u8 = undefined;
+            const bytes = try alloc.dupe(u8, try std.mem.print(&text, "filler {d}", .{filler}));
+            try session.staged_images.add(alloc, session_codec.imageNameOf(bytes), bytes);
+        }
+        try fixture.expectAnswer(method, params, too_large);
+        session.staged_images.clear(alloc);
+        session.staged_images.bytes = max_staged_image_bytes;
+        const again = try fixture.attachments.store().put(shot);
+        const again_text = try alloc.print("{d}", .{again});
+        defer alloc.free(again_text);
+        const again_params = try named(&name, again_text);
+        defer alloc.free(again_params);
+        try fixture.expectAnswer(method, again_params, too_large);
+        session.staged_images.bytes = 0;
+    }
+    {
+        const id = try fixture.attachments.store().put(shot);
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"staged\":1}}\n");
+    }
+
+    // The next open finds the image, and staging after it is refused.
+    try expectPinOpen(&fixture, "s-pin", events, ",\"imageStore\":true", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":1,\"resumable\":false,\"followUps\":[]}}\n");
+    try std.testing.expectEqual(@as(usize, 0), session.staged_images.images.count());
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{}]}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Journal is already open\"}}\n");
+}
+
 test "eb03: ACP steering records input_accepted unless session journal declares inputs_durable" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -13947,6 +14048,194 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     try std.testing.expect(!session.turn.steering.hasInput("in_1"));
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "input_withdrawn") != null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"result\":\"withdrawn\"") != null);
+}
+
+/// The frames a kernel handler writes in a steering pin, in order.
+const SteerFrames = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, line: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, line);
+    }
+
+    fn since(self: *const @This(), before: usize) []const u8 {
+        return self.bytes.items[before..];
+    }
+};
+
+fn steerReply(state: *ServerState, arena: Allocator, frames: *SteerFrames, params_raw: []const u8) ![]const u8 {
+    const before = frames.bytes.items.len;
+    const msg = jsonrpc.Message{ .id = .{ .integer = 9 }, .method = sh_fx.method.session_steer, .params_raw = params_raw };
+    try handleKernelSteer(state, arena, &msg);
+    return frames.since(before);
+}
+
+fn expectRefused(reply: []const u8, code: []const u8, message: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, reply, code) != null);
+    try std.testing.expect(std.mem.find(u8, reply, message) != null);
+}
+
+test "handleKernelSteer refuses each bad steer with its code and text, and answers an accepted one with null" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+    var value = try acceptedInputTestSession(alloc, "s-steer", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+
+    // No turn runs yet, so the steering runtime is not open.
+    const not_open = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"hi\"}");
+    try expectRefused(not_open, "\"code\":-32600", "No prompt is running");
+
+    session.turn.steering.open(alloc);
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"\"}"),
+        "\"code\":-32602",
+        "Steering text cannot be empty",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\"}"),
+        "\"code\":-32602",
+        "Missing steering text",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":5}"),
+        "\"code\":-32602",
+        "Invalid steering text",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"x\",\"id\":5}"),
+        "\"code\":-32602",
+        "Invalid input id",
+    );
+
+    const oversized = try arena.alloc(u8, libfx_steering.max_message_bytes + 1);
+    @memset(oversized, 'a');
+    const too_big = try arena.print("{{\"sessionId\":\"s-steer\",\"text\":\"{s}\"}}", .{oversized});
+    try expectRefused(
+        try steerReply(&state, arena, &frames, too_big),
+        "\"code\":-32602",
+        "Steering text exceeds the 64 KiB limit",
+    );
+
+    try session.turn.steering.enqueueInput(alloc, "first", "in_1");
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"again\",\"id\":\"in_1\"}"),
+        "\"code\":-32602",
+        "Invalid or repeated input id",
+    );
+
+    const accepted = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"go\"}");
+    try std.testing.expect(std.mem.find(u8, accepted, "\"result\":null") != null);
+    try std.testing.expect(std.mem.find(u8, accepted, "\"error\"") == null);
+
+    // A full queue refuses the next steer. Fill it with steers until one is refused.
+    while (session.turn.steering.enqueue(alloc, "x")) |_| {} else |_| {}
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"one more\"}"),
+        "\"code\":-32600",
+        "Steering queue is full",
+    );
+}
+
+test "handleKernelHandoff marks the open turn's steering for handoff and answers null, and an unknown session gets an error" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+    var value = try acceptedInputTestSession(alloc, "s-handoff", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+    session.turn.steering.open(alloc);
+    try std.testing.expect(!session.turn.steering.handoffPending());
+
+    const handoff = jsonrpc.Message{
+        .id = .{ .integer = 4 },
+        .method = sh_fx.method.session_end_turn_for_steer,
+        .params_raw = "{\"sessionId\":\"s-handoff\"}",
+    };
+    try handleKernelHandoff(&state, arena, &handoff);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"result\":null") != null);
+    try std.testing.expect(session.turn.steering.handoffPending());
+
+    const before = frames.bytes.items.len;
+    const unknown = jsonrpc.Message{
+        .id = .{ .integer = 5 },
+        .method = sh_fx.method.session_end_turn_for_steer,
+        .params_raw = "{\"sessionId\":\"no-such-session\"}",
+    };
+    try handleKernelHandoff(&state, arena, &unknown);
+    try std.testing.expect(std.mem.find(u8, frames.since(before), "\"error\"") != null);
+}
+
+test "handleKernelYield asks the running turn to yield when its session has a journal, and refuses without one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+
+    const plain_value = try acceptedInputTestSession(alloc, "s-yield-plain", null);
+    const plain = try openSession(&state, plain_value, null);
+    const plain_msg = jsonrpc.Message{
+        .id = .{ .integer = 6 },
+        .method = sh_fx.method.session_yield,
+        .params_raw = "{\"sessionId\":\"s-yield-plain\"}",
+    };
+    try handleKernelYield(&state, arena, &plain_msg);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"code\":-32602") != null);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "needs a journal to keep the turn in") != null);
+    try std.testing.expect(!plain.turn.yield_requested.load(.seq_cst));
+
+    var value = try acceptedInputTestSession(alloc, "s-yield", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+    const before = frames.bytes.items.len;
+    const msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = sh_fx.method.session_yield,
+        .params_raw = "{\"sessionId\":\"s-yield\"}",
+    };
+    try handleKernelYield(&state, arena, &msg);
+    try std.testing.expect(std.mem.find(u8, frames.since(before), "\"result\":null") != null);
+    try std.testing.expect(session.turn.yield_requested.load(.seq_cst));
 }
 
 test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, and answers it cancelled" {

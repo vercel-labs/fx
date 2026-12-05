@@ -2,7 +2,7 @@
 //! or package. Imported only from tests.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const Options = @import("runtime.zig").Options;
 const testing = std.testing;
 

@@ -15,9 +15,9 @@
 // however many calls succeed after it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const tool_result_display = @import("../tooling/tooling.zig").tool_result_display;
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const tool_result_display = @import("../../libfx/tools/tools.zig").tool_result_display;
+const text_utils = @import("shared").text_utils;
 
 pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;

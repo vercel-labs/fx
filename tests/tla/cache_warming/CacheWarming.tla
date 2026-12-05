@@ -1,6 +1,6 @@
 ---------------------------- MODULE CacheWarming ----------------------------
 (***************************************************************************)
-(* Claude cache warming (src/core/agent/runtime/cache_warming.zig and the  *)
+(* Claude cache warming (src/libfx/agent/runtime/cache_warming.zig and the  *)
 (* warmer in cache_warmer.zig). Anthropic keeps a prompt cache entry for   *)
 (* TTL after the start of the newest request that read or wrote it. While *)
 (* fx waits for the user, or for a long tool run, the warmer resends the   *)

@@ -1,16 +1,16 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const acp_types = @import("../protocol/acp/types.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const mcp_host = @import("../core/mcp_host/host.zig");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const build_options = @import("build_options");
 const http_config = @import("../libfx/mcp/mcp.zig").http_config;
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
-const profile_paths = @import("../core/shared/profile_paths.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
+const profile_paths = @import("shared").profile_paths;
+const debug_trace = @import("shared").debug_trace;
 const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
