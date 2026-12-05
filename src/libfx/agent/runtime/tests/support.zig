@@ -2060,6 +2060,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const text = switch (emission) {
             .assistant_started => return,
+            .staged_source, .staged_dropped => return,
             .assistant_source => |text| {
                 try self.assistant_sources.append(self.alloc, try self.alloc.dupe(u8, text));
                 return;

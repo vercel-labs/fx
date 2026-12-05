@@ -1405,7 +1405,11 @@ pub fn Runtime(comptime App: type) type {
                 // integration outside it are refused.
                 .live_tool_authority = if (childRun(agent)) |run| childLiveToolAuthority(run) else null,
             });
-            const semantic_presentation = app_callbacks.Bindings(App).semanticPresentationSink(agent);
+            // The engine draws no reply that the TUI draws from its messages.
+            const semantic_presentation: ?agent_runtime.SemanticPresentationSink = if (app_callbacks.Bindings(App).readsReplyFromMessages(agent))
+                null
+            else
+                app_callbacks.Bindings(App).semanticPresentationSink(agent);
             var config = buildQueuedPromptConfig(
                 app,
                 agent,

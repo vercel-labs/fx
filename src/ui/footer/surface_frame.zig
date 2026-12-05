@@ -5,7 +5,7 @@ const debug_trace = @import("shared").debug_trace;
 const diff_mod = @import("shared").diff;
 const io_mod = @import("shared").io;
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
-const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
+const approval_prompt = @import("../permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const types = @import("shared").types;
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
@@ -2119,7 +2119,7 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
     // Phone terminal apps scroll the view only far enough to keep the cursor
     // above the on-screen keyboard, so a cursor at a tall prompt's top row
     // leaves its options under the keyboard.
-    const question_prompt = @import("../../host/agent/question_prompt.zig");
+    const question_prompt = @import("../agent/question_prompt.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);

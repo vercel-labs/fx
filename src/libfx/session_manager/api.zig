@@ -678,6 +678,16 @@ pub const Session = struct {
         return copy.workspace == null;
     }
 
+    /// Ends the open turn as `close` does, with `turn_interrupted` and reason
+    /// `closed`, and keeps the session open; the index records the turn's
+    /// end at once, as for any append that ends a turn (D107). With no turn
+    /// open, nothing is written: InvalidTransition.
+    pub fn endOpenTurnAsClosed(s: Session) AppendError!u64 {
+        const result = try s.inner.endOpenTurnAsClosed();
+        if (result.turn_ended) s.updateIndex();
+        return result.last_seq;
+    }
+
     /// Interrupts an open turn, appends `closed`, syncs, updates the index
     /// and releases the lock. Later calls get SessionClosed.
     pub fn close(s: Session) CloseError!void {

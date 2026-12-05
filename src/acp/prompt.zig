@@ -42,6 +42,7 @@ const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const turn_updates = @import("../protocol/libfx/turn_updates.zig");
+const turn_messages = @import("../protocol/libfx/turn_messages.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const server = @import("server.zig");
@@ -249,6 +250,24 @@ fn resumeQuestionUnanswered(need: request_recovery_rules.Status.Need) TerminalOu
         .message = switch (need) {
             .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ resume_hint,
             else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ resume_hint,
+        },
+    } };
+}
+
+/// A resumed request asked `need` of a client that could answer, and no
+/// answer came, such as for a JSON-RPC error (`src/protocol/spec/sh-fx.md`,
+/// `sh.fx/continueRecovery`). Nobody chose, so the turn and its record stay
+/// as they are, and the next continueRecovery asks again, as the runner's
+/// copy question asks again after it fails (`src/core/runner/setup.zig`
+/// `prompt_failed`). The code is the one of every other resume that cannot
+/// go on now.
+fn resumeQuestionFailed(need: request_recovery_rules.Status.Need) TerminalOutcome {
+    const failed_hint = ": the question could not be shown or answered. Resume it again to be asked again.";
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = switch (need) {
+            .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ failed_hint,
+            else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ failed_hint,
         },
     } };
 }
@@ -463,6 +482,10 @@ const AcpContext = struct {
     /// history, so a native resume's taken copy of the stopped turn is no
     /// longer the only one in memory.
     history_committed: bool = false,
+    /// A resumed request's question reached a client that could answer, and
+    /// no answer came, such as for a JSON-RPC error (`askResumeRetry`), so
+    /// the prompt's error says so (`resumeQuestionFailed`).
+    resume_question_failed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     /// The mode and permission policy the turn started with. They shape the
@@ -487,6 +510,13 @@ const AcpContext = struct {
     /// the MCP host it captured.
     fn isSubagentTurn(self: *const AcpContext) bool {
         return self.captured_mcp_host != null;
+    }
+
+    /// The permission mode the turn captured at its start, or else the session's
+    /// mode now, read under the lock `session/set_mode` writes it under. It takes
+    /// `subagent_authority_mutex`, so the caller holds no lock from it on.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.liveSessionPermissionMode(self.host, self.session);
     }
 
     /// The MCP host this turn's tools and approvals use.
@@ -544,50 +574,81 @@ const AcpContext = struct {
 
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
         if (try self.updates.publishedCallId(call.id)) |published| return published;
-        const registry = self.toolRegistry();
+        try self.rememberCardIdentity(arena, call);
+        return turn_messages.announceCall(&self.updates, self.messageHost(), arena, call);
+    }
+
+    /// Whether `call_id` has no card yet. A card that went out already, or
+    /// whose announcement failed, is not new: its announcement answers again.
+    fn cardIsNew(self: *AcpContext, call_id: []const u8) bool {
+        return if (self.updates.publishedCallId(call_id)) |published| published == null else |_| false;
+    }
+
+    /// fx acp keeps an MCP call's identity in the session's record (D46)
+    /// as the call's card goes out, before the card's message.
+    fn rememberCardIdentity(self: *AcpContext, arena: Allocator, call: ToolCall) !void {
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
+        if (self.toolRegistry().lookup(shown.name) != null) return;
+        if (try self.mcpToolIdentity(arena, shown.name)) |identity| self.rememberToolIdentity(shown.name, identity);
+    }
+
+    /// What a turn's messages need from fx acp (`turn_messages.Host`).
+    fn messageHost(self: *AcpContext) turn_messages.Host {
+        return .{ .context = self, .vtable = &message_host_vtable, .minimal_kernel = self.host.cfg.minimalKernel() };
+    }
+
+    const message_host_vtable: turn_messages.Host.VTable = .{
+        .note_steering_phase = hostNoteSteeringPhase,
+        .note_steering_tools_phase = hostNoteSteeringToolsPhase,
+        .note_steering_tool = hostNoteSteeringTool,
+        .claim_context_notice = hostClaimContextNotice,
+        .keep_turn_summary = hostKeepTurnSummary,
+        .note_content_filter = hostNoteContentFilter,
+        .describe_call = hostDescribeCall,
+        .next_compaction_number = hostNextCompactionNumber,
+    };
+
+    fn hostNoteSteeringPhase(raw: *anyopaque, step: u64, phase: libfx_steering.Phase) void {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        server.noteSteeringPhase(self.session, step, phase);
+    }
+
+    fn hostNoteSteeringToolsPhase(raw: *anyopaque) void {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        server.noteSteeringToolsPhase(self.session);
+    }
+
+    fn hostNoteSteeringTool(raw: *anyopaque, call_id: []const u8, started: bool) void {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        server.noteSteeringTool(self.session, call_id, started);
+    }
+
+    fn hostClaimContextNotice(raw: *anyopaque, alloc: Allocator, text: []const u8) anyerror!bool {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        return self.session.session_rt.claimContextNotice(alloc, text);
+    }
+
+    fn hostKeepTurnSummary(raw: *anyopaque, summary: ?types.TurnSummary) void {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        self.session.turn.turn_summary = summary;
+    }
+
+    fn hostNoteContentFilter(raw: *anyopaque) void {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        self.content_filter_blocked = true;
+    }
+
+    fn hostDescribeCall(raw: *anyopaque, arena: Allocator, shown: ToolCall) Allocator.Error!tool_call_presentation.ToolCallPresentation {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        const registry = self.toolRegistry();
         const mcp_identity = if (registry.lookup(shown.name) == null) try self.mcpToolIdentity(arena, shown.name) else null;
-        if (mcp_identity) |identity| self.rememberToolIdentity(shown.name, identity);
-        const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
-        const name = acpToolName(shown.name);
-        const kind = mapToolKind(name);
-        const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(
-            arena,
-            shown.name,
-            shown.arguments_json,
-        );
-        defer arena.free(masked_arguments);
-        var parsed_arguments: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
-            std.json.Value,
-            arena,
-            masked_arguments,
-            .{},
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => null,
-        };
-        defer if (parsed_arguments) |*parsed| parsed.deinit();
-        const raw_input = if (parsed_arguments) |*parsed| parsed.value else null;
+        return tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    }
 
-        // A check for another agent's call says whose it is, so main's screen
-        // never shows it as main's own.
-        var titled: std.Io.Writer.Allocating = .init(arena);
-        defer titled.deinit();
-        const title = if (subagentCardAgent(call.id)) |agent| blk: {
-            titled.writer.print("{s}: {s}", .{ agent, presentation.title }) catch return error.OutOfMemory;
-            break :blk titled.writer.buffered();
-        } else presentation.title;
-
-        return self.updates.announceToolCall(arena, .{
-            .call_id = call.id,
-            .provider_search = tool_presentation.isProviderSearchAlias(call.name),
-            .name = name,
-            .title = title,
-            .kind = kind,
-            .raw_input = raw_input,
-            .meta = presentation.meta,
-        });
+    fn hostNextCompactionNumber(raw: *anyopaque) usize {
+        const self: *AcpContext = @ptrCast(@alignCast(raw));
+        return nextCompactionNumber(self.session);
     }
 
     /// The tool context a call uses. Its grants are a copy in `alloc`, taken
@@ -607,7 +668,7 @@ const AcpContext = struct {
         // afterwards (`src/host/tools/web_search_runtime.zig` "web search
         // keeps its own copy of what it is configured with").
         if (provider_capabilities.fx_search and !self.isSubagentTurn()) {
-            session.web_search_runtime.configure(.{
+            session.turn.web_search_runtime.configure(.{
                 .api_key = self.turn.api_key,
                 .credential_source = self.turn.credential_source,
                 .gateway_team = self.turn.gateway_team,
@@ -702,7 +763,7 @@ const AcpContext = struct {
             .web_fetch_artifact_store = session.session_rt.webFetchArtifactStore(),
             .web_fetch_artifact_error = session.session_rt.webFetchArtifactError(),
             .web_search_runtime_ready = false,
-            .web_search_backend = if (provider_capabilities.fx_search) session.web_search_runtime.dispatchBackend() else null,
+            .web_search_backend = if (provider_capabilities.fx_search) session.turn.web_search_runtime.dispatchBackend() else null,
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
@@ -882,7 +943,7 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     const result = try callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "todo", "call_1", "{}", 1024, null);
     // A broken pipe says the client is gone (`host_tool_gone_text`).
     try std.testing.expectEqualStrings(host_tool_gone_text, result.failure);
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.turn.outbound.pending.count());
 }
 
 /// Stands in for a client that answers a host tool request and sends
@@ -913,7 +974,7 @@ const AnswerAndCancel = struct {
 
     /// The reader thread stores the answer only for a request nobody answered or cancelled.
     fn answer(self: *AnswerAndCancel, request: server.OutboundRequest) void {
-        const outbound = &self.session.outbound;
+        const outbound = &self.session.turn.outbound;
         outbound.mutex.lockUncancelable(io_mod.getIo());
         defer outbound.mutex.unlock(io_mod.getIo());
         const pending = outbound.pending.getPtr(request) orelse return;
@@ -928,7 +989,7 @@ const AnswerAndCancel = struct {
         const session = self.session;
         session.turn.turn_cancel.store(true, .seq_cst);
         session.turn.cancel_flag.store(true, .seq_cst);
-        const outbound = &session.outbound;
+        const outbound = &session.turn.outbound;
         outbound.mutex.lockUncancelable(io_mod.getIo());
         defer outbound.mutex.unlock(io_mod.getIo());
         const pending = outbound.pending.getPtr(request) orelse return;
@@ -964,7 +1025,7 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     var cancelled_first = AnswerAndCancel{ .session = session, .connection = connection, .alloc = alloc, .answers_first = false };
     state.writer = frame_writer.Writer.initCallback(&cancelled_first, AnswerAndCancel.onFrame);
     try std.testing.expectError(error.Cancelled, callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "lookup", "call_2", "{}", 1024, flag));
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.turn.outbound.pending.count());
 }
 
 test "a permission request whose write fails leaves nothing in the outbound registry" {
@@ -988,7 +1049,7 @@ test "a permission request whose write fails leaves nothing in the outbound regi
     var response = try requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null);
     defer response.deinit();
     try std.testing.expect(response.decision == .deny);
-    try std.testing.expectEqual(@as(usize, 0), session.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), session.turn.outbound.pending.count());
 }
 
 test "a journal flush whose write fails leaves nothing in the outbound registry" {
@@ -1003,7 +1064,7 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
     state.writer = frame_writer.Writer.initCallback(null, failEveryFrame);
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(server.firstSession(&state).?, alloc));
-    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
+    try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.turn.outbound.pending.count());
 }
 
 test "host tool arguments are sent unchanged when the tool's schema nests 257 levels deep" {
@@ -1086,11 +1147,11 @@ fn callHostTool(
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer params.deinit();
     params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(session.session_id, .{}, &params.writer) catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(session.session_id, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"name\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(name, .{}, &params.writer) catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(name, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"toolCallId\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(call_id, .{}, &params.writer) catch return error.OutOfMemory;
+    jsonrpc.writeJsonStr(call_id, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"input\":") catch return error.OutOfMemory;
     params.writer.writeAll(arguments_json) catch return error.OutOfMemory;
     params.writer.writeByte('}') catch return error.OutOfMemory;
@@ -1470,7 +1531,7 @@ pub fn handlePromptWithInputId(
     // A load of this session can set its hooks while a turn runs.
     const observer_hooks = hooks: {
         server.lockLine(session);
-        defer session.waiting_prompts.unlock();
+        defer session.turn.waiting_prompts.unlock();
         break :hooks session.observer_hooks;
     };
     if (observer_hooks) |hook_config| {
@@ -1758,10 +1819,11 @@ pub fn handlePromptWithInputId(
         if (err == error.NonInteractivePermissionRequired) {
             ctx.applyRefusalStopReason();
         } else if (err == error.ResumeQuestionUnanswered) {
-            // fx closed the request with its question, and the turn stays open
-            // in the log, so it is not dropped. Closing the session ends it as
-            // closed, and a later continueRecovery asks again.
-            return resumeQuestionUnanswered(.crash_loop);
+            // fx closed the request with its question, and the turn that holds
+            // them ends as closed, so a later continueRecovery in this process
+            // asks again, as one in a new process does.
+            endUnansweredResumeTurn(session);
+            return if (ctx.resume_question_failed) resumeQuestionFailed(.crash_loop) else resumeQuestionUnanswered(.crash_loop);
         } else if (err == error.Cancelled and session.turn.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
             // the turn as interrupted, as a cancel anywhere else does.
@@ -1965,7 +2027,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.permissionMode()),
         .provider_set = turn_settings.providerSet(state.host),
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -1982,6 +2044,40 @@ pub fn runSubagentChild(
         .hooks_trust_required = true,
         .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
+}
+
+/// `subagent_tool_host.DetachedCommandStop.stop_fn`: stops what a closed
+/// child's ended turn `turn_id` left in the background, as a parent's stop
+/// of a running turn does (`tool_runtime.stop_steering_detached_commands`).
+/// A child's turn ran with its session's tool context (`runSubagentChild`),
+/// so the stop builds the same one.
+pub fn stopClosedChildCommands(raw: ?*anyopaque, turn_id: u64) void {
+    const active: *server.ActiveSessionState = @ptrCast(@alignCast(raw.?));
+    const main_record = server.holdMain(active);
+    defer main_record.drop();
+    const alloc = main_record.alloc;
+    var turn_settings = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        break :blk TurnSettings.capture(alloc, active) catch |err| {
+            debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+            return;
+        };
+    };
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = main_record.host,
+        .session = active,
+        .turn = &turn_settings,
+        .session_id = active.session_id,
+        .updates = turnUpdates(alloc, active, active.session_id),
+    };
+    defer ctx.deinitPublishedToolCalls();
+    const tool_context = ctx.toolContextWithGrants(&.{}, active.permission_mode);
+    tool_runtime.stop_steering_detached_commands(tool_context, turn_id) catch |err| {
+        debug_trace.logf("shell", "steering-detached command stops not started turn_id={d} err={s} dropped=background_command_stop", .{ turn_id, @errorName(err) });
+    };
 }
 
 /// Gathers `session`'s project context again from its own workspace.
@@ -2033,7 +2129,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.host.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.session.context_limits,
         .unrestricted,
         &session.turn.cancel_flag,
@@ -2717,9 +2813,13 @@ const resume_cancel_choice = "Cancel";
 /// `AgentRuntimeDeps.ask_resume_retry`: asks the client a resumed request's
 /// question as the runner asks its copy question
 /// (`src/core/runner/setup_host.zig` prompt): one choice, Retry or Cancel,
-/// through `elicitation/create`. A `session/cancel` while it waits cancels;
-/// a client that cannot answer, or leaves (even when fx then stops the turn
-/// for the disconnect), leaves it unanswered.
+/// through `elicitation/create`. A `session/cancel` while it waits cancels,
+/// and so does any answer but Retry, one outside the form too. A client that
+/// cannot answer, or leaves (even when fx then stops the turn for the
+/// disconnect), leaves it unanswered. So does a client that is there but
+/// sends no answer, such as a JSON-RPC error: nobody chose, so the request
+/// stays for the next resume, as the copy question asks again after it
+/// fails (`src/core/runner/setup.zig` `prompt_failed`).
 fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.ResumeRetryChoice {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
@@ -2767,8 +2867,20 @@ fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.Resu
         // A stop with a client left is the person's: `session/cancel`. One after the last
         // client's input ended is fx's own stop on disconnect, and nobody answered.
         error.Cancelled => return if (server.noClientCanAnswer(ctx.session)) .unanswered else .cancel,
+        // The client answered with something the form does not offer
+        // (`mcp_elicitation.validateResponse`), which is an answer but Retry.
+        error.InvalidResponse, error.UnsupportedAction, error.LimitExceeded => {
+            debug_trace.logf("recovery", "resume question answer refused err={s} choice=cancel", .{@errorName(err)});
+            ctx.stop_reason = .cancelled;
+            return .cancel;
+        },
         else => {
-            debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            if (!server.noClientCanAnswer(ctx.session)) {
+                ctx.resume_question_failed = true;
+                debug_trace.logf("recovery", "resume question failed err={s} kept=request", .{@errorName(err)});
+            } else {
+                debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            }
             return .unanswered;
         },
     };
@@ -2958,7 +3070,10 @@ fn takeSteeringBoundary(
             ctx.closed_host_steering = true;
             js_host_steering.close();
         }
-        return if (kind == .cancelled) .interrupt else .none;
+        // A libfx steer the session's journal holds, which no host queue carries, is in the core's queue.
+        const drained = try server.takeSteering(ctx.session, arena, false);
+        return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+            if (kind == .cancelled) .interrupt else .none;
     }
     const kernel = ctx.host.cfg.minimalKernel();
     if (kind == .cancelled) {
@@ -2974,9 +3089,21 @@ fn takeSteeringBoundary(
     // a pending subagent can continue a turn past its final boundary. A steer
     // the turn never takes runs as the next turn.
     const drained = try server.takeSteering(ctx.session, arena, close_if_empty and kernel);
-    // A steer's interrupt continues the turn even when the steer was
-    // withdrawn meanwhile: the cut-off request goes out again.
-    if (drained.texts.len == 0) return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+    return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+        if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+}
+
+/// The turn's next messages from the steering the core's boundary took, or null when it took none. A
+/// steer's interrupt continues the turn even when the steer was withdrawn meanwhile: the cut-off request
+/// goes out again. Both the native and the WebAssembly boundary call it, so a libfx steer in the core's
+/// queue joins the turn on either.
+fn continueWithCoreSteering(
+    ctx: *AcpContext,
+    arena: Allocator,
+    kind: worker_runtime.SteeringBoundaryKind,
+    drained: anytype,
+) !?worker_runtime.SteeringBoundaryResult {
+    if (drained.texts.len == 0) return null;
     try noteJournalPlacement(ctx, drained.input_ids);
     // A steer's interrupt that a later boundary beat is spent with its steer.
     if (kind != .cancelled) server.releaseSteeringInterrupt(ctx.session);
@@ -3210,43 +3337,11 @@ fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentati
     // Set from each turn's own ending, so a later turn in the same prompt
     // never keeps an earlier one's value.
     ctx.turn_kept = disposition == .kept_failure;
-    if (disposition == .length_limited) {
-        ctx.stop_reason = .max_output_tokens;
-    } else if (disposition == .step_limited) {
-        // The turn keeps its prompt and tool calls for a follow-up, so it is
-        // not a refusal, which ACP drops from the next prompt
-        // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
-        ctx.stop_reason = .max_model_turns;
-    } else if (disposition == .kept_failure) {
-        // fx saved this failed turn, so the next prompt holds it. ACP drops a
-        // refused turn from the next prompt, so the turn ends with end_turn
-        // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
-        ctx.stop_reason = .end_turn;
-    } else if (outcome == .failed or outcome == .paused) {
-        ctx.stop_reason = .refused;
-    } else if (outcome == .completed) {
-        // A refused turn earlier in the same prompt must not carry over: the
-        // answer is the last turn's (`tests/tla/acp/AcpStopReasons.tla`).
-        ctx.stop_reason = .end_turn;
-    }
-    // The core reports no more tool events once a turn finishes, so close
-    // what it left open, as the terminal transcript does at the same point.
-    const cancel_requested = ctx.session.turn.cancel_flag.load(.seq_cst);
-    ctx.updates.finishOpenToolCalls(unfinishedToolCallText(outcome, cancel_requested));
+    ctx.stop_reason = turn_messages.turnStopReason(ctx.stop_reason, outcome, disposition);
+    turn_messages.endTurn(&ctx.updates, outcome, ctx.session.turn.cancel_flag.load(.seq_cst));
 }
 
-/// The text of the final update for a tool call a finished turn left open.
-/// It matches the terminal transcript's wording for the same outcome. A
-/// requested cancel reads as one even when the turn ends as failed.
-fn unfinishedToolCallText(outcome: types.TurnPresentationOutcome, cancel_requested: bool) []const u8 {
-    if (cancel_requested) return "Cancelled";
-    return switch (outcome) {
-        .completed => "Tool completion was not reported",
-        .interrupted => "Cancelled",
-        .failed => "Tool failed",
-        .paused => "Tool state preserved for recovery",
-    };
-}
+const unfinishedToolCallText = turn_messages.unfinishedToolCallText;
 
 test "a tool call a finished turn left open reads as the turn's outcome" {
     try std.testing.expectEqualStrings("Tool completion was not reported", unfinishedToolCallText(.completed, false));
@@ -3403,17 +3498,7 @@ const TestReviewTurn = struct {
     }
 };
 
-/// The subagent whose call `call_id` is, for a check the parent answers
-/// (`SubagentApprovalCheck` builds `subagent:<name>:<call>`), or null for
-/// main's own call.
-fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
-    const prefix = "subagent:";
-    if (!std.mem.startsWith(u8, call_id, prefix)) return null;
-    const rest = call_id[prefix.len..];
-    const end = std.mem.findScalar(u8, rest, ':') orelse return null;
-    if (end == 0) return null;
-    return rest[0..end];
-}
+const subagentCardAgent = turn_messages.subagentCardAgent;
 
 fn requestAcpPermission(
     raw_ctx: *anyopaque,
@@ -3574,7 +3659,7 @@ fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, argumen
         return error.InvalidToolArgumentsJson;
     defer parsed.deinit();
     if (jsonrpc.exceedsValueDepth(parsed.value)) return error.InvalidToolArgumentsJson;
-    try std.json.Stringify.value(parsed.value, .{}, writer);
+    try jsonrpc.writeJsonValue(parsed.value, writer);
 }
 
 fn writePermissionOption(
@@ -3675,16 +3760,11 @@ fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
 }
 
-/// The id a client knows the call by. Out of memory reaches the caller. Any
-/// other failure drops the card, so the call's updates go under "call_unknown".
+/// The id a client knows the call by (`turn_messages.announcedCallId`),
+/// after fx acp keeps a new card's MCP identity.
 fn pendingToolCallId(ctx: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error![]const u8 {
-    return ctx.sendToolCallPending(arena, call) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={s}", .{ call.id, @errorName(err) });
-            return "call_unknown";
-        },
-    };
+    if (ctx.cardIsNew(call.id)) try ctx.rememberCardIdentity(arena, call);
+    return turn_messages.announcedCallId(&ctx.updates, ctx.messageHost(), arena, call);
 }
 
 fn executeToolCall(
@@ -3795,18 +3875,7 @@ fn completeToolCallTransport(
     return ctx.updates.completeToolCall(call, acp_id, result);
 }
 
-/// The diff ACP's `diff` content can carry for `path`, or null, with the
-/// reason logged, when a side is too big or isn't UTF-8.
-fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.ToolDiff {
-    if (acp_types.toolDiffFits(diff)) return diff;
-    debug_trace.logf("acp", "tool call diff left out call_id={s} old_bytes={d} new_bytes={d} limit={d}: a side is too big or not UTF-8", .{
-        call_id,
-        if (diff.old_text) |text| text.len else 0,
-        diff.new_text.len,
-        acp_types.max_tool_diff_side_bytes,
-    });
-    return null;
-}
+const fittingDiff = turn_messages.fittingDiff;
 
 /// Keeps the committed file's diff for the call's completed update, which
 /// fx sends right after (`publishDeferredToolCompletion`). A handoff with no
@@ -3817,15 +3886,11 @@ fn publishCommittedFileHandoff(
 ) agent_runtime.SecondaryPublicationReport {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const view = handoff.full_view orelse return .{ .diff = .skipped, .tracker = .skipped };
-    const diff = fittingDiff(view.lifecycle_id.call_id, .{
+    if (!turn_messages.keepCommittedDiff(&ctx.updates, view.lifecycle_id.call_id, .{
         .path = handoff.tracker.raw_path,
         .old_text = handoff.tracker.previous_content,
         .new_text = view.after_content,
-    }) orelse return .{ .diff = .skipped, .tracker = .skipped };
-    ctx.updates.keepCommittedDiff(view.lifecycle_id.call_id, diff) catch |err| {
-        debug_trace.logf("acp", "tool call diff left out call_id={s} err={s}", .{ view.lifecycle_id.call_id, @errorName(err) });
-        return .{ .diff = .skipped, .tracker = .skipped };
-    };
+    })) return .{ .diff = .skipped, .tracker = .skipped };
     return .{ .diff = .published, .tracker = .skipped };
 }
 
@@ -3834,22 +3899,7 @@ fn publishDeferredToolCompletion(
     completion: agent_runtime.DeferredToolCompletion,
 ) agent_runtime.TransportPublicationOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const diff = ctx.updates.takeCommittedDiff(completion.transport_id);
-    defer if (diff) |value| value.deinit(ctx.alloc);
-    ctx.updates.sendToolCallCompletedWithDiff(
-        completion.transport_id,
-        if (diff) |value| value.view() else null,
-        completion.content_text,
-        completion.command_result_json,
-    ) catch |err| {
-        debug_trace.logf(
-            "acp",
-            "deferred ACP completion publication failed call_id={s} err={s}",
-            .{ completion.transport_id, @errorName(err) },
-        );
-        return .failed;
-    };
-    return .published;
+    return turn_messages.publishDeferredCompletion(&ctx.updates, completion);
 }
 
 const AcpWebSearchProgressContext = struct {
@@ -4136,7 +4186,10 @@ fn flushJournal(session: *server.ActiveSessionState, alloc: Allocator) !void {
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
 fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState, journal: *libfx_journal.Journal) !void {
-    const ids = try session.steering.takeUnplacedInputs(backing, alloc);
+    // Only a host that runs withdrawn inputs takes them out here. Otherwise they stay queued, and the
+    // turn's end holds them for its next turn, as a plain session does.
+    if (!journal.host_runs_withdrawn) return;
+    const ids = try session.turn.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| alloc.free(id);
         if (ids.len > 0) alloc.free(ids);
@@ -4354,6 +4407,22 @@ test "a failed ACP prompt drops its open turn only on native fx acp, never over 
         .{ .minimal_kernel = false, .err = error.AccessDenied, .drops = true },
     };
     for (rows) |row| try std.testing.expectEqual(row.drops, dropsFailedV2Turn(row.minimal_kernel, row.err));
+}
+
+/// Ends the v2 turn that a resume question nobody answered left open, as a
+/// closed window ends it (`session_adapter.Session.endOpenTurnAsClosed`). The
+/// agent loop saved the turn with the question's record before it asked, so
+/// this process then finds the kept request as a new process finds it once its
+/// reopen ends the turn (`tests/tla/recovery/Resume.tla` KeptAfterFailedQuestion).
+fn endUnansweredResumeTurn(session: *server.ActiveSessionState) void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const v2 = session.v2 orelse return;
+    v2.endOpenTurnAsClosed() catch |err| {
+        debug_trace.logf("recovery", "resume question turn kept open err={s}", .{@errorName(err)});
+        return;
+    };
+    debug_trace.logf("recovery", "resume question turn ended reason=closed kept=request", .{});
 }
 
 /// Ends a journaled turn in the libfx journal as it ended in the session. One
@@ -4654,100 +4723,35 @@ fn retainAcpGrant(raw_ctx: *anyopaque, tool_name: []const u8, target_path: []con
 }
 
 /// Takes the event on success; on an error its sender still owns it.
-/// fx acp's one sink for the agent loop's events, each lent for the call.
-/// Every kind has its own arm, with no catch-all, so a new kind doesn't
-/// compile until it is mapped (`tests/tla/acp/AcpTurnEvents.tla`,
-/// `tests/tla/agent_runtime/TurnEvents.tla` InOrder).
+/// fx acp's one sink for the agent loop's events, each lent for the call
+/// (`turn_messages.emit`). A lifecycle event that announces a call's card
+/// first keeps an MCP call's identity in the session's record.
 fn emitEvent(raw_ctx: *anyopaque, event: agent_runtime.TurnEvent) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    switch (event) {
-        .worker => |worker| try pushWorkerEvent(raw_ctx, worker),
-        .text => |emission| try turn_updates.pushText(&ctx.updates, emission),
-        .reasoning_delta => |delta| try turn_updates.pushReasoningDelta(&ctx.updates, delta),
-        // fx acp shows no semantic notices, so the client gets the plain
-        // text, and nothing for a notice that has none.
-        .notice => |notice| if (notice.plain) |text| try turn_updates.pushSystemNotice(&ctx.updates, text),
-        .turn_failure_notice => |notice| if (notice.plain) |text| try turn_updates.pushTurnFailureNotice(&ctx.updates, text),
-        .hook_notice => |notice| try turn_updates.pushHookNotice(&ctx.updates, notice.tone, notice.text),
-        .context_notice => |text| try pushContextNotice(raw_ctx, text),
-        // The same path: once per session, as a notice where the client
-        // shows them. ACP sends a notice as plain text, so the topic is not
-        // shown.
-        .session_notice => |notice| try pushContextNotice(raw_ctx, notice.text),
-        .http_error => |failure| try turn_updates.pushHttpError(&ctx.updates, failure.status, failure.detail, failure.credential_source),
+    if (lifecycleCardCall(event)) |call| {
+        if (ctx.cardIsNew(call.id)) {
+            var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+            defer arena_state.deinit();
+            try ctx.rememberCardIdentity(arena_state.allocator(), call);
+        }
     }
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), event);
+}
+
+fn lifecycleCardCall(event: agent_runtime.TurnEvent) ?ToolCall {
+    const worker = switch (event) {
+        .worker => |value| value,
+        else => return null,
+    };
+    const lifecycle = switch (worker) {
+        .tool_lifecycle => |value| value,
+        else => return null,
+    };
+    return turn_messages.lifecycleCardCall(lifecycle);
 }
 
 fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    switch (event) {
-        .tool_lifecycle => |lifecycle| try pushToolLifecycle(raw_ctx, lifecycle),
-        .diff_block => |payload| try turn_updates.pushDiffBlock(&ctx.updates, payload),
-        .route_recovery_status => |status| try pushRouteRecoveryStatus(raw_ctx, status),
-        .command_output_complete => |lifecycle_id| try pushCommandOutputComplete(raw_ctx, lifecycle_id),
-        .clear_route_recovery_status => try ctx.updates.clearModelRecoveryStatus(),
-        .turn_phase_update => |update| {
-            // A steer cuts the model request short, as in the fx CLI, from
-            // the `thinking` that provider admission sends before the first
-            // byte, but waits once the model streams a tool call's arguments.
-            server.noteSteeringPhase(ctx.session, update.step_id, switch (update.phase) {
-                .thinking, .generating => .reply,
-                .running, .waiting_for_subagent => .tools,
-            });
-            ctx.updates.progress.phase = update.phase;
-            try ctx.updates.sendTurnProgress();
-        },
-        .turn_token_update => |tokens| {
-            ctx.updates.progress.tokens = tokens;
-            try ctx.updates.sendTurnProgress();
-        },
-        .provider_resolved => |provider| {
-            const owned = try ctx.alloc.dupe(u8, provider);
-            if (ctx.updates.progress.provider) |old| ctx.alloc.free(old);
-            ctx.updates.progress.provider = owned;
-            try ctx.updates.sendTurnProgress();
-        },
-        .model_call => |call| try ctx.updates.sendModelCall(call),
-        // The response reports the turn's times and the tokens fx counted.
-        .finish_prompt => |finished| ctx.session.turn.turn_summary = finished.summary,
-        // A permission answer's feedback is the user's own words, which the
-        // model reads next. ACP's permission answers carry none today.
-        .append_user_feedback => |text| {
-            var message_id: acp_types.MessageIdBuffer = undefined;
-            _ = fx_messages.generateMessageId(&message_id);
-            var out: std.Io.Writer.Allocating = .init(ctx.alloc);
-            defer out.deinit();
-            try acp_types.writeUserMessageChunk(&out.writer, &message_id, text);
-            try ctx.updates.sendUpdate(out.written());
-        },
-        // `propagate_grant` already kept the grant for this session
-        // (`retainAcpGrant`), and the client chose it.
-        .session_grant => {},
-        // fx's terminal opens its model picker after a turn fails on its
-        // model. The turn's error already reached the client, which offers
-        // its own choice of model, and of a Google API key.
-        .open_model_picker, .open_google_api_key_picker => {},
-        // The terminal's worker makes these from its own sinks and its input.
-        // The loop never sends them here; an ACP turn gets their content
-        // through its own sinks.
-        .begin_prompt,
-        .begin_prompt_with_skill_bindings,
-        .begin_presented_prompt,
-        .begin_resumed_prompt,
-        .begin_continued_prompt,
-        .append_agent_message,
-        .assistant_presentation,
-        .notification,
-        .question_requested,
-        .semantic_notice,
-        .api_status_text,
-        .credential_refreshed,
-        .command_output,
-        .context_compaction,
-        .error_text,
-        .restore_failed_prompt,
-        => debug_trace.logf("acp", "dropped worker event kind={s}: the loop never sends it to an ACP turn", .{@tagName(event)}),
-    }
+    return emitEvent(raw_ctx, .{ .worker = event });
 }
 
 /// The number the session's next saved compaction gets.
@@ -4762,7 +4766,7 @@ fn nextCompactionNumber(session: *server.ActiveSessionState) usize {
 
 fn compactionBegin(raw_ctx: *anyopaque, _: compaction_activity.Origin, _: ?u64) compaction_activity.OperationId {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return ctx.updates.beginCompaction(nextCompactionNumber(ctx.session));
+    return turn_messages.beginCompaction(&ctx.updates, ctx.messageHost());
 }
 
 /// The compaction's summary or its saving started (`turn_updates.compactionRunning`).
@@ -4777,60 +4781,8 @@ fn compactionSettle(raw_ctx: *anyopaque, operation: compaction_activity.Operatio
     turn_updates.compactionSettle(&ctx.updates, operation, feedback);
 }
 
-fn pushRouteRecoveryStatus(
-    raw_ctx: *anyopaque,
-    status: route_recovery_status.RouteRecoveryStatus,
-) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (status.kind == .content_filter) ctx.content_filter_blocked = true;
-    try ctx.updates.sendModelRecoveryStatus(status);
-}
-
-/// Announces a tool lifecycle event's card. A card that reached no client, because each one
-/// closed its output, is traced and dropped: the turn goes on, as for every display send.
-fn announceLifecycleCard(ctx: *AcpContext, call: ToolCall) !void {
-    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer arena_state.deinit();
-    _ = ctx.sendToolCallPending(arena_state.allocator(), call) catch |err| switch (err) {
-        error.BrokenPipe => {
-            debug_trace.logf("acp", "dropped tool call card for ACP: call_id={s}: {s}", .{ call.id, @errorName(err) });
-            return;
-        },
-        else => return err,
-    };
-}
-
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    switch (event) {
-        .provisional => |provisional| {
-            // A tool call the model announced is no reply a steer cuts short.
-            server.noteSteeringToolsPhase(ctx.session);
-            const tool_name = provisional.tool_name orelse return;
-            if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
-            try announceLifecycleCard(ctx, .{
-                .id = provisional.id.call_id,
-                .name = tool_name,
-                .arguments_json = "{}",
-                .provenance = .provider_executed,
-            });
-        },
-        .authoritative_started => |started| {
-            server.noteSteeringTool(ctx.session, started.id.call_id, true);
-            try announceLifecycleCard(ctx, .{
-                .id = started.id.call_id,
-                .name = started.tool_name,
-                .arguments_json = started.arguments_json orelse "{}",
-                .resolved_display_target = started.resolved_display_target,
-                .command_placement = started.command_placement,
-            });
-        },
-        .terminal => |terminal| {
-            server.noteSteeringTool(ctx.session, terminal.id.call_id, false);
-            try ctx.updates.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result, ctx.host.cfg.minimalKernel());
-        },
-        .progress, .turn_finished => {},
-    }
+    return pushWorkerEvent(raw_ctx, .{ .tool_lifecycle = event });
 }
 
 /// Shows a settings or model change's hook notices on `session`
@@ -4844,21 +4796,11 @@ pub fn sendSettingsHookNotices(
 }
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = ctx.session;
-    if (!try session.session_rt.claimContextNotice(ctx.alloc, text)) return;
-    const with = ctx.updates.noticeParams(.info, text) catch |err| {
-        debug_trace.logf("acp", "dropped a context notice reason={s}", .{@errorName(err)});
-        return;
-    };
-    defer if (with) |params| ctx.alloc.free(params);
-    turn_updates.deliverContextNotice(&ctx.updates, with, text);
+    return emitEvent(raw_ctx, .{ .context_notice = text });
 }
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const id = lifecycle_id orelse return;
-    try ctx.updates.finishCommandOutput(id.call_id);
+    return pushWorkerEvent(raw_ctx, .{ .command_output_complete = lifecycle_id });
 }
 
 fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -5328,7 +5270,7 @@ fn finishAcpUrlElicitations(
             var params: std.Io.Writer.Allocating = .init(alloc);
             defer params.deinit();
             params.writer.writeAll("{\"elicitationId\":") catch continue;
-            std.json.Stringify.value(id, .{}, &params.writer) catch continue;
+            jsonrpc.writeJsonStr(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;
             // It completes a request only the owner's client was sent, so only the owner gets it.
             responder.acp.session.client_writer.writeNotification(
@@ -8754,14 +8696,14 @@ test "ACP prompt projection configures web search then blocks native execution" 
     defer turn_settings.deinit(arena);
     var ctx = AcpContext{ .alloc = arena, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(arena, server.firstSession(&state).?, "session_1") };
     var provider_state = ProviderState{};
-    var provider = server.firstSession(&state).?.web_search_runtime.provider orelse return error.TestExpectedEqual;
+    var provider = server.firstSession(&state).?.turn.web_search_runtime.provider orelse return error.TestExpectedEqual;
     provider.context = @ptrCast(&provider_state);
     provider.execute_fn = FailingWebSearchProvider.execute;
-    server.firstSession(&state).?.web_search_runtime = web_search_runtime.Runtime.init(.{
+    server.firstSession(&state).?.turn.web_search_runtime = web_search_runtime.Runtime.init(.{
         .provider = provider,
     });
 
-    server.firstSession(&state).?.web_search_runtime.configure(.{
+    server.firstSession(&state).?.turn.web_search_runtime.configure(.{
         .api_key = "stale-key",
         .worker_model = "stale-model",
         .gateway_retry_count = 99,
@@ -8776,7 +8718,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
     try deps.append_runtime_context(deps.ctx, arena, server.firstSession(&state).?.model, &messages);
 
     {
-        var live = try server.firstSession(&state).?.web_search_runtime.inputsSnapshot(alloc);
+        var live = try server.firstSession(&state).?.turn.web_search_runtime.inputsSnapshot(alloc);
         defer live.deinit(alloc);
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
@@ -8789,7 +8731,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
     });
     const session = server.firstSession(&state) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
-    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.web_search_runtime, .{
+    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.turn.web_search_runtime, .{
         .api_key = session.api_key,
         .worker_model = session.model,
         .gateway_retry_count = state.host.cfg.gateway_retry_count,
@@ -8810,7 +8752,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .advertised_dynamic_tool_names = &.{},
         .max_tool_result_bytes = session.max_tool_result_bytes,
     });
-    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.web_search_runtime, .{
+    try expectWebSearchInputs(alloc, &server.firstSession(&state).?.turn.web_search_runtime, .{
         .api_key = session.api_key,
         .worker_model = session.model,
         .gateway_retry_count = state.host.cfg.gateway_retry_count,
@@ -9397,12 +9339,12 @@ test "ACP prompt agent config carries request options from active session" {
     const tool_ctx = try ctx.toolContext(arena);
     try std.testing.expect(!tool_ctx.web_search_runtime_ready);
     try std.testing.expect(tool_ctx.web_search_backend != null);
-    try std.testing.expect(server.firstSession(&state).?.web_search_runtime.provider.?.execute_fn == state.host.cfg.provider_set.gateway.fx_search.?.execute_fn);
-    try std.testing.expect(server.firstSession(&state).?.web_search_runtime.provider.?.preferred_backends_fn == state.host.cfg.provider_set.gateway.fx_search.?.preferred_backends_fn);
+    try std.testing.expect(server.firstSession(&state).?.turn.web_search_runtime.provider.?.execute_fn == state.host.cfg.provider_set.gateway.fx_search.?.execute_fn);
+    try std.testing.expect(server.firstSession(&state).?.turn.web_search_runtime.provider.?.preferred_backends_fn == state.host.cfg.provider_set.gateway.fx_search.?.preferred_backends_fn);
     try std.testing.expect(tool_ctx.web_fetch_runtime.? == &state.host.web_fetch_runtime);
     try std.testing.expectEqualStrings("team_123", tool_ctx.gateway_team.?);
     {
-        var live = try server.firstSession(&state).?.web_search_runtime.inputsSnapshot(alloc);
+        var live = try server.firstSession(&state).?.turn.web_search_runtime.inputsSnapshot(alloc);
         defer live.deinit(alloc);
         try std.testing.expectEqualStrings("team_123", live.gateway_team.?);
         try std.testing.expectEqualStrings(session.model, live.worker_model);
@@ -9565,6 +9507,236 @@ test "two clients of a session get the same bytes for a turn's text, tool call a
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"one line"}}]}}}
         \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Heads up."}}}}
     ++ "\n", follower_bytes);
+}
+
+// Pins the bytes each client of a shared session gets for the four texts fx
+// writes itself: why the turn failed, the reply fx saves, a diff preview and
+// an HTTP failure. The owner lists `sh.fx/fxText` and gets each text's kind;
+// the follower lists nothing and gets the bytes fx sent before the key.
+test "two clients of a session get the same bytes for fx's own text, and only the client that lists sh.fx/fxText gets its kind" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.fx_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "The model's own words." });
+    try turn_updates.pushText(&ctx.updates, .{ .turn_failure = "The request failed." });
+    try turn_updates.pushText(&ctx.updates, .{ .saved_reply = "Done." });
+    var preview = "+ added line".*;
+    try turn_updates.pushDiffBlock(&ctx.updates, .{ .preview = &preview });
+    try turn_updates.pushHttpError(&ctx.updates, .bad_request, "bad input", null);
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const follower_bytes = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"The model's own words."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"The request failed."},"_meta":{"sh.fx/fxText":{"kind":"turnFailure"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Done."},"_meta":{"sh.fx/fxText":{"kind":"savedReply"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"+ added line"},"_meta":{"sh.fx/fxText":{"kind":"diffPreview"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"HTTP 400: bad input"},"_meta":{"sh.fx/fxText":{"kind":"httpFailure"}}}}}
+    ++ "\n", owner);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"The model's own words."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"The request failed."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Done."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"+ added line"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"HTTP 400: bad input"}}}}
+    ++ "\n", follower_bytes);
+}
+
+// Pins the bytes each client of a shared session gets when a reply restarts:
+// its first attempt's text, the restart, then the new attempt's text. Of the
+// four clients, two show notices and two do not, and in each pair one lists
+// `sh.fx/fxText`. A client that lists it gets the restart's kind and the id of
+// the message the restart drops; the others get the bytes fx sent before.
+test "four clients of a session get the same bytes for a restarted reply, and only the clients that list sh.fx/fxText get the restart's kind" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.fx_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+
+    var wires: [3]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [3]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Shows notices, lists nothing; shows none, lists sh.fx/fxText; shows none, lists nothing.
+    const shows_notices = [_]bool{ true, false, false };
+    const lists_fx_text = [_]bool{ false, true, false };
+    for (&followers, shows_notices, lists_fx_text) |*follower, notices, listed| {
+        try server.joinMemberForTest(session, follower);
+        const last = session.members.items.len - 1;
+        session.members.items[last].client_notices = notices;
+        session.members.items[last].extensions = if (listed) sh_fx.Set.initMany(&.{.fx_text}) else sh_fx.Set.initMany(&.{});
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_updates.pushText(&ctx.updates, .assistant_started);
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "First try." });
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_restarted = "\n\n↻ Restarted the answer\n\n" });
+    try turn_updates.pushText(&ctx.updates, .assistant_started);
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "Second try." });
+
+    const first =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"First try."}}}}
+    ;
+    const second =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Second try."}}}}
+    ;
+    const expected = [_][]const u8{
+        // Shows notices, lists nothing: today's bytes.
+        first ++ "\n" ++
+            \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"notice","severity":"info","title":"↻ Restarted the answer"}}}
+        ++ "\n" ++ second ++ "\n",
+        // Shows none, lists sh.fx/fxText: the fallback text with the restart's kind.
+        first ++ "\n" ++
+            \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"\n\n↻ Restarted the answer\n\n"},"_meta":{"sh.fx/fxText":{"kind":"restart","replacesMessageId":"<id>"}}}}}
+        ++ "\n" ++ second ++ "\n",
+        // Shows none, lists nothing: today's bytes.
+        first ++ "\n" ++
+            \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"\n\n↻ Restarted the answer\n\n"}}}}
+        ++ "\n" ++ second ++ "\n",
+    };
+    // The clients that list nothing first: their bytes must not change.
+    for ([_]usize{ 0, 2, 1 }) |index| {
+        const got = try withMessageIdsHidden(alloc, wires[index].bytes.items);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(expected[index], got);
+    }
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings(first ++ "\n" ++
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"notice","severity":"info","title":"↻ Restarted the answer","_meta":{"sh.fx/fxText":{"kind":"restart","replacesMessageId":"<id>"}}}}}
+    ++ "\n" ++ second ++ "\n", owner);
+
+    // The id the restart names is the first attempt's, and the new attempt has its own.
+    for ([_][]const u8{ owner_wire.bytes.items, wires[1].bytes.items }) |bytes| {
+        const first_id = idAfter(bytes, "\"messageId\":\"", 0).?;
+        const replaced = idAfter(bytes, "\"replacesMessageId\":\"", 0).?;
+        try std.testing.expectEqualStrings(first_id, replaced);
+        const second_at = std.mem.find(u8, bytes, "Second try.").?;
+        const second_id = idAfter(bytes, "\"messageId\":\"", std.mem.findLast(u8, bytes[0..second_at], "\"messageId\":\"").?).?;
+        try std.testing.expect(!std.mem.eql(u8, first_id, second_id));
+    }
+}
+
+/// The 32-character id that follows the first `key` at or after `from` in `bytes`.
+fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
+    const at = std.mem.findPos(u8, bytes, from, key) orelse return null;
+    const start = at + key.len;
+    if (start + 32 > bytes.len) return null;
+    return bytes[start .. start + 32];
+}
+
+// Pins the bytes each client of a shared session gets for reply chunks that
+// carry escape bytes, one of them split inside a sequence. The owner lists
+// `sh.fx/rawText` and gets each changed chunk's raw text; the follower lists
+// nothing and gets the bytes fx sent before the key, with each chunk's escape
+// sequences taken out on its own.
+test "two clients of a session get the same bytes for a reply with escape bytes, and only the client that lists sh.fx/rawText gets the raw text" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.raw_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "Plain words, " });
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "then \x1b[31mred\x1b[0m words, " });
+    // A sequence the stream splits across two chunks.
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "a cut \x1b[3" });
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "1mred\x1b[0m end." });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const follower_bytes = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Plain words, "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"then red words, "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"a cut "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1mred end."}}}}
+    ++ "\n", follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Plain words, "}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"then red words, "},"_meta":{"sh.fx/rawText":{"text":"then \u001b[31mred\u001b[0m words, "}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"a cut "},"_meta":{"sh.fx/rawText":{"text":"a cut \u001b[3"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1mred end."},"_meta":{"sh.fx/rawText":{"text":"1mred\u001b[0m end."}}}}}
+    ++ "\n", owner);
 }
 
 // Pins the bytes each client of a shared session gets for a command's output,
@@ -9842,7 +10014,7 @@ test "a running turn's copy keeps each update in order, with the params each kin
     _ = try ctx.sendToolCallPending(arena_state.allocator(), .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" });
     try ctx.updates.sendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "test-model" });
 
-    const entries = session.running_copy.entries.items;
+    const entries = session.turn.running_copy.entries.items;
     try std.testing.expectEqual(@as(usize, 3), entries.len);
 
     // A thought goes to every member, with the same params.
@@ -9891,11 +10063,11 @@ test "a running turn's copy keeps only its latest turn progress" {
     ctx.updates.progress.provider = try alloc.dupe(u8, "second");
     try ctx.updates.sendTurnProgress();
 
-    const progress = session.running_copy.progress orelse return error.TestExpectedEqual;
+    const progress = session.turn.running_copy.progress orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.find(u8, progress, "second") != null);
     try std.testing.expect(std.mem.find(u8, progress, "first") == null);
     // Progress is not an entry: the copy holds no update for it.
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
 test "releasing a running turn's copy frees its entries and its progress" {
@@ -9917,18 +10089,18 @@ test "releasing a running turn's copy frees its entries and its progress" {
 
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"one\"}}");
     try ctx.updates.sendTurnProgress();
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
-    try std.testing.expect(session.running_copy.progress != null);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(session.turn.running_copy.progress != null);
 
     // The turn ends: nothing of it is left. The allocator checks that each allocation is freed.
     server.releaseRunningCopy(session, .turn_ended);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
-    try std.testing.expect(session.running_copy.progress == null);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(session.turn.running_copy.progress == null);
 
     // The next turn starts from an empty copy, and its end frees it too.
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"two\"}}");
     server.releaseRunningCopy(session, .turn_ended);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
 test "a running turn's copy stops at its limit, and later updates are counted as dropped" {
@@ -9954,7 +10126,7 @@ test "a running turn's copy stops at its limit, and later updates are counted as
     const message_id = ctx.updates.assistantMessageId();
     for (0..18) |_| try ctx.updates.sendAgentText(message_id, chunk);
 
-    const copy = &session.running_copy;
+    const copy = &session.turn.running_copy;
     try std.testing.expect(copy.entries.items.len < 18);
     try std.testing.expectEqual(@as(usize, 18), copy.entries.items.len + copy.dropped);
     try std.testing.expect(copy.bytes <= server.RunningCopy.limit_bytes);
@@ -9981,7 +10153,7 @@ test "a turn's save empties its running copy, a later update waits for the turn'
     defer ctx.deinitPublishedToolCalls();
 
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"before the save\"}}");
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
 
     // The save commits the turn to the session, so the log holds the update and the copy goes.
     const saved: HistoryTurn = .{ .assistant = .{
@@ -9989,12 +10161,12 @@ test "a turn's save empties its running copy, a later update waits for the turn'
         .assistant = @constCast("answer"),
     } };
     try propagateHistoryTurn(@ptrCast(&ctx), saved);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 
     // An update sent after the save goes into the empty copy, and waits there until the turn ends.
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"after the save\"}}");
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
-    try std.testing.expect(std.mem.find(u8, session.running_copy.entries.items[0].with, "after the save") != null);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
+    try std.testing.expect(std.mem.find(u8, session.turn.running_copy.entries.items[0].with, "after the save") != null);
 
     // A compaction summary is not the turn's save, so the copy stays as it was.
     const compacted: HistoryTurn = .{ .compacted_summary = .{
@@ -10003,10 +10175,10 @@ test "a turn's save empties its running copy, a later update waits for the turn'
         .compaction_count = 1,
     } };
     try propagateHistoryTurn(@ptrCast(&ctx), compacted);
-    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.turn.running_copy.entries.items.len);
 
     server.releaseRunningCopy(session, .turn_ended);
-    try std.testing.expectEqual(@as(usize, 0), session.running_copy.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
 }
 
 test "a report turn that yields stops as yielded and leaves its journal turn open" {
