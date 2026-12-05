@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const indexer = @import("../indexer/indexer.zig");
 const repo_path = @import("../shared/repo_path.zig");
@@ -344,7 +345,7 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
 /// failed. Memory belongs to `arena`.
 fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) Allocator.Error!?[]const u8 {
     var env = try environment(arena);
-    const result = std.process.run(arena, io_mod.getIo(), .{
+    const result = process_group.runChild(arena, io_mod.getIo(), .{
         .argv = argv,
         .cwd = .{ .path = cwd },
         .environ_map = &env,
@@ -1383,13 +1384,17 @@ fn runBoundedWithStderr(
         .stderr = .pipe,
     };
     if (comptime has_process_groups) options.pgid = 0;
-    var child = std.process.spawn(io, options) catch |err| switch (err) {
+    const spawned = process_group.spawn(io, options, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .result = .{ .failed = .spawn_failed } },
     };
+    var child = spawned.child;
     var finished = false;
     defer {
         if (!finished) terminateGroup(&child);
+        // Before the kill below reaps a child left running; one the wait
+        // reaped was released there.
+        process_group.release(spawned.slot);
         child.kill(io);
     }
 
@@ -1436,6 +1441,7 @@ fn runBoundedWithStderr(
         },
         else => return .{ .result = .{ .failed = .read_failed } },
     };
+    process_group.release(spawned.slot);
     finished = true;
     const stdout = try reader.toOwnedSlice(0);
     const stderr = try reader.toOwnedSlice(1);

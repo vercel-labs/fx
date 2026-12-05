@@ -671,10 +671,21 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
         return std.mem.print(buffer, "fx: {s}\n", .{message});
     }
     var words: [128]u8 = undefined;
-    const message = config_runtime.modelNotSelectedMessage(err) orelse
+    const message = terminalWriteMessage(err) orelse
+        config_runtime.modelNotSelectedMessage(err) orelse
         mcp_verbs.profileConfigNotice(err) orelse
         types.plainErrorText(@errorName(err), &words);
     return std.mem.print(buffer, "fx: {s}\n", .{message});
+}
+
+/// A frame write that ended fx, in one sentence; null for any other error.
+fn terminalWriteMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
+        // of a full redraw, such as a resize's or a theme change's.
+        error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
+        else => null,
+    };
 }
 
 /// A v2 session that cannot be written at startup, in one sentence; null
@@ -1976,6 +1987,16 @@ test "app entry still reports a frame write that fails another way" {
     try std.testing.expectError(error.TerminalSyncRecoveryFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: terminal sync recovery failed\n", capture.stderr.written());
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+}
+
+test "app entry says a busy terminal could not take a full redraw" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TerminalRedrawCut;
+
+    try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
 }
 
 test "app entry preserves run errors when fatal formatting fails" {

@@ -295,6 +295,15 @@ pub fn List(comptime T: type) type {
             self.applyRaw(raw);
         }
 
+        pub fn appendAssumeCapacity(self: *Self, item: T) void {
+            std.debug.assert(self.items.len < self.capacity);
+            const idx = self.items.len;
+            self.items.len = idx + 1;
+            if (comptime !is_zero_sized) {
+                self.items[idx] = item;
+            }
+        }
+
         pub fn appendSlice(self: *Self, gpa: Allocator, slice: []const T) Allocator.Error!void {
             if (slice.len == 0) return;
             if (comptime is_zero_sized) {
@@ -994,6 +1003,11 @@ test "List growth, append, appendSlice, removes, clear, and toOwnedSlice" {
     try std.testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, owned);
     try std.testing.expectEqual(@as(usize, 0), list.items.len);
     try std.testing.expectEqual(@as(usize, 0), list.capacity);
+
+    try list.ensureUnusedCapacity(alloc, 2);
+    list.appendAssumeCapacity(10);
+    list.appendAssumeCapacity(11);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 11 }, list.items);
 }
 
 test "List handles OOM at every allocation without leaks or corruption" {

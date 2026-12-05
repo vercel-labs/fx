@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const http = @import("io/http.zig");
+const process = @import("io/process.zig");
 
 /// How an HTTP server's requests leave the machine: `http` and `https` are
 /// the proxies the host reads, and `request` sends one request the host's
@@ -29,6 +30,9 @@ pub const Host = struct {
     prepare_tls: ?http.PrepareTls = null,
     /// Outbound HTTP for the servers that use it.
     proxy: Proxy = .{},
+    /// How a stdio server's process starts: the host's own door, so its
+    /// close can stop the server. The default spawns direct.
+    spawner: process.Spawner = .{},
     /// Whether this exact tool call may run. Asked once per call,
     /// before anything about it is sent or any server starts for it. The
     /// tool's description and annotations are the server's, untrusted.

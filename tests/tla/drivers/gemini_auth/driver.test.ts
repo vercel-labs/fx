@@ -89,7 +89,13 @@ async function withWorld(
   fn: (world: FakeGoogleWorld) => Promise<void>,
 ): Promise<RunResult> {
   const home = mkdtempSync(join(tmpdir(), `fx-tla-gemini-auth-${name}-`));
-  const world = startFakeGoogleWorld({ home, ...opts });
+  let world: FakeGoogleWorld;
+  try {
+    world = startFakeGoogleWorld({ home, ...opts });
+  } catch (error) {
+    cleanupHome(home);
+    throw error;
+  }
   let authExistsAtEnd = false;
   let diskAtEnd: ReturnType<typeof readGoogleAuthDisk> = null;
   try {

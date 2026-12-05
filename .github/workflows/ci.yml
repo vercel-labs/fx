@@ -177,6 +177,9 @@ jobs:
       - name: Check request door boundary
         run: ./scripts/check-request-door-boundary.sh
 
+      - name: Check process door boundary
+        run: ./scripts/check-process-door-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 
@@ -1746,6 +1749,7 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-mods-store-boundary.sh
+            scripts/check-process-door-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh

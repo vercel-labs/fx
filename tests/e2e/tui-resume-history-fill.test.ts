@@ -7,7 +7,7 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, resumeWithLiveTurn } from "./resume-fill-harness";
+import { BUSY_REDRAW_MESSAGE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -63,6 +63,98 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true });
     expectFacts(result, 3000);
     expect(result.second_rows).toBe(1);
+  }, TIMEOUT * 6);
+
+  test("a busy terminal stopped at fx's start: the cut inside the history append is owed, and the fill finishes once, in order", async () => {
+    // fx's writes do not wait (FXC-3067). Nothing reads the terminal, so the
+    // first history slice is cut inside its append and its cleanup is
+    // refused too; both stay owed until the terminal takes bytes again.
+    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", busyTerminal: true, stopReader: "at_start" });
+    expect(result.stop?.owed_at_stop).toBe(true);
+    expect(result.partial_frames.inside_append).toBeGreaterThan(0);
+    expect(result.partial_frames.cleanup_owed).toBeGreaterThan(0);
+    // fx builds no frame for a terminal that cannot take bytes: a frame
+    // while it is stopped runs only when the poll shows room, and takes some.
+    expect(result.stop!.frames_taking_nothing).toBe(0);
+    expect(result.stop!.cpu_seconds).toBeLessThan(1);
+    expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+    expect(result.key_shown).toBe(true);
+  }, TIMEOUT * 6);
+
+  test("a busy terminal stopped while the turn runs: the turn's rows land while fx recovers, and the recovery ends stable", async () => {
+    // The turn's tool rows and the first lines of its reply land after a
+    // frame the terminal took only part of, so the frame that recovers from
+    // the cut finds rows it never planned for.
+    const result = await resumeWithLiveTurn({
+      lines: 6000,
+      send: "launch",
+      busyTerminal: true,
+      sliceBytes: 16 * 1024,
+      stopReader: "after_turn_starts",
+      toolWhileStopped: true,
+      textWhileStopped: "reply line one\nreply line two\nreply line three\n",
+    });
+    expect(result.stop?.owed_at_stop).toBe(true);
+    expect(result.partial_frames.live_while_recovering).toBeGreaterThan(0);
+    expect(result.stop!.frames_taking_nothing).toBe(0);
+    expect(result.stop!.cpu_seconds).toBeLessThan(1);
+    expect(result.scrollback).toEqual({ history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+    expect(result.key_shown).toBe(true);
+  }, TIMEOUT * 8);
+
+  test("a screen cleared outside fx after it recovered from a cut: the next key's cursor check sees the clear", async () => {
+    // While its terminal holds a cut frame, fx starts no cursor check and
+    // ignores the answer to one it started before, since the cursor is not
+    // where the footer says. Once the recovery commits, checks count again.
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      stopReader: "at_start",
+      clearAfterRecovery: true,
+    });
+    expect(result.native_clear?.cuts_before_clear).toBeGreaterThan(0);
+    expect(result.native_clear!.recovering_at_clear).toBe(false);
+    expect(result.native_clear!.checks_after_clear[0]).toBe("mismatch");
+    expect(result.native_clear!.recovery_requested).toBe(true);
+    expect(result.native_clear!.key_shown).toBe(true);
+  }, TIMEOUT * 6);
+
+  test("a busy terminal stopped while fx resizes: fx ends, saying the terminal could not take the redraw", async () => {
+    // A resize redraws the whole flow in one frame. A busy terminal takes only
+    // part of it, and the next frame would redraw it all again from the start,
+    // so fx ends instead of trying forever (FXC-3067 recovers only fill and
+    // live frames).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      stopReader: "at_start",
+      resizeWhileStopped: { cols: 90, rows: 36 },
+      expectExit: true,
+    });
+    expect(result.exit?.ended).toBe(true);
+    expect(result.exit!.reset_cuts).toBeGreaterThan(0);
+    expect(result.exit!.stderr).toStartWith(`fx: ${BUSY_REDRAW_MESSAGE}\n`);
+  }, TIMEOUT * 6);
+
+  test("a theme change on a busy terminal: fx ends, saying the terminal could not take the redraw", async () => {
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      // fx reads the terminal's theme reports once its composer shows.
+      duringFill: async (terminal, _trace, steps) => {
+        await terminal.waitForComposer(TIMEOUT);
+        steps.switchTheme();
+      },
+      expectExit: true,
+    });
+    expect(result.exit?.ended).toBe(true);
+    expect(result.exit!.reset_cuts).toBeGreaterThan(0);
+    expect(result.exit!.stderr).toStartWith(`fx: ${BUSY_REDRAW_MESSAGE}\n`);
   }, TIMEOUT * 6);
 
   test("a resize during the fill keeps its one-frame replay: every row lands once, in order", async () => {

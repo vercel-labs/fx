@@ -3,8 +3,8 @@
 Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
 with std.zig.Ast and reports its imports, top-level tests, container-level
-variables, std.mem.eql calls, and the file with its comments and strings
-blanked (see that file for the exact facts). The first use builds the tool
+variables, std.mem.eql calls, the calls that start a process, and the file
+with its comments and strings blanked (see that file for the exact facts). The first use builds the tool
 once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
 source and the Zig version, so every checkout shares the build; later uses
 run that binary.
@@ -49,6 +49,20 @@ class EqlCall:
 
 
 @dataclass(frozen=True)
+class StartCall:
+    """One call that starts a process: its line, whether it is in a top-level
+    test, the innermost function it is in (None at container level), whether
+    an argument names something in std.testing, and the std path it calls,
+    such as ("std", "process", "spawn")."""
+
+    line: int
+    in_test: bool
+    function: str | None
+    testing: bool
+    path: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Facts:
     """What Zig reads in one file. `error` is set when Zig cannot parse it or
     rejects an @import path in it, and the other facts are then empty."""
@@ -65,6 +79,7 @@ class Facts:
     # starts at.
     globals: tuple[tuple[int, int], ...] = ()
     eql: tuple[EqlCall, ...] = ()
+    starts: tuple[StartCall, ...] = ()
     code: str | None = None
 
 
@@ -194,6 +209,10 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))
                 for number, in_test, values in entry["eql"]
+            ),
+            starts=tuple(
+                StartCall(number, bool(in_test), None if function is None else text(function), bool(testing), tuple(text(part) for part in parts))
+                for number, in_test, function, testing, parts in entry["starts"]
             ),
             code=text(entry["code"]) if "code" in entry else None,
         )

@@ -24,6 +24,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  tmuxRawPasteFlags,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
@@ -343,6 +344,19 @@ function pasteThenKey(active: TmuxSession, text: string, key: string): void {
   execFileSync("tmux", [
     "paste-buffer", "-d", "-p", "-b", buffer, "-t", active.name,
     ";", "send-keys", "-t", active.name, key,
+  ], { stdio: "pipe" });
+}
+
+/// Writes `bytes` to the pane in one tmux write, markers and line feeds as
+/// they are, as a terminal that frames the paste itself would.
+function writeRawBytes(active: TmuxSession, bytes: string): void {
+  const buffer = `${active.name}-raw-bytes`;
+  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+    input: bytes,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  execFileSync("tmux", [
+    "paste-buffer", ...tmuxRawPasteFlags(), "-d", "-r", "-b", buffer, "-t", active.name,
   ], { stdio: "pipe" });
 }
 
@@ -720,6 +734,103 @@ tmuxTest(
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
     expect(finalUserText()).toBe(`is there a download optimization to make? ${body}`);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a large paste that the terminal sends as back-to-back blocks stays one paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from(
+      { length: 400 },
+      (_, index) =>
+        `{"imageOffset":${37760464 + index},"symbol":"ChromeWebAppShortcutCopierMain","imageIndex":1},`,
+    );
+    const body = lines.join("\n");
+    const cut = Math.floor(body.length / 2);
+    // iTerm2, VS Code's terminal and Neovim's :terminal send one large paste
+    // as several bracketed blocks with nothing between them.
+    writeRawBytes(
+      active,
+      `\x1b[200~${body.slice(0, cut)}\x1b[201~\x1b[200~${body.slice(cut)}\x1b[201~`,
+    );
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).not.toContain("paste suffix dropped");
+
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    const pane = await active.capturePane();
+    expect(pane).not.toContain(SUFFIX_IGNORED_NOTICE);
+    expect(pane).not.toContain("[Pasted text #2");
+    expect(gateway?.requestCount()).toBe(0);
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a paste whose next block's start marker is split across two reads stays one paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from({ length: 400 }, (_, index) => `split block line ${String(index).padStart(5, "0")}`);
+    const body = lines.join("\n");
+    const cut = Math.floor(body.length / 2);
+    writeRawBytes(active, `\x1b[200~${body.slice(0, cut)}\x1b[201~\x1b[2`);
+    // fx reads everything that waits, so the rest is a later read.
+    await Bun.sleep(300);
+    writeRawBytes(active, `00~${body.slice(cut)}\x1b[201~`);
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    const trace = readFileSync(join(root!, "trace.log"), "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).not.toContain("paste suffix dropped");
+
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    const pane = await active.capturePane();
+    expect(pane).not.toContain(SUFFIX_IGNORED_NOTICE);
+    expect(composerContains(pane, "00~")).toBe(false);
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Esc in the same read as a finished paste keeps the paste",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const lines = Array.from({ length: 400 }, (_, index) => `esc after paste line ${String(index).padStart(5, "0")}`);
+    const body = lines.join("\n");
+    // An Esc could begin the start marker of a next block, so fx waits for
+    // more bytes; none come.
+    writeRawBytes(active, `\x1b[200~${body}\x1b[201~\x1b`);
+    const tracePath = join(root!, "trace.log");
+    const settled = /paste suffix dropped|reason=stalled/;
+    const started = Date.now();
+    while (!settled.test(readFileSync(tracePath, "utf8")) && Date.now() - started < TIMEOUT) {
+      await Bun.sleep(25);
+    }
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain(`paste end owner=composer bytes=${body.length}`);
+    expect(trace).toContain("paste suffix dropped owner=composer bytes=1 reason=same_delivery_as_end_marker");
+    expect(trace).not.toContain("reason=stalled");
+
+    await active.waitForText(SUFFIX_IGNORED_NOTICE, TIMEOUT);
+    await active.waitForPane((pane) => composerContains(pane, "[Pasted text #1, 400 lines]"), TIMEOUT);
+    expect(await active.capturePane()).not.toContain("The paste stopped before it finished");
+
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+    expect(finalUserText()).toBe(body);
     expectCleanRuntime(active);
   },
   TIMEOUT,

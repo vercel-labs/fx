@@ -5937,7 +5937,10 @@ pub fn Runtime(comptime App: type) type {
             const first = if (part == .before) 0 else calls.before.len;
             for (records, first..) |saved, index| {
                 var record = saved;
-                if (record.next_try == null) record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
+                if (record.next_try == null) {
+                    record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
+                    record.retry_cause = full_transcript_metadata.savedRetryCause(calls.all, index);
+                }
                 var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
                 defer body.deinit();
                 try full_transcript_metadata.writeModelCallText(&body.writer, record);

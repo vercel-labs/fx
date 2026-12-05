@@ -224,8 +224,9 @@ non-volatile, constant-length (`> 16` bytes) `llvm.memcpy`, `llvm.memmove`, and
 leaving hot functions inline. `globaldce,verify` then drops the dead constants.
 Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
-`-no_compact_unwind`: fx builds without unwind tables, and newer Apple linkers
-otherwise emit about 160 KB of compact unwind data. The Linux candidate and
+`-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:
+fx builds without unwind tables, and newer Apple linkers otherwise emit about
+160 KB of compact unwind data. The Linux candidate and
 transformed unit-test links emit `-data-sections` and `--addrsig` on objects and
 link with `--icf=safe`.
 

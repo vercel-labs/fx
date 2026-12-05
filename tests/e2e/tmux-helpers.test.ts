@@ -2048,3 +2048,66 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
     if (!closed) f.close();
   }
 });
+
+// Every test server that holds its replies through `untilStopped` must end them
+// with `endPending` once it stops, or a reply a failed test held stays parked
+// (RULES.md R3.9). Most such servers live inside one test, where no runtime
+// test reaches them, so this checks their wiring in the source. Each
+// `endPending(set)` must come right after a `.stop(true)`, on its line or the
+// nearest code line above, and it belongs to the nearest server of that set
+// above it, or to the first one when it comes before them all, as an
+// `afterAll` can. Every server must own one. An `untilStopped(` call whose
+// set this cannot read fails; a call it does not see at all, such as one
+// through an aliased import, is not checked.
+test("every test server that holds replies through untilStopped ends them after its stop", () => {
+  const testsRoot = join(REPO_ROOT, "tests");
+  const skip = new Set([
+    join(testsRoot, "e2e", "fixtures", "held-replies.ts"),
+    // The helpers' own unit tests, which hold replies with no server.
+    join(testsRoot, "e2e", "tmux-helpers.test.ts"),
+  ]);
+  const isCode = (line: string) => {
+    const trimmed = line.trim();
+    return trimmed !== "" && !trimmed.startsWith("//") && !trimmed.startsWith("*") && !trimmed.startsWith("/*");
+  };
+  const problems: string[] = [];
+  let servers = 0;
+  for (const relative of new Bun.Glob("**/*.ts").scanSync({ cwd: testsRoot })) {
+    if (relative.split("/").includes("node_modules")) continue;
+    const path = join(testsRoot, relative);
+    if (skip.has(path)) continue;
+    const text = readFileSync(path, "utf8");
+    if (!text.includes("untilStopped(")) continue;
+    const lines = text.split("\n");
+    const sites: Array<{ name: string; line: number }> = [];
+    const ends: Array<{ name: string; line: number }> = [];
+    let calls = 0;
+    lines.forEach((line, index) => {
+      if (!isCode(line)) return;
+      calls += line.split("untilStopped(").length - 1;
+      for (const match of line.matchAll(/untilStopped\(\s*([\w.]+)\s*,/g)) sites.push({ name: match[1]!, line: index });
+      for (const match of line.matchAll(/endPending\(\s*([\w.]+)\s*\)/g)) {
+        let above = index - 1;
+        while (above >= 0 && !isCode(lines[above]!)) above -= 1;
+        const stopped = line.slice(0, match.index).includes(".stop(true)") || (lines[above] ?? "").includes(".stop(true)");
+        if (stopped) ends.push({ name: match[1]!, line: index });
+        else problems.push(`${relative}:${index + 1}: endPending(${match[1]}) does not follow a .stop(true)`);
+      }
+    });
+    if (calls > sites.length) {
+      problems.push(`${relative}: ${calls - sites.length} untilStopped call(s) whose pending set this check cannot read`);
+    }
+    const owned = new Set<{ name: string; line: number }>();
+    for (const end of ends) {
+      const own = sites.filter((site) => site.name === end.name && site.line <= end.line).at(-1)
+        ?? sites.find((site) => site.name === end.name);
+      if (own) owned.add(own);
+    }
+    for (const site of sites) {
+      if (!owned.has(site)) problems.push(`${relative}:${site.line + 1}: the server that holds replies in ${site.name} never ends them after a stop`);
+    }
+    servers += sites.length;
+  }
+  expect(problems).toEqual([]);
+  expect(servers).toBeGreaterThanOrEqual(18);
+});

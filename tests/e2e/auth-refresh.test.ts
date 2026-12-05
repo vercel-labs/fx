@@ -1195,11 +1195,12 @@ async function inSharedLogin(
 ): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), `fx-shared-login-${name}-`));
   const hooks: { hold?: SharedHold } = {};
-  const world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
+  let world: SharedLoginWorld | undefined;
   try {
+    world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
     await run(world, hooks);
   } finally {
-    world.stop();
+    world?.stop();
     rmSync(home, { recursive: true, force: true });
   }
 }
@@ -2258,6 +2259,17 @@ test("the shared-login issuer's stop ends a token reply its beforeAnswer hook st
   try {
     const world = startSharedLoginWorld({ home, issuer: { beforeAnswer: held.hook } });
     await expectStopEndsHeldReply(world, `${world.issuerUrl}/oauth/token`, held.reached);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the shared-login world's stop ends an fx login model reply its hold still holds on the gateway", async () => {
+  const held = holdForever();
+  const home = mkdtempSync(join(tmpdir(), "fx-held-shared-login-gateway-"));
+  try {
+    const world = startSharedLoginWorld({ home, hold: held.hook });
+    await expectStopEndsHeldReply(world, world.gateway.chatUrl, held.reached);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
