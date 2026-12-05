@@ -2756,8 +2756,13 @@ describe("mod connections in fx models and fx provider", () => {
       f.save();
 
       await session.sendLiteral("/provider ");
-      await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
-      for (let i = 0; i < 4; i += 1) await session.sendKeys("Down");
+      const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
+      // Count the rows above the connection, so a hidden or added built-in
+      // provider, such as Google behind experimental.google, moves no key.
+      const rows = list.split("\n").map((line) => line.trim()).filter((line) => /^[a-z][\w-]*(\s+·.*)?$/.test(line));
+      const localRow = rows.findIndex((line) => /^local\s+·\s+settings/.test(line));
+      expect(localRow).toBeGreaterThan(0);
+      for (let i = 0; i < localRow; i += 1) await session.sendKeys("Down");
       await session.sendKeys("Enter");
       const pane = await session.waitForText("custom connection changed", TIMEOUT_MS);
       expect(pane).toContain("after fx started");
