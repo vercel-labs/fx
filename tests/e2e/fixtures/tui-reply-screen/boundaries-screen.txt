@@ -1,0 +1,39 @@
+𝒇x vX.Y.Z · Run /help for commands
+
+┃ PIN_GAP check the build
+
+  I will run the build
+
+● Exited 2 sh build.sh · Expected 1 arguments, but got 3.
+
+  The build ran. PIN_GAP_DONE
+
+  Ran 1 command · Ns (↑N ↓N)
+
+┃ PIN_STEER write the long answer
+
+  Here is the start of a long answer that the steer cuts
+
+┃ PIN_STEER_NOW keep it to one line
+
+  One line, as asked. PIN_STEER_DONE
+
+  Ns (↑N ↓N)
+
+┃ PIN_RESTART answer once
+
+  The whole answer, once. PIN_RESTART_DONE
+
+  Ns (↑N ↓N)
+
+┃ PIN_SAVED run the build quietly
+
+● Exited 2 sh build.sh · Expected 1 arguments, but got 3.
+
+  Done.
+
+  Ran 1 command · Ns (↑N ↓N)
+
+┃
+
+full access · gpt-5

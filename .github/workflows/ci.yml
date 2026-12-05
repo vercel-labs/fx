@@ -144,6 +144,9 @@ jobs:
           python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list
           python3 -m unittest scripts.pgso.tests.test_corpus
 
+      - name: Check that the PGSO qualify prefixes name source files
+        run: python3 -m unittest scripts.pgso.tests.test_qualify_prefixes
+
       - name: Audit public surface
         run: ./scripts/check-public-surface.sh
 
@@ -426,7 +429,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-storage-socket, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -435,7 +438,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 15 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 16 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -1361,14 +1364,6 @@ jobs:
           command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
           printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
           tmux -V
-      # The storage socket driver compiles its lab against the session manager.
-      - name: Setup Zig
-        id: zig
-        if: needs.ci-need.outputs.subagent == 'true'
-        uses: ./.github/actions/setup-zig
-        with:
-          version: "0.17.1"
-          cache-key: ci-tla-subagent
       - name: Model-check subagent messages, session writes, live sessions, and accepted input, and drive fx along the models
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
@@ -1388,11 +1383,44 @@ jobs:
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
+
+  # The storage socket model with its planted bugs, and the driver that runs the
+  # real session format over each planted storage defect. The driver builds its
+  # own lab and runs no fx, so this job does not wait for the build. The same
+  # changes as the subagent and session-write models start it.
+  tla-storage-socket:
+    name: TLA+ storage socket model and driver
+    if: ${{ !inputs.dev_gate }}
+    needs: [ci-need]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.subagent == 'true'
+      - name: Setup Bun
+        if: needs.ci-need.outputs.subagent == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+      # The storage socket driver compiles its lab against the session manager.
+      - name: Setup Zig
+        id: zig
+        if: needs.ci-need.outputs.subagent == 'true'
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-tla-storage-socket
       - name: Model-check the storage socket with its planted bugs, and run the session format over each planted storage defect
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
           set -euo pipefail
-          export TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar"
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          export TLA2TOOLS_JAR="$jar"
           sh tests/tla/session_manager/check.sh StorageSocket
           bun test ./tests/tla/drivers/session_manager/storage-socket.test.ts
       - name: Save Zig cache
@@ -1508,6 +1536,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.3.14"
+      # The TUI-client driver runs the TUI in tmux.
+      - name: Install tmux
+        if: needs.ci-need.outputs.acp == 'true'
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
       - name: Model-check ACP and drive fx acp along the models
         if: needs.ci-need.outputs.acp == 'true'
         run: |

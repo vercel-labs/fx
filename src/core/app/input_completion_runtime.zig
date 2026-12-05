@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const file_picker_path = @import("shared").file_picker_path;
@@ -121,11 +122,11 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn visibleSlashCompletionQueryActive(app: *App, agent: *AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "question_prompt")) {
-                if (agent.question_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "question")) {
+                if (agent_prompts.of(app, agent).question.isActive()) return false;
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return false;
             }
             if (hasFileQuery(app)) return false;
             return slashCompletionQueryActive(app, agent);
@@ -147,11 +148,11 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn visibleInlinePickerKind(app: *App, agent: *AppAgent) ?picker_state.InlinePickerKind {
-            if (comptime agents.hasAgentField(App, "question_prompt")) {
-                if (agent.question_prompt.isActive()) return null;
+            if (comptime agent_prompts.has(App, "question")) {
+                if (agent_prompts.of(app, agent).question.isActive()) return null;
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return null;
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return null;
             }
             if (comptime agents.hasAgentField(App, "stream")) {
                 if (agent.stream.active) {
@@ -756,11 +757,11 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn inlineCompletionSurfaceAvailable(app: *App, agent: *AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "question_prompt")) {
-                if (agent.question_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "question")) {
+                if (agent_prompts.of(app, agent).question.isActive()) return false;
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return false;
             }
             if (catalogMenuOwnsSurface(app, agent)) return false;
             return true;
@@ -801,8 +802,8 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn filePickerEligible(app: *App, agent: *AppAgent) bool {
             if (comptime !runtime_profile.allows(App, .file_index)) return false;
-            if (comptime agents.hasAgentField(App, "question_prompt")) if (agent.question_prompt.isActive()) return false;
-            if (comptime agents.hasAgentField(App, "approval_prompt")) if (agent.approval_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "question")) if (agent_prompts.of(app, agent).question.isActive()) return false;
+            if (comptime agent_prompts.has(App, "approval")) if (agent_prompts.of(app, agent).approval.isActive()) return false;
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) if (app.auth.pickerView().active) return false;
             }

@@ -1,10 +1,11 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const debug_trace = @import("shared").debug_trace;
 const edit_contract = @import("../input/editor_state.zig");
 const input_action = @import("../input/input_action.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
-const approval_decision = @import("../../libfx/lib.zig").approval_decision;
+const approval_decision = @import("../../ui/permissions/approval_decision.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const types = @import("shared").types;
@@ -14,7 +15,7 @@ const app_render_runtime = @import("app_render_runtime.zig");
 const session_permission_state = @import("../../libfx/lib.zig").session_permission_state;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
-const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
+const approval_prompt = @import("../../ui/permissions/approval_prompt.zig");
 const render_request = @import("../../ui/render_request.zig");
 const text_utils = @import("shared").text_utils;
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -80,7 +81,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
         ) !void {
             app.input_runtime.vertical_navigation.reset();
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
-            const amending = agent.approval_prompt.isAmending();
+            const amending = agent_prompts.of(app, agent).approval.isAmending();
             if (amending) {
                 if (focused_edit) |edit| {
                     _ = try applyDecisionAction(
@@ -145,11 +146,11 @@ pub fn ApprovalRuntime(comptime App: type) type {
             action: approval_decision.Action,
             max_len: ?usize,
         ) !approval_decision.Event {
-            const amendment_allowed: ?bool = if (agent.approval_prompt.request) |request|
+            const amendment_allowed: ?bool = if (agent_prompts.of(app, agent).approval.request) |request|
                 request.amendment_allowed
             else
                 null;
-            return agent.approval_prompt.decision.apply(
+            return agent_prompts.of(app, agent).approval.decision.apply(
                 app.alloc,
                 action,
                 amendment_allowed,
@@ -158,17 +159,17 @@ pub fn ApprovalRuntime(comptime App: type) type {
         }
 
         fn clearApprovalPrompt(app: *App, agent: *AppAgent, reason: []const u8) void {
-            agent.approval_prompt.clearWithReason(app.alloc, reason);
+            agent_prompts.of(app, agent).approval.clearWithReason(app.alloc, reason);
             app.approval_screen.clear();
         }
 
         fn clearApprovalPromptAfterSubmission(app: *App, agent: *AppAgent) void {
-            agent.approval_prompt.clearAfterAcceptedSubmission(app.alloc);
+            agent_prompts.of(app, agent).approval.clearAfterAcceptedSubmission(app.alloc);
             app.approval_screen.clear();
         }
 
         fn handleApprovalWheel(app: *App, agent: *AppAgent, direction: input_action.MouseWheel) !void {
-            const request = agent.approval_prompt.request orelse return;
+            const request = agent_prompts.of(app, agent).approval.request orelse return;
             const commit = app.approval_screen.screen_commit orelse return;
             if (!(try approval_screen.needsScreen(
                 app.alloc,
@@ -191,18 +192,18 @@ pub fn ApprovalRuntime(comptime App: type) type {
             debug_trace.logf(
                 "permission",
                 "approval response submitted request_id={d} decision={s}",
-                .{ agent.approval_prompt.request.?.id, @tagName(decision) },
+                .{ agent_prompts.of(app, agent).approval.request.?.id, @tagName(decision) },
             );
-            if (agent.approval_prompt.rule_management != null) {
+            if (agent_prompts.of(app, agent).approval.rule_management != null) {
                 try submitRuleManagementChoice(app, agent, decision);
                 return;
             }
             var affirmative_claimed = false;
             if (decision != .deny and
-                agent.approval_prompt.request.?.file != null)
+                agent_prompts.of(app, agent).approval.request.?.file != null)
             {
                 admitPendingApprovalResize(app);
-                const approval = agent.approval_prompt.projection().?;
+                const approval = agent_prompts.of(app, agent).approval.projection().?;
                 const ready = if (comptime @hasField(App, "terminal"))
                     approval_screen.fileApprovalAffirmativeReady(
                         &app.shell,
@@ -220,7 +221,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         "permission",
                         "file_approval_confirmation_blocked request_id={d} decision={s}",
                         .{
-                            agent.approval_prompt.request.?.id,
+                            agent_prompts.of(app, agent).approval.request.?.id,
                             @tagName(decision),
                         },
                     );
@@ -234,7 +235,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         "permission",
                         "file_approval_confirmation_blocked request_id={d} decision={s} reason=resize_interlock",
                         .{
-                            agent.approval_prompt.request.?.id,
+                            agent_prompts.of(app, agent).approval.request.?.id,
                             @tagName(decision),
                         },
                     );
@@ -245,8 +246,8 @@ pub fn ApprovalRuntime(comptime App: type) type {
             defer if (affirmative_claimed) {
                 releaseApprovalAffirmative(app);
             };
-            const request_id = agent.approval_prompt.request.?.id;
-            var response = try agent.approval_prompt.decision.materializeResponse(
+            const request_id = agent_prompts.of(app, agent).approval.request.?.id;
+            var response = try agent_prompts.of(app, agent).approval.decision.materializeResponse(
                 app.alloc,
                 decision,
             );
@@ -302,7 +303,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     requestActiveSurfaceFrame(app);
                     return;
                 }
-                const managed = agent.approval_prompt.rule_management orelse return;
+                const managed = agent_prompts.of(app, agent).approval.rule_management orelse return;
                 var current = try agent.session.snapshotPermissionState(app.alloc);
                 defer current.deinit(app.alloc);
                 const result = try session_permission_state.apply(
@@ -416,8 +417,10 @@ test "approval wheel keeps scrolling a committed command review after review syn
     const WheelApp = struct {
         alloc: std.mem.Allocator,
         main_agent: struct {
-            approval_prompt: approval_prompt.ApprovalPrompt = .{},
             worker: WheelWorker = .{},
+        } = .{},
+        main_prompts: struct {
+            approval: approval_prompt.ApprovalPrompt = .{},
         } = .{},
         approval_screen: interaction_state.ApprovalScreenState = .{},
         shell: struct {
@@ -434,7 +437,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
         } = .{},
 
         fn deinit(self: *@This()) void {
-            self.agent().approval_prompt.deinit(self.alloc);
+            self.main_prompts.approval.deinit(self.alloc);
         }
 
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -449,7 +452,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
         .id = 42,
         .label = "shell.run " ++ text_utils.repeat("x", 2_400),
     };
-    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
+    try std.testing.expect(try app.main_prompts.approval.syncRequest(alloc, request));
     try std.testing.expect(try approval_screen.needsScreen(
         alloc,
         request,
@@ -466,7 +469,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
         .document_scrollable = true,
     });
 
-    try std.testing.expect(!app.agent().approval_prompt.adoptReview(alloc, null, null, null));
+    try std.testing.expect(!app.main_prompts.approval.adoptReview(alloc, null, null, null));
     try ApprovalRuntime(WheelApp).handleApprovalWheel(&app, (&app).agent(), .up);
     try std.testing.expectEqual(@as(usize, 3), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));

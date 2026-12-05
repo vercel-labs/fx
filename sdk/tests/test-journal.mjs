@@ -2346,6 +2346,67 @@ test("a yield needs persistence to keep the turn in", async () => {
   assert.equal((await turn.result).stopReason, "end_turn");
   await agent.close();
 });
+test("a prompt with another turn id instead of resume ends the crashed turn as interrupted", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "use the tool");
+  await agent.close();
+  const crashed = eventJournal(journal.events.slice(0, -1));
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  requests.length = 0;
+  const turn = resumed.prompt("after the crash", { turnId: "turn-after-crash" });
+  assert.equal(turn.id, "turn-after-crash");
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.equal(resumed.resume(), null, "a new turn ended the open turn");
+  await resumed.close();
+  assert.ok(JSON.stringify(requests[0]).includes("use the tool"), "the interrupted turn stays in history");
+  assert.equal(lastUserText(requests[0]), "after the crash");
+  const commits = crashed.events.filter((event) => event.type === "turn_committed").map((event) => event.data.kind);
+  assert.deepEqual(commits, ["interrupted", "assistant"]);
+  assertContiguous(crashed.events);
+});
+
+test("resume() called while a yielded turn's journal flush is in flight is refused, then continues it", async () => {
+  let turn;
+  const asking = { ...lookup, execute: async (input) => { await turn.yield(); return lookup.execute(input); } };
+  // Holds the append that stores the yield, so the turn's stream can end before it is stored.
+  let flushReached;
+  const reached = new Promise((resolveReached) => { flushReached = resolveReached; });
+  let releaseFlush;
+  const flushHeld = new Promise((resolveHeld) => { releaseFlush = resolveHeld; });
+  const journal = eventJournal();
+  const base = persisted(journal);
+  const holding = {
+    load: base.load,
+    async append(batch) {
+      if (decodeRecord(batch.data).some((event) => event.type === "turn_yielded")) {
+        flushReached();
+        await flushHeld;
+      }
+      return base.append(batch);
+    },
+  };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: holding, tools: [asking] }));
+  requests.length = 0;
+  turn = agent.prompt("use the tool");
+  const drained = (async () => { for await (const _ of turn) {} })();
+  // The yield's flush is in flight: the turn has stopped, its save is held.
+  await reached;
+  // The turn is still running until its result settles, so resume() refuses now, as prompt() does.
+  assert.throws(() => agent.resume(), /a prompt is already in progress/);
+  releaseFlush();
+  assert.equal((await turn.result).stopReason, "yielded");
+  await drained;
+  const resumed = agent.resume();
+  assert.ok(resumed, "the yielded turn resumes once its stop is stored");
+  let text = "";
+  for await (const update of resumed) if (update.type === "text_delta") text += update.delta;
+  assert.equal((await resumed.result).stopReason, "end_turn");
+  assert.equal(text, "tool said beta");
+  await agent.close();
+});
+
 try {
   for (const { name, body } of cases) {
     await body();

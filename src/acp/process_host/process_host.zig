@@ -34,12 +34,7 @@ pub const leader_supported = !host_target.is_wasm and (builtin.target.os.tag == 
 pub const SessionTable = session_table.SessionTable;
 pub const ListWatchers = list_watchers.ListWatchers;
 
-/// What a socket connection answers `initialize` with beyond the stdio answer:
-/// this process's pid and the sessions it leads.
-pub const LeaderInfo = struct {
-    pid: i64,
-    sessions: leader_mod.SessionList,
-};
+pub const LeaderInfo = @import("../leader_start.zig").LeaderInfo;
 
 /// The host for sessions of type `Session`. The server owns that type, so the
 /// host is built for it at comptime, and the server names the result.
