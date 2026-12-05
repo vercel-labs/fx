@@ -293,6 +293,43 @@ pinnedTest(
   TIMEOUT * 2,
 );
 
+// A file of 60,000 lines, about 4.8 MB, written over with one line, so its
+// review rows, every old line removed, pass the 4 MiB that a file change
+// carries, while the call's arguments stay small enough for Ctrl+O's page. The
+// pin is Ctrl+O's last page, where the full transcript opens.
+const LARGE_DONE = "PIN_LARGE_DONE";
+const LARGE_OLD = Array.from({ length: 60_000 }, (_, index) => `old ${String(index + 1).padStart(5, "0")} ${"x".repeat(68)}`).join("\n") + "\n";
+
+pinnedTest(
+  "the TUI draws Ctrl+O's last page for a change past the review limit the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    mkdirSync(join(root.workspace, "data"), { recursive: true });
+    writeFileSync(join(root.workspace, "data", "large.txt"), LARGE_OLD);
+    const gateway = startDynamicFakeGateway((body) => {
+      const { toolResults } = lastUserTurn(body);
+      if (toolResults === 0) return storyReply({ text: "I will write the large file.", calls: [{ name: "write_file", input: { path: "data/large.txt", content: "new\n" } }] });
+      return storyReply({ text: LARGE_DONE });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 40 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Write the large file.");
+    await session.waitForReplyAndTurnEnd(LARGE_DONE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendKeys("C-o");
+    await session.waitForText("esc close", TIMEOUT);
+    await Bun.sleep(500);
+    const last = await session.capturePane();
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
+    expectGolden("large-change-last-page", normalizeScreen(last, root.root));
+  },
+  TIMEOUT * 2,
+);
+
 // A long reply gives the manual compaction work to do; the pin is what the
 // screen shows after the reply.
 const SEED_DONE = "PIN_SEED_DONE";
