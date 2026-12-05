@@ -3441,6 +3441,7 @@ fn preparedCallApplicableTargetsFreshness(
             arena,
             call,
             deps.tool_registry,
+            deps.callTargetResolver(),
             config.workspace_root,
             config.access_scope,
             candidate,
@@ -3556,6 +3557,7 @@ fn lateTargetResolution(
         arena,
         tool_call,
         deps.tool_registry,
+        deps.callTargetResolver(),
         config.workspace_root,
         config.access_scope,
         stale_candidate,
@@ -12898,6 +12900,7 @@ fn processQueuedPromptLoop(
                     .tool_registry = deps.tool_registry,
                     .workspace_root = config.workspace_root,
                     .access_scope = config.access_scope,
+                    .target_resolver = deps.callTargetResolver(),
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                     .cancel_flag = config.cancel_flag,
                     .classifiers = .{

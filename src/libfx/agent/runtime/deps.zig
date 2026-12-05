@@ -470,6 +470,12 @@ pub const AgentRuntimeDeps = struct {
         return self.emit_event(self.ctx, event);
     }
 
+    /// The host's resolution of a call's paths, for the tool preparation.
+    pub fn callTargetResolver(self: *const AgentRuntimeDeps) ?tool_preparation.TargetResolver {
+        const resolve = self.resolve_call_targets orelse return null;
+        return .{ .ctx = self.ctx, .resolve = resolve };
+    }
+
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
         // No tool acts before the turn's start capture is saved (D98).
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);

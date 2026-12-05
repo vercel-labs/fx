@@ -154,14 +154,15 @@ pub fn allowToolForSession(
     try appendOwnedGrant(alloc, grants, permission_name, pattern, shell_epoch);
 }
 
-pub fn permissionTargetForCall(
+/// The permission target of a call that names no path on disk: a toolbox
+/// open or search, a skill install, a web search or a web fetch. Null for
+/// every other call. A typed file mutation has no single target.
+pub fn staticPermissionTargetForCall(
     arena: std.mem.Allocator,
-    workspace_root: []const u8,
     call: types.ToolCall,
-    target_kind: PermissionTargetKind,
-) ![]const u8 {
+) !?[]const u8 {
     // A toolbox open or search is decided as the tool it replaced.
-    if (call.toolbox_lookup) |lookup| return arena.dupe(u8, lookup.target);
+    if (call.toolbox_lookup) |lookup| return try arena.dupe(u8, lookup.target);
     if (isTypedFileMutationTool(call.name)) {
         return error.TypedFileMutationTargetRequired;
     }
@@ -170,19 +171,29 @@ pub fn permissionTargetForCall(
         const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
         const source = try tool_args.requiredStringArg(args, "source");
         if (tool_args.optionalStringArg(args, "skill")) |skill| {
-            return arena.print("{s}#{s}", .{ source, skill });
+            return try arena.print("{s}#{s}", .{ source, skill });
         }
-        return arena.dupe(u8, source);
+        return try arena.dupe(u8, source);
     }
 
     if (isWebSearchToolName(call.name)) {
-        return arena.dupe(u8, web_search_permission);
+        return try arena.dupe(u8, web_search_permission);
     }
 
     if (isWebFetchToolName(call.name)) {
         const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
-        return webFetchDomainTargetForUrl(arena, try tool_args.requiredStringArg(args, "url"));
+        return try webFetchDomainTargetForUrl(arena, try tool_args.requiredStringArg(args, "url"));
     }
+    return null;
+}
+
+pub fn permissionTargetForCall(
+    arena: std.mem.Allocator,
+    workspace_root: []const u8,
+    call: types.ToolCall,
+    target_kind: PermissionTargetKind,
+) ![]const u8 {
+    if (try staticPermissionTargetForCall(arena, call)) |target| return target;
 
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
 
