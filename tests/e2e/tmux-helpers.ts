@@ -30,11 +30,11 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 const COMPOSER_LINE = /^[ \t]*(?:┃|❯|>)(?:[ \t]|$)/;
-const MIRRORED_ENV_KEYS = [
+/// Names a pane takes from this process when the test does not set them.
+/// A name on `DEFAULT_UNSET_ENV_KEYS` never belongs here.
+export const MIRRORED_ENV_KEYS = [
   "FX_GATEWAY_BASE_URL",
   "FX_GATEWAY_CHAT_URL",
-  "FX_MAX_AGENT_STEPS",
-  "FX_MODEL",
 ] as const;
 
 export function canonicalSubagentIdForStore(childId: string): string {

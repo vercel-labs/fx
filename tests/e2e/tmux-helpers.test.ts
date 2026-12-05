@@ -39,6 +39,7 @@ import {
   isVolatileTokenStatusRow,
   lastComposerLine,
   localCreditsEnv,
+  MIRRORED_ENV_KEYS,
   paneExitMatches,
   paneStatusFromTmux,
   parseSingleChildPid,
@@ -560,6 +561,8 @@ test("every setting fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, 
   settings.delete("FX_SOUND");
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect([...settings].filter((name) => !unset.has(name)).sort()).toEqual([]);
+  // A pane would take an unset name back from this process.
+  expect(MIRRORED_ENV_KEYS.filter((name) => unset.has(name))).toEqual([]);
 });
 
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
