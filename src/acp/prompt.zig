@@ -10469,6 +10469,98 @@ test "three clients of a session get the same bytes for a command's output, and 
     ++ "\n", owner);
 }
 
+// Pins the end of a command's output, at the hook where fx's terminal ends
+// the call's output block (`command_output_complete`): what the output held
+// back goes to every client, and then only the client that lists
+// `sh.fx/toolPresentation` gets an update that says the call's output ended
+// (R-S14c2-draw G4).
+test "three clients of a session get the same bytes for a command's output end, and only the client that lists sh.fx/toolPresentation gets its complete mark" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh out.sh\"}",
+        .target = "sh out.sh",
+    } } } });
+    // The output ends partway through a character, which fx holds until the output's end.
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "caf\xc3");
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .command_output_complete = .{ .turn_id = 7, .call_id = "call_1" } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const head =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":
+    ;
+    const card = head ++
+        \\{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"sh out.sh"}
+    ;
+    const caf = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"caf"}}]
+    ;
+    const held = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"\\xc3"}}]
+    ;
+    const updates = caf ++ "}}}\n" ++ held ++ "}}}\n";
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n" ++ updates, neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n" ++ updates, only_tool_call);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"sh out.sh"}}}}}
+    ++ "\n" ++ caf ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}}}
+    ++ "\n" ++ held ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout","rawBase64":"ww=="}}}}}}
+    ++ "\n" ++ head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"output":{"complete":true}}}}}}
+    ++ "\n", owner);
+}
+
 // A card's target is a fact every client that lists sh.fx/toolPresentation
 // gets, so a secret in a command or a streamed path is masked in it, as it
 // is in the card's arguments (X161). The bytes come from core's own start
