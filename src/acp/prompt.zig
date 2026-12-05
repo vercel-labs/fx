@@ -9661,6 +9661,121 @@ test "three clients of a session get the same bytes for a tool card, and only th
     ++ "\n", owner);
 }
 
+// Pins the bytes each client of a shared session gets while a call streams
+// and runs: a provisional card for a row that streams, the facts that name
+// its target, the authoritative card that replaces it, a web fetch's
+// progress as facts, a denial's reason, and a streamed row that never ran.
+// Only the client that lists `sh.fx/toolPresentation` gets the new
+// messages; the others get the bytes fx sent before the capability.
+test "three clients of a session get the same bytes while a call streams, and only the client that lists sh.fx/toolPresentation gets its provisional card and progress" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const group: types.ToolPresentationGroupId = .{ .turn_id = 7, .anchor_step_id = 2 };
+    const emit = struct {
+        fn lifecycle(context: *AcpContext, event: types.ToolLifecycleEvent) !void {
+            try turn_messages.emit(&context.updates, context.messageHost(), .{ .worker = .{ .tool_lifecycle = event } });
+        }
+    }.lifecycle;
+    try emit(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 7, .call_id = "stream_1" }, .presentation_group_id = group, .tool_name = "read_file", .activity_kind = .read } });
+    try emit(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 7, .call_id = "stream_1" }, .presentation_group_id = group, .tool_name = "read_file", .activity_kind = .read, .arguments_json = "{\"path\":\"a.txt\"}", .target = "a.txt" } });
+    try emit(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = "stream_1",
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+        .target = "a.txt",
+    } });
+    try emit(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "web_fetch",
+        .activity_kind = .read,
+        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
+        .target = "https://example.com/docs",
+    } });
+    try ctx.updates.sendWebFetchProgress("call_2", .{ .fetching = "https://example.com/docs" });
+    try emit(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .outcome = .{ .kind = .denied, .summary = "Denied web_fetch" },
+        .facts = .{ .reason = .user_denied },
+    } });
+    try emit(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 7, .call_id = "stream_3" }, .presentation_group_id = group, .tool_name = "glob_files", .activity_kind = .list, .target = "*.md" } });
+    try emit(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "stream_3" },
+        .outcome = .{ .kind = .failed, .summary = "Cut off at the output limit before *.md ran" },
+        .facts = .{ .reason = .cut_off },
+    } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"web_fetch","title":"Fetching","kind":"fetch","status":"pending","rawInput":{"url":"https://example.com/docs"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"web_fetch","title":"Fetching","kind":"fetch","status":"pending","rawInput":{"url":"https://example.com/docs"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","group":"7-2"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"stream_1","_meta":{"sh.fx/toolCall":{"activity":"read","target":"a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","replaces":"stream_1","target":"a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"web_fetch","title":"Fetching","kind":"fetch","status":"pending","rawInput":{"url":"https://example.com/docs"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","target":"https://example.com/docs"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"progress":{"phase":"fetching","url":"https://example.com/docs"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"userDenied"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_3","name":"glob_files","title":"Listing","kind":"search","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"list","group":"7-2","target":"*.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"stream_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","reason":"cutOff"}}}}}}
+    ++ "\n", owner);
+}
+
 /// The 32-character id that follows the first `key` at or after `from` in `bytes`.
 fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
     const at = std.mem.findPos(u8, bytes, from, key) orelse return null;

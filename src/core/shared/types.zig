@@ -304,7 +304,9 @@ pub const ToolOutcomeReason = enum {
     connection_interrupted,
     /// A file change that changed nothing.
     unchanged,
-    /// A permission denial's reason, for each reason whose label is its own.
+    /// A permission denial's reason.
+    user_denied,
+    policy_denied,
     auto_denied,
     review_caution,
     review_evidence_incomplete,
@@ -372,6 +374,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// What the row names the call by while it streams, such as the
+        /// file a read opens, with control bytes written as visible text;
+        /// null until its arguments name it. Borrowed for this push only.
+        target: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,

@@ -1266,6 +1266,21 @@ pub noinline fn startToolVisibleLifecycle(
     return true;
 }
 
+/// Ends a call that a permission check denied for `reason`, with the
+/// reason's own label.
+pub fn finishPermissionDeniedToolStatus(
+    hooks: *const AgentRuntimeDeps,
+    arena: Allocator,
+    turn_id: u64,
+    call: ToolCall,
+    status_started: bool,
+    display_target: ?[]const u8,
+    reason: types.ToolPermissionDenialReason,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    return finishDeniedToolStatus(hooks, arena, turn_id, call, status_started, display_target, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names);
+}
+
 pub fn finishDeniedToolStatus(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1800,9 +1815,38 @@ test "a call's start carries its target and its end the facts of how it ended" {
 
     try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied by auto agent", &.{});
     try std.testing.expectEqual(@as(?types.ToolOutcomeReason, .auto_denied), capture.events.items[8].terminal.facts.reason);
-    // A user's and a policy's denial read the same, so neither names a reason.
+    // A label alone cannot say whose denial "Denied" is, so it names no reason.
     try finishDeniedToolStatus(&hooks, arena, 5, read, true, null, "Denied", &.{});
     try std.testing.expect(capture.events.items[9].terminal.facts.reason == null);
+}
+
+// The terminal words a user's and a policy's denial the same, but they are
+// different facts, so each names its own reason. A row that streams names
+// its target as soon as fx knows it.
+test "a permission denial names its reason, and a streamed row its target" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+
+    try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", activityKind(hooks.tool_registry, "read_file"), eligibleActionLabel("read_file"), "src/main.zig", null);
+    try std.testing.expectEqualStrings("src/main.zig", capture.events.items[0].provisional.target orelse "");
+    try statuses.publish(&hooks, alloc, 7, "list_1", "glob_files", activityKind(hooks.tool_registry, "glob_files"), eligibleActionLabel("glob_files"), null, null);
+    try std.testing.expect(capture.events.items[2].provisional.target == null);
+
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
+    const reasons = [_]types.ToolPermissionDenialReason{ .user_denied, .policy_denied, .auto_denied, .review_caution, .review_evidence_incomplete, .review_unavailable, .permission_required };
+    for (reasons, 0..) |reason, index| {
+        try finishPermissionDeniedToolStatus(&hooks, arena, 5, read, true, null, reason, &.{});
+        const terminal = capture.events.items[4 + index].terminal;
+        try std.testing.expectEqual(types.ToolOutcomeKind.denied, terminal.outcome.kind);
+        try std.testing.expectEqualStrings(@tagName(reason), if (terminal.facts.reason) |fact| @tagName(fact) else "");
+    }
 }
 
 fn presentedToolResult(
