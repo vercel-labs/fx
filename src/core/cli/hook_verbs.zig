@@ -357,7 +357,7 @@ pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace
         return .unavailable;
     };
     const summary = loadSummary(arena, enabled, home_path, workspace_root) catch |err| {
-        debug_trace.logf("hooks", "status did not read the hooks: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "status did not read the hooks: {t}", .{err});
         return .unavailable;
     };
     return .{ .summary = summary };

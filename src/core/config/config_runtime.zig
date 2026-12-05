@@ -1151,7 +1151,7 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             .layer = .user,
             .cause = .invalid_ultrafast_mode_override,
         });
-        debug_trace.logf("config", "invalid FX_ULTRAFAST value err={s}", .{@errorName(err)});
+        debug_trace.logf("config", "invalid FX_ULTRAFAST value err={t}", .{err});
         break :blk null;
     };
     if (comptime !build_options.libfx) {

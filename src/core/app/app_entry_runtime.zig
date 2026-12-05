@@ -825,7 +825,7 @@ const output_reader_gone_exit_code: u8 = 141;
 /// terminal hung up ends quietly with SIGHUP's status (`tests/tla/cli_hangup/CliHangup.tla`).
 fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
     if (isTerminalHangUp(err)) {
-        debug_trace.logf("core", "command ended after its terminal hung up err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command ended after its terminal hung up err={t}", .{err});
         return .{ .exit = output_contracts.terminal_hung_up_exit_code };
     }
     if (err == error.OutputReaderGone) {
@@ -839,7 +839,7 @@ fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
 /// Reports an error that ended a command, such as `fx ask`, in plain words
 /// (`types.plainErrorText`). The raw name goes only to the trace.
 fn tryWriteErrorMessage(deps: RunDeps, err: anyerror) void {
-    debug_trace.logf("core", "command error err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "command error err={t}", .{err});
     const alloc = std.heap.c_allocator;
     if (config_runtime.configuredProviderMessage(alloc, err) catch null) |message| {
         defer alloc.free(message);
