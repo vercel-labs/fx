@@ -40,10 +40,11 @@ const session_adapter = libfx.session_adapter;
 const ServedSession = tui_served_session.ServedSession;
 
 /// The extensions a TUI leader serves now (R-S14a3-init). Each capability it leaves out comes
-/// with a later slice: `sessionCapabilities.list` and `.status` and `sh.fx/listChanges` with
-/// S14e, `sh.fx/hooks` and `keepTurnOnDisconnect` with S14b; `session/new` and MCP servers are
-/// not served on a leader socket.
-pub const served_extensions: sh_fx.Set = .initMany(&.{ .session_clients, .session_state });
+/// with a later slice: `sh.fx/sessionClients` with S14a-4, which sends the clients list as fx acp
+/// does; `sessionCapabilities.list` and `.status` and `sh.fx/listChanges` with S14e,
+/// `sh.fx/hooks` and `keepTurnOnDisconnect` with S14b; `session/new` and MCP servers are not
+/// served on a leader socket.
+pub const served_extensions: sh_fx.Set = .initMany(&.{.session_state});
 
 /// What every connection of the socket reads. Made by the leader runtime before the socket
 /// starts, freed after it stops.
@@ -143,7 +144,7 @@ fn handleInitialize(state: *Connection, alloc: Allocator, msg: *jsonrpc.Message)
 }
 
 /// The TUI's `initialize` answer: only what it serves (`served_extensions`), the leader entry,
-/// and the client id for a client that lists `sh.fx/sessionClients`.
+/// and the client id when it serves `sh.fx/sessionClients` and the client lists it.
 fn writeInitializeAnswer(alloc: Allocator, writer: *frame_writer.Writer, id: ?jsonrpc.RequestId, leader: acp_types.LeaderMeta, client_id: ?u64) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -153,8 +154,10 @@ fn writeInitializeAnswer(alloc: Allocator, writer: *frame_writer.Writer, id: ?js
     try writer.writeResponse(alloc, id, out.writer.buffered());
 }
 
-/// As fx acp gives it (`src/acp/server.zig` answerClientId).
+/// As fx acp gives it (`src/acp/server.zig` answerClientId), and only while the TUI serves the
+/// extension that the id belongs to.
 fn answerClientId(extensions: sh_fx.Set, id: connection.ConnectionId) ?u64 {
+    if (!served_extensions.contains(.session_clients)) return null;
     if (!extensions.contains(.session_clients)) return null;
     return connection.clientNumber(id);
 }
@@ -312,7 +315,7 @@ const Join = struct {
         return of(ctx).state;
     }
 
-    // The TUI sends no list of clients yet.
+    // The TUI sends no list of clients until it serves `sh.fx/sessionClients` (S14a-4).
     fn captureClientsList(_: *anyopaque, _: session_join.Joiner, _: Allocator) anyerror!?[]u8 {
         return null;
     }
@@ -571,7 +574,7 @@ test "TUI leader: initialize answers fixed bytes: what the TUI serves, and the l
     const ids = [_][]const u8{"s1"};
     try writeInitializeAnswer(alloc, &writer, .{ .integer = 1 }, .{ .pid = 4242, .sessions = &ids }, null);
     const golden =
-        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"sh.fx/sessionClients":{},"sh.fx/sessionState":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"sh.fx/sessionState":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
         \\
     ;
     const expected = try std.mem.replaceOwned(u8, alloc, golden, "@VERSION@", build_options.app_version);
@@ -597,8 +600,6 @@ test "TUI leader: each capability its initialize answer lists is served" {
     // Each listed extension has a check here; one that is listed and not served fails.
     var listed = served_extensions.iterator();
     while (listed.next()) |extension| switch (extension) {
-        // The client that lists it gets its id.
-        .session_clients => try std.testing.expect(std.mem.find(u8, out, "\"sh.fx/clientId\":") != null),
         // The joiner is told the session's state before its answer.
         .session_state => {
             const state_at = std.mem.find(u8, out, "\"state\":\"running\"") orelse return error.StateNotSent;
@@ -610,6 +611,21 @@ test "TUI leader: each capability its initialize answer lists is served" {
             return error.UnservedCapabilityListed;
         },
     };
+}
+
+// R-S14a3 (part 6): the TUI sends no clients list until S14a-4, so it does not list the extension,
+// and a client that lists it is answered as one that does not.
+test "TUI leader: initialize does not list sh.fx/sessionClients, and a client that lists it gets no client id" {
+    const alloc = std.testing.allocator;
+    var served: TestServed = undefined;
+    try served.init();
+    defer served.deinit();
+    const out = try served.talk(initializeLine("\"sh.fx/sessionClients\":{},\"sh.fx/sessionState\":{}"));
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "\"id\":1,\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "sh.fx/sessionClients") == null);
+    try std.testing.expect(std.mem.find(u8, out, "sh.fx/clientId") == null);
+    try std.testing.expect(!served_extensions.contains(.session_clients));
 }
 
 test "TUI leader: a request it does not serve gets -32601, a load before initialize is refused, and an unknown id is not found" {

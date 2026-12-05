@@ -655,7 +655,7 @@ The socket speaks newline-delimited JSON-RPC 2.0, as stdio does, and serves ACP 
 
 `tests/tla/acp/AcpLeader.tla` checks which process a line names, when its socket answers, and when that process leads the session, and `tests/tla/drivers/acp/leader/driver.ts` checks the same on fx.
 
-The interactive `fx` also serves a leader socket for the sessions it leads, and writes the same line. Its socket serves less than `fx acp`'s. Its `initialize` answer lists only what it serves: `loadSession`, `sh.fx/sessionClients`, and `sh.fx/sessionState`, with `sh.fx/leader`. `session/load` of its session gives the saved turns, then the answer, in the order a join in `fx acp` keeps. The client only reads the session. Known limit: every other request, `session/new` and `session/prompt` among them, gets `-32601`, and a load of another session it leads, such as a subagent's, gets `Session not found`. `tests/tla/drivers/acp/tui_leader/join.ts` checks the join on fx.
+The interactive `fx` also serves a leader socket for the sessions it leads, and writes the same line. Its socket serves less than `fx acp`'s. Its `initialize` answer lists only what it serves: `loadSession` and `sh.fx/sessionState`, with `sh.fx/leader`. `session/load` of its session gives the saved turns, then the answer, in the order a join in `fx acp` keeps. The client only reads the session. Known limit: every other request, `session/new` and `session/prompt` among them, gets `-32601`, and a load of another session it leads, such as a subagent's, gets `Session not found`. It does not list `sh.fx/sessionClients` yet, so a client gets no client id and no list of the session's clients. `tests/tla/drivers/acp/tui_leader/join.ts` checks the join on fx.
 
 ### When the leader dies
 
