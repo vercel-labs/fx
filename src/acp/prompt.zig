@@ -11179,6 +11179,107 @@ test "three clients of a session get the same bytes for a command's output end, 
     ++ "\n", owner);
 }
 
+// Pins the display target a front end words a card's row with, as fx's
+// terminal does: the client that lists `sh.fx/toolPresentation` gets it in
+// `displayTarget` whenever fx has one, with its secrets masked, even where it
+// equals `target`, and gets none when fx has none. A file change denied before
+// it was prepared has none, and its row names the path from its arguments; once
+// prepared, it has its display path. A terminal session has its command once fx
+// finds it. A subagent call that concerns every subagent names no target, and
+// its display target is the roster. The others keep their bytes.
+test "three clients of a session get the same bytes for calls with and without a display target, and only the client that lists sh.fx/toolPresentation gets it" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const starts = [_]struct { call: ToolCall, display_target: ?[]const u8 }{
+        // A file change denied before it was prepared, then one prepared.
+        .{ .call = .{ .id = "call_1", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" }, .display_target = null },
+        .{ .call = .{ .id = "call_2", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" }, .display_target = "src/a.txt" },
+        // A terminal session whose command fx does not know, then one whose command it found.
+        .{ .call = .{ .id = "call_3", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }, .display_target = null },
+        .{ .call = .{ .id = "call_4", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }, .display_target = "deploy --token sk-abcdefghijklmnopqrstuvwxyz123456" },
+        // A subagent call that concerns every subagent.
+        .{ .call = .{ .id = "call_5", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" }, .display_target = "reviewer, builder" },
+    };
+    for (starts) |start| {
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, start.call, start.display_target, &.{});
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const cards = [_][]const u8{
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{"path":"a.txt","content":"x"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{"path":"a.txt","content":"x"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"shell","title":"Waiting for","kind":"execute","status":"pending","rawInput":{"action":"interact","session_id":"shell-1"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"shell","title":"Waiting for","kind":"execute","status":"pending","rawInput":{"action":"interact","session_id":"shell-1"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"}
+        ,
+    };
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(cards[0] ++ "}}}\n" ++ cards[1] ++ "}}}\n" ++ cards[2] ++ "}}}\n" ++ cards[3] ++ "}}}\n" ++ cards[4] ++ "}}}\n", neither);
+    const listed = ",\"_meta\":{\"sh.fx/toolCall\":{\"internal\":false}}}}}\n";
+    try std.testing.expectEqualStrings(cards[0] ++ listed ++ cards[1] ++ listed ++ cards[2] ++ listed ++ cards[3] ++ listed ++ cards[4] ++ listed, only_tool_call);
+    try std.testing.expectEqualStrings(cards[0] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write","target":"file"}}}}}
+    ++ "\n" ++ cards[1] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write","target":"src/a.txt","displayTarget":"src/a.txt"}}}}}
+    ++ "\n" ++ cards[2] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"shell-1"}}}}}
+    ++ "\n" ++ cards[3] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"deploy --token [redacted]","displayTarget":"deploy --token [redacted]"}}}}}
+    ++ "\n" ++ cards[4] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent","displayTarget":"reviewer, builder"}}}}}
+    ++ "\n", owner);
+}
+
 // A card's target is a fact every client that lists sh.fx/toolPresentation
 // gets, so a secret in a command or a streamed path is masked in it, as it
 // is in the card's arguments (X161). The bytes come from core's own start

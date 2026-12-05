@@ -458,6 +458,13 @@ pub const ToolLifecycleEvent = union(enum) {
         /// MCP host had when core described the call's start
         /// (`dynamic_tool_available`).
         mcp_tool_available: bool = false,
+        /// The display target the host resolved for the call, such as a
+        /// prepared file change's path, a terminal session's command, or the
+        /// subagents a call that concerns them all names, with its secrets
+        /// masked; null when the call has none. Every message's card carries it,
+        /// even where it equals `target`, since a front end words the row from
+        /// whether there is one. Borrowed for this push only.
+        display_target: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,
