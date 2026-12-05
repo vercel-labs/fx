@@ -5560,6 +5560,7 @@ const transcript_slot_fields = [_][:0]const u8{
 const transcript_screen_fields = [_][:0]const u8{
     "stdout_file",
     "test_frame_sink",
+    "test_tty",
     "sync_updates_enabled",
     "history_reset_uses_ris",
     "layout",
@@ -5671,6 +5672,9 @@ pub const TranscriptRuntime = struct {
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
     stdout_file: std.Io.File = std.Io.File.stdout(),
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
+    /// A busy terminal for tests (`transcript_io.TestTty`): the one tty
+    /// writer writes to it instead of `stdout_file`.
+    test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
     sync_updates_enabled: bool = true,
     history_reset_uses_ris: bool = false,
     layout: Layout = undefined,
@@ -13048,10 +13052,18 @@ pub const TranscriptRuntime = struct {
         return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
     }
 
-    /// Writes `bytes` to the terminal after the bytes it still owes, as a
-    /// frame does (`transcript_io.writeFrameBytes`).
-    pub fn writeTerminalBytes(self: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
-        return transcript_io.writeFrameBytes(self, metrics, bytes);
+    /// Writes a whole control sequence to the terminal after the bytes it
+    /// still owes (`transcript_io.writeControlBytes`). What a busy terminal
+    /// does not take stays owed and goes out first; a sequence that does not
+    /// fit in the queue fails with `error.WouldBlock`, none of it written.
+    pub fn writeTerminalBytes(self: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+        switch (try transcript_io.writeControlBytes(self, metrics, .event, bytes)) {
+            .written, .owed => {},
+            .dropped => {
+                debug_trace.logf("terminal", "control write dropped bytes={d} owed={d}: the queue is full", .{ bytes.len, self.terminal_owed.len });
+                return error.WouldBlock;
+            },
+        }
     }
 
     /// False while a busy terminal still cannot take the rest of the last
@@ -13077,13 +13089,28 @@ pub const TranscriptRuntime = struct {
         self: *TranscriptRuntime,
         metrics: *Metrics,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, "\x07")) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "notifications",
-                "terminal bell write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
+        self.writeControlReport(metrics, .event, "\x07", "notifications", "terminal bell");
+    }
+
+    /// Writes a report between frames, whole, after the bytes the terminal
+    /// still owes. A busy terminal takes it later; a report that does not fit
+    /// in the queue is not written at all, and the trace says so.
+    fn writeControlReport(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        kind: transcript_io.OwedKind,
+        report: []const u8,
+        comptime scope: []const u8,
+        comptime label: []const u8,
+    ) void {
+        const result = transcript_io.writeControlBytes(self, metrics, kind, report) catch |err| {
+            debug_trace.logf(scope, label ++ " write failed bytes={d} err={s}", .{ report.len, @errorName(err) });
+            return;
+        };
+        switch (result) {
+            .written => {},
+            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress) }),
+            .dropped => debug_trace.logf(scope, label ++ " dropped bytes={d} owed_total={d}: the queue is full", .{ report.len, self.terminal_owed.len }),
         }
     }
 
@@ -13093,14 +13120,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_status",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .event, report, "program_status", "report");
     }
 
     /// Writes an OSC 9;4 progress report between frames, like OSC 7501.
@@ -13109,14 +13129,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "terminal",
-                "progress write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .terminal_progress, report, "terminal", "progress");
     }
 
     /// Writes an OSC 7577 report between frames, like the notification bell.
@@ -13125,14 +13138,7 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_resume",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-        }
+        self.writeControlReport(metrics, .event, report, "program_resume", "report");
     }
 
     fn writeFrameSink(ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
