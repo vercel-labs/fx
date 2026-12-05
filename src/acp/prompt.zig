@@ -5456,6 +5456,38 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     }
 }
 
+/// Sends a notice of the session store's, such as that converting a v1
+/// session is slow or that the subagent host left out a subagent it can't
+/// read. It can hold text from the session's files, so it is made
+/// terminal-safe. A client that shows notices gets an ACP v1 Session Notice,
+/// and another gets agent text only while an open replays the session's
+/// history: as with the startup notes, agent text outside a turn would show
+/// as a stray message. The model never reads it.
+pub fn sendStoreNotice(state: *server.ServerState, session_id: []const u8, text: []const u8, replays_history: bool) void {
+    if (!state.client_notices and !replays_history) {
+        debug_trace.logf("acp", "kept a store notice off ACP: client has no notices and the open replays no history: bytes={d}", .{text.len});
+        return;
+    }
+    const safe = text_utils.dupeTerminalSafeText(state.alloc, text) catch {
+        debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: OutOfMemory", .{text.len});
+        return;
+    };
+    defer state.alloc.free(safe);
+    var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
+    const sent = if (state.client_notices) ctx.sendNotice(.info, safe) else sent: {
+        var message_id: acp_types.MessageIdBuffer = undefined;
+        break :sent ctx.sendNoticeAsText(acp_types.generateMessageId(&message_id), safe);
+    };
+    sent catch |err| debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+}
+
+/// Sends the store notices that the subagent host held while the session
+/// opened (`sendStoreNotice`), then frees them.
+pub fn sendHeldStoreNotices(state: *server.ServerState, session_id: []const u8, replays_history: bool) void {
+    defer state.clearStoreNotices();
+    for (state.store_notices.items) |text| sendStoreNotice(state, session_id, text, replays_history);
+}
+
 /// ACP sends a notice as plain text, so the topic is not shown.
 fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
     return pushContextNotice(raw_ctx, text);
@@ -7113,6 +7145,44 @@ const HookNoticeCapture = struct {
         try self.bytes.appendSlice(std.testing.allocator, frame);
     }
 };
+
+test "a store notice is a Session Notice where the client shows them, agent text only while an open replays history, and shows control bytes as text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    // A subagent id from the session's log, with escape bytes in it.
+    const text = "fx left out subagent reviewer (x\x1b[2J\x1b]0;pwned\x07y).";
+    // Each control byte shown as text, its backslash escaped in the JSON.
+    const shown = "fx left out subagent reviewer (x\\\\x1b[2J\\\\x1b]0;pwned\\\\x07y).";
+    for ([_]bool{ true, false }, [_][]const u8{ "\"sessionUpdate\":\"notice\"", "\"sessionUpdate\":\"agent_message_chunk\"" }) |notices, kind| {
+        state.client_notices = notices;
+        capture.bytes.clearRetainingCapacity();
+        sendStoreNotice(&state, "session_1", text, true);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "session/update"));
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, kind) != null);
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, shown) != null);
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\\u001b") == null);
+        try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\\u0007") == null);
+    }
+    // With no history replayed, a client that shows notices still gets one,
+    // and any other gets none.
+    state.client_notices = true;
+    capture.bytes.clearRetainingCapacity();
+    sendStoreNotice(&state, "session_1", text, false);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    state.client_notices = false;
+    capture.bytes.clearRetainingCapacity();
+    sendStoreNotice(&state, "session_1", text, false);
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+    // Held notices are sent once, then freed.
+    try state.store_notices.append(alloc, try alloc.dupe(u8, text));
+    sendHeldStoreNotices(&state, "session_1", true);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "session/update"));
+    try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
+}
 
 test "a hook notice is an ACP notice when the client set notices, and agent text when not" {
     const alloc = std.testing.allocator;
